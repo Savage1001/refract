@@ -1287,7 +1287,9 @@ impl Render for ModelMenu {
                                 .flex_col()
                                 .child(
                                     div()
+                                        .debug_selector(|| "model-search-field".into())
                                         .mx(px(11.))
+                                        .relative()
                                         .h(px(39.))
                                         .flex_none()
                                         .border_b_1()
@@ -1299,6 +1301,7 @@ impl Render for ModelMenu {
                                         .child(
                                             Input::new(&self.query)
                                                 .appearance(false)
+                                                .cleanable(true)
                                                 .h_full()
                                                 .px(px(3.))
                                                 .text_size(px(13.))
@@ -1308,7 +1311,19 @@ impl Render for ModelMenu {
                                                         .size(px(15.))
                                                         .text_color(rgb(colors.muted)),
                                                 ),
-                                        ),
+                                        )
+                                        .when(search_active, |field| {
+                                            field.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-2.))
+                                                    .bottom(px(-3.))
+                                                    .left(px(-2.))
+                                                    .right(px(-2.))
+                                                    .border_2()
+                                                    .border_color(rgb(colors.focus)),
+                                            )
+                                        }),
                                 )
                                 .child(results),
                         )
@@ -1751,6 +1766,20 @@ mod tests {
                     .as_deref(),
                 Some("high")
             );
+        });
+        cx.refresh().unwrap();
+        let search_field = cx.debug_bounds("model-search-field").unwrap();
+        cx.simulate_click(
+            point(search_field.right() - px(18.), search_field.center().y),
+            Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let menu = pane.model_menu.as_ref().unwrap().read(app);
+            let query = menu.query.read(app);
+            assert!(query.value().is_empty());
+            assert!(query.focus_handle(app).is_focused(window));
         });
         cx.simulate_keystrokes("escape");
         cx.update(|window, app| {
