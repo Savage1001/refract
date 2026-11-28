@@ -271,6 +271,11 @@ impl Library {
                 window.focus_next();
             }
             cx.stop_propagation();
+        } else if let Some(editor) = self.active_editor() {
+            if self.restore_task.is_none() && self.entry_write_task.is_none() {
+                super::editor_indent::indent(&editor, backward, window, cx);
+            }
+            cx.stop_propagation();
         }
     }
 

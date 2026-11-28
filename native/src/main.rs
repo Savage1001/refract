@@ -39,6 +39,7 @@ mod compile_view;
 mod conversation_view;
 mod deleted_projects_view;
 mod editor_find_view;
+mod editor_indent;
 mod editor_views;
 mod file_creation_view;
 mod file_move_view;
