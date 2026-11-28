@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 const SCALE: f64 = 2.0;
 
+#[derive(Clone)]
 pub(super) struct MathImage {
     pub image: Arc<RenderImage>,
     pub width: Pixels,

@@ -899,7 +899,7 @@ mod tests {
             project_dir
                 .join(".refract-chats")
                 .join(format!("{}.json", existing.as_str())),
-            br#"{"sessionId":"example","provider":"codex","messages":[{"role":"user","text":"Check the abstract."},{"role":"assistant","text":"It states the main result.\n\n$$x^2$$"}]}"#,
+            br#"{"sessionId":"example","provider":"codex","messages":[{"role":"user","text":"Check the abstract."},{"role":"assistant","text":"It states $x^2$ as the main result.\n\n$$x^2$$"}]}"#,
         )
         .unwrap();
         cx.update(initialize_app);
@@ -935,6 +935,25 @@ mod tests {
         });
 
         cx.refresh().unwrap();
+        let inline = cx.debug_bounds("assistant-inline-math").unwrap();
+        let start = point(inline.left() + px(1.), inline.center().y);
+        let end = point(inline.right() - px(1.), inline.center().y);
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        cx.update(|_, app| {
+            assert_eq!(
+                app.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("$x^2$")
+            );
+        });
         let formula = cx.debug_bounds("assistant-formula-1").unwrap();
         assert!(formula.size.height > px(0.));
         let create = cx.debug_bounds("new-chat").unwrap().center();

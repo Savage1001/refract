@@ -14,6 +14,9 @@ use regex::Regex;
 use std::{borrow::Cow, collections::HashMap, ops::Range, sync::LazyLock};
 use url::Url;
 
+#[path = "inline_math.rs"]
+mod inline_math;
+
 pub(super) fn assistant_reply(index: usize, source: &str, palette: Palette) -> impl IntoElement {
     AssistantReply {
         index,
@@ -35,8 +38,10 @@ struct ReplyState {
     parts: Vec<ReplyPart>,
 }
 
+#[derive(Clone)]
 enum ReplyPart {
     Markdown(SharedString),
+    Inline(inline_math::Paragraph),
     Formula {
         source: SharedString,
         image: math_image::MathImage,
@@ -89,20 +94,7 @@ impl RenderOnce for AssistantReply {
         };
         // TextView keeps each Markdown fragment selectable. The keyed reply state
         // retains its rendered formula images across unrelated frame updates.
-        let parts: Vec<_> = state
-            .read(cx)
-            .parts
-            .iter()
-            .map(|part| match part {
-                ReplyPart::Markdown(markup) => Ok(markup.clone()),
-                ReplyPart::Formula { source, image } => Err((
-                    source.clone(),
-                    image.image.clone(),
-                    image.width,
-                    image.height,
-                )),
-            })
-            .collect();
+        let parts = state.read(cx).parts.clone();
         div()
             .id(("assistant-reply", self.index))
             .flex()
@@ -110,7 +102,7 @@ impl RenderOnce for AssistantReply {
             .gap(px(10.))
             .children(parts.into_iter().enumerate().map(|(part, content)| {
                 match content {
-                    Ok(markup) => TextView::markdown(
+                    ReplyPart::Markdown(markup) => TextView::markdown(
                         SharedString::from(format!("assistant-markdown/{}/{part}", self.index)),
                         markup,
                         window,
@@ -121,17 +113,67 @@ impl RenderOnce for AssistantReply {
                     .text_size(px(13.))
                     .line_height(px(21.45))
                     .into_any_element(),
-                    Err((source, image, width, height)) => div()
+                    ReplyPart::Inline(paragraph) => paragraph.element(
+                        SharedString::from(format!("assistant-inline/{}/{part}", self.index)),
+                        palette,
+                        window,
+                        cx,
+                    ),
+                    ReplyPart::Formula { source, image } => div()
                         .id(("assistant-formula", part))
                         .debug_selector(move || format!("assistant-formula-{part}"))
                         .w_full()
                         .overflow_x_scroll()
                         .flex()
-                        .child(img(image).flex_none().w(width).h(height).mx_auto())
+                        .child(
+                            img(image.image)
+                                .flex_none()
+                                .w(image.width)
+                                .h(image.height)
+                                .mx_auto(),
+                        )
                         .tooltip(move |window, cx| Tooltip::new(source.clone()).build(window, cx))
                         .into_any_element(),
                 }
             }))
+    }
+}
+
+pub(super) struct ReplyMath {
+    context: Option<KatexContext>,
+    color: u32,
+    remaining_formulas: usize,
+    remaining_area: f32,
+}
+
+impl ReplyMath {
+    fn new(color: u32) -> Self {
+        Self {
+            context: None,
+            color,
+            remaining_formulas: 32,
+            remaining_area: 256. * 1024.,
+        }
+    }
+
+    fn render(&mut self, tex: &str, display: bool) -> Option<math_image::MathImage> {
+        if self.remaining_formulas == 0 || tex.is_empty() || tex.len() > 2048 {
+            return None;
+        }
+        let image = math_image::render(
+            self.context.get_or_insert_with(KatexContext::default),
+            tex,
+            display,
+            13.0 * 1.21,
+            self.color,
+        )?;
+        let area = f32::from(image.width) * f32::from(image.height);
+        if area > self.remaining_area {
+            return None;
+        }
+        self.remaining_area -= area;
+        self.remaining_formulas -= 1;
+        Some(image)
     }
 }
 
@@ -140,7 +182,7 @@ fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
         Regex::new(r"(?ms)^(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])(?:\r?\n|\z)")
             .expect("valid display math pattern")
     });
-    if !DISPLAY.is_match(markup) {
+    if !markup.contains('$') && !markup.contains(r"\[") && !markup.contains(r"\(") {
         return vec![ReplyPart::Markdown(markup.to_owned().into())];
     }
     let Ok(root) = ::markdown::to_mdast(markup, &ParseOptions::gfm()) else {
@@ -168,6 +210,19 @@ fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
         .filter(|node| matches!(node, Node::Definition(_)))
         .filter_map(span)
         .collect();
+    let urls: HashMap<_, _> = nodes(&root)
+        .filter_map(|node| {
+            let Node::Definition(definition) = node else {
+                return None;
+            };
+            safe_link(&definition.url).then(|| {
+                (
+                    definition.identifier.as_str(),
+                    SharedString::from(definition.url.clone()),
+                )
+            })
+        })
+        .collect();
     let fragment = |range: Range<usize>| {
         let mut text = markup[range.clone()].to_owned();
         for definition in &definitions {
@@ -183,11 +238,37 @@ fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
         };
         ReplyPart::Markdown(text.into())
     };
-    let mut context = None;
+    let append_fragment =
+        |parts: &mut Vec<ReplyPart>, range: Range<usize>, math: &mut ReplyMath| {
+            let mut start = range.start;
+            for block in root
+                .children()
+                .into_iter()
+                .flatten()
+                .filter(|node| matches!(node, Node::Paragraph(_)))
+            {
+                let Some(block_range) = span(block) else {
+                    continue;
+                };
+                if block_range.start < start || block_range.end > range.end {
+                    continue;
+                }
+                let Some(paragraph) = inline_math::paragraph(markup, block, &urls, math) else {
+                    continue;
+                };
+                if !markup[start..block_range.start].trim().is_empty() {
+                    parts.push(fragment(start..block_range.start));
+                }
+                parts.push(ReplyPart::Inline(paragraph));
+                start = block_range.end;
+            }
+            if !markup[start..range.end].trim().is_empty() {
+                parts.push(fragment(start..range.end));
+            }
+        };
+    let mut math = ReplyMath::new(color);
     let mut parts = Vec::new();
     let mut start = 0;
-    // The 2x raster uses four RGBA pixels per logical pixel.
-    let mut remaining_area = 256. * 1024.;
     for captures in DISPLAY.captures_iter(markup).take(32) {
         let matched = captures.get(0).expect("whole display match");
         if protected
@@ -202,34 +283,19 @@ fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
             .expect("display formula body")
             .as_str()
             .trim();
-        if tex.is_empty() || tex.len() > 2048 {
-            continue;
-        }
-        let Some(image) = math_image::render(
-            context.get_or_insert_with(KatexContext::default),
-            tex,
-            true,
-            13.0 * 1.21,
-            color,
-        ) else {
+        let Some(image) = math.render(tex, true) else {
             continue;
         };
-        let area = f32::from(image.width) * f32::from(image.height);
-        if area > remaining_area {
-            continue;
-        }
-        remaining_area -= area;
-        if !markup[start..matched.start()].trim().is_empty() {
-            parts.push(fragment(start..matched.start()));
-        }
+        append_fragment(&mut parts, start..matched.start(), &mut math);
         parts.push(ReplyPart::Formula {
             source: tex.to_owned().into(),
             image,
         });
         start = matched.end();
     }
-    if start == 0 || !markup[start..].trim().is_empty() {
-        parts.push(fragment(start..markup.len()));
+    append_fragment(&mut parts, start..markup.len(), &mut math);
+    if parts.is_empty() {
+        parts.push(ReplyPart::Markdown(markup.to_owned().into()));
     }
     parts
 }
@@ -385,6 +451,17 @@ mod tests {
         );
         assert!(matches!(&parts[2], ReplyPart::Formula { source, .. } if source.as_ref() == "x^2"));
         assert!(matches!(&parts[3], ReplyPart::Markdown(markup) if markup.contains("$$literal$$")));
+    }
+
+    #[test]
+    fn recognizes_both_inline_delimiters_and_keeps_literal_code() {
+        let source = "A **result** $x^2$ and \\(y_1\\) with `$literal$` and [a source][paper].\n\n[paper]: https://example.org/paper";
+        let parts = reply_parts(source, 0x27272a);
+        assert!(matches!(parts.first(), Some(ReplyPart::Inline(_))));
+        assert!(matches!(
+            reply_parts("`$literal$`", 0).as_slice(),
+            [ReplyPart::Markdown(_)]
+        ));
     }
 
     #[test]
