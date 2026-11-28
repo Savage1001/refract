@@ -10,6 +10,7 @@ on:
       - scripts/legacy-profile-fixture.cts
       - test/fixtures/headless-ui.cts
       - test/fixtures/native-picker-providers.cts
+      - test/fixtures/parity-conversation.json
       - test/fixtures/parity-document.*
 
 permissions:
@@ -371,6 +372,15 @@ jobs:
           capture_picker model-picker-favorites "$output/$theme-model-picker.png" 200
           xdotool type --clearmodifiers --delay 25 'research model'
           capture_picker model-picker-search "$output/$theme-model-picker-favorites.png" 2000
+
+          stop_app
+          cp ../test/fixtures/parity-conversation.json "$REFRACT_DATA_DIR/projects/2b98e215-1a9f-4f24-972b-000000000000/.refract-chat.json"
+          start_app "$output/native-$theme-assistant-math.log"
+          (output="$REFRACT_DATA_DIR"; capture library-list 1440 900)
+          click 340 615
+          sleep 0.6
+          capture assistant-math 1440 900
+          require_redraw workspace assistant-math
           CAPTURE
           }
           capture_theme light prefer-light 2 '#FCFCFC' '#E4E4E7'

@@ -16,6 +16,8 @@ use url::Url;
 
 #[path = "inline_math.rs"]
 mod inline_math;
+#[path = "math_containers.rs"]
+mod math_containers;
 
 pub(super) fn assistant_reply(index: usize, source: &str, palette: Palette) -> impl IntoElement {
     AssistantReply {
@@ -42,6 +44,7 @@ struct ReplyState {
 enum ReplyPart {
     Markdown(SharedString),
     Inline(inline_math::Paragraph),
+    Container(math_containers::Container),
     Formula {
         source: SharedString,
         image: math_image::MathImage,
@@ -100,27 +103,44 @@ impl RenderOnce for AssistantReply {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .children(parts.into_iter().enumerate().map(|(part, content)| {
+            .children(ReplyLayout { palette, style }.elements(
+                parts,
+                &format!("assistant/{}", self.index),
+                window,
+                cx,
+            ))
+    }
+}
+
+struct ReplyLayout {
+    palette: Palette,
+    style: TextViewStyle,
+}
+
+impl ReplyLayout {
+    fn elements(
+        &self,
+        parts: Vec<ReplyPart>,
+        scope: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<gpui::AnyElement> {
+        parts
+            .into_iter()
+            .enumerate()
+            .map(|(part, content)| {
+                let id = SharedString::from(format!("{scope}/{part}"));
                 match content {
-                    ReplyPart::Markdown(markup) => TextView::markdown(
-                        SharedString::from(format!("assistant-markdown/{}/{part}", self.index)),
-                        markup,
-                        window,
-                        cx,
-                    )
-                    .style(style.clone())
-                    .selectable(true)
-                    .text_size(px(13.))
-                    .line_height(px(21.45))
-                    .into_any_element(),
-                    ReplyPart::Inline(paragraph) => paragraph.element(
-                        SharedString::from(format!("assistant-inline/{}/{part}", self.index)),
-                        palette,
-                        window,
-                        cx,
-                    ),
+                    ReplyPart::Markdown(markup) => TextView::markdown(id, markup, window, cx)
+                        .style(self.style.clone())
+                        .selectable(true)
+                        .text_size(px(13.))
+                        .line_height(px(21.45))
+                        .into_any_element(),
+                    ReplyPart::Inline(paragraph) => paragraph.element(id, self.palette, window, cx),
+                    ReplyPart::Container(container) => container.element(id, self, window, cx),
                     ReplyPart::Formula { source, image } => div()
-                        .id(("assistant-formula", part))
+                        .id(id)
                         .debug_selector(move || format!("assistant-formula-{part}"))
                         .w_full()
                         .overflow_x_scroll()
@@ -135,7 +155,8 @@ impl RenderOnce for AssistantReply {
                         .tooltip(move |window, cx| Tooltip::new(source.clone()).build(window, cx))
                         .into_any_element(),
                 }
-            }))
+            })
+            .collect()
     }
 }
 
@@ -178,11 +199,19 @@ impl ReplyMath {
 }
 
 fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
+    reply_parts_with_math(markup, &mut ReplyMath::new(color))
+}
+
+fn contains_math_delimiter(markup: &str) -> bool {
+    markup.contains('$') || markup.contains(r"\[") || markup.contains(r"\(")
+}
+
+fn reply_parts_with_math(markup: &str, math: &mut ReplyMath) -> Vec<ReplyPart> {
     static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?ms)^(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])(?:\r?\n|\z)")
             .expect("valid display math pattern")
     });
-    if !markup.contains('$') && !markup.contains(r"\[") && !markup.contains(r"\(") {
+    if math.remaining_formulas == 0 || !contains_math_delimiter(markup) {
         return vec![ReplyPart::Markdown(markup.to_owned().into())];
     }
     let Ok(root) = ::markdown::to_mdast(markup, &ParseOptions::gfm()) else {
@@ -238,35 +267,43 @@ fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
         };
         ReplyPart::Markdown(text.into())
     };
+    let references: Vec<_> = definitions
+        .iter()
+        .map(|range| &markup[range.clone()])
+        .collect();
     let append_fragment =
         |parts: &mut Vec<ReplyPart>, range: Range<usize>, math: &mut ReplyMath| {
             let mut start = range.start;
-            for block in root
-                .children()
-                .into_iter()
-                .flatten()
-                .filter(|node| matches!(node, Node::Paragraph(_)))
-            {
+            for block in root.children().into_iter().flatten() {
                 let Some(block_range) = span(block) else {
                     continue;
                 };
                 if block_range.start < start || block_range.end > range.end {
                     continue;
                 }
-                let Some(paragraph) = inline_math::paragraph(markup, block, &urls, math) else {
+                let content = match block {
+                    Node::Paragraph(_) => {
+                        inline_math::paragraph(markup, block, &urls, math).map(ReplyPart::Inline)
+                    }
+                    Node::List(_) | Node::Blockquote(_) => {
+                        math_containers::parse(markup, block, &references, math)
+                            .map(ReplyPart::Container)
+                    }
+                    _ => None,
+                };
+                let Some(content) = content else {
                     continue;
                 };
                 if !markup[start..block_range.start].trim().is_empty() {
                     parts.push(fragment(start..block_range.start));
                 }
-                parts.push(ReplyPart::Inline(paragraph));
+                parts.push(content);
                 start = block_range.end;
             }
             if !markup[start..range.end].trim().is_empty() {
                 parts.push(fragment(start..range.end));
             }
         };
-    let mut math = ReplyMath::new(color);
     let mut parts = Vec::new();
     let mut start = 0;
     for captures in DISPLAY.captures_iter(markup).take(32) {
@@ -286,14 +323,14 @@ fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
         let Some(image) = math.render(tex, true) else {
             continue;
         };
-        append_fragment(&mut parts, start..matched.start(), &mut math);
+        append_fragment(&mut parts, start..matched.start(), math);
         parts.push(ReplyPart::Formula {
             source: tex.to_owned().into(),
             image,
         });
         start = matched.end();
     }
-    append_fragment(&mut parts, start..markup.len(), &mut math);
+    append_fragment(&mut parts, start..markup.len(), math);
     if parts.is_empty() {
         parts.push(ReplyPart::Markdown(markup.to_owned().into()));
     }
@@ -462,6 +499,66 @@ mod tests {
             reply_parts("`$literal$`", 0).as_slice(),
             [ReplyPart::Markdown(_)]
         ));
+    }
+
+    #[test]
+    fn renders_nested_formulas_and_preserves_indented_code_and_references() {
+        use math_containers::Container;
+
+        let source = r"4. First $x^2$.
+   Fits with \(y_1\).
+   - Nested $z_2$.
+
+   $$w^3$$
+
+5. Read the [paper][source].
+
+       $literal$
+
+> **Quoted** $a_1$.
+> With $b_2$.
+>
+> $$
+> \frac{1}{2}
+> $$
+
+[source]: https://example.org/paper";
+        let parts = reply_parts(source, 0x27272a);
+        let [
+            ReplyPart::Container(Container::List {
+                start: Some(4),
+                items,
+                ..
+            }),
+            ReplyPart::Container(Container::Quote(quote)),
+            ..,
+        ] = parts.as_slice()
+        else {
+            panic!("expected the ordered list and quote")
+        };
+        let [first, second] = items.as_slice() else {
+            panic!("expected two numbered items")
+        };
+        let [
+            ReplyPart::Inline(line),
+            ReplyPart::Container(Container::List { items, .. }),
+            ReplyPart::Formula { source, .. },
+            ..,
+        ] = first.parts.as_slice()
+        else {
+            panic!("expected the inline paragraph, nested list, and display equation")
+        };
+        assert_eq!(line.formulas().collect::<Vec<_>>(), ["x^2", "y_1"]);
+        assert_eq!(source.as_ref(), "w^3");
+        assert!(
+            matches!(items[0].parts.first(), Some(ReplyPart::Inline(line)) if line.formulas().eq(["z_2"]))
+        );
+        assert!(
+            matches!(second.parts.as_slice(), [ReplyPart::Markdown(markup)] if markup.contains("    $literal$") && markup.contains("[source]: https://example.org/paper"))
+        );
+        assert!(
+            matches!(quote.as_slice(), [ReplyPart::Inline(line), ReplyPart::Formula { source, .. }, ..] if line.formulas().eq(["a_1", "b_2"]) && source.as_ref() == r"\frac{1}{2}")
+        );
     }
 
     #[test]

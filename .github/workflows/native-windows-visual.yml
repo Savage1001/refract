@@ -8,6 +8,7 @@ on:
       - scripts/capture-native-windows.ps1
       - scripts/capture-electron-parity.cts
       - test/fixtures/headless-ui.cts
+      - test/fixtures/parity-conversation.json
       - test/fixtures/parity-document.*
       - main.cts
       - preload.cts

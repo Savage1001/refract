@@ -44,6 +44,17 @@ pub(super) struct Paragraph {
 }
 
 impl Paragraph {
+    #[cfg(test)]
+    pub(super) fn formulas(&self) -> impl Iterator<Item = &str> {
+        self.lines.iter().flatten().flatten().filter_map(|run| {
+            if let Run::Formula(formula) = run {
+                Some(formula.source.as_ref())
+            } else {
+                None
+            }
+        })
+    }
+
     pub(super) fn element(
         self,
         id: SharedString,

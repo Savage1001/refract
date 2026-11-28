@@ -23,12 +23,21 @@ const typography = {
   'model-picker': pickerText,
   'model-picker-favorites': pickerText,
   'model-picker-search': pickerText,
+  'assistant-math': ['.message.user', '.formatted-response p', '.formatted-response ol',
+    '.formatted-response blockquote', '.formatted-response math', '.formatted-response math[display=block]'],
 } satisfies Record<string, string[]>;
+
+interface CaptureConversation {
+  sessionId: null;
+  provider: 'codex';
+  messages: { role: 'user' | 'assistant'; text: string }[];
+}
 
 interface CaptureDocument {
   pdf: string;
   source: string;
   version: string;
+  conversation: CaptureConversation;
 }
 
 async function captureTheme(output: string, theme: 'light' | 'dark', document: CaptureDocument, channel: 'msedge' | 'chromium'): Promise<void> {
@@ -69,6 +78,7 @@ async function captureTheme(output: string, theme: 'light' | 'dark', document: C
     await page.setViewportSize(compact);
     await capture(page, output, theme, 'workspace-compact');
     await captureModelPicker(page, output, theme);
+    await captureAssistantMath(page, output, theme, document.conversation);
     assert.deepEqual(errors, []);
   } catch (error) {
     const diagnostics = errors.length ? ` Renderer errors: ${errors.join(' | ')}` : '';
@@ -120,6 +130,24 @@ async function captureModelPicker(page: Page, output: string, theme: 'light' | '
   await capture(page, output, theme, 'model-picker-search');
 }
 
+async function captureAssistantMath(page: Page, output: string, theme: string, conversation: CaptureConversation): Promise<void> {
+  await page.keyboard.press('Escape');
+  await page.evaluate(chat => {
+    const { store } = window as unknown as { store: { chatLoad: () => Promise<CaptureConversation> } };
+    store.chatLoad = async () => ({ ...chat, sessionId: null });
+  }, conversation);
+  await page.locator('#chats-tab').click();
+  await page.getByRole('button', { name: 'Research conversation', exact: true }).click();
+  const reply = page.locator('.message.assistant .formatted-response');
+  await reply.locator('blockquote math[display=block]').waitFor();
+  assert.equal(await reply.locator('math').count(), 6);
+  assert.equal(await reply.locator('ol').getAttribute('start'), '4');
+  assert.equal(await reply.locator('code').textContent(), '$e_n$');
+  await page.locator('#files-tab').click();
+  await page.mouse.move(0, 0);
+  await capture(page, output, theme, 'assistant-math');
+}
+
 async function capture(page: Page, output: string, theme: string, screen: keyof typeof typography): Promise<void> {
   const samples = await page.evaluate(async selectors => {
     await document.fonts.ready;
@@ -145,14 +173,16 @@ async function main(): Promise<void> {
     throw new Error('Pass an output folder for the screenshots, followed by optional --chromium.');
   }
   const documentsDir = path.resolve(__dirname, '../../test/fixtures');
-  const [source, pdf, manifest] = await Promise.all([
+  const [source, pdf, manifest, conversation] = await Promise.all([
     fs.readFile(path.join(documentsDir, 'parity-document.tex'), 'utf8'),
     fs.readFile(path.join(documentsDir, 'parity-document.pdf.b64'), 'ascii'),
     fs.readFile(path.resolve(__dirname, '../../package.json'), 'utf8'),
+    fs.readFile(path.join(documentsDir, 'parity-conversation.json'), 'utf8'),
   ]);
   const metadata = JSON.parse(manifest) as { version?: unknown };
   assert.equal(typeof metadata.version, 'string', 'Expected the Refract version in package.json');
-  const document = { source: source.replace(/\r\n/g, '\n'), pdf: pdf.replace(/\s+/g, ''), version: metadata.version as string };
+  const document = { source: source.replace(/\r\n/g, '\n'), pdf: pdf.replace(/\s+/g, ''), version: metadata.version as string,
+    conversation: JSON.parse(conversation) as CaptureConversation };
   await fs.mkdir(output, { recursive: true });
   for (const theme of ['light', 'dark'] as const) {
     await captureTheme(output, theme, document, browser === '--chromium' ? 'chromium' : 'msedge');
