@@ -1,14 +1,17 @@
-use crate::{Palette, monospace_font};
+use crate::{Palette, math_image, monospace_font};
 use ::markdown::{ParseOptions, mdast::Node};
 use gpui::{
-    App, IntoElement, RenderOnce, SharedString, Styled, Window, WindowAppearance, div, px, rems,
-    rgb,
+    App, IntoElement, RenderOnce, SharedString, Styled, Window, WindowAppearance, div, img,
+    prelude::*, px, rems, rgb,
 };
 use gpui_component::{
     ActiveTheme,
     text::{TextView, TextViewStyle},
+    tooltip::Tooltip,
 };
-use std::{borrow::Cow, collections::HashMap, ops::Range};
+use katex_native::katex::KatexContext;
+use regex::Regex;
+use std::{borrow::Cow, collections::HashMap, ops::Range, sync::LazyLock};
 use url::Url;
 
 pub(super) fn assistant_reply(index: usize, source: &str, palette: Palette) -> impl IntoElement {
@@ -28,30 +31,42 @@ struct AssistantReply {
 
 struct ReplyState {
     source: SharedString,
-    markup: SharedString,
+    color: u32,
+    parts: Vec<ReplyPart>,
+}
+
+enum ReplyPart {
+    Markdown(SharedString),
+    Formula {
+        source: SharedString,
+        image: math_image::MathImage,
+    },
 }
 
 impl ReplyState {
-    fn new(source: SharedString) -> Self {
-        let markup = match safe_markdown(&source) {
-            Some(Cow::Borrowed(_)) => source.clone(),
-            Some(Cow::Owned(safe)) => safe.into(),
-            None => literal_markdown(&source).into(),
+    fn new(source: SharedString, color: u32) -> Self {
+        let parts = match safe_markdown(&source) {
+            Some(markup) => reply_parts(&markup, color),
+            None => vec![ReplyPart::Markdown(literal_markdown(&source).into())],
         };
-        Self { source, markup }
+        Self {
+            source,
+            color,
+            parts,
+        }
     }
 }
 
 impl RenderOnce for AssistantReply {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(("assistant-format", self.index), cx, |_, _| {
-            ReplyState::new(self.source.clone())
+            ReplyState::new(self.source.clone(), self.palette.text)
         });
-        if state.read(cx).source != self.source {
-            state.update(cx, |state, _| *state = ReplyState::new(self.source));
+        if state.read(cx).source != self.source || state.read(cx).color != self.palette.text {
+            state.update(cx, |state, _| {
+                *state = ReplyState::new(self.source, self.palette.text)
+            });
         }
-        let markup = state.read(cx).markup.clone();
-        let view = TextView::markdown(("assistant-markdown", self.index), markup, window, cx);
         let palette = self.palette;
         let mut code = div()
             .p(px(12.))
@@ -72,11 +87,151 @@ impl RenderOnce for AssistantReply {
             ),
             ..TextViewStyle::default()
         };
-        view.style(style)
-            .selectable(true)
-            .text_size(px(13.))
-            .line_height(px(21.45))
+        // TextView keeps each Markdown fragment selectable. The keyed reply state
+        // retains its rendered formula images across unrelated frame updates.
+        let parts: Vec<_> = state
+            .read(cx)
+            .parts
+            .iter()
+            .map(|part| match part {
+                ReplyPart::Markdown(markup) => Ok(markup.clone()),
+                ReplyPart::Formula { source, image } => Err((
+                    source.clone(),
+                    image.image.clone(),
+                    image.width,
+                    image.height,
+                )),
+            })
+            .collect();
+        div()
+            .id(("assistant-reply", self.index))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .children(parts.into_iter().enumerate().map(|(part, content)| {
+                match content {
+                    Ok(markup) => TextView::markdown(
+                        SharedString::from(format!("assistant-markdown/{}/{part}", self.index)),
+                        markup,
+                        window,
+                        cx,
+                    )
+                    .style(style.clone())
+                    .selectable(true)
+                    .text_size(px(13.))
+                    .line_height(px(21.45))
+                    .into_any_element(),
+                    Err((source, image, width, height)) => div()
+                        .id(("assistant-formula", part))
+                        .debug_selector(move || format!("assistant-formula-{part}"))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .flex()
+                        .child(img(image).flex_none().w(width).h(height).mx_auto())
+                        .tooltip(move |window, cx| Tooltip::new(source.clone()).build(window, cx))
+                        .into_any_element(),
+                }
+            }))
     }
+}
+
+fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
+    static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?ms)^(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])(?:\r?\n|\z)")
+            .expect("valid display math pattern")
+    });
+    if !DISPLAY.is_match(markup) {
+        return vec![ReplyPart::Markdown(markup.to_owned().into())];
+    }
+    let Ok(root) = ::markdown::to_mdast(markup, &ParseOptions::gfm()) else {
+        return vec![ReplyPart::Markdown(markup.to_owned().into())];
+    };
+    let protected: Vec<_> = nodes(&root)
+        .filter(|node| {
+            matches!(
+                node,
+                Node::Code(_)
+                    | Node::InlineCode(_)
+                    | Node::List(_)
+                    | Node::Blockquote(_)
+                    | Node::Link(_)
+                    | Node::Definition(_)
+                    | Node::FootnoteDefinition(_)
+            )
+        })
+        .filter_map(span)
+        .collect();
+    let definitions: Vec<_> = root
+        .children()
+        .into_iter()
+        .flatten()
+        .filter(|node| matches!(node, Node::Definition(_)))
+        .filter_map(span)
+        .collect();
+    let fragment = |range: Range<usize>| {
+        let mut text = markup[range.clone()].to_owned();
+        for definition in &definitions {
+            if definition.start < range.start || definition.end > range.end {
+                text.push_str("\n\n");
+                text.push_str(&markup[definition.clone()]);
+            }
+        }
+        let text = match safe_markdown(&text) {
+            Some(Cow::Borrowed(_)) => text,
+            Some(Cow::Owned(clean)) => clean,
+            None => literal_markdown(&text),
+        };
+        ReplyPart::Markdown(text.into())
+    };
+    let mut context = None;
+    let mut parts = Vec::new();
+    let mut start = 0;
+    // The 2x raster uses four RGBA pixels per logical pixel.
+    let mut remaining_area = 256. * 1024.;
+    for captures in DISPLAY.captures_iter(markup).take(32) {
+        let matched = captures.get(0).expect("whole display match");
+        if protected
+            .iter()
+            .any(|range| range.contains(&matched.start()))
+        {
+            continue;
+        }
+        let tex = captures
+            .get(1)
+            .or_else(|| captures.get(2))
+            .expect("display formula body")
+            .as_str()
+            .trim();
+        if tex.is_empty() || tex.len() > 2048 {
+            continue;
+        }
+        let Some(image) = math_image::render(
+            context.get_or_insert_with(KatexContext::default),
+            tex,
+            true,
+            13.0 * 1.21,
+            color,
+        ) else {
+            continue;
+        };
+        let area = f32::from(image.width) * f32::from(image.height);
+        if area > remaining_area {
+            continue;
+        }
+        remaining_area -= area;
+        if !markup[start..matched.start()].trim().is_empty() {
+            parts.push(fragment(start..matched.start()));
+        }
+        parts.push(ReplyPart::Formula {
+            source: tex.to_owned().into(),
+            image,
+        });
+        start = matched.end();
+    }
+    if start == 0 || !markup[start..].trim().is_empty() {
+        parts.push(fragment(start..markup.len()));
+    }
+    parts
 }
 
 fn safe_markdown(source: &str) -> Option<Cow<'_, str>> {
@@ -216,6 +371,21 @@ fn literal_markdown(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_display_math_between_selectable_markdown_and_keeps_code_literal() {
+        let source = "[Reference][paper]\n\n$$\n\\frac{1}{2}\n$$\n\n\\[x^2\\]\n\n```tex\n$$literal$$\n```\n\n[paper]: https://example.org/paper";
+        let parts = reply_parts(source, 0x27272a);
+        assert_eq!(parts.len(), 4);
+        assert!(
+            matches!(&parts[0], ReplyPart::Markdown(markup) if markup.contains("[paper]: https://example.org/paper"))
+        );
+        assert!(
+            matches!(&parts[1], ReplyPart::Formula { source, image } if source.as_ref() == r"\frac{1}{2}" && image.height > px(0.))
+        );
+        assert!(matches!(&parts[2], ReplyPart::Formula { source, .. } if source.as_ref() == "x^2"));
+        assert!(matches!(&parts[3], ReplyPart::Markdown(markup) if markup.contains("$$literal$$")));
+    }
 
     #[test]
     fn preserves_safe_markdown_including_links_and_literal_code() {

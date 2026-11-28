@@ -899,7 +899,7 @@ mod tests {
             project_dir
                 .join(".refract-chats")
                 .join(format!("{}.json", existing.as_str())),
-            br#"{"sessionId":"example","provider":"codex","messages":[{"role":"user","text":"Check the abstract."},{"role":"assistant","text":"It states the main result."}]}"#,
+            br#"{"sessionId":"example","provider":"codex","messages":[{"role":"user","text":"Check the abstract."},{"role":"assistant","text":"It states the main result.\n\n$$x^2$$"}]}"#,
         )
         .unwrap();
         cx.update(initialize_app);
@@ -935,6 +935,8 @@ mod tests {
         });
 
         cx.refresh().unwrap();
+        let formula = cx.debug_bounds("assistant-formula-1").unwrap();
+        assert!(formula.size.height > px(0.));
         let create = cx.debug_bounds("new-chat").unwrap().center();
         cx.simulate_click(create, Modifiers::none());
         cx.run_until_parked();

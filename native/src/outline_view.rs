@@ -1,12 +1,12 @@
 use super::{Library, Palette, Selection};
+use crate::math_image::{self, MathImage};
 use gpui::{
     Context, DragMoveEvent, Entity, EntityId, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Task, Window, div,
     img, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::input::{InputState, RopeExt};
-use image::{Frame, RgbaImage};
-use katex_native::{Color, katex::KatexContext, layout, raster::rasterize};
+use katex_native::katex::KatexContext;
 use refract_native::outline::{TitlePart, sections, title_parts};
 use std::{
     collections::{HashMap, HashSet},
@@ -24,7 +24,6 @@ const EDIT_DELAY: Duration = Duration::from_millis(75);
 const MIN_OUTLINE_HEIGHT: Pixels = px(32.);
 const MIN_FILE_TREE_HEIGHT: Pixels = px(48.);
 const MATH_FONT_SIZE: f64 = 12.0 * 1.21;
-const RASTER_SCALE: f64 = 2.0;
 
 pub(super) struct OutlinePane {
     expanded: bool,
@@ -58,7 +57,7 @@ struct OutlineRow {
 
 enum OutlineLabel {
     Text(SharedString),
-    Formula { light: Formula, dark: Formula },
+    Formula { light: MathImage, dark: MathImage },
 }
 
 impl OutlineRow {
@@ -71,13 +70,6 @@ impl OutlineRow {
             })
             .flatten()
     }
-}
-
-struct Formula {
-    image: Arc<RenderImage>,
-    width: Pixels,
-    height: Pixels,
-    depth: Pixels,
 }
 
 struct OutlineDrag;
@@ -473,29 +465,9 @@ fn outline_rows(
 }
 
 fn render_formula(context: &KatexContext, formula: &str) -> Option<OutlineLabel> {
-    let layout = layout(context, formula, false).ok()?;
-    let font = MATH_FONT_SIZE * RASTER_SCALE;
-    let width = layout.width * font;
-    let height = (layout.height + layout.depth) * font;
-    if !(0.0..=4096.0).contains(&width) || !(0.0..=1024.0).contains(&height) {
-        return None;
-    }
-    let raster = |r, g, b| {
-        let mut pixels = rasterize(&layout, font, Color { r, g, b, a: 255 })?;
-        for pixel in pixels.rgba.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        let buffer = RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba)?;
-        Some(Formula {
-            image: Arc::new(RenderImage::new([Frame::new(buffer)])),
-            width: px(pixels.width as f32 / RASTER_SCALE as f32),
-            height: px(pixels.height as f32 / RASTER_SCALE as f32),
-            depth: px(layout.depth as f32 * MATH_FONT_SIZE as f32),
-        })
-    };
     Some(OutlineLabel::Formula {
-        light: raster(0x71, 0x71, 0x7b)?,
-        dark: raster(0xa3, 0xa3, 0xa3)?,
+        light: math_image::render(context, formula, false, MATH_FONT_SIZE, 0x71717b)?,
+        dark: math_image::render(context, formula, false, MATH_FONT_SIZE, 0xa3a3a3)?,
     })
 }
 

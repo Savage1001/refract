@@ -46,6 +46,7 @@ mod file_search_view;
 mod file_transfer_view;
 mod file_trash_view;
 mod instance;
+mod math_image;
 mod outline_view;
 mod pdf_view;
 mod project_catalog_view;
