@@ -185,7 +185,7 @@ impl ReplyMath {
             self.context.get_or_insert_with(KatexContext::default),
             tex,
             display,
-            13.0 * 1.21,
+            13.0,
             self.color,
         )?;
         let area = f32::from(image.width) * f32::from(image.height);

@@ -381,6 +381,16 @@ jobs:
           sleep 0.6
           capture assistant-math 1440 900
           require_redraw workspace assistant-math
+          # An equation can render even if surrounding words collapse into narrow columns.
+          # Measure the widest row of text ink inside the transcript in both themes.
+          ink_mode=()
+          if [[ $theme == light ]]; then ink_mode=(-negate); fi
+          ink=$(convert "$output/$theme-assistant-math.png" -crop '500x218+265+554' +repage \
+            -colorspace Gray -threshold 50% "${ink_mode[@]}" -scale '1x218!' -format '%[fx:round(maxima*500)]' info:)
+          if (( ink < 48 )); then
+            echo "The $theme assistant transcript did not lay out normal lines of text ($ink peak ink pixels)" >&2
+            exit 1
+          fi
           CAPTURE
           }
           capture_theme light prefer-light 2 '#FCFCFC' '#E4E4E7'

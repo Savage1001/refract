@@ -909,6 +909,7 @@ mod tests {
             library = Some(view.clone());
             Root::new(view, window, cx)
         });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
         let library = library.unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
@@ -936,6 +937,12 @@ mod tests {
 
         cx.refresh().unwrap();
         let inline = cx.debug_bounds("assistant-inline-math").unwrap();
+        let line = cx.debug_bounds("assistant-math-line").unwrap();
+        assert!(line.size.height <= px(27.), "{line:?}, formula {inline:?}");
+        assert!(
+            inline.left() > line.left() + px(35.),
+            "{line:?}, formula {inline:?}"
+        );
         let start = point(inline.left() + px(1.), inline.center().y);
         let end = point(inline.right() - px(1.), inline.center().y);
         cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());

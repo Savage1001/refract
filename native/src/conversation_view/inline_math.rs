@@ -12,6 +12,8 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::LazyLock};
 
 const FIRST_MARKER: u32 = 0xf0000;
 const MAX_FORMULAS: usize = 32;
+const FONT_SIZE: Pixels = px(13.);
+const LINE_HEIGHT: Pixels = px(21.45);
 
 #[derive(Clone)]
 struct InlineFormula {
@@ -101,6 +103,11 @@ impl Paragraph {
         let dragging = state.dragging.clone();
         let selected = state.range();
         let highlight = Hsla::from(rgb(palette.focus)).opacity(0.24);
+        let font = cx.text_system().resolve_font(&window.text_style().font());
+        let baseline = cx
+            .text_system()
+            .baseline_offset(font, FONT_SIZE, LINE_HEIGHT)
+            - LINE_HEIGHT / 2.;
         let mut hits = Vec::new();
         let lines: Vec<_> = runs
             .into_iter()
@@ -108,18 +115,15 @@ impl Paragraph {
             .map(|(line, words)| {
                 div()
                     .id(line)
+                    .debug_selector(|| "assistant-math-line".into())
+                    .w_full()
                     .flex()
                     .flex_wrap()
-                    .items_baseline()
-                    .min_h(px(21.45))
+                    .items_center()
+                    .min_h(LINE_HEIGHT)
                     .children(words.into_iter().enumerate().map(|(word, runs)| {
-                        div()
-                            .id(word)
-                            .max_w(gpui::relative(1.))
-                            .flex_none()
-                            .flex()
-                            .items_baseline()
-                            .children(runs.into_iter().enumerate().map(|(index, (range, run))| {
+                        div().id(word).flex_none().flex().items_center().children(
+                            runs.into_iter().enumerate().map(|(index, (range, run))| {
                                 let bounds = Rc::new(Cell::new(Bounds::default()));
                                 let capture = bounds.clone();
                                 let bounds_probe = canvas(
@@ -153,6 +157,10 @@ impl Paragraph {
                                     }
                                     Run::Formula(formula) => {
                                         let tex = formula.source;
+                                        // Position the raster on the text baseline while keeping
+                                        // enough room above and below it for tall expressions.
+                                        let padding = 2. * (baseline + formula.image.depth)
+                                            - formula.image.height;
                                         hits.push(Hit {
                                             range,
                                             bounds,
@@ -162,8 +170,9 @@ impl Paragraph {
                                             .id(index)
                                             .debug_selector(|| "assistant-inline-math".into())
                                             .relative()
-                                            .top(formula.image.depth)
                                             .flex_none()
+                                            .pt(padding.max(px(0.)))
+                                            .pb((-padding).max(px(0.)))
                                             .when(selected.is_some(), |formula| {
                                                 formula.bg(highlight)
                                             })
@@ -179,7 +188,8 @@ impl Paragraph {
                                             .into_any_element()
                                     }
                                 }
-                            }))
+                            }),
+                        )
                     }))
             })
             .collect();
@@ -195,6 +205,7 @@ impl Paragraph {
         div()
             .id(id)
             .track_focus(&focus)
+            .w_full()
             .min_w(px(0.))
             .overflow_hidden()
             .flex()
@@ -355,9 +366,10 @@ fn text_run(
     let layout = text.layout().clone();
     let element = div()
         .id(index)
-        .min_w(px(0.))
-        .text_size(px(13.))
-        .line_height(px(21.45))
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(FONT_SIZE)
+        .line_height(LINE_HEIGHT)
         .when(marks.code, |text| {
             text.font_family(monospace_font())
                 .bg(rgb(palette.canvas))
