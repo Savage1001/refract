@@ -333,8 +333,7 @@ impl Library {
                 .px(px(16.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(0xffffff))
-                .bg(rgb(palette.accent))
-                .hover(move |style| style.bg(rgb(palette.accent_hover))),
+                .bg(rgb(palette.accent)),
             )
             .children(
                 selection
@@ -627,6 +626,11 @@ fn comment_control(
 ) -> gpui::Stateful<gpui::Div> {
     let by_key = activate.clone();
     let label = label.into();
+    let hover = if id == "comment-submit" {
+        palette.accent_hover
+    } else {
+        palette.selection
+    };
     div()
         .id(id)
         .role(gpui::Role::Button)
@@ -643,7 +647,7 @@ fn comment_control(
             button
                 .tab_index(0)
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgb(palette.selection)))
+                .hover(move |style| style.bg(rgb(hover)))
                 .focus(move |style| style.bg(rgb(palette.selection)))
                 .on_click(cx.listener(move |library, _, window, cx| activate(library, window, cx)))
                 .on_key_down(

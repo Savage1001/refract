@@ -221,7 +221,7 @@ jobs:
             echo "Portal reported $actual_scheme for $theme" >&2
             exit 1
           fi
-          app=
+          app= app_log=
           stop_app() {
             if [[ -n "$app" ]]; then
               kill "$app" 2>/dev/null || true
@@ -231,7 +231,8 @@ jobs:
           }
           trap stop_app EXIT
           start_app() {
-            ./target/debug/refract-native > "$1" 2>&1 &
+            app_log=$1
+            ./target/debug/refract-native > "$app_log" 2>&1 &
             app=$!
             client=$(timeout 20s xdotool search --sync --onlyvisible --pid "$app" | sed -n '1p')
             timeout 10s xdotool windowmove --sync "$client" 0 0
@@ -244,7 +245,15 @@ jobs:
             local screen=$1 expected_width=$2 expected_height=$3 width height colors sidebar_edge thumbnail_pixels
             local shot="$output/$theme-$screen.png"
             for attempt in {1..24}; do
-              import -window "$client" "$shot"
+              if ! kill -0 "$app" 2>/dev/null; then
+                echo "Refract exited while capturing $theme $screen" >&2
+                tail -n 40 "$app_log" >&2
+                return 1
+              fi
+              if ! timeout 5s import -window "$client" "$shot"; then
+                sleep 0.2
+                continue
+              fi
               read -r width height colors < <(identify -format '%w %h %k\n' "$shot")
               if (( width == expected_width && height == expected_height && colors > 32 )); then
                 if [[ $screen == library-list ]]; then
