@@ -4,7 +4,7 @@ use gpui::{
     App, Context, Entity, EntityInputHandler, KeyBinding, KeyDownEvent, SharedString, Subscription,
     Window, actions, div, prelude::*, px, rgb,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{EditorState, Input, InputEvent, InputState, Textarea, TextareaState};
 use refract_native::comments::{Comment, CommentSelection, CommentUpdate, update_comments};
 use std::collections::HashMap;
 
@@ -23,13 +23,13 @@ pub(super) fn init(cx: &mut App) {
 
 pub(super) struct CommentDrafts {
     search: Entity<InputState>,
-    new_comment: Entity<InputState>,
+    new_comment: Entity<TextareaState>,
     replies: HashMap<String, ReplyDraft>,
     _watch_search: Subscription,
 }
 
 struct ReplyDraft {
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     expanded: bool,
 }
 
@@ -42,7 +42,7 @@ impl CommentDrafts {
             }
         });
         let new_comment = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(2, 5)
                 .placeholder("Add a comment")
         });
@@ -79,7 +79,7 @@ impl Library {
             Some(reply) => reply.expanded = !reply.expanded,
             None => {
                 let input = cx.new(|cx| {
-                    InputState::new(window, cx)
+                    TextareaState::new(window, cx)
                         .auto_grow(2, 5)
                         .placeholder("Write a reply")
                 });
@@ -160,7 +160,7 @@ impl Library {
     fn write_comment(
         &mut self,
         update: CommentUpdate,
-        draft: Option<(Entity<InputState>, SharedString)>,
+        draft: Option<(Entity<TextareaState>, SharedString)>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -291,9 +291,9 @@ impl Library {
 }
 
 fn source_selection(
-    editor: &mut InputState,
+    editor: &mut EditorState,
     window: &mut Window,
-    cx: &mut Context<InputState>,
+    cx: &mut Context<EditorState>,
 ) -> Option<CommentSelection> {
     let selection = editor.selected_text_range(false, window, cx)?.range;
     if selection.is_empty() {
@@ -418,13 +418,13 @@ fn comment_card(
         })
 }
 
-fn draft_input(input: &Entity<InputState>) -> impl IntoElement {
+fn draft_input(input: &Entity<TextareaState>) -> impl IntoElement {
     // Comment text areas use Tab to move focus.
     div()
         .key_context("RefractCommentDraft")
-        .on_action(|_: &NextControl, window, _| window.focus_next())
-        .on_action(|_: &PreviousControl, window, _| window.focus_prev())
-        .child(Input::new(input))
+        .on_action(|_: &NextControl, window, cx| window.focus_next(cx))
+        .on_action(|_: &PreviousControl, window, cx| window.focus_prev(cx))
+        .child(Textarea::new(input))
 }
 
 fn comment_control(

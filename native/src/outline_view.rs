@@ -5,7 +5,7 @@ use gpui::{
     MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Task, Window, div,
     img, point, prelude::*, px, rgb, svg,
 };
-use gpui_component::input::{InputState, RopeExt};
+use gpui_component::input::{EditorState, RopeExt};
 use katex_native::katex::KatexContext;
 use refract_native::outline::{TitlePart, sections, title_parts};
 use std::{
@@ -128,7 +128,7 @@ impl OutlinePane {
 impl Library {
     pub(super) fn refresh_outline(
         &mut self,
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -540,7 +540,14 @@ mod tests {
             let editor = library.read(app).active_editor().unwrap();
             assert_eq!(editor.read(app).cursor_position(), Position::new(1, 2));
             editor.update(app, |editor, cx| {
-                editor.set_value(format!("{source}\\section{{Conclusion}}\n"), window, cx);
+                let end = source.encode_utf16().count();
+                gpui::EntityInputHandler::replace_text_in_range(
+                    editor,
+                    Some(end..end),
+                    "\\section{Conclusion}\n",
+                    window,
+                    cx,
+                );
             });
         });
         cx.executor().advance_clock(EDIT_DELAY);

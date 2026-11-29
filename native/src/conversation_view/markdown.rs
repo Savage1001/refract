@@ -131,7 +131,7 @@ impl ReplyLayout {
             .map(|(part, content)| {
                 let id = SharedString::from(format!("{scope}/{part}"));
                 match content {
-                    ReplyPart::Markdown(markup) => TextView::markdown(id, markup, window, cx)
+                    ReplyPart::Markdown(markup) => TextView::markdown(id, markup)
                         .style(self.style.clone())
                         .selectable(true)
                         .text_size(px(13.))
@@ -141,6 +141,8 @@ impl ReplyLayout {
                     ReplyPart::Container(container) => container.element(id, self, window, cx),
                     ReplyPart::Formula { source, image } => div()
                         .id(id)
+                        .role(gpui::Role::Math)
+                        .aria_label(source.clone())
                         .debug_selector(move || format!("assistant-formula-{part}"))
                         .w_full()
                         .overflow_x_scroll()

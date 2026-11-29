@@ -43,13 +43,13 @@ struct RestoredEntry {
 }
 
 impl DeletedFilesDialog {
-    fn focus_row(&self, index: usize, window: &mut Window) {
+    fn focus_row(&self, index: usize, window: &mut Window, cx: &mut App) {
         let focus = self
             .rows
             .get(index.min(self.rows.len().saturating_sub(1)))
             .map(|(_, focus)| focus)
             .unwrap_or(&self.close_focus);
-        window.focus(focus);
+        window.focus(focus, cx);
     }
 
     fn replace_items(&mut self, items: Vec<DeletedEntry>, cx: &Context<Library>) {
@@ -59,7 +59,7 @@ impl DeletedFilesDialog {
             .collect();
     }
 
-    fn cycle_focus(&self, backward: bool, window: &mut Window) {
+    fn cycle_focus(&self, backward: bool, window: &mut Window, cx: &mut App) {
         let count = self.rows.len() + 1;
         let current = self
             .rows
@@ -76,7 +76,7 @@ impl DeletedFilesDialog {
             .get(next)
             .map(|(_, focus)| focus)
             .unwrap_or(&self.close_focus);
-        window.focus(focus);
+        window.focus(focus, cx);
     }
 }
 
@@ -211,7 +211,7 @@ impl Library {
                 }
             }
         }
-        window.focus(&self.deleted_files_focus);
+        window.focus(&self.deleted_files_focus, cx);
     }
 
     pub(super) fn deleted_files_button(
@@ -280,12 +280,12 @@ impl Library {
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| {
                         library.deleted_files_dialog = None;
-                        window.focus(&library.deleted_files_focus);
+                        window.focus(&library.deleted_files_focus, cx);
                         cx.notify();
                     });
                 })
         });
-        window.focus(&state.borrow().close_focus);
+        window.focus(&state.borrow().close_focus, cx);
         let dir = self.projects_dir.clone();
         let load = cx
             .background_executor()
@@ -308,7 +308,7 @@ impl Library {
                         state.error = Some(format!("Couldn’t load deleted files. {error}"))
                     }
                 }
-                state.focus_row(0, window);
+                state.focus_row(0, window, cx);
                 cx.notify();
             });
         })
@@ -382,7 +382,7 @@ impl Library {
                     .as_ref()
                     .is_some_and(|active| Rc::ptr_eq(active, &state))
                 {
-                    dialog.focus_row(index, window);
+                    dialog.focus_row(index, window, cx);
                 }
                 library.resume_after_trash_write(window, cx);
             });
@@ -529,11 +529,11 @@ fn deleted_files_contents(
         .flex()
         .flex_col()
         .gap_3()
-        .on_action(move |_: &NextDeletedFileControl, window, _| {
-            forward.borrow().cycle_focus(false, window)
+        .on_action(move |_: &NextDeletedFileControl, window, cx| {
+            forward.borrow().cycle_focus(false, window, cx)
         })
-        .on_action(move |_: &PreviousDeletedFileControl, window, _| {
-            backward.borrow().cycle_focus(true, window)
+        .on_action(move |_: &PreviousDeletedFileControl, window, cx| {
+            backward.borrow().cycle_focus(true, window, cx)
         })
         .child(list)
         .children(
@@ -553,7 +553,7 @@ fn deleted_files_contents(
                 let _ = close.update(app, |library, cx| {
                     library.deleted_files_dialog = None;
                     window.close_dialog(cx);
-                    window.focus(&library.deleted_files_focus);
+                    window.focus(&library.deleted_files_focus, cx);
                     cx.notify();
                 });
             },

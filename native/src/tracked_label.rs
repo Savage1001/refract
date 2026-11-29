@@ -45,7 +45,14 @@ impl RenderOnce for TrackedLabel {
         canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
-                let _ = line.paint(bounds.origin, height, window, cx);
+                let _ = line.paint(
+                    bounds.origin,
+                    height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             },
         )
         .w(width)

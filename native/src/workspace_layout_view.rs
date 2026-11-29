@@ -1,7 +1,7 @@
 use super::{Library, Palette, Selection};
 use gpui::{
-    ClickEvent, Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render,
-    Window, div, prelude::*, px, rgb, svg,
+    Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render, Window, div,
+    prelude::*, px, rgb, svg,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::workspace_layout::{Divider, Pane, PaneVisibility, WorkspaceLayout};
@@ -83,7 +83,7 @@ impl Library {
             self.workspace_layout.reveal(pane, width);
             self.save_panes(previous);
             if pane == Pane::Preview && WorkspaceLayout::compact(width) {
-                window.focus(&self.preview_pane_focus);
+                window.focus(&self.preview_pane_focus, cx);
             }
             cx.notify();
         }
@@ -149,6 +149,13 @@ impl Library {
                     };
                     div()
                         .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(tip)
+                        .aria_toggled(if active {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
                         .debug_selector(|| id.to_owned())
                         .tab_index(3)
                         .when(pane == Pane::Preview, |button| {
@@ -175,15 +182,8 @@ impl Library {
                         .hover(move |style| style.bg(rgb(palette.selection)))
                         .focus(move |style| style.border_1().border_color(rgb(palette.focus)))
                         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
-                            if matches!(event, ClickEvent::Mouse(_)) {
-                                view.toggle_workspace_pane(pane, window, cx);
-                            }
-                        }))
-                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                                view.toggle_workspace_pane(pane, window, cx);
-                            }
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.toggle_workspace_pane(pane, window, cx);
                         }))
                 }),
             )
@@ -201,6 +201,8 @@ impl Library {
         };
         div()
             .id("collapse-sidebar")
+            .role(gpui::Role::Button)
+            .aria_label(label)
             .debug_selector(|| "collapse-sidebar".to_owned())
             .track_focus(&self.sidebar_collapse_focus)
             .size(px(28.))
@@ -219,19 +221,9 @@ impl Library {
             .hover(move |style| style.bg(rgb(palette.selection)))
             .focus(move |style| style.border_1().border_color(rgb(palette.focus)))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-            .on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
-                if matches!(event, ClickEvent::Mouse(_)) {
-                    view.workspace_layout.sidebar_collapsed =
-                        !view.workspace_layout.sidebar_collapsed;
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    view.workspace_layout.sidebar_collapsed =
-                        !view.workspace_layout.sidebar_collapsed;
-                    cx.notify();
-                }
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.workspace_layout.sidebar_collapsed = !view.workspace_layout.sidebar_collapsed;
+                cx.notify();
             }))
     }
 

@@ -1,6 +1,6 @@
 use super::{Library, Palette, Selection};
 use gpui::{Context, Entity, Focusable, KeyDownEvent, Task, Window, div, prelude::*, rgb};
-use gpui_component::input::{InputState, Position, SelectToEndOfLine};
+use gpui_component::input::{EditorState, Position, SelectToEndOfLine};
 use refract_native::tex::{
     TexToolchain,
     synctex::{PdfPosition, SourcePosition, forward, reverse},
@@ -201,7 +201,7 @@ impl Library {
     }
 
     pub(super) fn select_source_line(
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         line: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -226,7 +226,7 @@ impl Library {
         window.defer(cx, move |window, app| {
             if focus.is_focused(window) {
                 // A source jump can open a tab whose input is absent from the current frame.
-                window.draw(app).clear();
+                window.draw(app).clear(app);
                 focus.dispatch_action(&SelectToEndOfLine, window, app);
             }
         });

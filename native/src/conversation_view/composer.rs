@@ -4,7 +4,7 @@ use gpui::{
     PathPromptOptions, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
-    input::{Enter, Input, InputEvent, InputState, Paste},
+    input::{Enter, InputEvent, Paste, Textarea, TextareaState},
     tooltip::Tooltip,
 };
 use refract_native::conversation::{
@@ -14,7 +14,7 @@ use refract_native::conversation::{
 use std::time::Duration;
 
 pub(super) struct Composer {
-    pub(super) input: Entity<InputState>,
+    pub(super) input: Entity<TextareaState>,
     pub(super) attachments: Vec<Attachment>,
     pub(super) dirty: bool,
     save_timer: Option<Task<()>>,
@@ -24,7 +24,10 @@ pub(super) struct Composer {
 pub(crate) fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
         "shift-enter",
-        Enter { secondary: true },
+        Enter {
+            secondary: true,
+            shift: true,
+        },
         Some("RefractChat > Input"),
     )]);
 }
@@ -36,7 +39,7 @@ impl Composer {
         cx: &mut Context<Library>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(1, 6)
                 .placeholder("Ask anything")
                 .default_value(draft.text)
@@ -307,7 +310,8 @@ impl Library {
                         }
                     }))
                     .child(
-                        Input::new(&composer.input)
+                        Textarea::new(&composer.input)
+                            .aria_label("Ask anything")
                             .appearance(false)
                             .bordered(false)
                             .min_h(px(36.))

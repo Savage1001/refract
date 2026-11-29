@@ -13,7 +13,7 @@ legacy-profile = ["dep:rusty-leveldb"]
 portable-pdf = ["dep:hayro", "dep:hayro-syntax", "dep:memmap2"]
 pdf-links = ["dep:hayro-syntax", "dep:memmap2", "dep:url"]
 pdf-text = ["dep:hayro-interpret", "dep:hayro-syntax", "dep:memmap2"]
-ui-tests = ["desktop", "gpui/test-support"]
+ui-tests = ["desktop", "gpui/test-support", "gpui-component/test-support"]
 installer = ["dep:zed-reqwest", "zed-reqwest/rustls-tls-native-roots"]
 windows-updater = ["dep:zed-reqwest", "zed-reqwest/rustls-tls-native-roots"]
 codex-account = ["dep:base64", "dep:ring", "dep:url", "dep:zed-reqwest", "dep:zeroize", "windows-sys/Win32_Security_Cryptography", "zed-reqwest/rustls-tls-native-roots"]
@@ -33,8 +33,8 @@ async-channel = { version = "=2.5.0", optional = true }
 base64 = { version = "=0.22.1", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
-gpui = { version = "=0.2.2", optional = true }
-gpui-component = { version = "=0.5.1", default-features = false, optional = true }
+gpui = { package = "gpui-kit", version = "=0.11.0", default-features = false, features = ["x11"], optional = true }
+gpui-component = { version = "=0.11.0", default-features = false, features = ["tree-sitter"], optional = true }
 getrandom = "=0.4.3"
 httparse = "=1.10.1"
 hayro-syntax = { version = "=0.9.0", optional = true }
@@ -56,7 +56,7 @@ sha2 = "0.10"
 subtle = "=2.6.1"
 sys-locale = { version = "=0.3.2", optional = true }
 tempfile = "3"
-tree-sitter = { version = "=0.25.10", optional = true }
+tree-sitter = { version = "=0.26.13", optional = true }
 tree-sitter-language = { version = "0.1", optional = true }
 url = { version = "=2.5.9", optional = true }
 uuid = { version = "1", features = ["v4"] }

@@ -57,6 +57,8 @@ impl Library {
         let enabled = self.can_create_project();
         div()
             .id("import-zip")
+            .role(gpui::Role::Button)
+            .aria_label("Import ZIP")
             .track_focus(&self.import_focus)
             .rounded_md()
             .flex()
@@ -180,7 +182,7 @@ impl Library {
         });
         let library = cx.weak_entity();
         let focus = root.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
             let submit = library.clone();
             let close = library.clone();
             dialog
@@ -195,7 +197,7 @@ impl Library {
                         .child(
                             "The selected document will be used to compile the imported project.",
                         )
-                        .child(Select::new(&root)),
+                        .child(Select::new(&root).accessibility_label("Main LaTeX document")),
                 )
                 .on_ok(move |_, window, app| {
                     submit
@@ -325,7 +327,7 @@ mod tests {
                 root.set_selected_value(&RootChoice::Document("second.tex".to_owned()), window, cx);
             });
         });
-        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("tab tab enter");
         cx.run_until_parked();
         cx.update(|window, app| {
             assert!(!window.has_active_dialog(app));

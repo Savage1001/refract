@@ -186,7 +186,7 @@ impl Library {
         let library = cx.weak_entity();
         let field = name.clone();
         let alternatives = Rc::new(Cell::new(false));
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_alert_dialog(cx, move |dialog, window, _| {
             let submit = library.clone();
             let close = library.clone();
             dialog

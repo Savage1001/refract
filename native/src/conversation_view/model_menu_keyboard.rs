@@ -61,7 +61,7 @@ impl Keyboard {
         items: &[ResultItem],
         search: &FocusHandle,
         window: &mut Window,
-        app: &App,
+        app: &mut App,
     ) -> Option<ModelKey> {
         let old_rows = std::mem::take(&mut self.rows);
         let focused = old_rows.iter().enumerate().find_map(|(index, row)| {
@@ -106,10 +106,10 @@ impl Keyboard {
                 && let Some(next) = self.rows.get(index.min(self.rows.len().saturating_sub(1)))
             {
                 self.current = Some(next.key.clone());
-                window.focus(&next.star);
+                window.focus(&next.star, app);
             } else {
                 self.current = None;
-                window.focus(search);
+                window.focus(search, app);
             }
         }
         self.current
@@ -204,13 +204,13 @@ impl ModelMenu {
                 return true;
             }
             if key == "right" {
-                window.focus(search);
+                window.focus(search, cx);
                 return true;
             }
             if matches!(key, "up" | "down" | "home" | "end")
                 && let Some(next) = adjacent(key, Some(index), self.keyboard.filters.len())
             {
-                window.focus(&self.keyboard.filters[next]);
+                window.focus(&self.keyboard.filters[next], cx);
                 return true;
             }
             return false;
@@ -227,7 +227,7 @@ impl ModelMenu {
             }
         {
             let target = self.keyboard.efforts[next].clone();
-            window.focus(&target.focus);
+            window.focus(&target.focus, cx);
             self.choose_effort(target.provider, &target.value, cx);
             return true;
         }
@@ -309,7 +309,7 @@ impl ModelMenu {
     ) {
         self.keyboard.current = Some(row.key.clone());
         self.scroll.scroll_to_item(row.list_index);
-        window.focus(if star { &row.star } else { &row.choice });
+        window.focus(if star { &row.star } else { &row.choice }, cx);
         cx.notify();
     }
 }

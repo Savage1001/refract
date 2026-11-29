@@ -1,5 +1,5 @@
 use super::{Library, Palette, Selection};
-use gpui::{ClickEvent, Context, KeyDownEvent, Window, div, prelude::*, px, rgb, svg};
+use gpui::{Context, Window, div, prelude::*, px, rgb, svg};
 use gpui_component::tooltip::Tooltip;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,14 +102,19 @@ impl Library {
     ) -> impl IntoElement {
         tool_button(
             "project-tools",
-            svg()
-                .path("refract/wrench.svg")
-                .size(px(18.))
-                .text_color(rgb(palette.muted)),
+            "",
             selection.tool.is_some(),
             palette,
             cx,
             Self::toggle_workspace_tools,
+        )
+        .aria_label("Tools")
+        .aria_expanded(selection.tool.is_some())
+        .child(
+            svg()
+                .path("refract/wrench.svg")
+                .size(px(18.))
+                .text_color(rgb(palette.muted)),
         )
         .w(px(26.))
         .h(px(24.))
@@ -204,7 +209,7 @@ impl Library {
 
 pub(super) fn tool_button<F>(
     id: &'static str,
-    label: impl IntoElement,
+    label: impl Into<gpui::SharedString>,
     selected: bool,
     palette: Palette,
     cx: &Context<Library>,
@@ -213,9 +218,13 @@ pub(super) fn tool_button<F>(
 where
     F: Fn(&mut Library, &mut Window, &mut Context<Library>) + Clone + 'static,
 {
-    let keyboard = activate.clone();
+    let label = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .when(!label.is_empty(), |button| {
+            button.aria_label(label.clone()).child(label)
+        })
         .debug_selector(|| id.to_owned())
         .tab_index(3)
         .rounded_md()
@@ -225,17 +234,5 @@ where
         .when(selected, |button| button.bg(rgb(palette.selection)))
         .hover(move |style| style.bg(rgb(palette.selection)))
         .focus(move |style| style.text_color(rgb(palette.focus)))
-        .child(label)
-        .on_click(cx.listener(move |library, event: &ClickEvent, window, cx| {
-            if matches!(event, ClickEvent::Mouse(_)) {
-                activate(library, window, cx);
-            }
-        }))
-        .on_key_down(
-            cx.listener(move |library, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    keyboard(library, window, cx);
-                }
-            }),
-        )
+        .on_click(cx.listener(move |library, _, window, cx| activate(library, window, cx)))
 }

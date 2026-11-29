@@ -340,7 +340,7 @@ impl ModelMenu {
         sources: &[(Provider, Entity<ModelPicker>)],
         compact: bool,
         window: &mut Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let input = self.query.read(cx).value().to_lowercase();
         let terms: Vec<_> = input.split_whitespace().collect();
@@ -861,7 +861,7 @@ impl ModelMenu {
         colors: &MenuColors,
         width: Pixels,
         window: &mut Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let previous = std::mem::take(&mut self.keyboard.efforts);
         let mut pane = div()
@@ -960,6 +960,7 @@ impl ModelMenu {
             );
         }
         pane = pane.child(div().h(px(7.)).flex_none());
+        let mut focus_target = None;
         for effort in &model.efforts {
             let value = effort.clone();
             let selected = catalog.preferences.reasoning_effort.as_ref() == Some(effort);
@@ -970,7 +971,7 @@ impl ModelMenu {
                 .map_or_else(|| cx.focus_handle(), |previous| previous.focus.clone());
             if enabled {
                 if focus_details && chosen == Some(effort) {
-                    window.focus(&focus);
+                    focus_target = Some(focus.clone());
                 }
                 self.keyboard.efforts.push(EffortFocus {
                     provider,
@@ -1028,6 +1029,9 @@ impl ModelMenu {
                         )
                     }),
             );
+        }
+        if let Some(focus) = focus_target {
+            window.focus(&focus, cx);
         }
         pane
     }
@@ -1203,7 +1207,7 @@ impl Render for ModelMenu {
                             .on_click(cx.listener(|menu, _, window, cx| {
                                 menu.details = !menu.details;
                                 if menu.details {
-                                    window.focus(&menu.focus);
+                                    window.focus(&menu.focus, cx);
                                 } else {
                                     menu.query.update(cx, |input, cx| input.focus(window, cx));
                                 }
@@ -1250,12 +1254,14 @@ impl Render for ModelMenu {
             .line_height(px(19.5))
             .shadow(vec![
                 BoxShadow {
+                    inset: false,
                     color: rgba(colors.base.shadow).into(),
                     offset: point(px(0.), px(14.)),
                     blur_radius: px(38.),
                     spread_radius: px(0.),
                 },
                 BoxShadow {
+                    inset: false,
                     color: rgba(colors.base.shadow).into(),
                     offset: point(px(0.), px(2.)),
                     blur_radius: px(8.),
@@ -1385,7 +1391,7 @@ impl Library {
             && selection.conversation.model_menu.take().is_some()
         {
             if restore_focus && let Some(focus) = &selection.conversation.model_trigger {
-                window.focus(focus);
+                window.focus(focus, cx);
             }
             cx.notify();
         }
@@ -1749,7 +1755,8 @@ mod tests {
             assert_eq!(pane.provider, Some(Provider::OpenCode));
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             assert!(menu.keyboard.rows[1].choice.is_focused(window));
-            window.focus(&menu.keyboard.efforts[0].focus);
+            let focus = menu.keyboard.efforts[0].focus.clone();
+            window.focus(&focus, app);
         });
         cx.simulate_keystrokes("right");
         cx.update(|window, app| {

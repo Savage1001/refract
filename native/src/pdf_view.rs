@@ -676,7 +676,7 @@ fn render_page_slot(
                 )
                 .on_key_down(
                     cx.listener(move |library, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "c" && event.keystroke.modifiers.secondary() {
+                        if event.keystroke.key == "c" && event.keystroke.modifiers.secondary(cx) {
                             if library.copy_pdf_selection(cx) {
                                 cx.stop_propagation();
                             }

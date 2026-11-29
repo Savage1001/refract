@@ -353,6 +353,8 @@ impl Library {
     pub(super) fn settings_button(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
         div()
             .id("settings")
+            .role(gpui::Role::Button)
+            .aria_label("Settings")
             .debug_selector(|| "settings".into())
             .track_focus(&self.settings.open_focus)
             .size(px(36.))
@@ -441,12 +443,12 @@ impl Library {
                     let _ = close.update(app, |library, cx| library.settings_closed(window, cx));
                 })
         });
-        window.focus(&self.settings.account.focus_handle(cx));
+        window.focus(&self.settings.account.focus_handle(cx), cx);
     }
 
     fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.dialog = None;
-        window.focus(&self.settings.open_focus);
+        window.focus(&self.settings.open_focus, cx);
         cx.notify();
     }
 

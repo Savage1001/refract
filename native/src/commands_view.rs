@@ -9,7 +9,7 @@ use gpui::{
     ScrollHandle, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px, rgb,
 };
 use gpui_component::input::{
-    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+    Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
     RopeExt,
 };
 use refract_native::latex_commands::{Suggestions, suggest};
@@ -25,7 +25,11 @@ actions!(editor, [CompleteLatex]);
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(
-            "secondary-space",
+            if cfg!(target_os = "macos") {
+                "cmd-space"
+            } else {
+                "ctrl-space"
+            },
             CompleteLatex,
             Some("RefractSource > Input"),
         ),
@@ -167,7 +171,7 @@ impl Library {
 
     fn update_commands(
         &mut self,
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -218,7 +222,7 @@ impl Library {
 
     pub(super) fn update_commands_for_input(
         &mut self,
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         event: &InputEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -266,9 +270,9 @@ impl Library {
             self.accept_selected_command(window, cx);
         } else if std::mem::take(&mut self.commands.leave_on_tab) {
             if backward {
-                window.focus_prev();
+                window.focus_prev(cx);
             } else {
-                window.focus_next();
+                window.focus_next(cx);
             }
             cx.stop_propagation();
         } else if let Some(editor) = self.active_editor() {
@@ -281,7 +285,7 @@ impl Library {
 
     pub(super) fn sync_commands_selection(
         &mut self,
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -510,9 +514,10 @@ impl Library {
             .flex_1()
             .min_h(px(0.))
             .child(
-                Input::new(&editor.state)
+                Editor::new(&editor.state)
+                    .aria_label("Editor content")
                     .disabled(self.restore_task.is_some() || self.entry_write_task.is_some())
-                    .h_full()
+                    .h(gpui::relative(1.))
                     .appearance(false)
                     .px(px(4.))
                     .py(px(2.))

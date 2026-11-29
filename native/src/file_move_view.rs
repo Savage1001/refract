@@ -206,7 +206,7 @@ impl Library {
                 library.close_entry_menu(false, window, cx)
             });
         });
-        window.focus(&actions[0].1);
+        window.focus(&actions[0].1, cx);
         self.entry_menu = Some(EntryMenu {
             path: path.to_owned(),
             position,
@@ -226,7 +226,7 @@ impl Library {
     ) {
         if let Some(menu) = self.entry_menu.take() {
             if restore_focus && let Some(origin) = menu.origin {
-                window.focus(&origin);
+                window.focus(&origin, cx);
             }
             cx.notify();
         }
@@ -260,7 +260,7 @@ impl Library {
                     (Some(index), _) => (index + 1) % count,
                     (None, _) => 0,
                 };
-                window.focus(&menu.actions[next].1);
+                window.focus(&menu.actions[next].1, cx);
             }
             _ => return,
         }
@@ -389,7 +389,7 @@ impl Library {
         });
         let library = cx.weak_entity();
         let focus = field.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
             let submit = library.clone();
             let close = library.clone();
             let cancel = busy.clone();
@@ -612,13 +612,13 @@ impl Library {
             }
             if let Some(newer) = newer_focus {
                 // The previous dialog frame may still contain the focused element.
-                window.draw(app).clear();
+                window.draw(app).clear(app);
                 if workspace_focus.contains(&newer, window) {
-                    window.focus(&newer);
+                    window.focus(&newer, app);
                     return;
                 }
             }
-            window.focus(&destination_focus);
+            window.focus(&destination_focus, app);
         });
         let comments = selection.tool == Some(crate::WorkspaceTool::Comments);
         if let Some(path) = source {

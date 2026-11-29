@@ -168,6 +168,8 @@ impl Paragraph {
                                         });
                                         div()
                                             .id(index)
+                                            .role(gpui::Role::Math)
+                                            .aria_label(tex.clone())
                                             .debug_selector(|| "assistant-inline-math".into())
                                             .relative()
                                             .flex_none()
@@ -212,14 +214,14 @@ impl Paragraph {
             .flex_col()
             .cursor_text()
             .children(lines)
-            .on_mouse_down(MouseButton::Left, move |event, window, _| {
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 if let Some(index) = hit_index(&start_hits, event.position) {
                     if !event.modifiers.shift {
                         start_anchor.set(index);
                     }
                     start_head.set(index);
                     start_drag.set(true);
-                    window.focus(&start_focus);
+                    window.focus(&start_focus, cx);
                     window.refresh();
                 }
             })

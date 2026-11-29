@@ -107,7 +107,7 @@ impl Library {
         let focus = input.read(cx).focus_handle(cx);
         window.defer(cx, move |window, app| {
             if focus.is_focused(window) {
-                window.draw(app).clear();
+                window.draw(app).clear(app);
                 focus.dispatch_action(&SelectAll, window, app);
             }
         });
@@ -153,7 +153,7 @@ impl Library {
             let preview = &mut selection.build.preview;
             preview.page_edit = None;
             if let Some(focus) = &preview.page_focus {
-                window.focus(focus);
+                window.focus(focus, cx);
             }
             cx.notify();
         }

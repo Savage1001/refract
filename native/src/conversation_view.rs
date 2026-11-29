@@ -419,7 +419,7 @@ impl Library {
         let focus = input.read(cx).focus_handle(cx);
         window.defer(cx, move |window, app| {
             if focus.is_focused(window) {
-                window.draw(app).clear();
+                window.draw(app).clear(app);
                 focus.dispatch_action(&SelectAll, window, app);
             }
         });
@@ -441,7 +441,7 @@ impl Library {
             return;
         };
         if restore_focus {
-            window.focus(&draft.rename_focus);
+            window.focus(&draft.rename_focus, cx);
         }
         let value = draft.input.read(cx).value();
         let title = value.trim();
@@ -480,6 +480,12 @@ impl Library {
                         let active = chats == chats_open;
                         chat_button(id, palette, cx, move |library, _, cx| {
                             library.switch_project_sidebar(chats, cx);
+                        })
+                        .aria_label(title)
+                        .aria_toggled(if active {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
                         })
                         .px_2()
                         .py(px(6.))
@@ -537,6 +543,7 @@ impl Library {
                                 library.load_project_conversation(open.clone(), window, cx);
                             }
                         })
+                        .aria_label(row.summary.title.clone())
                         .debug_selector({
                             let id = id.clone();
                             move || format!("open-chat/{}", id.as_str())
@@ -556,6 +563,7 @@ impl Library {
                         chat_button("rename-chat", palette, cx, move |library, window, cx| {
                             library.edit_conversation_name(rename.clone(), window, cx);
                         })
+                        .aria_label(format!("Rename {}", row.summary.title))
                         .debug_selector({
                             let active = pane.active == *id;
                             let id = id.clone();
@@ -624,6 +632,11 @@ impl Library {
                 chat_button("expand-chat", palette, cx, move |library, _, cx| {
                     library.expand_workspace_chat(editor_shown, cx)
                 })
+                .aria_label(if editor_shown {
+                    "Expand chat"
+                } else {
+                    "Show editor"
+                })
                 .px_2()
                 .py_1()
                 .child(if editor_shown {
@@ -636,6 +649,7 @@ impl Library {
                 chat_button("new-chat", palette, cx, |library, window, cx| {
                     library.change_conversation(Change::Create, window, cx)
                 })
+                .aria_label("New chat")
                 .size(px(26.))
                 .text_size(px(19.))
                 .flex()
@@ -660,7 +674,7 @@ impl Library {
                     // GPUI populates the scroll viewport during prepaint. Use the
                     // measured bounds to keep the same gap above the latest prompt.
                     let y = (viewport.top() + px(12.) - prompt.top())
-                        .clamp(-scroll.max_offset().height, px(0.));
+                        .clamp(-scroll.max_offset().y, px(0.));
                     if offset.y != y {
                         offset.y = y;
                         scroll.set_offset(offset);
@@ -709,6 +723,7 @@ impl Library {
                                     cx.notify();
                                 }
                             })
+                            .aria_label("Dismiss welcome")
                             .absolute()
                             .top_0()
                             .right_0()
@@ -748,6 +763,7 @@ impl Library {
             .border_color(rgb(palette.border))
             .bg(rgb(palette.surface))
             .shadow(vec![BoxShadow {
+                inset: false,
                 color: rgba(palette.shadow).into(),
                 offset: point(px(0.), px(4.)),
                 blur_radius: px(16.),
@@ -785,6 +801,7 @@ fn chat_button(
     let keyboard = callback.clone();
     div()
         .id(id)
+        .role(gpui::Role::Button)
         .debug_selector(move || id.into())
         .tab_index(1)
         .rounded_md()
@@ -793,7 +810,14 @@ fn chat_button(
         .text_color(rgb(palette.muted))
         .hover(move |style| style.bg(rgb(palette.selection)))
         .focus(move |style| style.text_color(rgb(palette.focus)))
-        .on_click(cx.listener(move |library, _, window, cx| callback(library, window, cx)))
+        .on_click(cx.listener(move |library, event, window, cx| {
+            if matches!(
+                event,
+                gpui::ClickEvent::Mouse(_) | gpui::ClickEvent::Touch(_)
+            ) {
+                callback(library, window, cx);
+            }
+        }))
         .on_key_down(
             cx.listener(move |library, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -820,7 +844,7 @@ fn message_content(
         Message::User { text, attachments } => block
             .ml_6()
             .px_3()
-            .bg(rgb(palette.selection))
+            .bg(rgb(palette.message))
             .child(text.clone())
             .children(
                 attachments
@@ -839,8 +863,8 @@ fn message_content(
             .child(markdown::assistant_reply(index, text, palette)),
         Message::Error { text } => block
             .px_3()
-            .bg(rgb(palette.warning_surface))
-            .text_color(rgb(palette.warning))
+            .bg(rgb(palette.error_surface))
+            .text_color(rgb(palette.error))
             .child(text.clone()),
         Message::Handoff { from, to, status } => {
             let caption = match status.as_str() {
@@ -885,6 +909,7 @@ fn attachment_preview(
                     library.preview_conversation_image(file.clone(), window, cx)
                 },
             )
+            .aria_label(title.clone())
             .px_2()
             .py_1()
             .border_1()
@@ -965,7 +990,7 @@ mod tests {
         cx.update(|_, app| {
             let chat = &library.read(app).selection.as_ref().unwrap().conversation;
             assert_eq!(chat.active, ConversationId::default());
-            assert!(chat.scroll.max_offset().height > px(0.));
+            assert!(chat.scroll.max_offset().y > px(0.));
             assert_eq!(chat.scroll.offset().y, px(0.));
         });
 

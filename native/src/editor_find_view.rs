@@ -3,7 +3,9 @@ use gpui::{
     App, Context, Div, Entity, EntityInputHandler, FocusHandle, Focusable, KeyBinding,
     KeyDownEvent, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
-use gpui_component::input::{Escape, Input, InputEvent, InputState, RopeExt, Search, SelectAll};
+use gpui_component::input::{
+    EditorState, Escape, Input, InputEvent, InputState, RopeExt, Search, SelectAll,
+};
 use refract_native::editor_find::{FindDirection, FindQuery, FindResults};
 use std::ops::Range;
 
@@ -14,7 +16,15 @@ actions!(
 
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("secondary-f", OpenFind, None),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            OpenFind,
+            None,
+        ),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("shift-f3", FindPrevious, None),
         KeyBinding::new("enter", ConfirmFind, Some("RefractFind > Input")),
@@ -63,7 +73,7 @@ impl EditorFind {
 }
 
 impl Library {
-    pub(super) fn active_editor(&self) -> Option<Entity<InputState>> {
+    pub(super) fn active_editor(&self) -> Option<Entity<EditorState>> {
         let selection = self.selection.as_ref()?;
         let file = selection.file.as_ref()?;
         let tab = selection.tabs.iter().find(|tab| tab.path == *file)?;
@@ -90,7 +100,7 @@ impl Library {
         let focus = input.read(cx).focus_handle(cx);
         window.defer(cx, move |window, app| {
             if focus.is_focused(window) {
-                window.draw(app).clear();
+                window.draw(app).clear(app);
                 focus.dispatch_action(&SelectAll, window, app);
             }
         });
@@ -129,7 +139,7 @@ impl Library {
 
     pub(super) fn sync_find_selection(
         &mut self,
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         changed_text: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -302,9 +312,16 @@ impl Library {
             .border_b_1()
             .border_color(rgb(palette.border))
             .text_size(px(12.))
-            .child(Input::new(&find.query).tab_index(3).w(px(140.)).h(px(28.)))
+            .child(
+                Input::new(&find.query)
+                    .aria_label("Find in file")
+                    .tab_index(3)
+                    .w(px(140.))
+                    .h(px(28.)),
+            )
             .child(
                 Input::new(&find.replacement)
+                    .aria_label("Replace with")
                     .tab_index(3)
                     .w(px(140.))
                     .h(px(28.)),
@@ -342,22 +359,28 @@ impl Library {
                     cx.notify();
                 },
             ))
-            .child(tool_button(
-                "previous-match",
-                "↑",
-                false,
-                palette,
-                cx,
-                |view, window, cx| view.navigate_find(true, window, cx),
-            ))
-            .child(tool_button(
-                "next-match",
-                "↓",
-                false,
-                palette,
-                cx,
-                |view, window, cx| view.navigate_find(false, window, cx),
-            ))
+            .child(
+                tool_button(
+                    "previous-match",
+                    "↑",
+                    false,
+                    palette,
+                    cx,
+                    |view, window, cx| view.navigate_find(true, window, cx),
+                )
+                .aria_label("Previous match"),
+            )
+            .child(
+                tool_button(
+                    "next-match",
+                    "↓",
+                    false,
+                    palette,
+                    cx,
+                    |view, window, cx| view.navigate_find(false, window, cx),
+                )
+                .aria_label("Next match"),
+            )
             .child(if can_replace {
                 tool_button(
                     "replace-match",
@@ -383,6 +406,7 @@ impl Library {
                     cx,
                     |view, window, cx| view.replace_find(true, window, cx),
                 )
+                .aria_label("Replace all")
                 .into_any_element()
             } else {
                 div()
@@ -395,14 +419,10 @@ impl Library {
                     .text_color(rgb(palette.muted))
                     .child(find.status.clone()),
             )
-            .child(tool_button(
-                "close-find",
-                "×",
-                false,
-                palette,
-                cx,
-                Self::close_find,
-            ))
+            .child(
+                tool_button("close-find", "×", false, palette, cx, Self::close_find)
+                    .aria_label("Close find"),
+            )
     }
 
     pub(super) fn find_shortcuts(cx: &Context<Self>) -> Div {
@@ -475,7 +495,7 @@ where
 }
 
 pub(super) fn selected_bytes(
-    editor: &Entity<InputState>,
+    editor: &Entity<EditorState>,
     window: &mut Window,
     app: &mut App,
 ) -> Range<usize> {
@@ -490,7 +510,7 @@ pub(super) fn selected_bytes(
 }
 
 pub(super) fn replace_editor_bytes(
-    editor: &Entity<InputState>,
+    editor: &Entity<EditorState>,
     bytes: Range<usize>,
     replacement: &str,
     window: &mut Window,
@@ -505,7 +525,7 @@ pub(super) fn replace_editor_bytes(
 }
 
 fn select_editor_bytes(
-    editor: &Entity<InputState>,
+    editor: &Entity<EditorState>,
     bytes: Range<usize>,
     content: &str,
     root: FocusHandle,
@@ -521,7 +541,7 @@ fn select_editor_bytes(
         editor.set_cursor_position(position, window, cx)
     });
     if let Some(focused) = &focused {
-        window.focus(focused);
+        window.focus(focused, cx);
     }
     let editor = editor.downgrade();
     window.defer(cx, move |window, app| {
@@ -532,7 +552,7 @@ fn select_editor_bytes(
             return;
         }
         if !root.contains(&editor_focus, window) {
-            window.draw(app).clear();
+            window.draw(app).clear(app);
         }
         extend_editor_selection(&editor_focus, characters, window, app);
     });

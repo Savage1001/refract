@@ -1,13 +1,13 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding,
-    PromptLevel, RenderImage, SharedString, Subscription, Task, Window, WindowAppearance,
-    WindowBounds, WindowOptions, actions, div, img, prelude::*, px, rgb, size, svg,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, PromptLevel,
+    RenderImage, SharedString, Subscription, Task, Window, WindowAppearance, WindowBounds,
+    WindowOptions, actions, div, img, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root,
-    input::{Input, InputEvent, InputState},
+    input::{EditorState, Input, InputEvent, InputState},
 };
 use refract_native::comments::{Comment, read_comments};
 use refract_native::project_catalog::matches_query;
@@ -190,7 +190,7 @@ struct FileTab {
 }
 
 struct EditorDocument {
-    state: Entity<InputState>,
+    state: Entity<EditorState>,
     saved: String,
     save_error: Option<String>,
     _autosave: Subscription,
@@ -258,7 +258,7 @@ impl Library {
         .detach();
 
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
         gpui_component::Theme::sync_system_appearance(Some(window), cx);
@@ -410,7 +410,7 @@ impl Library {
         self.open_file(file, window, cx);
         self.snapshot_needed = true;
         self.start_snapshot(window, cx);
-        window.focus(&self.project_name_focus);
+        window.focus(&self.project_name_focus, cx);
     }
 
     fn open_file(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,8 +485,8 @@ impl Library {
                         .restore(&selection.project.id, &file, &source, cx)
                         .unwrap_or_else(|| {
                             cx.new(|cx| {
-                                InputState::new(window, cx)
-                                    .code_editor(refract_native::latex_syntax::NAME)
+                                EditorState::new(window, cx)
+                                    .language(refract_native::latex_syntax::NAME)
                                     .searchable(false)
                                     .soft_wrap(false)
                                     .default_value(source.clone())
@@ -551,7 +551,7 @@ impl Library {
     }
 
     fn watch_source(
-        state: &Entity<InputState>,
+        state: &Entity<EditorState>,
         file: &str,
         window: &Window,
         cx: &mut Context<Self>,
@@ -621,7 +621,7 @@ impl Library {
                 } else {
                     &self.home_focus
                 });
-            window.focus(focus);
+            window.focus(focus, cx);
         }
         cx.notify();
     }
@@ -653,7 +653,7 @@ impl Library {
                 .get(&previous.project.id)
                 .filter(|_| matches_query(&previous.project, &query))
             {
-                window.focus(&focus.open);
+                window.focus(&focus.open, cx);
             } else {
                 self.project_query
                     .update(cx, |input, cx| input.focus(window, cx));
@@ -1200,7 +1200,7 @@ impl Library {
     }
 
     fn jump_to_comment(
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         comment: &Comment,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1243,10 +1243,13 @@ struct Palette {
     input_border: u32,
     hover: u32,
     selection: u32,
+    message: u32,
     accent: u32,
     accent_hover: u32,
     focus: u32,
     shadow: u32,
+    error: u32,
+    error_surface: u32,
     warning: u32,
     warning_surface: u32,
 }
@@ -1267,10 +1270,13 @@ impl Palette {
                 input_border: 0x1e1e1e,
                 hover: 0x141414,
                 selection: 0x1a1b1b,
+                message: 0x141414,
                 accent: 0x346bf1,
                 accent_hover: 0x3061d9,
                 focus: 0x79a8ff,
                 shadow: 0x00000066,
+                error: 0xff6467,
+                error_surface: 0x301214,
                 warning: 0xffb900,
                 warning_surface: 0x312108,
             },
@@ -1286,10 +1292,13 @@ impl Palette {
                 input_border: 0xd4d4d8,
                 hover: 0xf4f4f5,
                 selection: 0xf4f4f5,
+                message: 0xf4f4f5,
                 accent: 0x1b4ed8,
                 accent_hover: 0x3160db,
                 focus: 0x1b4ed8,
                 shadow: 0x00000014,
+                error: 0xc10007,
+                error_surface: 0xfcebec,
                 warning: 0xbb4d00,
                 warning_surface: 0xfcf4e8,
             },
@@ -1319,7 +1328,6 @@ impl Render for Library {
             None => self.projects(window, palette, cx).into_any_element(),
         };
         self.settings.refresh_dialog();
-        let dialog = Root::render_dialog_layer(window, cx);
         let root = Self::find_shortcuts(cx)
             .id("library")
             .track_focus(&self.focus_handle)
@@ -1356,8 +1364,7 @@ impl Render for Library {
             .children(self.model_menu_layer(window))
             .when(self.settings.dialog_open(), |root| {
                 root.child(div().absolute().inset_0().bg(gpui::rgba(0x00000066)))
-            })
-            .children(dialog);
+            });
         #[cfg(windows)]
         let root = root
             .relative()
@@ -1556,6 +1563,7 @@ impl Library {
             .hover(move |style| style.bg(rgb(palette.selection)))
             .child(
                 Input::new(&self.project_query)
+                    .aria_label("Search projects")
                     .appearance(false)
                     .tab_index(1)
                     .text_size(px(13.))
@@ -1598,6 +1606,7 @@ impl Library {
                         input.set_value("", window, cx);
                         input.focus(window, cx);
                     });
+                    cx.notify();
                 },
             ))
     }
@@ -1611,6 +1620,13 @@ impl Library {
     ) -> impl IntoElement {
         div()
             .id(label)
+            .role(gpui::Role::Button)
+            .aria_label(if grid { "Grid view" } else { "List view" })
+            .aria_toggled(if self.catalog.is_grid() == grid {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
             .debug_selector(|| label.to_owned())
             .tab_index(1)
             .cursor_pointer()
@@ -1693,6 +1709,8 @@ impl Library {
 
         div()
             .id(SharedString::from(project.id.clone()))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Open {}", project.name))
             .track_focus(&self.project_focus[&project.id].open)
             .cursor_pointer()
             .flex()
@@ -2521,7 +2539,15 @@ fn initialize_app(cx: &mut App) {
     comments_view::init(cx);
     deleted_projects_view::init(cx);
     file_creation_view::init(cx);
-    cx.bind_keys([KeyBinding::new("secondary-s", SaveSource, None)]);
+    cx.bind_keys([KeyBinding::new(
+        if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        },
+        SaveSource,
+        None,
+    )]);
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -2536,10 +2562,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let activations = instance.activations();
-    let app = Application::new().with_assets(RefractAssets);
+    let app = gpui::application().with_assets(RefractAssets);
     app.run(move |cx: &mut App| {
         initialize_app(cx);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -2614,6 +2640,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn library_exposes_search_and_project_creation_to_accesskit(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| Library::new(projects, window, cx));
+            Root::new(app, window, cx)
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, _| {
+            let nodes = gpui::base::test_support::snapshots(window);
+            let node = |label| {
+                nodes
+                    .iter()
+                    .find(|node| node.label() == Some(label))
+                    .unwrap_or_else(|| {
+                        panic!("missing {label} in the control snapshots: {nodes:?}")
+                    })
+            };
+            assert_eq!(node("Search projects").role(), Some(gpui::Role::TextInput));
+            assert_eq!(node("New project").role(), Some(gpui::Role::Button));
+        });
+    }
+
+    #[gpui::test]
     fn closing_waits_for_project_writes(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
@@ -2660,7 +2712,7 @@ mod tests {
     fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
         cx: &mut TestAppContext,
     ) {
-        use gpui::{EntityInputHandler, MouseMoveEvent, ScrollDelta, ScrollWheelEvent, point};
+        use gpui::{EntityInputHandler, MouseMoveEvent, ScrollDelta, ScrollEvent, point};
         use gpui_component::input::RopeExt;
 
         let profile = tempfile::tempdir().unwrap();
@@ -2690,18 +2742,11 @@ mod tests {
             cx.refresh().unwrap();
         };
         let read_view = |cx: &mut VisualTestContext| {
-            let bounds = cx.debug_bounds("document-editor").unwrap();
             cx.update(|window, app| {
                 let editor = library.read(app).active_editor().unwrap();
                 editor.update(app, |input, cx| {
                     let selection = input.selected_text_range(false, window, cx).unwrap();
-                    // An early range clamps to the first line in GPUI's laid-out
-                    // slice. Its document-space Y position identifies the viewport.
-                    let top = input
-                        .bounds_for_range(0..1, bounds, window, cx)
-                        .unwrap()
-                        .origin
-                        .y;
+                    let top = input.scroll_offset().y;
                     // GPUI's platform selection reports a normalized range. The caret
                     // identifies the moving end of the selection in this ASCII fixture.
                     (selection.range, input.cursor(), top)
@@ -2728,17 +2773,17 @@ mod tests {
             position: pointer,
             ..MouseMoveEvent::default()
         });
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: pointer,
             delta: ScrollDelta::Pixels(point(px(0.), px(-460.))),
-            ..ScrollWheelEvent::default()
+            ..ScrollEvent::default()
         });
         cx.refresh().unwrap();
         let first_view = read_view(cx);
         assert_eq!(first_view.0, 6..8);
         assert_eq!(first_view.1, first_view.0.start);
         assert!(
-            first_view.2 > initial_view.2 + px(250.),
+            first_view.2 < initial_view.2 - px(250.),
             "Expected the wheel to move the viewport, before {initial_view:?}, after {first_view:?}"
         );
 
@@ -2967,7 +3012,8 @@ mod tests {
         });
         cx.update(|window, app| {
             let selection = library.read(app).selection.as_ref().unwrap();
-            window.focus(&selection.tabs[0].open_focus);
+            let focus = selection.tabs[0].open_focus.clone();
+            window.focus(&focus, app);
         });
         cx.simulate_keystrokes("enter");
         cx.update(|_, app| {
@@ -3063,7 +3109,8 @@ mod tests {
                     .as_ref()
                     .contains("xabstract")
             );
-            window.focus(&library.home_focus);
+            let focus = library.home_focus.clone();
+            window.focus(&focus, app);
         });
         cx.simulate_keystrokes("enter");
         assert!(cx.has_pending_prompt());

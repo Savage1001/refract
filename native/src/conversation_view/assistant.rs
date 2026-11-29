@@ -590,6 +590,7 @@ impl Library {
                 chat_button("stop-chat", palette, cx, |library, _, cx| {
                     library.cancel_assistant_turn(cx)
                 })
+                .aria_label("Stop response")
                 .track_focus(&running.stop_focus)
                 .size(px(30.))
                 .flex()
@@ -623,6 +624,7 @@ impl Library {
                         library.send_assistant_turn(window, cx);
                     }
                 })
+                .aria_label("Send")
                 .size(px(36.))
                 .flex()
                 .items_center()
@@ -703,7 +705,7 @@ mod tests {
                         .as_ref(),
                     "Second draft"
                 );
-                window.focus(&pane.running.as_ref().unwrap().stop_focus);
+                window.focus(&pane.running.as_ref().unwrap().stop_focus, cx);
             });
         });
         let draft =

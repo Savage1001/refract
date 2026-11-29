@@ -79,7 +79,7 @@ mod tests {
             crate::initialize_app(app);
             let source = "\\textbf{a} $x$ % comment";
             let mut highlighter = SyntaxHighlighter::new(latex_syntax::NAME);
-            highlighter.update(None, &Rope::from(source));
+            highlighter.update(None, &Rope::from(source), None);
             for (mode, expected) in [
                 (ThemeMode::Light, [0x1b4ed8, 0x956434, 0x996018, 0x507447]),
                 (ThemeMode::Dark, [0x79a8ff, 0xd8ba8e, 0xe5b567, 0x8fb58a]),
@@ -108,8 +108,10 @@ mod tests {
                         .editor_active_line
                         .is_none()
                 );
-                let styles =
-                    highlighter.styles(&(0..source.len()), &Theme::global(app).highlight_theme);
+                let styles = highlighter.styles(
+                    &(0..source.len()),
+                    Theme::global(app).highlight_theme.as_ref(),
+                );
                 for (offset, color) in [0, 7, 11, 15].into_iter().zip(expected) {
                     let style = styles
                         .iter()

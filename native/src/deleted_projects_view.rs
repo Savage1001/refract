@@ -54,15 +54,15 @@ impl DeletedProjectsDialog {
         self.items = Some(items);
     }
 
-    fn focus_row(&self, index: usize, window: &mut Window) {
+    fn focus_row(&self, index: usize, window: &mut Window, cx: &mut App) {
         let records = self.records();
         let next = records
             .get(index.min(records.len().saturating_sub(1)))
             .and_then(|record| self.restore_focus.get(&record.id));
-        window.focus(next.unwrap_or(&self.close_focus));
+        window.focus(next.unwrap_or(&self.close_focus), cx);
     }
 
-    fn move_focus(&self, window: &mut Window, backward: bool) {
+    fn move_focus(&self, window: &mut Window, backward: bool, cx: &mut App) {
         let controls: Vec<&FocusHandle> = self
             .records()
             .iter()
@@ -76,7 +76,7 @@ impl DeletedProjectsDialog {
             None if backward => controls.len() - 1,
             None => 0,
         };
-        window.focus(controls[next]);
+        window.focus(controls[next], cx);
     }
 }
 
@@ -147,7 +147,7 @@ impl Library {
                     });
                 })
         });
-        window.focus(&close_focus);
+        window.focus(&close_focus, cx);
         self.update_deleted_projects(None, window, cx);
     }
 
@@ -226,7 +226,7 @@ impl Library {
                     }
                     state.set_items(items, cx);
                     if let Some(index) = focus_row {
-                        state.focus_row(index, window);
+                        state.focus_row(index, window, cx);
                     }
                 }
                 library.resume_navigation(window, cx);
@@ -328,8 +328,10 @@ fn deleted_projects_contents(
         .flex()
         .flex_col()
         .gap_3()
-        .on_action(move |_: &NextControl, window, _| next.borrow().move_focus(window, false))
-        .on_action(move |_: &PreviousControl, window, _| previous.borrow().move_focus(window, true))
+        .on_action(move |_: &NextControl, window, cx| next.borrow().move_focus(window, false, cx))
+        .on_action(move |_: &PreviousControl, window, cx| {
+            previous.borrow().move_focus(window, true, cx)
+        })
         .children(data.notice.clone())
         .child(contents)
         .child(div().flex().justify_end().child(recovery_button(
@@ -359,6 +361,8 @@ pub(super) fn recovery_button(
     let keyboard = activate.clone();
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .track_focus(focus)
         .key_context("RecoveryControl")
         .rounded_md()

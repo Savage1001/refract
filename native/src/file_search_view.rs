@@ -3,7 +3,7 @@ use gpui::{
     AssetSource, Context, Entity, Focusable, FontWeight, HighlightStyle, KeyDownEvent,
     SharedString, StyledText, Subscription, Task, Window, div, prelude::*, px, rgb, svg,
 };
-use gpui_component::input::{Input, InputEvent, InputState, Position};
+use gpui_component::input::{EditorState, Input, InputEvent, InputState, Position};
 use refract_native::project_search::{SearchHit, search_project};
 use std::{
     borrow::Cow,
@@ -201,7 +201,7 @@ impl Library {
     }
 
     pub(super) fn select_search_hit(
-        editor: &Entity<InputState>,
+        editor: &Entity<EditorState>,
         hit: &SearchHit,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -225,7 +225,7 @@ impl Library {
                 return;
             }
             // A tab opened by this result needs its input handler installed before dispatch.
-            window.draw(app).clear();
+            window.draw(app).clear(app);
             extend_editor_selection(&focus, (end - start) as usize, window, app);
         });
     }
@@ -361,6 +361,7 @@ impl Library {
                 query.set_value("", window, cx);
                 query.focus(window, cx);
             });
+            self.run_file_search("".into(), window, cx);
         }
     }
 }
@@ -417,17 +418,7 @@ mod tests {
             query.update(app, |query, cx| query.focus(window, cx));
         };
         cx.update(focus_query);
-        cx.update(|window, app| {
-            let query = library
-                .read(app)
-                .selection
-                .as_ref()
-                .unwrap()
-                .file_search
-                .query
-                .clone();
-            query.update(app, |query, cx| query.set_value("a.b", window, cx));
-        });
+        cx.simulate_input("a.b");
         cx.executor().advance_clock(SEARCH_DELAY);
         cx.run_until_parked();
         cx.refresh().unwrap();

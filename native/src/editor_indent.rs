@@ -1,14 +1,14 @@
 use super::editor_find_view::{replace_editor_bytes, selected_bytes};
 use gpui::{Action, App, Entity, EntityInputHandler, Focusable, Window};
 use gpui_component::input::{
-    InputState, RopeExt, SelectToEnd, SelectToEndOfLine, SelectToStart, SelectToStartOfLine,
+    EditorState, RopeExt, SelectToEnd, SelectToEndOfLine, SelectToStart, SelectToStartOfLine,
 };
 use std::ops::Range;
 
 const INDENT: &str = "  ";
 
 pub(super) fn indent(
-    editor: &Entity<InputState>,
+    editor: &Entity<EditorState>,
     outdent: bool,
     window: &mut Window,
     app: &mut App,
@@ -90,7 +90,7 @@ fn reindent_lines(
 }
 
 fn restore_selection(
-    editor: &Entity<InputState>,
+    editor: &Entity<EditorState>,
     anchor: usize,
     caret: usize,
     window: &mut Window,
@@ -189,11 +189,12 @@ mod tests {
             assert_eq!(selected_bytes(&editor, window, app), 2..13);
             assert_eq!(editor.read(app).cursor(), 2);
         });
-        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        let undo = if cfg!(target_os = "macos") {
             "cmd-z"
         } else {
             "ctrl-z"
-        });
+        };
+        cx.simulate_keystrokes(undo);
         cx.update(|window, app| {
             assert_eq!(editor.read(app).value().as_ref(), original);
             editor.update(app, |input, cx| {
@@ -207,6 +208,12 @@ mod tests {
             assert_eq!(editor.read(app).value().as_ref(), original);
             assert_eq!(selected_bytes(&editor, window, app), 0..9);
             assert_eq!(editor.read(app).cursor(), 0);
+        });
+        cx.simulate_keystrokes(undo);
+        cx.update(|_, app| assert_eq!(editor.read(app).value().as_ref(), indented));
+        cx.simulate_keystrokes(undo);
+        cx.update(|window, app| {
+            assert_eq!(editor.read(app).value().as_ref(), original);
             editor.update(app, |input, cx| {
                 input.set_cursor_position(Position::new(2, 1), window, cx);
             });

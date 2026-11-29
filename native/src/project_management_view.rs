@@ -1,7 +1,7 @@
 use super::{Library, Palette};
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, PromptLevel, Window, div,
-    prelude::*, px, rgb, svg,
+    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, PromptLevel,
+    TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -142,6 +142,7 @@ impl Library {
                                     next.map_or(&library.deleted_projects_focus, |focus| {
                                         &focus.open
                                     }),
+                                    cx,
                                 );
                             }
                         }
@@ -154,7 +155,7 @@ impl Library {
                             && let Some(focus) =
                                 source.and_then(|id| library.project_focus.get(&id))
                         {
-                            window.focus(&focus.actions);
+                            window.focus(&focus.actions, cx);
                         }
                     }
                 }
@@ -242,7 +243,7 @@ impl Library {
                         cx.stop_propagation();
                         library.dismiss_project_menu(cx);
                         if let Some(focus) = library.project_focus.get(&id) {
-                            window.focus(&focus.actions);
+                            window.focus(&focus.actions, cx);
                         }
                     }
                 }),
@@ -348,6 +349,10 @@ impl Library {
         let enabled = self.can_create_project();
         div()
             .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .accessibility_id(id)
+            .test_support()
             .rounded_md()
             .h(px(40.))
             .px_4()
@@ -439,7 +444,7 @@ impl Library {
         });
         let library = cx.weak_entity();
         let field = input.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
             let submit = library.clone();
             let close = library.clone();
             dialog
@@ -456,9 +461,15 @@ impl Library {
                         .update(app, |library, cx| library.submit_project_name(window, cx))
                         .unwrap_or(true)
                 })
-                .on_close(move |_, _, app| {
+                .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| {
                         library.rename_draft = None;
+                        let focus = library.project_name_focus.clone();
+                        window.defer(cx, move |window, app| {
+                            if !window.has_active_dialog(app) {
+                                window.focus(&focus, app);
+                            }
+                        });
                         cx.notify();
                     });
                 })
@@ -549,7 +560,10 @@ mod tests {
         let library = library.unwrap();
         cx.run_until_parked();
         cx.update(|window, app| {
-            window.focus(&library.read(app).project_focus[&original.id].actions)
+            let focus = library.read(app).project_focus[&original.id]
+                .actions
+                .clone();
+            window.focus(&focus, app);
         });
         cx.simulate_keystrokes("enter tab tab enter");
         assert!(cx.has_pending_prompt());
@@ -601,7 +615,10 @@ mod tests {
         let library = library.unwrap();
         cx.run_until_parked();
         cx.update(|window, app| {
-            window.focus(&library.read(app).project_focus[&original.id].actions)
+            let focus = library.read(app).project_focus[&original.id]
+                .actions
+                .clone();
+            window.focus(&focus, app);
         });
         cx.simulate_keystrokes("enter");
         cx.update(|_, app| {
@@ -696,7 +713,8 @@ mod tests {
                 "Spectral methods"
             );
             assert!(view.project_name_focus.is_focused(window));
-            window.focus(&view.home_focus);
+            let focus = view.home_focus.clone();
+            window.focus(&focus, app);
         });
         cx.simulate_keystrokes("enter");
         cx.update(|window, app| {

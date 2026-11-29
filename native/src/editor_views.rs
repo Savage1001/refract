@@ -1,6 +1,6 @@
 use crate::EditorDocument;
 use gpui::{App, Entity};
-use gpui_component::input::InputState;
+use gpui_component::input::EditorState;
 use std::collections::VecDeque;
 
 const MAX_VIEWS: usize = 32;
@@ -14,7 +14,7 @@ pub(super) struct EditorViews {
 struct EditorView {
     project: String,
     file: String,
-    state: Entity<InputState>,
+    state: Entity<EditorState>,
     bytes: usize,
 }
 
@@ -34,7 +34,7 @@ impl EditorViews {
             return;
         }
 
-        // GPUI keeps the selection direction and both scroll offsets inside InputState.
+        // Keep GPUI's selection direction and both scroll offsets with the editor state.
         // Keep the state without the document's extra source copy or write subscriptions.
         let mut total = bytes + self.recent.iter().map(|view| view.bytes).sum::<usize>();
         while (total > MAX_SOURCE_BYTES || self.recent.len() >= MAX_VIEWS)
@@ -56,7 +56,7 @@ impl EditorViews {
         file: &str,
         source: &str,
         cx: &App,
-    ) -> Option<Entity<InputState>> {
+    ) -> Option<Entity<EditorState>> {
         let index = self
             .recent
             .iter()
