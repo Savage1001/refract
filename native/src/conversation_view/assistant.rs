@@ -566,6 +566,7 @@ impl Library {
         if let Some(error) = result.checkpoint_error {
             pane.error = Some(format!("Couldn’t save the assistant session. {error}"));
         }
+        let refresh_chats = pane.sidebar_open;
         selection.set_tree(result.tree);
         selection.versions = Some(result.versions);
         selection.project = result.project;
@@ -574,7 +575,6 @@ impl Library {
             tab.editor = None;
         }
         let file = selection.file.clone();
-        let refresh_chats = pane.sidebar_open;
         if let Some(file) = file {
             self.open_file(file, window, cx);
         }
