@@ -1,7 +1,7 @@
 use super::{Library, Palette, PdfViewport, Zoom};
 use gpui::{
-    App, Context, Entity, Focusable, KeyBinding, KeyDownEvent, Subscription, Window, actions, div,
-    prelude::*, px, rgb, svg,
+    App, BoxShadow, Context, Entity, Focusable, KeyBinding, KeyDownEvent, Subscription, Window,
+    actions, div, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState, SelectAll},
@@ -406,7 +406,24 @@ fn pdf_button(
                 .tab_index(5)
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(palette.selection)))
-                .focus(move |style| style.bg(rgb(palette.selection)))
+                .focus_visible(move |style| {
+                    style.shadow(vec![
+                        BoxShadow {
+                            color: rgb(palette.accent).into(),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(4.),
+                            inset: false,
+                        },
+                        BoxShadow {
+                            color: rgb(palette.canvas).into(),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(2.),
+                            inset: false,
+                        },
+                    ])
+                })
                 .on_click(cx.listener(move |library, _, window, cx| activate(library, window, cx)))
                 .on_key_down(
                     cx.listener(move |library, event: &KeyDownEvent, window, cx| {
@@ -540,6 +557,17 @@ mod tests {
                 build.preview.error,
                 build.log()
             );
+        });
+        cx.simulate_click(zoom.center(), Modifiers::none());
+        cx.simulate_keystrokes("enter");
+        cx.update(|_, app| {
+            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            assert_eq!(preview.zoom.percentage(), 150);
+        });
+        cx.simulate_keystrokes("space");
+        cx.update(|_, app| {
+            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            assert_eq!(preview.zoom.percentage(), 175);
         });
         let page_button = cx.debug_bounds("pdf-current-page").unwrap().center();
         cx.simulate_click(page_button, Modifiers::none());

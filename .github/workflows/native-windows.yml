@@ -388,6 +388,16 @@ jobs:
             echo "The $theme zoomed PDF is incomplete ($vertical vertical, $horizontal horizontal and $page_ink document ink pixels)" >&2
             exit 1
           fi
+          pdf_gutter='#f4f4f5'
+          if [[ $theme == dark ]]; then pdf_gutter='#1a1b1b'; fi
+          for gutter in '2x50+1430+300' '50x2+1120+890'; do
+            gutter_pixels=$(convert "$zoomed" -crop "$gutter" +repage -alpha off \
+              -fill black +opaque "$pdf_gutter" -fill white -opaque "$pdf_gutter" -format '%[fx:round(mean*w*h)]' info:)
+            if (( gutter_pixels < 90 )); then
+              echo "The $theme PDF showed through the scrollbar track at $gutter ($gutter_pixels track pixels)" >&2
+              exit 1
+            fi
+          done
           click 1280 69
           click 1382 21
           click 1044 67

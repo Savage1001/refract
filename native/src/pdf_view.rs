@@ -638,7 +638,12 @@ impl PdfViewport {
                                     })),
                             ),
                     )
-                    .child(desktop_scrollbar(&self.scroll, palette)),
+                    .child(desktop_scrollbar(&self.scroll, palette).styles(|styles| {
+                        let gutter = rgb(palette.selection).into();
+                        styles
+                            .track(|track| track.bg(gutter))
+                            .track_active(|track| track.bg(gutter))
+                    })),
             )
     }
 }
