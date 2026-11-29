@@ -1,10 +1,13 @@
-use super::{Library, Palette, Selection};
+use super::{DESKTOP_SCROLLBAR_WIDTH, Library, Palette, Selection, desktop_scrollbar};
 use chrono::{DateTime, Local};
 use gpui::{
-    Context, Entity, KeyDownEvent, SharedString, Subscription, Window, div, prelude::*, px, rgb,
+    Context, Entity, KeyDownEvent, ScrollHandle, SharedString, Subscription, Window, div,
+    prelude::*, px, rgb,
 };
 use gpui_component::{
+    Disableable,
     checkbox::Checkbox,
+    scroll::ScrollbarAxis,
     select::{Select, SelectEvent, SelectItem, SelectState},
 };
 use refract_native::{ProjectSetting, tex::LatexEngine, update_project_setting};
@@ -32,6 +35,7 @@ impl SelectItem for EngineChoice {
 
 pub(super) struct ProjectInfoState {
     engine: Entity<SelectState<Vec<EngineChoice>>>,
+    scroll: ScrollHandle,
     pending: VecDeque<ProjectSetting>,
     writing: Option<ProjectSetting>,
     error: Option<String>,
@@ -86,6 +90,7 @@ impl Library {
             );
             selection.project_info = Some(ProjectInfoState {
                 engine,
+                scroll: ScrollHandle::new(),
                 pending: VecDeque::new(),
                 writing: None,
                 error: None,
@@ -232,50 +237,70 @@ impl Library {
             .map(|date| date.with_timezone(&Local).format("%-m/%-d/%Y").to_string())
             .unwrap_or_else(|| "Invalid Date".into());
         let project = &selection.project;
-        div()
-            .id("project-info")
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .child(crate::tool_heading("Project Info"))
-            .child(fact(
-                "Name",
-                div().truncate().child(project.name.clone()),
-                palette,
-            ))
-            .child(fact(
-                "Root file",
-                div()
-                    .id("root-file")
-                    .tab_index(5)
-                    .cursor_pointer()
-                    .text_color(rgb(palette.focus))
-                    .focus(move |style| style.bg(rgb(palette.selection)))
-                    .child(project.root_file().to_owned())
-                    .on_click(cx.listener(|library, _, window, cx| {
-                        library.reveal_root_document(window, cx)
-                    }))
-                    .on_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                            library.reveal_root_document(window, cx);
-                        }
-                    })),
-                palette,
-            ))
-            .child(fact("Created", div().child(created), palette))
-            .children(selection.project_info.as_ref().map(|info| {
-                let library = cx.weak_entity();
-                div()
+        let facts = div()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .text_size(px(12.))
+            .mb(px(24.))
+            .child(fact("Name", project.name.clone(), palette).border_b_1())
+            .child(
+                fact(
+                    "Root file",
+                    div()
+                        .id("root-file")
+                        .role(gpui::Role::Button)
+                        .aria_label(project.root_file().to_owned())
+                        .tab_index(5)
+                        .cursor_pointer()
+                        .underline()
+                        .text_color(rgb(palette.focus))
+                        .focus(move |style| style.bg(rgb(palette.selection)))
+                        .child(project.root_file().to_owned())
+                        .on_click(cx.listener(|library, _, window, cx| {
+                            library.reveal_root_document(window, cx)
+                        }))
+                        .on_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                                library.reveal_root_document(window, cx);
+                            }
+                        })),
+                    palette,
+                )
+                .border_b_1(),
+            )
+            .child(fact("Created", created, palette));
+        let body =
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .p(px(24.))
+                .when(!cfg!(target_os = "macos"), |body| {
+                    body.pr(px(24.) + DESKTOP_SCROLLBAR_WIDTH)
+                })
+                .child(div().mb(px(20.)).child(crate::tool_heading("Project Info")))
+                .child(facts)
+                .children(selection.project_info.as_ref().map(|info| {
+                    let library = cx.weak_entity();
+                    let mut updating = info.pending.iter().copied().chain(info.writing);
+                    let engine_pending = updating
+                        .clone()
+                        .any(|setting| matches!(setting, ProjectSetting::Engine(_)));
+                    let draft_pending =
+                        updating.any(|setting| matches!(setting, ProjectSetting::DraftMode(_)));
+                    div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(rgb(palette.border))
-                    .pt_3()
+                    .gap(px(8.))
+                    .max_w(px(600.))
+                    .text_size(px(12.))
                     .child("LaTeX engine")
-                    .child(Select::new(&info.engine))
+                    .child(Select::new(&info.engine)
+                        .accessibility_label("LaTeX engine")
+                        .w(px(240.)).max_w_full().h(px(36.)).text_size(px(12.))
+                        .disabled(engine_pending))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -283,7 +308,16 @@ impl Library {
                             .child("Choose the compiler used to build this project."),
                     )
                     .child(
-                        Checkbox::new("draft-mode")
+                        div()
+                            .mt(px(12.))
+                            .p(px(14.))
+                            .border_1()
+                            .border_color(rgb(palette.border))
+                            .rounded(px(8.))
+                            .bg(rgb(palette.surface))
+                            .child(Checkbox::new("draft-mode")
+                            .text_size(px(12.))
+                            .disabled(draft_pending)
                             .checked(info.draft_mode(project.draft_mode()))
                             .label("Draft mode (image placeholders for faster compilation)")
                             .on_click(move |enabled, window, cx| {
@@ -294,25 +328,52 @@ impl Library {
                                         cx,
                                     )
                                 });
-                            }),
+                            })),
                     )
                     .children(
                         info.error
                             .clone()
                             .map(|error| div().text_color(rgb(palette.warning)).child(error)),
                     )
-            }))
+                }));
+        div()
+            .id("project-info")
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("project-info-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .when_some(selection.project_info.as_ref(), |area, info| {
+                        area.track_scroll(&info.scroll)
+                    })
+                    .child(body),
+            )
+            .children(
+                selection.project_info.as_ref().map(|info| {
+                    desktop_scrollbar(&info.scroll, palette).axis(ScrollbarAxis::Vertical)
+                }),
+            )
     }
 }
 
-fn fact(label: &'static str, value: impl IntoElement, palette: Palette) -> impl IntoElement {
+fn fact(label: &'static str, value: impl IntoElement, palette: Palette) -> gpui::Div {
     div()
         .flex()
-        .justify_between()
-        .items_center()
-        .gap_2()
-        .child(div().text_color(rgb(palette.muted)).child(label))
-        .child(value)
+        .items_start()
+        .px(px(14.))
+        .py(px(12.))
+        .gap(px(12.))
+        .border_color(rgb(palette.border))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(85.))
+                .text_color(rgb(palette.muted))
+                .child(label),
+        )
+        .child(div().flex_1().flex_grow(2.).min_w(px(0.)).child(value))
 }
 
 #[cfg(all(test, feature = "ui-tests"))]

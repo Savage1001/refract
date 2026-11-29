@@ -406,6 +406,9 @@ jobs:
             echo "The $theme Comments panel did not paint its submit control and reference ($submit and $reference pixels)" >&2
             exit 1
           fi
+          click 890 67
+          capture workspace-project-info 1440 900
+          require_redraw workspace-comments workspace-project-info
           click 1382 21
           timeout 10s xdotool windowsize --sync "$client" 900 650
           capture workspace-compact 900 650

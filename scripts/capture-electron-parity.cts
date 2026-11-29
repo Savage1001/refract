@@ -24,6 +24,8 @@ const typography = {
   workspace: workspaceText,
   'workspace-zoomed-pdf': ['.pdf-zoom-value', '.pdf-fit-controls button', '.pdf-page-frame'],
   'workspace-comments': ['#tool-comments', '#tool-body', '#tool-body input', '#tool-body textarea'],
+  'workspace-project-info': ['#tool-info', '.tool-heading', '.project-facts dt', '.project-facts dd',
+    '.fact-link', '.engine-setting select', '#engine-hint', '.engine-setting:has(#draft-mode)'],
   'workspace-compact': workspaceText,
   'model-picker': pickerText,
   'model-picker-favorites': pickerText,
@@ -109,6 +111,11 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
     await page.locator('#tool-comments').click();
     await page.getByText('Clarify the assumptions before stating the main result.', { exact: true }).waitFor();
     await capture(page, output, theme, 'workspace-comments');
+    await page.locator('#tool-info').click();
+    assert.equal(await page.getByRole('combobox', { name: 'LaTeX engine' }).inputValue(), 'pdflatex');
+    assert.equal(await page.getByRole('checkbox', { name: /Draft mode/ }).isChecked(), false);
+    await page.mouse.move(0, 0);
+    await capture(page, output, theme, 'workspace-project-info');
     await page.locator('#tools').click();
 
     await page.setViewportSize(compact);
