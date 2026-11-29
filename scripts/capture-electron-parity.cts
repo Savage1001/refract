@@ -32,6 +32,7 @@ const typography = {
   'model-picker-search': pickerText,
   'assistant-math': ['.message.user', '.image-thumbnail img', '.formatted-response p', '.formatted-response ol',
     '.formatted-response blockquote', '.formatted-response math', '.formatted-response math[display=block]'],
+  'assistant-image': ['#chat-image-dialog', '#chat-image-full', '#chat-image-close'],
 } satisfies Record<string, string[]>;
 
 interface CaptureConversation {
@@ -198,6 +199,14 @@ async function captureAssistantMath(page: Page, output: string, theme: string, r
   await page.locator('#files-tab').click();
   await page.mouse.move(0, 0);
   await capture(page, output, theme, 'assistant-math');
+  await preview.click();
+  const dialog = page.getByRole('dialog', { name: 'Image preview', exact: true });
+  await dialog.waitFor();
+  await dialog.locator('img').evaluate(element => (element as HTMLImageElement).decode());
+  await page.mouse.move(0, 0);
+  await capture(page, output, theme, 'assistant-image');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
 }
 
 async function capture(page: Page, output: string, theme: string, screen: keyof typeof typography): Promise<void> {

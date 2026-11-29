@@ -190,15 +190,43 @@ impl Library {
                 match result {
                     Ok(bitmap) => window.open_dialog(cx, move |dialog, window, _| {
                         let viewport = window.viewport_size();
+                        let dimensions = bitmap.size(0);
+                        let image_width = dimensions.width.0 as f32;
+                        let image_height = dimensions.height.0 as f32;
+                        let max_width = (viewport.width * 0.85)
+                            .min(viewport.width * 0.9 - px(26.))
+                            .max(px(1.));
+                        let max_height = (viewport.height * 0.78)
+                            .min(viewport.height * 0.9 - px(54.))
+                            .max(px(1.));
+                        let scale = (f32::from(max_width) / image_width)
+                            .min(f32::from(max_height) / image_height)
+                            .min(1.);
+                        let width = px(image_width * scale);
+                        let height = px(image_height * scale);
                         let release = bitmap.clone();
                         dialog
-                            .title(image.name.clone())
-                            .width(viewport.width * 0.9)
+                            .centered()
+                            .width(width + px(26.))
+                            .min_h(px(0.))
+                            .px(px(12.))
+                            .pt(px(8.))
+                            .pb(px(12.))
                             .child(
-                                img(bitmap.clone())
-                                    .size_full()
-                                    .h(viewport.height * 0.7)
-                                    .object_fit(ObjectFit::Contain),
+                                div()
+                                    .role(gpui::Role::Group)
+                                    .aria_label("Image preview")
+                                    .pt(px(32.))
+                                    .child(
+                                        img(bitmap.clone())
+                                            .id("chat-image-full")
+                                            .debug_selector(|| "chat-image-full".into())
+                                            .role(gpui::Role::Image)
+                                            .aria_label(image.name.clone())
+                                            .w(width)
+                                            .h(height)
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
                             )
                             .on_close(move |_, window, _| {
                                 let _ = window.drop_image(release.clone());
