@@ -418,6 +418,7 @@ impl Library {
             text: prompt,
             attachments: std::mem::take(&mut composer.attachments),
         };
+        composer.sync_attachment_focus(cx);
         let work = TurnWork {
             projects: self.projects_dir.clone(),
             project: selection.project.clone(),
@@ -543,6 +544,7 @@ impl Library {
                         .input
                         .update(cx, |input, cx| input.set_value(draft.text, window, cx));
                     composer.attachments = draft.attachments;
+                    composer.sync_attachment_focus(cx);
                     composer.dirty = true;
                 }
                 pane.error = Some(if stopped {

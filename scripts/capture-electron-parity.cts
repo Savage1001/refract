@@ -30,14 +30,14 @@ const typography = {
   'model-picker': pickerText,
   'model-picker-favorites': pickerText,
   'model-picker-search': pickerText,
-  'assistant-math': ['.message.user', '.formatted-response p', '.formatted-response ol',
+  'assistant-math': ['.message.user', '.image-thumbnail img', '.formatted-response p', '.formatted-response ol',
     '.formatted-response blockquote', '.formatted-response math', '.formatted-response math[display=block]'],
 } satisfies Record<string, string[]>;
 
 interface CaptureConversation {
   sessionId: null;
   provider: 'codex';
-  messages: { role: 'user' | 'assistant'; text: string }[];
+  messages: { role: 'user' | 'assistant'; text: string; attachments?: { token: string; name: string }[] }[];
 }
 
 interface CaptureDocument {
@@ -46,6 +46,7 @@ interface CaptureDocument {
   diagram: string;
   version: string;
   conversation: CaptureConversation;
+  attachment: string;
 }
 
 async function captureTheme(output: string, theme: 'light' | 'dark', reference: CaptureDocument,
@@ -119,7 +120,7 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
       await capture(page, output, theme, 'workspace-compact');
     }
     await captureModelPicker(page, output, theme);
-    await captureAssistantMath(page, output, theme, reference.conversation);
+    await captureAssistantMath(page, output, theme, reference);
     assert.deepEqual(errors, []);
   } catch (error) {
     const diagnostics = errors.length ? ` Renderer errors: ${errors.join(' | ')}` : '';
@@ -171,12 +172,16 @@ async function captureModelPicker(page: Page, output: string, theme: 'light' | '
   await capture(page, output, theme, 'model-picker-search');
 }
 
-async function captureAssistantMath(page: Page, output: string, theme: string, conversation: CaptureConversation): Promise<void> {
+async function captureAssistantMath(page: Page, output: string, theme: string, reference: CaptureDocument): Promise<void> {
   await page.keyboard.press('Escape');
-  await page.evaluate(chat => {
-    const { store } = window as unknown as { store: { chatLoad: () => Promise<CaptureConversation> } };
+  await page.evaluate(({ chat, attachment }) => {
+    const { store } = window as unknown as { store: {
+      chatLoad: () => Promise<CaptureConversation>;
+      chatImagePreview: () => Promise<string>;
+    } };
     store.chatLoad = async () => ({ ...chat, sessionId: null });
-  }, conversation);
+    store.chatImagePreview = async () => `data:image/png;base64,${attachment}`;
+  }, { chat: reference.conversation, attachment: reference.attachment });
   await page.locator('#chats-tab').click();
   await page.getByRole('button', { name: 'Research conversation', exact: true }).click();
   const reply = page.locator('.message.assistant .formatted-response');
@@ -184,6 +189,12 @@ async function captureAssistantMath(page: Page, output: string, theme: string, c
   assert.equal(await reply.locator('math').count(), 6);
   assert.equal(await reply.locator('ol').getAttribute('start'), '4');
   assert.equal(await reply.locator('code').textContent(), '$e_n$');
+  const preview = page.getByRole('button', { name: 'Preview Refract.png', exact: true });
+  const image = preview.locator('img');
+  await image.evaluate(element => (element as HTMLImageElement).decode());
+  const bounds = await image.boundingBox();
+  assert.equal(bounds?.width, 90);
+  assert.equal(bounds.height, 64);
   await page.locator('#files-tab').click();
   await page.mouse.move(0, 0);
   await capture(page, output, theme, 'assistant-math');
@@ -214,17 +225,18 @@ async function main(): Promise<void> {
     throw new Error('Pass an output folder for the screenshots, followed by optional --chromium.');
   }
   const documentsDir = path.resolve(__dirname, '../../test/fixtures');
-  const [source, pdf, diagram, manifest, conversation] = await Promise.all([
+  const [source, pdf, diagram, manifest, conversation, attachment] = await Promise.all([
     fs.readFile(path.join(documentsDir, 'parity-document.tex'), 'utf8'),
     fs.readFile(path.join(documentsDir, 'parity-document.pdf.b64'), 'ascii'),
     fs.readFile(path.join(documentsDir, 'parity-document.svg'), 'utf8'),
     fs.readFile(path.resolve(__dirname, '../../package.json'), 'utf8'),
     fs.readFile(path.join(documentsDir, 'parity-conversation.json'), 'utf8'),
+    fs.readFile(path.resolve(__dirname, '../../resources/logo.png'), 'base64'),
   ]);
   const metadata = JSON.parse(manifest) as { version?: unknown };
   assert.equal(typeof metadata.version, 'string', 'Expected the Refract version in package.json');
   const document = { source: source.replace(/\r\n/g, '\n'), pdf: pdf.replace(/\s+/g, ''), diagram, version: metadata.version as string,
-    conversation: JSON.parse(conversation) as CaptureConversation };
+    conversation: JSON.parse(conversation) as CaptureConversation, attachment };
   await fs.mkdir(output, { recursive: true });
   const channel = browser === '--chromium' ? 'chromium' : 'msedge';
   for (const theme of ['light', 'dark'] as const) {

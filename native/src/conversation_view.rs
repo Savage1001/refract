@@ -21,9 +21,11 @@ mod assistant;
 mod composer;
 mod markdown;
 mod models;
+mod thumbnails;
 use assistant::{InstalledProvider, RunningTurn, installed_providers};
 use composer::Composer;
 pub(super) use composer::init;
+use thumbnails::{AttachmentPreviews, ConversationThumbnails};
 
 #[derive(Default)]
 pub(super) struct ConversationPane {
@@ -34,6 +36,7 @@ pub(super) struct ConversationPane {
     load_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
     image_task: Option<Task<()>>,
+    thumbnails: ConversationThumbnails,
     scroll: ScrollHandle,
     prompt_anchor: Rc<Cell<Option<usize>>>,
     welcome_dismissed: bool,
@@ -81,6 +84,7 @@ impl ConversationPane {
         self.active = id;
         self.announcement = None;
         self.image_task = None;
+        self.clear_thumbnails(window);
         let draft = draft.unwrap_or_else(|error| {
             self.error = Some(format!("Couldn’t load chat draft. {error}"));
             ConversationDraft::default()
@@ -99,6 +103,10 @@ impl ConversationPane {
         self.model_trigger = Some(cx.focus_handle().tab_stop(true));
         self.show_history(history);
         self.composer = Some(Composer::new(draft, window, cx));
+    }
+
+    pub(super) fn clear_thumbnails(&mut self, window: &mut Window) {
+        self.thumbnails.clear(window);
     }
 
     fn selected_provider(&self) -> Option<&InstalledProvider> {
@@ -673,6 +681,7 @@ impl Library {
             );
         let scroll = pane.scroll.clone();
         let prompt_anchor = pane.prompt_anchor.clone();
+        let previews = AttachmentPreviews::new(&pane.thumbnails);
         let history = div()
             .on_children_prepainted(move |_, window, cx| {
                 let viewport = scroll.bounds();
@@ -761,14 +770,23 @@ impl Library {
                         .messages
                         .iter()
                         .enumerate()
-                        .map(|(index, message)| message_content(index, message, palette, cx)),
+                        .map(|(index, message)| {
+                            message_content(index, message, &previews, palette, cx)
+                        }),
                 )
                 .children(pending.map(|message| {
-                    message_content(conversation.messages.len(), &message, palette, cx)
-                        .debug_selector(|| "pending-assistant-prompt".into())
+                    message_content(
+                        conversation.messages.len(),
+                        &message,
+                        &previews,
+                        palette,
+                        cx,
+                    )
+                    .debug_selector(|| "pending-assistant-prompt".into())
                 })),
         };
-        div()
+        previews
+            .observe(div(), self, cx)
             .id("conversation")
             .debug_selector(|| "conversation".into())
             .relative()
@@ -800,11 +818,9 @@ impl Library {
             )
             .child(history)
             .child(pane.assistant_status(palette))
-            .children(
-                pane.composer.as_ref().map(|composer| {
-                    self.conversation_composer(pane, composer, palette, window, cx)
-                }),
-            )
+            .children(pane.composer.as_ref().map(|composer| {
+                self.conversation_composer(pane, composer, &previews, palette, window, cx)
+            }))
             .when(editor_shown, |panel| {
                 panel.child(self.workspace_divider(Divider::Chat, height, palette, cx))
             })
@@ -849,6 +865,7 @@ fn chat_button(
 fn message_content(
     index: usize,
     message: &Message,
+    previews: &AttachmentPreviews<'_>,
     palette: Palette,
     cx: &Context<Library>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -860,25 +877,25 @@ fn message_content(
         .text_size(px(13.))
         .line_height(px(21.45));
     match message {
-        Message::User { text, attachments } => block
-            .role(gpui::Role::Group)
-            .aria_label("You")
-            .ml_6()
-            .px_3()
-            .bg(rgb(palette.message))
-            .child(gpui::text!(id = "prompt-text", text.clone()))
-            .children(
-                attachments
-                    .as_ref()
-                    .filter(|files| !files.is_empty())
-                    .map(|files| {
-                        div().mt_2().flex().flex_wrap().gap_2().children(
-                            files
-                                .iter()
-                                .map(|file| attachment_preview(file, palette, cx)),
-                        )
-                    }),
-            ),
+        Message::User { text, attachments } => {
+            block
+                .role(gpui::Role::Group)
+                .aria_label("You")
+                .ml_6()
+                .px_3()
+                .bg(rgb(palette.message))
+                .child(gpui::text!(id = "prompt-text", text.clone()))
+                .children(
+                    attachments
+                        .as_ref()
+                        .filter(|files| !files.is_empty())
+                        .map(|files| {
+                            div().mt_2().flex().flex_wrap().gap_2().children(
+                                files.iter().map(|file| previews.render(file, palette, cx)),
+                            )
+                        }),
+                )
+        }
         Message::Assistant { text } => block
             .pr_3()
             .child(markdown::assistant_reply(index, text, palette)),
@@ -904,42 +921,6 @@ fn message_content(
                 .child(div().h(px(1.)).flex_1().bg(rgb(palette.border)))
         }
         Message::Unsupported => block.hidden(),
-    }
-}
-
-fn attachment_preview(
-    file: &Attachment,
-    palette: Palette,
-    cx: &Context<Library>,
-) -> impl IntoElement {
-    let row = div().id(SharedString::from(file.token.clone()));
-    let image = file
-        .token
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| matches!(extension, "png" | "jpg" | "jpeg" | "webp"));
-    if image {
-        let file = file.clone();
-        let title = file.name.clone();
-        let tip = format!("Preview {title}");
-        row.child(
-            chat_button(
-                "preview-attachment",
-                palette,
-                cx,
-                move |library, window, cx| {
-                    library.preview_conversation_image(file.clone(), window, cx)
-                },
-            )
-            .aria_label(title.clone())
-            .px_2()
-            .py_1()
-            .border_1()
-            .border_color(rgb(palette.input_border))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(title),
-        )
-    } else {
-        row.text_size(px(12.)).child(file.name.clone())
     }
 }
 

@@ -1,8 +1,8 @@
-use super::{ConversationPane, Library, Palette, Provider, attachment_preview, chat_button};
+use super::{AttachmentPreviews, ConversationPane, Library, Palette, Provider, chat_button};
 use gpui::{
-    App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, Focusable, ImageFormat,
-    KeyBinding, PathPromptOptions, SharedString, Subscription, Task, TestSupportExt as _, Window,
-    div, point, prelude::*, px, rgb, svg,
+    App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
+    ImageFormat, KeyBinding, PathPromptOptions, SharedString, Subscription, Task,
+    TestSupportExt as _, Window, div, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Sizable, Size,
@@ -13,14 +13,17 @@ use refract_native::conversation::{
     Attachment, ConversationDraft, MAX_ATTACHMENTS, attach_conversation_files,
     attach_conversation_image, save_conversation_draft,
 };
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 pub(super) struct Composer {
     pub(super) input: Entity<TextareaState>,
     pub(super) attachments: Vec<Attachment>,
+    attachment_focus: HashMap<String, FocusHandle>,
+    attach_focus: FocusHandle,
+    focus_scope: FocusHandle,
     pub(super) dirty: bool,
     save_timer: Option<Task<()>>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 5],
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -58,16 +61,34 @@ impl Composer {
             }
         });
         let input_focus = input.read(cx).focus_handle(cx);
-        Self {
+        let focus_scope = cx.focus_handle();
+        let mut composer = Self {
             input,
             attachments: draft.attachments,
+            attachment_focus: HashMap::new(),
+            attach_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+            focus_scope: focus_scope.clone(),
             dirty: false,
             save_timer: None,
             _subscriptions: [
                 events,
                 cx.on_focus(&input_focus, window, |_, _, cx| cx.notify()),
                 cx.on_blur(&input_focus, window, |_, _, cx| cx.notify()),
+                cx.on_focus_in(&focus_scope, window, |_, _, cx| cx.notify()),
+                cx.on_focus_out(&focus_scope, window, |_, _, _, cx| cx.notify()),
             ],
+        };
+        composer.sync_attachment_focus(cx);
+        composer
+    }
+
+    pub(super) fn sync_attachment_focus(&mut self, cx: &App) {
+        self.attachment_focus
+            .retain(|token, _| self.attachments.iter().any(|item| &item.token == token));
+        for item in &self.attachments {
+            self.attachment_focus
+                .entry(item.token.clone())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(1));
         }
     }
 
@@ -199,6 +220,7 @@ impl Library {
                         Ok(files) if !files.is_empty() => {
                             if let Some(composer) = &mut pane.composer {
                                 composer.attachments.extend(files);
+                                composer.sync_attachment_focus(cx);
                                 composer.dirty = true;
                                 library.flush_chat_draft(cx);
                             }
@@ -231,9 +253,28 @@ impl Library {
         else {
             return;
         };
-        composer.attachments.retain(|item| item.token != token);
+        let Some(index) = composer
+            .attachments
+            .iter()
+            .position(|item| item.token == token)
+        else {
+            return;
+        };
+        composer.attachments.remove(index);
+        if composer
+            .attachment_focus
+            .remove(token)
+            .is_some_and(|focus| focus.is_focused(window))
+        {
+            let next = index.min(composer.attachments.len().saturating_sub(1));
+            let focus = composer
+                .attachments
+                .get(next)
+                .and_then(|item| composer.attachment_focus.get(&item.token))
+                .unwrap_or(&composer.attach_focus);
+            window.focus(focus, cx);
+        }
         composer.dirty = true;
-        composer.focus(window, cx);
         self.flush_chat_draft(cx);
         cx.notify();
     }
@@ -242,6 +283,7 @@ impl Library {
         &self,
         pane: &ConversationPane,
         composer: &Composer,
+        previews: &AttachmentPreviews<'_>,
         palette: Palette,
         window: &Window,
         cx: &Context<Self>,
@@ -250,7 +292,8 @@ impl Library {
         let disabled = pane.load_task.is_some() || self.entry_write_task.is_some() || !remaining;
         let can_send = !composer.input.read(cx).value().trim().is_empty();
         let input_focused = composer.input.read(cx).focus_handle(cx).is_focused(window);
-        let focus_within = input_focused || pane.model_menu.is_some();
+        let focus_within =
+            composer.focus_scope.contains_focused(window, cx) || pane.model_menu.is_some();
         let border = if focus_within {
             palette.accent
         } else {
@@ -264,6 +307,7 @@ impl Library {
         div()
             .id("chat-composer")
             .test_support()
+            .track_focus(&composer.focus_scope)
             .flex()
             .flex_col()
             .flex_none()
@@ -288,15 +332,22 @@ impl Library {
                             let tooltip = format!("Remove {}", item.name);
                             div()
                                 .id(SharedString::from(item.token.clone()))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(attachment_preview(item, palette, cx))
+                                .relative()
+                                .flex_none()
+                                .child(previews.render(item, palette, cx))
                                 .child(
                                     chat_button("remove-attachment", palette, cx, move |library, window, cx| {
                                         library.remove_draft_attachment(&token, window, cx)
                                     })
-                                    .p_1()
+                                    .track_focus(&composer.attachment_focus[&item.token])
+                                    .aria_label(tooltip.clone())
+                                    .absolute()
+                                    .top(px(-5.))
+                                    .right(px(-5.))
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                                     .child(svg().path("refract/close.svg").size(px(14.)).text_color(rgb(palette.muted))),
                                 )
@@ -342,7 +393,8 @@ impl Library {
                             .with_size(Size::XSmall)
                             .min_h(px(36.))
                             .max_h(px(120.))
-                            .py(px(4.))
+                            // The input's line box already leaves space above the first line.
+                            .pb(px(8.))
                             .text_size(px(13.))
                             .line_height(gpui::relative(1.5)),
                     ),
@@ -354,6 +406,7 @@ impl Library {
                             library.attach_to_conversation(None, window, cx);
                         }
                     })
+                    .track_focus(&composer.attach_focus)
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -374,6 +427,7 @@ mod tests {
     use super::*;
     use crate::{Root, initialize_app};
     use gpui::{ClipboardItem, Image, Modifiers, TestAppContext};
+    use gpui_component::WindowExt as _;
     use refract_native::{
         conversation::{ConversationId, load_conversation_draft},
         create_project,
@@ -418,8 +472,42 @@ mod tests {
         assert_eq!(draft.text, "Continue the draft");
         assert_eq!(draft.attachments[0].name, "Pasted screenshot.png");
 
-        let remove = cx.debug_bounds("remove-attachment").unwrap().center();
-        cx.simulate_click(remove, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let thumbnail = cx.debug_bounds("preview-attachment").unwrap();
+        assert_eq!(thumbnail.size, gpui::size(px(92.), px(66.)));
+        cx.simulate_click(thumbnail.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+
+        cx.update(|window, app| {
+            let composer = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .composer
+                .as_ref()
+                .unwrap();
+            let remove = composer.attachment_focus[&draft.attachments[0].token].clone();
+            window.focus(&remove, app);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| {
+            let composer = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .composer
+                .as_ref()
+                .unwrap();
+            assert!(composer.attach_focus.is_focused(window));
+        });
         let draft = load_conversation_draft(&projects, &project, &id).unwrap();
         assert_eq!(draft.text, "Continue the draft");
         assert!(draft.attachments.is_empty());

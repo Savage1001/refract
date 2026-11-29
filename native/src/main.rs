@@ -378,6 +378,7 @@ impl Library {
         let file = project.root_file().replace('\\', "/");
         if let Some(selection) = &mut self.selection {
             selection.file_thumbnails.clear(window);
+            selection.conversation.clear_thumbnails(window);
         }
         self.selection = Some(Selection {
             project: project.clone(),
@@ -660,6 +661,7 @@ impl Library {
         self.comments_task = None;
         if let Some(mut previous) = self.selection.take() {
             previous.file_thumbnails.clear(window);
+            previous.conversation.clear_thumbnails(window);
             for tab in previous.tabs.drain(..) {
                 if let Some(Ok(editor)) = tab.editor {
                     self.editor_views
