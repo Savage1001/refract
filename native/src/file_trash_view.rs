@@ -265,7 +265,7 @@ impl Library {
         self.deleted_files_dialog = Some(state.clone());
         let library = cx.weak_entity();
         let content = state.clone();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, _, app| {
             let close = library.clone();
             dialog
                 .title(crate::dialog_title("Deleted files"))
@@ -275,7 +275,7 @@ impl Library {
                 .child(deleted_files_contents(
                     &content,
                     &library,
-                    Palette::for_window(window),
+                    Palette::for_theme(app),
                 ))
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| {

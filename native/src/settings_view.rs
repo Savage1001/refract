@@ -516,11 +516,11 @@ impl Library {
             focused_edge: Cell::new(None),
             account_focus: account_focus.clone(),
         });
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, window, app| {
             let close = owner.clone();
             let viewport = window.viewport_size();
             let width = (viewport.width - px(48.)).max(px(0.)).min(px(440.));
-            let palette = Palette::for_window(window);
+            let palette = Palette::for_theme(app);
             let contents = contents.clone();
             let scroll = scroll.clone();
             let body_owner = owner.clone();

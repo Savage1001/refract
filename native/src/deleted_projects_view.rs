@@ -129,7 +129,7 @@ impl Library {
         }));
         self.deleted_projects_dialog = Some(state.clone());
         let library = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.open_dialog(cx, move |dialog, _, app| {
             let close = library.clone();
             dialog
                 .title(crate::dialog_title("Deleted projects"))
@@ -138,7 +138,7 @@ impl Library {
                 .child(deleted_projects_contents(
                     &state,
                     library.clone(),
-                    Palette::for_window(window),
+                    Palette::for_theme(app),
                 ))
                 .on_close(move |_, _, app| {
                     let _ = close.update(app, |library, cx| {

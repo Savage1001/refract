@@ -25,13 +25,13 @@ const MENU_INSET: Pixels = px(4.);
 actions!(editor, [CompleteLatex]);
 
 pub(super) fn configure_source_scrollbar(state: &mut EditorState) {
-    state.set_scrollbar_renderer(Some(Rc::new(|context, window, _| {
+    state.set_scrollbar_renderer(Some(Rc::new(|context, _, cx| {
         let viewport = context.viewport_bounds();
         // Extend the track into the editor's outer padding. The extra height
         // on macOS accounts for Chromium's scrollbar track without end arrows.
         let top = px(if cfg!(target_os = "macos") { 11. } else { 2. });
         let extra = size(px(4.), top + px(2.));
-        desktop_scrollbar(&context, Palette::for_window(window))
+        desktop_scrollbar(&context, Palette::for_theme(cx))
             .axis(context.axis())
             .placement(context.placement())
             .viewport_bounds(Bounds::new(

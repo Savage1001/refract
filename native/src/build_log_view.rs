@@ -452,12 +452,12 @@ mod tests {
         cx.simulate_click(disclosure.center(), Modifiers::none());
         let issues = cx.debug_bounds("issues-only").unwrap();
         cx.simulate_click(issues.center(), Modifiers::none());
-        cx.update(|window, app| {
+        cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().unwrap();
             assert_eq!(selection.tool, Some(WorkspaceTool::Logs));
             let view = selection.build_logs.as_ref().unwrap();
             assert!(view.expanded && view.issues_only);
-            let palette = Palette::for_window(window);
+            let palette = Palette::for_theme(app);
             assert_eq!(matching_lines(BUILD_LOG, "", true, palette).1, 2);
             assert_eq!(matching_lines(BUILD_LOG, "retry", true, palette).1, 1);
         });

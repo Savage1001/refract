@@ -5,6 +5,7 @@ use gpui::{
     px, size,
     test::TestWindowExt,
 };
+use gpui_component::{Theme, ThemeMode};
 use serde_json::{Value, json};
 use std::{env, error::Error, fs, io, path::Path, path::PathBuf, sync::Arc};
 
@@ -70,16 +71,26 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         initialize_app(app);
         app.set_reduce_motion(true);
     });
-    let compact = capture_viewport(&mut cx, &projects, output, screenshots, &ids, true)?;
-    let desktop = capture_viewport(&mut cx, &projects, output, screenshots, &ids, false)?;
+    let mut layouts = serde_json::Map::new();
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let compact = capture_viewport(&mut cx, &projects, output, screenshots, &ids, theme, true)?;
+        let desktop =
+            capture_viewport(&mut cx, &projects, output, screenshots, &ids, theme, false)?;
+        layouts.insert(
+            theme.name().to_owned(),
+            json!({
+                "compact": compact,
+                "desktop": desktop,
+            }),
+        );
+    }
     fs::write(
         output.join("native-layout.json"),
         serde_json::to_vec_pretty(&json!({
             "imageCaptureError": renderer_error,
-            "fontFamily": cx.update(|cx| gpui_component::Theme::global(cx).font_family.to_string()),
+            "fontFamily": cx.update(|cx| Theme::global(cx).font_family.to_string()),
             "monospaceFamily": super::monospace_font(),
-            "compact": compact,
-            "desktop": desktop,
+            "themes": layouts,
         }))?,
     )?;
     Ok(())
@@ -91,12 +102,16 @@ fn capture_viewport(
     output: &Path,
     screenshots: bool,
     ids: &[String],
+    theme: ThemeMode,
     compact: bool,
 ) -> Result<Value, Box<dyn Error>> {
     let (width, height) = if compact { (900., 650.) } else { (1440., 900.) };
     let mut root_library = None;
     let handle = cx.open_window(size(px(width), px(height)), |window, app| {
         let library = app.new(|cx| Library::new(projects.to_path_buf(), window, cx));
+        // The simulated platform reports light appearance. Select the fixture
+        // theme after Library initializes it from the offscreen window.
+        Theme::change(theme, Some(window), app);
         root_library = Some(library.clone());
         app.new(|cx| Root::new(library, window, cx))
     })?;
@@ -114,6 +129,7 @@ fn capture_viewport(
         } else {
             "library-list"
         },
+        theme,
         screenshots,
         &["projects".into(), "settings".into(), ids[0].clone().into()],
     )?;
@@ -133,6 +149,7 @@ fn capture_viewport(
         } else {
             "settings"
         },
+        theme,
         screenshots,
         &["settings-scroll".into()],
     )?;
@@ -175,6 +192,7 @@ fn capture_viewport(
         } else {
             "workspace"
         },
+        theme,
         screenshots,
         &workspace_ids,
     )?;
@@ -190,6 +208,7 @@ fn capture(
     handle: AnyWindowHandle,
     output: &Path,
     scene: &str,
+    theme: ThemeMode,
     screenshots: bool,
     ids: &[ElementId],
 ) -> Result<Vec<Value>, Box<dyn Error>> {
@@ -218,14 +237,19 @@ fn capture(
         let image = cx.capture_screenshot(handle)?;
         assert_eq!(image.dimensions(), dimensions);
         if scene == "settings-compact" {
+            let [red, green, blue, _] = image.get_pixel(900, 210).0;
+            let surface = [red, green, blue];
             assert!(
-                image.get_pixel(900, 210).0[..3]
-                    .iter()
-                    .all(|&value| value >= 240),
-                "The Settings surface did not paint before capture"
+                surface.into_iter().all(|value| if theme.is_dark() {
+                    value <= 24
+                } else {
+                    value >= 240
+                }),
+                "The {} Settings surface did not paint before capture: {surface:?}",
+                theme.name()
             );
         }
-        image.save(output.join(format!("light-{scene}.png")))?;
+        image.save(output.join(format!("{}-{scene}.png", theme.name())))?;
     }
     Ok(bounds)
 }

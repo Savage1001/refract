@@ -3,8 +3,8 @@ use super::{
 };
 use crate::{Palette, account_settings_view::AccountAction, conversation_view::ConversationPane};
 use gpui::{
-    AnyElement, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Size,
+    AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    FontWeight, KeyDownEvent, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Size,
     Subscription, WeakEntity, Window, anchored, canvas, deferred, div, img, point, prelude::*, px,
     rgb, rgba, size, svg,
 };
@@ -60,8 +60,8 @@ struct MenuColors {
 }
 
 impl MenuColors {
-    fn for_window(window: &Window) -> Self {
-        let base = Palette::for_window(window);
+    fn for_theme(cx: &App) -> Self {
+        let base = Palette::for_theme(cx);
         let [outline, divider, rail, selected, muted, focus] = if base.canvas == 0x0a0a0a {
             [0x3a3a3a, 0x2c2c2c, 0x161616, 0x262626, 0x8f8f8f, 0x4779ff]
         } else {
@@ -1188,7 +1188,7 @@ impl Render for ModelMenu {
             self.scope = opening_scope(active, catalog.as_ref().ok());
             self.wait_for_opening_scope = false;
         }
-        let colors = MenuColors::for_window(window);
+        let colors = MenuColors::for_theme(cx);
         let (position, dimensions) = popup_geometry(anchor, window.viewport_size());
         let compact = dimensions.width < px(470.);
         let searching = !self.query.read(cx).value().trim().is_empty();

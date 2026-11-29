@@ -80,11 +80,20 @@ mod tests {
             let source = "\\textbf{a} $x$ % comment";
             let mut highlighter = SyntaxHighlighter::new(latex_syntax::NAME);
             highlighter.update(None, &Rope::from(source), None);
-            for (mode, expected) in [
-                (ThemeMode::Light, [0x1b4ed8, 0x956434, 0x996018, 0x507447]),
-                (ThemeMode::Dark, [0x79a8ff, 0xd8ba8e, 0xe5b567, 0x8fb58a]),
+            for (mode, canvas, expected) in [
+                (
+                    ThemeMode::Light,
+                    0xfcfcfc,
+                    [0x1b4ed8, 0x956434, 0x996018, 0x507447],
+                ),
+                (
+                    ThemeMode::Dark,
+                    0x0a0a0a,
+                    [0x79a8ff, 0xd8ba8e, 0xe5b567, 0x8fb58a],
+                ),
             ] {
                 Theme::change(mode, None, app);
+                assert_eq!(crate::Palette::for_theme(app).canvas, canvas);
                 assert_eq!(Theme::global(app).overlay, rgba(0x00000066).into());
                 assert!(
                     Theme::global(app)

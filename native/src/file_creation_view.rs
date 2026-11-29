@@ -186,7 +186,7 @@ impl Library {
         let library = cx.weak_entity();
         let field = name.clone();
         let alternatives = Rc::new(Cell::new(false));
-        window.open_alert_dialog(cx, move |dialog, window, _| {
+        window.open_alert_dialog(cx, move |dialog, _, app| {
             let submit = library.clone();
             let close = library.clone();
             dialog
@@ -206,7 +206,7 @@ impl Library {
                         .child(file_alternatives(
                             &alternatives,
                             &library,
-                            Palette::for_window(window),
+                            Palette::for_theme(app),
                         )),
                 )
                 .on_ok(move |_, window, app| {

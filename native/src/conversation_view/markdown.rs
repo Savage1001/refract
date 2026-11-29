@@ -1,8 +1,8 @@
 use crate::{Palette, math_image, monospace_font};
 use ::markdown::{ParseOptions, mdast::Node};
 use gpui::{
-    App, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, WindowAppearance, div, img,
-    prelude::*, px, rems, rgb,
+    App, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, div, img, prelude::*, px,
+    rems, rgb,
 };
 use gpui_component::{
     ActiveTheme,
@@ -92,10 +92,7 @@ impl RenderOnce for AssistantReply {
             heading_base_font_size: px(13.),
             highlight_theme: cx.theme().highlight_theme.clone(),
             code_block: Styled::style(&mut code).clone(),
-            is_dark: matches!(
-                window.appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            ),
+            is_dark: cx.theme().is_dark(),
             ..TextViewStyle::default()
         };
         // TextView keeps each Markdown fragment selectable. The keyed reply state

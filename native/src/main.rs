@@ -3,11 +3,11 @@
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, FontWeight, KeyBinding,
     Pixels, PromptLevel, RenderImage, ScrollHandle, SharedString, Subscription, Task,
-    TestSupportExt as _, Window, WindowAppearance, WindowBounds, WindowOptions, actions, canvas,
-    div, img, point, prelude::*, px, rgb, size, svg,
+    TestSupportExt as _, Window, WindowBounds, WindowOptions, actions, canvas, div, img, point,
+    prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
-    Root,
+    Root, Theme, ThemeMode,
     input::{EditorState, Input, InputEvent, InputState},
     scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode},
 };
@@ -1368,10 +1368,9 @@ fn desktop_scrollbar(handle: &(impl ScrollbarHandle + Clone), palette: Palette) 
 }
 
 impl Palette {
-    fn for_window(window: &Window) -> Self {
-        // Use Refract's desktop palette.
-        match window.appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {
+    fn for_theme(cx: &App) -> Self {
+        match Theme::global(cx).mode {
+            ThemeMode::Dark => Self {
                 canvas: 0x0a0a0a,
                 library: 0x000000,
                 sidebar: 0x000000,
@@ -1394,7 +1393,7 @@ impl Palette {
                 warning: 0xffb900,
                 warning_surface: 0x312108,
             },
-            _ => Self {
+            ThemeMode::Light => Self {
                 canvas: 0xfcfcfc,
                 library: 0xfcfcfc,
                 sidebar: 0xfafafa,
@@ -1436,7 +1435,7 @@ impl Render for Library {
         {
             selection.build.preview.hide(window);
         }
-        let palette = Palette::for_window(window);
+        let palette = Palette::for_theme(cx);
         let view = match &self.selection {
             Some(selection) => self
                 .workspace(selection, window, palette, cx)
