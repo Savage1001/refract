@@ -6380,12 +6380,15 @@ dependencies = [
 name = "refract-native"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "async-channel",
  "base64",
+ "block2 0.6.2",
  "cc",
  "chrono",
  "dunce",
  "flate2",
+ "futures-util",
  "getrandom 0.4.3",
  "gpui-component",
  "gpui-kit",
@@ -6400,6 +6403,8 @@ dependencies = [
  "markdown",
  "memmap2",
  "notify 7.0.0",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "raw-window-handle",
  "regex",
  "resvg 0.45.1",

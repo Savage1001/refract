@@ -38,6 +38,8 @@ mod comments_view;
 mod compile_view;
 mod conversation_view;
 mod deleted_projects_view;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod desktop_motion;
 mod editor_find_view;
 mod editor_indent;
 mod editor_views;
@@ -2613,6 +2615,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = gpui::application().with_assets(RefractAssets);
     app.run(move |cx: &mut App| {
         initialize_app(cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        desktop_motion::watch(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

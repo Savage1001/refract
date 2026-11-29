@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:async-channel", "dep:base64", "dep:gpui", "dep:gpui-component", "dep:icu_collator", "dep:icu_locale_core", "dep:image", "dep:katex-native", "dep:markdown", "dep:notify", "dep:raw-window-handle", "dep:resvg", "dep:sys-locale", "dep:url", "dep:windows", "dep:zed-reqwest", "latex-syntax", "portable-pdf", "pdf-links", "pdf-text", "windows-updater", "codex-account", "legacy-profile"]
+desktop = ["dep:ashpd", "dep:async-channel", "dep:block2", "dep:futures-util", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:base64", "dep:gpui", "dep:gpui-component", "dep:icu_collator", "dep:icu_locale_core", "dep:image", "dep:katex-native", "dep:markdown", "dep:notify", "dep:raw-window-handle", "dep:resvg", "dep:sys-locale", "dep:url", "dep:windows", "dep:zed-reqwest", "latex-syntax", "portable-pdf", "pdf-links", "pdf-text", "windows-updater", "codex-account", "legacy-profile"]
 latex-syntax = ["dep:cc", "dep:tree-sitter", "dep:tree-sitter-language"]
 legacy-profile = ["dep:rusty-leveldb"]
 portable-pdf = ["dep:hayro", "dep:hayro-syntax", "dep:memmap2"]
@@ -77,3 +77,12 @@ zeroize = { version = "=1.9.2", optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 hayro = { version = "=0.9.0", optional = true }
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"], optional = true }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "=0.6.2", optional = true }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSAccessibility", "NSWorkspace"], optional = true }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSOperation", "block2"], optional = true }
