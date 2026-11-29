@@ -247,10 +247,11 @@ impl Library {
             .min_h(px(0.))
             .border_t_1()
             .border_color(rgb(palette.border))
-            .mt_1()
+            .mt_4()
             .pt_2()
-            .text_color(rgb(palette.muted))
+            .text_color(rgb(palette.sidebar_muted))
             .text_size(px(12.))
+            .line_height(px(18.))
             .child(
                 div()
                     .id("outline-toggle")
@@ -259,9 +260,10 @@ impl Library {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap_2()
-                    .p_1()
-                    .rounded_sm()
+                    .gap(px(8.))
+                    .h(px(32.))
+                    .px(px(11.))
+                    .rounded(px(6.))
                     .cursor_pointer()
                     .font_weight(FontWeight::SEMIBOLD)
                     .hover(move |style| style.bg(rgb(palette.selection)))
@@ -274,7 +276,7 @@ impl Library {
                                 "refract/chevron-right.svg"
                             })
                             .size(px(14.))
-                            .text_color(rgb(palette.muted)),
+                            .text_color(rgb(palette.sidebar_muted)),
                     )
                     .child(crate::tracked_label::tracked_label("OUTLINE", 0.05))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -322,7 +324,7 @@ impl Library {
             .tab_index(1)
             .cursor_row_resize()
             .border_b_1()
-            .border_color(rgb(palette.border))
+            .border_color(gpui::transparent_black())
             .hover(move |style| style.border_color(rgb(palette.focus)))
             .focus(move |style| style.border_color(rgb(palette.focus)))
             .on_mouse_down(
@@ -388,8 +390,10 @@ fn outline_row(
         .debug_selector(|| format!("outline-row-{index}"))
         .tab_index(1)
         .w_full()
-        .rounded_sm()
-        .px_5()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .px(px(20.))
         .py(px(6.))
         .cursor_pointer()
         .flex()

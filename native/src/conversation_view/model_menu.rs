@@ -1553,7 +1553,7 @@ impl Library {
                     |_, (), _, _| {},
                 )
                 .absolute()
-                .size_full(),
+                .inset_0(),
             )
             .children(
                 pane.provider
@@ -1712,6 +1712,12 @@ mod tests {
         };
         cx.refresh().unwrap();
         click(cx, "model-picker-trigger");
+        let trigger = cx.debug_bounds("model-picker-trigger").unwrap();
+        cx.update(|_, app| {
+            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let anchor = pane.model_anchor.get().unwrap();
+            assert!((anchor.right() - trigger.right()).abs() <= px(1.));
+        });
         assert!(cx.debug_bounds("model/codex/research-codex").is_some());
         assert!(cx.debug_bounds("model/opencode/openai/research").is_none());
 

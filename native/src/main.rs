@@ -2417,13 +2417,20 @@ impl Library {
                 ));
             }
         }
-        let preview = match (&selection.asset_preview, editor) {
-            (Some(asset), _) => self.asset_preview(asset, palette, cx).into_any_element(),
-            (_, None) => div().child("Loading source…").into_any_element(),
-            (_, Some(Err(error))) => div()
-                .child(format!("Couldn’t open source: {error}"))
-                .into_any_element(),
-            (_, Some(Ok(editor))) => self.source_editor(editor, cx).into_any_element(),
+        let (preview, top_inset) = match (&selection.asset_preview, editor) {
+            (Some(asset), _) => (
+                self.asset_preview(asset, palette, cx).into_any_element(),
+                20.,
+            ),
+            (_, None) => (div().child("Loading source…").into_any_element(), 20.),
+            (_, Some(Err(error))) => (
+                div()
+                    .child(format!("Couldn’t open source: {error}"))
+                    .into_any_element(),
+                20.,
+            ),
+            // The text editor contributes its own top inset before the first line.
+            (_, Some(Ok(editor))) => (self.source_editor(editor, cx).into_any_element(), 9.),
         };
         let header_inset = if viewport_width <= 800. { 10. } else { 16. };
         pane.child(
@@ -2452,7 +2459,7 @@ impl Library {
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.))
-                .pt(px(20.))
+                .pt(px(top_inset))
                 .child(preview),
         )
     }
