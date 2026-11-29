@@ -2631,6 +2631,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             |window, cx| {
                 window.set_window_title("Refract");
+                #[cfg(windows)]
+                window_chrome::watch_motion_preference(window, cx);
                 let library = cx.new(|cx| Library::new(projects_dir, window, cx));
                 library.update(cx, |library, cx| library.start_update_checks(window, cx));
                 let close_guard = library.downgrade();

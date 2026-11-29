@@ -1,5 +1,5 @@
 use gpui::{
-    Bounds, ContentMask, Hsla, IntoElement, MouseButton, Pixels, TitlebarOptions, Window,
+    App, Bounds, ContentMask, Hsla, IntoElement, MouseButton, Pixels, TitlebarOptions, Window,
     WindowAppearance, WindowControlArea, canvas, div, fill, point, prelude::*, px, rgb, size,
     transparent_black,
 };
@@ -11,13 +11,15 @@ use std::sync::OnceLock;
 use windows::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::SystemInformation::OSVERSIONINFOW,
         UI::{
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CYFRAME, WM_CLOSE,
-                WM_SYSCOMMAND,
+                PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CYFRAME,
+                SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW, WM_CLOSE, WM_NCDESTROY,
+                WM_SETTINGCHANGE, WM_SYSCOMMAND,
             },
         },
     },
@@ -35,6 +37,73 @@ pub(super) fn titlebar_options() -> TitlebarOptions {
         appears_transparent: true,
         ..Default::default()
     }
+}
+
+pub(super) fn watch_motion_preference(window: &Window, cx: &mut App) {
+    let updates = hwnd(window).and_then(motion_setting_notifications);
+    sync_motion_preference(cx);
+    let Some(updates) = updates else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        while updates.recv().await.is_ok() {
+            cx.update(sync_motion_preference);
+        }
+    })
+    .detach();
+}
+
+fn motion_setting_notifications(handle: HWND) -> Option<async_channel::Receiver<()>> {
+    let (changed, updates) = async_channel::bounded::<()>(1);
+    let sender = Box::into_raw(Box::new(changed));
+    // Install on the window's UI thread. The subclass takes ownership until WM_NCDESTROY.
+    if !unsafe { SetWindowSubclass(handle, Some(motion_settings_changed), 0, sender as usize) }
+        .as_bool()
+    {
+        unsafe { drop(Box::from_raw(sender)) };
+        return None;
+    }
+    Some(updates)
+}
+
+fn sync_motion_preference(cx: &mut App) {
+    let mut enabled = windows::core::BOOL(0);
+    // SPI_GETCLIENTAREAANIMATION writes a BOOL to the supplied pointer.
+    if unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut windows::core::BOOL).cast()),
+            Default::default(),
+        )
+    }
+    .is_ok()
+    {
+        cx.set_reduce_motion(!enabled.as_bool());
+    }
+}
+
+unsafe extern "system" fn motion_settings_changed(
+    handle: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    let sender = data as *mut async_channel::Sender<()>;
+    match message {
+        WM_SETTINGCHANGE => {
+            // Defer the GPUI update to its foreground executor, outside the window procedure.
+            let _ = unsafe { &*sender }.try_send(());
+        }
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(handle, Some(motion_settings_changed), id);
+            drop(Box::from_raw(sender));
+        },
+        _ => {}
+    }
+    unsafe { DefSubclassProc(handle, message, wparam, lparam) }
 }
 
 pub(super) fn controls_width(window: &Window) -> Pixels {
@@ -301,4 +370,46 @@ fn hwnd(window: &Window) -> Option<HWND> {
 fn hwnd(_: &Window) -> Option<HWND> {
     // GPUI's synthetic test windows have no OS handle.
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW,
+        },
+        core::{PCWSTR, w},
+    };
+
+    #[test]
+    fn windows_settings_notifications_stop_when_the_window_is_destroyed() {
+        // A message-only HWND exercises the real subclass without showing a desktop window.
+        let handle = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let updates = motion_setting_notifications(handle).unwrap();
+        unsafe {
+            let _ = SendMessageW(handle, WM_SETTINGCHANGE, None, None);
+            let _ = SendMessageW(handle, WM_SETTINGCHANGE, None, None);
+        }
+        assert_eq!(updates.try_recv(), Ok(()));
+        assert_eq!(updates.try_recv(), Err(async_channel::TryRecvError::Empty));
+        unsafe { DestroyWindow(handle) }.unwrap();
+        assert_eq!(updates.try_recv(), Err(async_channel::TryRecvError::Closed));
+    }
 }
