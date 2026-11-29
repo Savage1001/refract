@@ -764,7 +764,6 @@ impl Library {
         div()
             .id("conversation")
             .debug_selector(|| "conversation".into())
-            .debug_selector(|| "conversation".into())
             .relative()
             .flex()
             .flex_col()
