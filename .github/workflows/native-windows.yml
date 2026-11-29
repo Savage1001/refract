@@ -186,6 +186,7 @@ jobs:
             mkdir -p "$folder/sections"
             printf '{"id":"%s","name":"%s","created":"2026-01-01T12:00:00.000Z","rootFile":"main.tex"}\n' "$id" "${names[$i]}" > "$folder/.refract.json"
             cp ../test/fixtures/parity-document.tex "$folder/main.tex"
+            cp ../test/fixtures/parity-document.svg "$folder/sections/diagram.svg"
             printf '%% Research notes\nA stable spectral approximation.\n' > "$folder/sections/abstract.tex"
           done
           xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- bash -e -u -o pipefail -s -- "$output" "$theme" "$scheme" "$scheme_id" "$background" "$border" <<'CAPTURE'
@@ -218,7 +219,7 @@ jobs:
           }
           start_app "$output/native-$theme.log"
           capture() {
-            local screen=$1 expected_width=$2 expected_height=$3 width height colors sidebar_edge
+            local screen=$1 expected_width=$2 expected_height=$3 width height colors sidebar_edge thumbnail_pixels
             local shot="$output/$theme-$screen.png"
             for attempt in {1..24}; do
               import -window "$client" "$shot"
@@ -239,10 +240,21 @@ jobs:
                     continue
                   fi
                 fi
+                if [[ $screen == workspace || $screen == workspace-compact ]]; then
+                  thumbnail_pixels=$(convert "$shot" -crop '60x165+10+218' +repage -alpha off -fuzz 2% \
+                    -fill black +opaque '#d23167' -fill white -opaque '#d23167' -format '%[fx:round(mean*w*h)]' info:)
+                  if (( thumbnail_pixels < 180 )); then
+                    sleep 0.2
+                    continue
+                  fi
+                fi
                 return 0
               fi
               sleep 0.2
             done
+            if [[ -n ${thumbnail_pixels:-} ]]; then
+              echo "The $theme $screen file thumbnail only painted $thumbnail_pixels fixture pixels" >&2
+            fi
             echo "The $theme Refract $screen did not render at ${expected_width}x${expected_height}" >&2
             return 1
           }

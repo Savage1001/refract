@@ -7,7 +7,7 @@ import type { Page } from 'playwright';
 const desktop = { width: 1440, height: 900 };
 const compact = { width: 900, height: 650 };
 const workspaceText = ['.brand-home span', '#project-name', '.sidebar-label', '#file-search-input',
-  '.file-tabs button', '#numbers', '#source', '.outline-label', '.chat-title', '#chat-messages > strong',
+  '.file-tabs button', '#numbers', '#source', '.tree-image-thumbnail', '.outline-label', '.chat-title', '#chat-messages > strong',
   '#chat-input', '.model-trigger-label', '.model-trigger-options', '#compile'];
 const pickerText = ['.model-trigger-label', '.model-trigger-options', '.model-panel', '.model-search input',
   '.model-group-title', '.model-row-name', '.model-row-source', '.model-shortcut', '.model-settings-heading h3',
@@ -36,6 +36,7 @@ interface CaptureConversation {
 interface CaptureDocument {
   pdf: string;
   source: string;
+  diagram: string;
   version: string;
   conversation: CaptureConversation;
 }
@@ -67,6 +68,13 @@ async function captureTheme(output: string, theme: 'light' | 'dark', document: C
     await page.getByRole('button', { name: 'Compiled', exact: true }).waitFor();
     await page.locator('.pdf-pages canvas[data-render-scale]').first().waitFor({ state: 'visible' });
     await page.locator('.pdf-text-layer').first().waitFor({ state: 'attached' });
+    const imageRow = page.getByRole('button', { name: 'Open sections/diagram.svg', exact: true });
+    const thumbnail = imageRow.locator('.tree-image-thumbnail');
+    await thumbnail.waitFor({ state: 'visible' });
+    const bounds = await thumbnail.boundingBox();
+    assert.equal(bounds?.width, 32);
+    assert.equal(bounds.height, 32);
+    await imageRow.locator('.tree-file-icon').waitFor({ state: 'hidden' });
     await capture(page, output, theme, 'workspace');
 
     await page.locator('#tools').click();
@@ -173,15 +181,16 @@ async function main(): Promise<void> {
     throw new Error('Pass an output folder for the screenshots, followed by optional --chromium.');
   }
   const documentsDir = path.resolve(__dirname, '../../test/fixtures');
-  const [source, pdf, manifest, conversation] = await Promise.all([
+  const [source, pdf, diagram, manifest, conversation] = await Promise.all([
     fs.readFile(path.join(documentsDir, 'parity-document.tex'), 'utf8'),
     fs.readFile(path.join(documentsDir, 'parity-document.pdf.b64'), 'ascii'),
+    fs.readFile(path.join(documentsDir, 'parity-document.svg'), 'utf8'),
     fs.readFile(path.resolve(__dirname, '../../package.json'), 'utf8'),
     fs.readFile(path.join(documentsDir, 'parity-conversation.json'), 'utf8'),
   ]);
   const metadata = JSON.parse(manifest) as { version?: unknown };
   assert.equal(typeof metadata.version, 'string', 'Expected the Refract version in package.json');
-  const document = { source: source.replace(/\r\n/g, '\n'), pdf: pdf.replace(/\s+/g, ''), version: metadata.version as string,
+  const document = { source: source.replace(/\r\n/g, '\n'), pdf: pdf.replace(/\s+/g, ''), diagram, version: metadata.version as string,
     conversation: JSON.parse(conversation) as CaptureConversation };
   await fs.mkdir(output, { recursive: true });
   for (const theme of ['light', 'dark'] as const) {

@@ -171,7 +171,19 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
     $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((220 * $Scale), (8 * $Scale), (300 * $Scale), (29 * $Scale))) $Dark
     $source = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((230 * $Scale), (140 * $Scale), (520 * $Scale), (144 * $Scale))) $Dark
     if ($title.pixels -lt 35 -or $source.pixels -lt 100) { return }
-    return @{ title = $title; source = $source }
+    $thumbnailPixels = 0
+    for ($y = [int] (218 * $Scale); $y -lt [int] (383 * $Scale); $y++) {
+        for ($x = [int] (10 * $Scale); $x -lt [int] (70 * $Scale); $x++) {
+            $color = $Bitmap.GetPixel($x, $y)
+            if ([Math]::Abs($color.R - 210) -le 5 -and
+                [Math]::Abs($color.G - 49) -le 5 -and
+                [Math]::Abs($color.B - 103) -le 5) {
+                $thumbnailPixels++
+            }
+        }
+    }
+    if ($thumbnailPixels -lt 180 * $Scale * $Scale) { return }
+    return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels }
 }
 
 function Save-ClientCapture(
@@ -287,6 +299,9 @@ try {
                 @{ id = $id; name = $names[$index]; created = '2026-01-01T12:00:00.000Z'; rootFile = 'main.tex' } |
                     ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $project '.refract.json') -Encoding utf8NoBOM
                 Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.tex') -Destination (Join-Path $project 'main.tex')
+                $sections = Join-Path $project 'sections'
+                New-Item -ItemType Directory -Path $sections | Out-Null
+                Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.svg') -Destination (Join-Path $sections 'diagram.svg')
             }
             $relativeExe = if ($runtime -eq 'native') { 'native/target/debug/refract-native.exe' } else { 'node_modules/electron/dist/electron.exe' }
             Save-DesktopCaptures $runtime (Join-Path $workspace $relativeExe) $fixtureProfile $theme

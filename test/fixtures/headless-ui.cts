@@ -7,7 +7,7 @@ interface ReviewProject { id:string; name:string; rootFile:string; created:strin
 interface ReviewComment { id:string; file:string; quote:string; text:string; resolved:boolean; created:string; replies:{text:string}[] }
 interface ReviewState { projects:ReviewProject[]; files:Record<string,string>; comments:ReviewComment[]; counters:Record<string,number>; delay:number }
 interface ReviewWindow extends Window { store:Record<string,unknown>; fixture:ReviewState }
-interface ReviewDocument { pdf:string; source:string; version?:string }
+interface ReviewDocument { pdf:string; source:string; version?:string; diagram?:string }
 
 // The real renderer runs against an isolated IPC fixture, with no Electron or native windows.
 function installFixture(data:ReviewDocument):void {
@@ -19,6 +19,8 @@ function installFixture(data:ReviewDocument):void {
   {id:'comment-a',file:'main.tex',quote:'Introduction',text:'Clarify the assumptions before stating the main result.',resolved:false,created,replies:[]},
   {id:'comment-b',file:'main.tex',quote:'',text:'Check the references in the related work.',resolved:false,created,replies:[]}
  ],counters:{},delay:0};
+ const diagramPath = 'sections/diagram.svg';
+ if (data.diagram) state.files[diagramPath] = data.diagram;
  w.fixture = state;
  const pause = async (name:string):Promise<void> => { state.counters[name] = (state.counters[name] ?? 0)+1; if(state.delay) await new Promise(resolve=>setTimeout(resolve,state.delay)); };
  const project = (id:string):ReviewProject => { const value=projects.find(p=>p.id===id);if(!value)throw new Error('Missing fixture project');return value; };
@@ -49,7 +51,9 @@ function installFixture(data:ReviewDocument):void {
   create:async(name:string)=>{await pause('create');const value={...projects[0],id:`project-${projects.length}`,name};projects.push(value);return value;},
   rename:async(id:string,name:string)=>{await pause('rename');project(id).name=name;return project(id);},
   tree:async()=>tree(), files:async()=>Object.keys(state.files),
-  openFile:async(_id:string,name:string)=>({kind:'text',text:state.files[name] ?? ''}),
+  openFile:async(_id:string,name:string)=> name === diagramPath && state.files[name]
+    ? {kind:'image',data:`data:image/svg+xml,${encodeURIComponent(state.files[name])}`}
+    : {kind:'text',text:state.files[name] ?? ''},
   read:async(_id:string,name:string)=>state.files[name] ?? '',
   write:async(_id:string,name:string,text:string)=>{state.files[name]=text;},
   createFile:async(_id:string,name:string)=>{await pause('createFile');state.files[name]='';},
