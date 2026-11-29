@@ -1,11 +1,14 @@
 use super::{Library, Navigation, Palette, deleted_projects_view::recovery_button};
 use crate::account_settings_view::{AccountControls, AccountSection};
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, SharedString,
-    Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgb, svg,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
+    SharedString, Size, Subscription, Task, WeakEntity, Window, div, point, prelude::*, px, rgb,
+    svg,
 };
 use gpui_component::{
     WindowExt,
+    dialog::DialogTitle,
+    scroll::{Scrollbar, ScrollbarMode},
     select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState},
     tooltip::Tooltip,
 };
@@ -13,7 +16,7 @@ use refract_native::updates::{
     CHECK_INTERVAL, PreparedUpdate, UpdateTrack, WindowsUpdater, installed_version,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -25,7 +28,7 @@ use std::{
 const DISABLED: &str = "Automatic updates are available in the installed Windows app.";
 const TRACK_DESCRIPTION: &str = "Stable receives stable releases. Pre-release receives the newest pre-release or stable version. Updates are checked every 10 minutes and download automatically. Install them when you choose Restart to update.";
 const DIALOG_PADDING: Pixels = px(28.);
-const TITLE_BOTTOM_PADDING: Pixels = px(16.);
+const SCROLLBAR_GUTTER: Pixels = px(10.);
 
 #[derive(Clone)]
 struct TrackChoice(UpdateTrack);
@@ -80,6 +83,115 @@ struct SettingsDialog {
     check_available: bool,
     restart_visible: bool,
     restart_available: bool,
+}
+
+struct SettingsScroll {
+    handle: ScrollHandle,
+    viewport: Cell<Option<Size<Pixels>>>,
+    focused_edge: Cell<Option<ScrollEdge>>,
+    account_focus: FocusHandle,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScrollEdge {
+    Top,
+    Bottom,
+}
+
+impl SettingsScroll {
+    fn contents(
+        &self,
+        settings: &SettingsDialog,
+        library: WeakEntity<Library>,
+        width: Pixels,
+        palette: Palette,
+        window: &Window,
+    ) -> AnyElement {
+        let focused_edge = if self.account_focus.is_focused(window) {
+            Some(ScrollEdge::Top)
+        } else if [
+            &settings.close_focus,
+            &settings.check_focus,
+            &settings.restart_focus,
+        ]
+        .into_iter()
+        .any(|focus| focus.is_focused(window))
+        {
+            Some(ScrollEdge::Bottom)
+        } else {
+            None
+        };
+        if self.focused_edge.replace(focused_edge) != focused_edge {
+            match focused_edge {
+                Some(ScrollEdge::Top) => self.handle.set_offset(point(px(0.), px(0.))),
+                Some(ScrollEdge::Bottom) => self.handle.scroll_to_bottom(),
+                None => {}
+            }
+        }
+
+        let viewport = window.viewport_size();
+        let unchanged_viewport = self.viewport.replace(Some(viewport)) == Some(viewport);
+        let reserve_gutter =
+            !cfg!(target_os = "macos") && unchanged_viewport && self.handle.max_offset().y > px(0.);
+        let gutter = if reserve_gutter {
+            SCROLLBAR_GUTTER
+        } else {
+            px(0.)
+        };
+        let content_width = (width - DIALOG_PADDING * 2. - px(2.) - gutter).max(px(0.));
+        // Apply the height limit below the dialog surface, which owns its own maximum size.
+        let max_height = (viewport.height * 0.85 - px(2.)).max(px(0.));
+        let measured = self.handle.clone();
+        div()
+            .relative()
+            .child(
+                div()
+                    .on_children_prepainted(move |_, window, app| {
+                        let needs_gutter =
+                            !cfg!(target_os = "macos") && measured.max_offset().y > px(0.);
+                        if needs_gutter != reserve_gutter {
+                            window.defer(app, |window, _| window.refresh());
+                        }
+                    })
+                    .id("settings-scroll")
+                    .w_full()
+                    .max_h(max_height)
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .gap(px(24.))
+                            .p(DIALOG_PADDING)
+                            .pr(DIALOG_PADDING + gutter)
+                            .child(DialogTitle::new().child(crate::dialog_title("Settings")))
+                            .child(settings.contents(library, palette, content_width)),
+                    ),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.handle)
+                        .mode(ScrollbarMode::Always)
+                        .styles(|styles| {
+                            styles
+                                .track(|track| {
+                                    track.width(SCROLLBAR_GUTTER).bg(gpui::transparent_black())
+                                })
+                                .thumb(|thumb| {
+                                    thumb
+                                        .width(px(6.))
+                                        .radius(px(3.))
+                                        .bg(rgb(palette.input_border))
+                                })
+                        }),
+                ),
+            )
+            .into_any_element()
+    }
 }
 
 struct UpdateWork {
@@ -255,6 +367,7 @@ impl SettingsDialog {
             })
             .child(
                 div()
+                    .debug_selector(|| "settings-actions".into())
                     .flex()
                     .flex_wrap()
                     .justify_end()
@@ -399,39 +512,45 @@ impl Library {
         let owner = cx.weak_entity();
         let contents = Rc::new(RefCell::new(self.settings.dialog_contents()));
         self.settings.dialog = Some(contents.clone());
+        let account_focus = self.settings.account.focus_handle(cx);
+        let scroll = Rc::new(SettingsScroll {
+            handle: ScrollHandle::new(),
+            viewport: Cell::new(None),
+            focused_edge: Cell::new(None),
+            account_focus: account_focus.clone(),
+        });
         window.open_dialog(cx, move |dialog, window, _| {
             let close = owner.clone();
             let viewport = window.viewport_size();
-            let max_height = viewport.height * 0.85;
             let width = (viewport.width - px(48.)).max(px(0.)).min(px(440.));
-            let content_width = (width - DIALOG_PADDING * 2. - px(2.)).max(px(0.));
             let palette = Palette::for_window(window);
+            let contents = contents.clone();
+            let scroll = scroll.clone();
+            let body_owner = owner.clone();
             dialog
-                .title(
-                    div()
-                        .pb(TITLE_BOTTOM_PADDING)
-                        .child(crate::dialog_title("Settings")),
-                )
                 .w(width)
-                .max_h(max_height)
                 .centered()
-                .p(DIALOG_PADDING)
+                .p_0()
                 .rounded(px(12.))
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.input_border))
                 .close_button(false)
                 .overlay(false)
                 .overlay_closable(false)
-                .child(
-                    contents
-                        .borrow()
-                        .contents(owner.clone(), palette, content_width),
-                )
+                .content(move |content, window, _| {
+                    content.gap_0().child(scroll.contents(
+                        &contents.borrow(),
+                        body_owner.clone(),
+                        width,
+                        palette,
+                        window,
+                    ))
+                })
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| library.settings_closed(window, cx));
                 })
         });
-        window.focus(&self.settings.account.focus_handle(cx), cx);
+        window.focus(&account_focus, cx);
     }
 
     fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -592,7 +711,7 @@ impl Library {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use gpui::{Modifiers, TestAppContext};
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext};
     use gpui_component::Root;
     use refract_native::codex_connection::CodexMode;
 
@@ -632,6 +751,28 @@ mod tests {
         let track = cx.debug_bounds("settings-update-track").unwrap();
         let dialog = cx.debug_bounds("settings-dialog").unwrap();
         assert_eq!(track.size.width, dialog.size.width);
+
+        cx.simulate_resize(gpui::size(px(900.), px(650.)));
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let compact = cx.debug_bounds("dialog-0").unwrap();
+        assert!((compact.center().y - px(325.)).abs() <= px(1.));
+        assert!((compact.size.height - px(552.5)).abs() <= px(1.));
+        let actions = cx.debug_bounds("settings-actions").unwrap();
+        cx.simulate_event(ScrollEvent {
+            position: compact.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            ..ScrollEvent::default()
+        });
+        cx.refresh().unwrap();
+        let scrolled = cx.debug_bounds("settings-actions").unwrap();
+        assert!(scrolled.top() < actions.top() - px(5.));
+        assert!(scrolled.bottom() < compact.bottom() - px(20.));
+
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let track = cx.debug_bounds("settings-update-track").unwrap();
         cx.simulate_click(
             gpui::point(track.right() - px(12.), track.center().y),
             Modifiers::none(),
