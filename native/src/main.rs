@@ -146,7 +146,6 @@ struct Library {
     snapshot_task: Option<Task<()>>,
     snapshot_timer: Option<Task<()>>,
     snapshot_needed: bool,
-    comparison_task: Option<Task<()>>,
     restore_task: Option<Task<()>>,
     navigation_after_save: Option<Navigation>,
     discard_prompt: Option<Task<()>>,
@@ -183,7 +182,7 @@ struct Selection {
     versions: Option<io::Result<Vec<Version>>>,
     restore_error: Option<String>,
     retained_restore_stages: bool,
-    comparison: Option<Comparison>,
+    comparisons: HashMap<String, Comparison>,
     comments: Option<io::Result<Vec<Comment>>>,
     comment_error: Option<String>,
     pending_comment: Option<Comment>,
@@ -347,7 +346,6 @@ impl Library {
             snapshot_task: None,
             snapshot_timer: None,
             snapshot_needed: false,
-            comparison_task: None,
             restore_task: None,
             navigation_after_save: None,
             discard_prompt: None,
@@ -401,7 +399,7 @@ impl Library {
             versions: None,
             restore_error: None,
             retained_restore_stages: false,
-            comparison: None,
+            comparisons: HashMap::new(),
             comments: None,
             comment_error: None,
             pending_comment: None,
@@ -660,7 +658,6 @@ impl Library {
         self.commands.close();
         self.outline.clear(window);
         self.comments_task = None;
-        self.comparison_task = None;
         if let Some(mut previous) = self.selection.take() {
             previous.file_thumbnails.clear(window);
             for tab in previous.tabs.drain(..) {
@@ -813,8 +810,7 @@ impl Library {
                     && let Some(selection) = &mut library.selection
                 {
                     library.tree_task = None;
-                    library.comparison_task = None;
-                    selection.comparison = None;
+                    selection.comparisons.clear();
                     selection.set_tree(tree);
                     selection.versions = Some(versions);
                     let mut reload_source = None;
@@ -2138,8 +2134,11 @@ impl Library {
             .size_full()
             .flex()
             .flex_col()
-            .p_4()
-            .gap_2()
+            .p(px(24.))
+            .when(!cfg!(target_os = "macos"), |pane| {
+                pane.pr(px(24.) + DESKTOP_SCROLLBAR_WIDTH)
+            })
+            .gap(px(20.))
             .child(tool_heading("Versions"));
         let list = div()
             .id("version-list")
@@ -2156,7 +2155,7 @@ impl Library {
                         self.version_row(
                             version,
                             versions.len() - index,
-                            selection.comparison.as_ref(),
+                            selection.comparisons.get(&version.id),
                             palette,
                             cx,
                         )
@@ -3252,16 +3251,16 @@ mod tests {
         click(cx, "compare-version-1");
         cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().unwrap();
-            let comparison = selection.comparison.as_ref().unwrap();
+            let comparison = selection.comparisons.values().next().unwrap();
             let changes = comparison.changes.as_ref().unwrap().as_ref().unwrap();
             assert_eq!(changes.len(), 1);
             assert_eq!(changes[0].name, "sections/abstract.tex");
         });
-        click(cx, "compared-file-0");
+        click(cx, "compared-file-1-0");
         cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().unwrap();
-            let comparison = selection.comparison.as_ref().unwrap();
-            let file = comparison.selection.as_ref().unwrap();
+            let comparison = selection.comparisons.values().next().unwrap();
+            let file = &comparison.files[&0];
             let lines = file.lines.as_ref().unwrap().as_ref().unwrap();
             let current = &lines.current.as_ref().unwrap().content;
             assert_eq!(current.lines[current.changed_indices[0]].text, "A draft");

@@ -33,7 +33,7 @@ impl WorkspaceTool {
 impl Selection {
     pub(super) fn expanded_tools(&self) -> bool {
         self.tools_expanded.unwrap_or_else(|| {
-            self.comparison.is_some()
+            !self.comparisons.is_empty()
                 || self.tool == Some(WorkspaceTool::Logs)
                     && self.build_logs.as_ref().is_some_and(|view| view.expanded)
         })
@@ -59,8 +59,7 @@ impl Library {
             selection.tools_expanded = None;
         }
         if tool != WorkspaceTool::Versions {
-            selection.comparison = None;
-            self.comparison_task = None;
+            selection.comparisons.clear();
         }
         match tool {
             WorkspaceTool::ProjectInfo => self.load_project_info(window, cx),
@@ -75,8 +74,7 @@ impl Library {
         if let Some(selection) = &mut self.selection
             && selection.tool.take().is_some()
         {
-            selection.comparison = None;
-            self.comparison_task = None;
+            selection.comparisons.clear();
             selection.tools_expanded = None;
             cx.notify();
         }

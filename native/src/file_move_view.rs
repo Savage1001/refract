@@ -583,8 +583,7 @@ impl Library {
         selection.set_tree(moved.tree);
         selection.build.invalidate();
         selection.versions = Some(moved.versions);
-        selection.comparison = None;
-        self.comparison_task = None;
+        selection.comparisons.clear();
         self.tree_task = None;
         let source = selection
             .file
