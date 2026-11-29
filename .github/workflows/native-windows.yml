@@ -518,8 +518,8 @@ jobs:
           click "$((275+thumbnail_x+thumbnail_width/2))" "$((580+thumbnail_y+thumbnail_height/2))"
           for attempt in {1..24}; do
             capture assistant-image 1440 900
-            preview_pixels=$(convert "$output/$theme-assistant-image.png" -crop '500x400+470+250' +repage \
-              -fx 'max(max(r,g),b)-min(min(r,g),b)' -threshold 25% -format '%[fx:round(mean*w*h)]' info:)
+            preview_pixels=$(convert "$output/$theme-assistant-image.png" -crop '500x400+470+250' +repage -alpha off \
+              -fx 'max(0,r-max(g,b))' -threshold 30% -format '%[fx:round(mean*w*h)]' info:)
             if (( preview_pixels >= 800 )); then break; fi
             sleep 0.2
           done
