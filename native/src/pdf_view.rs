@@ -1,7 +1,8 @@
-use super::{Library, Palette};
+use super::{Library, Palette, desktop_scrollbar};
 use gpui::{
-    Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    RenderImage, ScrollHandle, Size, Window, canvas, div, img, point, prelude::*, px, rgb, size,
+    Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
+    Point, RenderImage, ScrollHandle, Size, Window, canvas, div, img, point, prelude::*, px, rgb,
+    rgba, size,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::{
@@ -529,68 +530,83 @@ impl PdfViewport {
             )
             .child(
                 div()
-                    .on_children_prepainted(move |_, window, app| {
-                        let frame = (scroll.offset(), scroll.bounds().size);
-                        if measurement.replace(Some(frame)) != Some(frame) {
-                            let view = view.clone();
-                            let measurement = measurement.clone();
-                            window.defer(app, move |window, app| {
-                                let _ = view.update(app, |view, cx| {
-                                    view.pdf_scroll_changed(&measurement, frame.1, window, cx)
-                                });
-                            });
-                        }
-                    })
-                    .id("pdf-area")
+                    .relative()
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(0.))
-                    .overflow_scroll()
-                    .track_scroll(&self.scroll)
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|library, _, _, cx| library.finish_pdf_selection(cx)),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|library, _, _, cx| library.finish_pdf_selection(cx)),
-                    )
                     .child(
                         div()
-                            .relative()
-                            .flex_none()
-                            .w(px(self.layout.width))
-                            .h(px(self.layout.height))
-                            .children(self.visible.clone().filter_map(|index| {
-                                let slot = self.layout.pages.get(index)?;
-                                let left = (self.layout.width - slot.width) / 2.;
-                                Some(
-                                    render_page_slot(
-                                        index as u32,
-                                        slot,
-                                        left,
-                                        self.frames.get(&(index as u32)),
-                                        self.links
-                                            .get(index)
-                                            .map(Vec::as_slice)
-                                            .unwrap_or_default(),
-                                        self,
-                                        self.last_sync,
-                                        sync_ready,
-                                        palette,
-                                        cx,
-                                    )
-                                    .children(
-                                        self.failed_pages.get(&(index as u32)).map(|error| {
-                                            div()
-                                                .p_3()
-                                                .text_color(rgb(palette.warning))
-                                                .child(error.clone())
-                                        }),
-                                    ),
-                                )
-                            })),
-                    ),
+                            .on_children_prepainted(move |_, window, app| {
+                                let frame = (scroll.offset(), scroll.bounds().size);
+                                if measurement.replace(Some(frame)) != Some(frame) {
+                                    let view = view.clone();
+                                    let measurement = measurement.clone();
+                                    window.defer(app, move |window, app| {
+                                        let _ = view.update(app, |view, cx| {
+                                            view.pdf_scroll_changed(
+                                                &measurement,
+                                                frame.1,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    });
+                                }
+                            })
+                            .id("pdf-area")
+                            .size_full()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .overflow_scroll()
+                            .track_scroll(&self.scroll)
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|library, _, _, cx| library.finish_pdf_selection(cx)),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|library, _, _, cx| library.finish_pdf_selection(cx)),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .w(px(self.layout.width))
+                                    .h(px(self.layout.height))
+                                    .children(self.visible.clone().filter_map(|index| {
+                                        let slot = self.layout.pages.get(index)?;
+                                        let left = (self.layout.width - slot.width) / 2.;
+                                        Some(
+                                            render_page_slot(
+                                                index as u32,
+                                                slot,
+                                                left,
+                                                self.frames.get(&(index as u32)),
+                                                self.links
+                                                    .get(index)
+                                                    .map(Vec::as_slice)
+                                                    .unwrap_or_default(),
+                                                self,
+                                                self.last_sync,
+                                                sync_ready,
+                                                palette,
+                                                cx,
+                                            )
+                                            .children(
+                                                self.failed_pages.get(&(index as u32)).map(
+                                                    |error| {
+                                                        div()
+                                                            .p_3()
+                                                            .text_color(rgb(palette.warning))
+                                                            .child(error.clone())
+                                                    },
+                                                ),
+                                            ),
+                                        )
+                                    })),
+                            ),
+                    )
+                    .child(desktop_scrollbar(&self.scroll, palette)),
             )
     }
 }
@@ -619,7 +635,13 @@ fn render_page_slot(
         .w(px(slot.width))
         .h(px(slot.height))
         .bg(rgb(0xffffff))
-        .shadow_sm()
+        .shadow(vec![BoxShadow {
+            inset: false,
+            color: rgba(palette.shadow).into(),
+            offset: point(px(0.), px(5.)),
+            blur_radius: px(20.),
+            spread_radius: px(0.),
+        }])
         .children(frame.map(|frame| {
             img(frame.image.clone())
                 .w(px(frame.width))

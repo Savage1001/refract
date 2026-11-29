@@ -219,7 +219,7 @@ impl Library {
                         .child(
                             pdf_button(
                                 "pdf-prev",
-                                "Previous page",
+                                "Previous compiled PDF page",
                                 view.page > 0,
                                 palette,
                                 cx,
@@ -239,7 +239,7 @@ impl Library {
                         .child(
                             pdf_button(
                                 "pdf-next",
-                                "Next page",
+                                "Next compiled PDF page",
                                 view.page < count - 1,
                                 palette,
                                 cx,
@@ -260,7 +260,7 @@ impl Library {
                         .child(
                             pdf_button(
                                 "pdf-zoom-out",
-                                "Zoom out",
+                                "Zoom out compiled PDF",
                                 zoom > 25,
                                 palette,
                                 cx,
@@ -278,7 +278,7 @@ impl Library {
                         .child(
                             pdf_button(
                                 "pdf-zoom-in",
-                                "Zoom in",
+                                "Zoom in compiled PDF",
                                 zoom < 250,
                                 palette,
                                 cx,
@@ -350,6 +350,7 @@ impl Library {
                 }))
                 .child(
                     Input::new(&edit.input)
+                        .aria_label("Go to compiled PDF page")
                         .appearance(false)
                         .tab_index(5)
                         .h(px(24.))
@@ -359,7 +360,7 @@ impl Library {
         }
         pdf_button(
             "pdf-current-page",
-            "Go to page",
+            "Change compiled PDF page",
             true,
             palette,
             cx,
@@ -386,6 +387,8 @@ fn pdf_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(title)
         .debug_selector(|| id.to_owned())
         .min_w(px(28.))
         .min_h(px(28.))
@@ -439,6 +442,7 @@ fn fit_button(
         .px(px(6.))
         .text_size(px(11.))
         .border_1()
+        .aria_toggled(active.into())
         .border_color(if active {
             rgb(palette.input_border)
         } else {

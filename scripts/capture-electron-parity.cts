@@ -18,6 +18,7 @@ const typography = {
   'library-grid': ['.homepage-brand', '.project-header h1', '#import', '#new', '.project-label', '.project-date'],
   settings: ['#settings-title', '#settings-dialog label', '#codex-connection', '#update-track', '.settings-description', '#update-status', '.dialog-actions button'],
   workspace: workspaceText,
+  'workspace-zoomed-pdf': ['.pdf-zoom-value', '.pdf-fit-controls button', '.pdf-page-frame'],
   'workspace-comments': ['#tool-comments', '#tool-body', '#tool-body input', '#tool-body textarea'],
   'workspace-compact': workspaceText,
   'model-picker': pickerText,
@@ -41,8 +42,8 @@ interface CaptureDocument {
   conversation: CaptureConversation;
 }
 
-async function captureTheme(output: string, theme: 'light' | 'dark', document: CaptureDocument, channel: 'msedge' | 'chromium'): Promise<void> {
-  const { browser, page, errors } = await fixture.openHeadlessUi(theme, document, {
+async function captureTheme(output: string, theme: 'light' | 'dark', reference: CaptureDocument, channel: 'msedge' | 'chromium'): Promise<void> {
+  const { browser, page, errors } = await fixture.openHeadlessUi(theme, reference, {
     viewport: desktop,
     reducedMotion: 'reduce',
     channel,
@@ -77,6 +78,17 @@ async function captureTheme(output: string, theme: 'light' | 'dark', document: C
     await imageRow.locator('.tree-file-icon').waitFor({ state: 'hidden' });
     await capture(page, output, theme, 'workspace');
 
+    await page.getByRole('button', { name: 'Zoom in compiled PDF' }).click();
+    await page.waitForFunction(() => {
+      const viewport = document.getElementById('pdf-area')!;
+      return document.querySelector('.pdf-zoom-value')?.textContent === '125%'
+        && viewport.scrollWidth > viewport.clientWidth
+        && viewport.scrollHeight > viewport.clientHeight;
+    });
+    await page.mouse.move(0, 0);
+    await capture(page, output, theme, 'workspace-zoomed-pdf');
+    await page.getByRole('button', { name: 'Fit PDF to width' }).click();
+
     await page.locator('#tools').click();
     await page.locator('#tool-comments').click();
     await page.getByText('Clarify the assumptions before stating the main result.', { exact: true }).waitFor();
@@ -86,7 +98,7 @@ async function captureTheme(output: string, theme: 'light' | 'dark', document: C
     await page.setViewportSize(compact);
     await capture(page, output, theme, 'workspace-compact');
     await captureModelPicker(page, output, theme);
-    await captureAssistantMath(page, output, theme, document.conversation);
+    await captureAssistantMath(page, output, theme, reference.conversation);
     assert.deepEqual(errors, []);
   } catch (error) {
     const diagnostics = errors.length ? ` Renderer errors: ${errors.join(' | ')}` : '';

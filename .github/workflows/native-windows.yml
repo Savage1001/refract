@@ -318,6 +318,24 @@ jobs:
             echo 'The native workspace did not load the shared screenshot PDF' >&2
             exit 1
           fi
+          click 1221 69
+          pdf_scrollbar='#d4d4d8'
+          if [[ $theme == dark ]]; then pdf_scrollbar='#1e1e1e'; fi
+          for attempt in {1..24}; do
+            capture workspace-zoomed-pdf 1440 900
+            zoomed="$output/$theme-workspace-zoomed-pdf.png"
+            vertical=$(convert "$zoomed" -crop '12x650+1428+130' +repage -alpha off \
+              -fill black +opaque "$pdf_scrollbar" -fill white -opaque "$pdf_scrollbar" -format '%[fx:round(mean*w*h)]' info:)
+            horizontal=$(convert "$zoomed" -crop '550x12+846+888' +repage -alpha off \
+              -fill black +opaque "$pdf_scrollbar" -fill white -opaque "$pdf_scrollbar" -format '%[fx:round(mean*w*h)]' info:)
+            if (( vertical >= 250 && horizontal >= 250 )); then break; fi
+            sleep 0.2
+          done
+          if (( vertical < 250 || horizontal < 250 )); then
+            echo "The $theme zoomed PDF is missing a scrollbar ($vertical vertical, $horizontal horizontal pixels)" >&2
+            exit 1
+          fi
+          click 1280 69
           timeout 10s xdotool windowsize --sync "$client" 900 650
           capture workspace-compact 900 650
 
