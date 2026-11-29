@@ -43,6 +43,10 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             }))?,
         )?;
         fs::write(dir.join("main.tex"), SOURCE)?;
+        fs::write(
+            dir.join("sections/abstract.tex"),
+            "% Research notes\nA stable spectral approximation.\n",
+        )?;
         fs::write(dir.join("sections/diagram.svg"), DIAGRAM)?;
         ids.push(id);
     }
@@ -104,13 +108,23 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         window.click(gpui::SharedString::from(ids[0].clone()), cx);
     })?;
     cx.run_until_parked();
-    cx.update(|cx| {
-        let editor = library
-            .read(cx)
-            .active_editor()
-            .expect("opened the fixture source");
+    cx.update(|cx| -> io::Result<()> {
+        let library = library.read(cx);
+        let editor = library.active_editor().expect("opened the fixture source");
         assert_eq!(editor.read(cx).value().as_ref(), SOURCE);
-    });
+        let build = &library
+            .selection
+            .as_ref()
+            .expect("opened the project")
+            .build;
+        let pdf = build.pdf().ok_or_else(|| {
+            io::Error::other(format!("The fixture PDF was not built: {:?}", build.log()))
+        })?;
+        let reference = env::var_os("REFRACT_CAPTURE_PDF")
+            .ok_or_else(|| io::Error::other("Expected a shared fixture PDF"))?;
+        assert_eq!(fs::read(pdf)?, fs::read(reference)?);
+        Ok(())
+    })?;
     let workspace_layout = capture(
         &mut cx,
         handle,

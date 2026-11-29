@@ -110,6 +110,25 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+      - name: Prepare the shared PDF for native desktop captures
+        run: |
+          fixture=$(mktemp -d "$RUNNER_TEMP/refract-parity-tex.XXXXXX")
+          mkdir "$fixture/tex"
+          node -e 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], Buffer.from(fs.readFileSync("../test/fixtures/parity-document.pdf.b64", "utf8"), "base64"));' "$fixture/document.pdf"
+          # The screenshots use the Electron reference PDF. The Windows TinyTeX check exercises the real compiler.
+          cat > "$fixture/tex/pdflatex" <<'PDFLATEX'
+          #!/bin/sh
+          set -eu
+          for argument do
+            case "$argument" in
+              -output-directory=*) output_directory=${argument#*=} ;;
+            esac
+          done
+          : "${output_directory:?Missing fixture output directory}"
+          cp "$REFRACT_CAPTURE_PDF" "$output_directory/main.pdf"
+          PDFLATEX
+          chmod +x "$fixture/tex/pdflatex"
+          printf 'REFRACT_CAPTURE_PDF=%s\nREFRACT_TEX_BIN=%s\n' "$fixture/document.pdf" "$fixture/tex" >> "$GITHUB_ENV"
       - name: Capture the Electron renderer with the same system fonts as GPUI
         if: runner.os == 'Linux'
         working-directory: .
@@ -163,11 +182,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends dbus-x11 dconf-gsettings-backend gsettings-desktop-schemas imagemagick mesa-vulkan-drivers xauth xdg-desktop-portal xdg-desktop-portal-gtk xdotool xvfb
           output="$RUNNER_TEMP/refract-native-reference"
           fixture="$(mktemp -d "$RUNNER_TEMP/refract-native-fixture.XXXXXX")"
-          fixture_tools="$fixture/tex"
           export REFRACT_CAPTURE_PROVIDER_BIN="$fixture/providers"
           export REFRACT_CAPTURE_PROVIDER_FIXTURE="$(cd .. && pwd)/build/test/fixtures/native-picker-providers.cjs"
           test -f "$REFRACT_CAPTURE_PROVIDER_FIXTURE"
-          mkdir -p "$output" "$fixture_tools" "$REFRACT_CAPTURE_PROVIDER_BIN"
+          mkdir -p "$output" "$REFRACT_CAPTURE_PROVIDER_BIN"
           for provider in codex opencode; do
             cat > "$REFRACT_CAPTURE_PROVIDER_BIN/$provider" <<'PROVIDER'
           #!/bin/sh
@@ -175,23 +193,6 @@ jobs:
           PROVIDER
             chmod +x "$REFRACT_CAPTURE_PROVIDER_BIN/$provider"
           done
-          export REFRACT_CAPTURE_PDF="$fixture/document.pdf"
-          base64 --decode ../test/fixtures/parity-document.pdf.b64 > "$REFRACT_CAPTURE_PDF"
-          # The screenshot must render the same PDF as the Electron reference.
-          # The Windows TinyTeX check above exercises the real compiler separately.
-          cat > "$fixture_tools/pdflatex" <<'PDFLATEX'
-          #!/bin/sh
-          set -eu
-          for argument do
-            case "$argument" in
-              -output-directory=*) output_directory=${argument#*=} ;;
-            esac
-          done
-          : "${output_directory:?Missing fixture output directory}"
-          cp "$REFRACT_CAPTURE_PDF" "$output_directory/main.pdf"
-          PDFLATEX
-          chmod +x "$fixture_tools/pdflatex"
-          export REFRACT_TEX_BIN="$fixture_tools"
           export WAYLAND_DISPLAY= ZED_ALLOW_EMULATED_GPU=1 XDG_CURRENT_DESKTOP=GNOME
           capture_theme() {
           local theme=$1 scheme=$2 scheme_id=$3 background=$4 border=$5
