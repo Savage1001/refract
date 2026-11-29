@@ -1,6 +1,51 @@
 use super::{Library, Palette, Selection};
 use gpui::{BoxShadow, Context, Window, div, point, prelude::*, px, rgb, svg};
 use gpui_component::tooltip::Tooltip;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Default)]
+enum FadePhase {
+    #[default]
+    Settled,
+    WaitingForContent,
+    Running(Instant),
+}
+
+#[derive(Default)]
+pub(super) struct ToolBodyFade(Cell<FadePhase>);
+
+impl ToolBodyFade {
+    const DURATION: Duration = Duration::from_millis(200);
+
+    fn opacity(&self, now: Instant, ready: bool, skip: bool) -> Option<f32> {
+        if !ready {
+            return None;
+        }
+        if skip {
+            self.0.set(FadePhase::Settled);
+            return None;
+        }
+        let start = match self.0.get() {
+            FadePhase::Settled => return None,
+            FadePhase::WaitingForContent => {
+                self.0.set(FadePhase::Running(now));
+                now
+            }
+            FadePhase::Running(start) => start,
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= Self::DURATION {
+            self.0.set(FadePhase::Settled);
+            return None;
+        }
+        let progress = elapsed.as_secs_f32() / Self::DURATION.as_secs_f32();
+        let ease = gpui::base::animation::cubic_bezier(0.2, 0.7, 0.2, 1.0);
+        Some(0.82 + 0.18 * ease(progress))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WorkspaceTool {
@@ -53,6 +98,11 @@ impl Library {
         if selection.tool == Some(tool) {
             return;
         }
+        selection.tool_body_fade.0.set(if selection.tool.is_some() {
+            FadePhase::WaitingForContent
+        } else {
+            FadePhase::Settled
+        });
         selection.tool = Some(tool);
         self.last_tool = tool;
         if selection.tools_expanded != Some(true) {
@@ -129,6 +179,7 @@ impl Library {
         &self,
         selection: &Selection,
         tool: WorkspaceTool,
+        window: &Window,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -153,6 +204,21 @@ impl Library {
                 .build_output_pane(selection, palette, cx)
                 .into_any_element(),
         };
+        let ready = match tool {
+            WorkspaceTool::ProjectInfo | WorkspaceTool::Logs => true,
+            WorkspaceTool::Versions => selection.versions.is_some(),
+            WorkspaceTool::Comments => selection.comments.is_some(),
+        };
+        let focus = &selection.tool_body_focus;
+        let skip = cx.reduce_motion()
+            || !window.is_visible()
+            || (window.last_input_was_keyboard() && focus.contains_focused(window, cx));
+        let opacity = selection
+            .tool_body_fade
+            .opacity(cx.background_executor().now(), ready, skip);
+        if opacity.is_some() {
+            window.request_animation_frame();
+        }
         div()
             .id("tools-panel")
             .flex_1()
@@ -218,7 +284,43 @@ impl Library {
                         .text_color(rgb(palette.muted)),
                     ),
             )
-            .child(div().flex_1().min_h(px(0.)).child(body))
+            .child(
+                div()
+                    .id("tool-body")
+                    .track_focus(focus)
+                    .flex_1()
+                    .min_h(px(0.))
+                    .when_some(opacity, |body, opacity| body.opacity(opacity))
+                    .child(body),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_body_fades_once_when_ready_and_settles_when_interrupted() {
+        let fade = ToolBodyFade(Cell::new(FadePhase::WaitingForContent));
+        let now = Instant::now();
+        let content_ready = now + Duration::from_secs(1);
+        assert_eq!(fade.opacity(now, false, false), None);
+        assert_eq!(fade.opacity(content_ready, true, false), Some(0.82));
+        let midpoint = content_ready + ToolBodyFade::DURATION / 2;
+        let opacity = fade.opacity(midpoint, true, false).unwrap();
+        assert!(opacity > 0.82 && opacity < 1.0);
+        assert_eq!(fade.opacity(midpoint, true, true), None);
+        assert_eq!(fade.opacity(midpoint, true, false), None);
+
+        fade.0.set(FadePhase::WaitingForContent);
+        assert_eq!(fade.opacity(now, true, false), Some(0.82));
+        let finished = now + ToolBodyFade::DURATION;
+        assert_eq!(fade.opacity(finished, true, false), None);
+        assert_eq!(
+            fade.opacity(finished + Duration::from_secs(1), true, false),
+            None
+        );
     }
 }
 

@@ -175,6 +175,8 @@ struct Selection {
     asset_preview: Option<AssetPreview>,
     tabs: Vec<FileTab>,
     tool: Option<WorkspaceTool>,
+    tool_body_focus: FocusHandle,
+    tool_body_fade: workspace_tools::ToolBodyFade,
     tools_expanded: Option<bool>,
     project_info: Option<ProjectInfoState>,
     build_logs: Option<BuildLogView>,
@@ -393,6 +395,8 @@ impl Library {
             asset_preview: None,
             tabs: Vec::new(),
             tool: None,
+            tool_body_focus: cx.focus_handle(),
+            tool_body_fade: workspace_tools::ToolBodyFade::default(),
             tools_expanded: None,
             project_info: None,
             build_logs: None,
@@ -2115,7 +2119,7 @@ impl Library {
                         ))
                     })
                     .when_some(selection.tool, |body, tool| {
-                        body.child(self.workspace_tools_pane(selection, tool, palette, cx))
+                        body.child(self.workspace_tools_pane(selection, tool, window, palette, cx))
                     })
                     .when(visible.preview, |body| {
                         let pane_width = if split {
