@@ -126,6 +126,17 @@ function Measure-Ink([Drawing.Bitmap] $Bitmap, [Drawing.Rectangle] $Region, [boo
     return @{ pixels = $count; left = $left; top = $top; width = $right - $left + 1; height = $bottom - $top + 1 }
 }
 
+function Measure-Scrollbar([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark, [int] $Top, [int] $Bottom) {
+    $expected = if ($Dark) { 'ff1e1e1e' } else { 'ffd4d4d8' }
+    $pixels = 0
+    for ($y = [int] ($Top * $Scale); $y -lt [int] ($Bottom * $Scale); $y++) {
+        for ($x = $Bitmap.Width - [int] (16 * $Scale); $x -lt $Bitmap.Width; $x++) {
+            if ($Bitmap.GetPixel($x, $y).Name -eq $expected) { $pixels++ }
+        }
+    }
+    return $pixels
+}
+
 function Measure-Library([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark) {
     $background = $Bitmap.GetPixel([int] (10 * $Scale), [int] (160 * $Scale))
     if (($Dark -and $background.R -gt 30) -or (!$Dark -and $background.R -lt 230)) { return }
@@ -156,6 +167,8 @@ function Measure-Library([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark
         if ($ink.pixels -lt 35) { return }
         $result[$text.name] = $ink
     }
+    $result.scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark 70 590
+    if ($result.scrollbarPixels -lt 250 * $Scale * $Scale) { return }
     return $result
 }
 
@@ -183,13 +196,7 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
         }
     }
     if ($thumbnailPixels -lt 180 * $Scale * $Scale) { return }
-    $scrollbarColor = if ($Dark) { 'ff1e1e1e' } else { 'ffd4d4d8' }
-    $scrollbarPixels = 0
-    for ($y = [int] (138 * $Scale); $y -lt [int] (380 * $Scale); $y++) {
-        for ($x = $Bitmap.Width - [int] (16 * $Scale); $x -lt $Bitmap.Width; $x++) {
-            if ($Bitmap.GetPixel($x, $y).Name -eq $scrollbarColor) { $scrollbarPixels++ }
-        }
-    }
+    $scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark 138 380
     return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels; scrollbarPixels = $scrollbarPixels }
 }
 

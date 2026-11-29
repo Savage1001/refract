@@ -2,12 +2,14 @@
 
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, FontWeight, KeyBinding,
-    PromptLevel, RenderImage, SharedString, Subscription, Task, Window, WindowAppearance,
-    WindowBounds, WindowOptions, actions, div, img, point, prelude::*, px, rgb, size, svg,
+    PromptLevel, RenderImage, ScrollHandle, SharedString, Subscription, Task, Window,
+    WindowAppearance, WindowBounds, WindowOptions, actions, div, img, point, prelude::*, px, rgb,
+    size, svg,
 };
 use gpui_component::{
     Root,
     input::{EditorState, Input, InputEvent, InputState},
+    scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode},
 };
 use refract_native::comments::{Comment, read_comments};
 use refract_native::project_catalog::matches_query;
@@ -99,6 +101,7 @@ struct Library {
     projects_dir: PathBuf,
     projects: Option<io::Result<Vec<Project>>>,
     project_query: Entity<InputState>,
+    project_scroll: ScrollHandle,
     _project_query_events: Subscription,
     project_open_sequence: u64,
     project_library_task: Option<Task<()>>,
@@ -299,6 +302,7 @@ impl Library {
             projects_dir,
             projects: None,
             project_query,
+            project_scroll: ScrollHandle::new(),
             _project_query_events: project_query_events,
             project_open_sequence: 0,
             project_library_task: None,
@@ -1273,6 +1277,28 @@ struct Palette {
     warning_surface: u32,
 }
 
+const DESKTOP_SCROLLBAR_WIDTH: gpui::Pixels = px(10.);
+
+fn desktop_scrollbar(handle: &(impl ScrollbarHandle + Clone), palette: Palette) -> Scrollbar {
+    Scrollbar::new(handle)
+        .mode(ScrollbarMode::Always)
+        .styles(|styles| {
+            styles
+                .track(|track| {
+                    track
+                        .width(DESKTOP_SCROLLBAR_WIDTH)
+                        .bg(gpui::transparent_black())
+                })
+                .thumb(|thumb| {
+                    thumb
+                        .bg(rgb(palette.input_border))
+                        .width(px(6.))
+                        .inset(px(2.))
+                        .radius(px(3.))
+                })
+        })
+}
+
 impl Palette {
     fn for_window(window: &Window) -> Self {
         // Use Refract's desktop palette.
@@ -1409,17 +1435,31 @@ impl Library {
         } else {
             ((width * 0.05).clamp(24., 80.), 44.)
         };
-        let columns = (((width - padding * 2.).min(1120.) + 16.) / 256.)
+        let scroll = &self.project_scroll;
+        let reserve_gutter = !cfg!(target_os = "macos") && scroll.max_offset().y > px(0.);
+        let gutter = if reserve_gutter {
+            DESKTOP_SCROLLBAR_WIDTH
+        } else {
+            px(0.)
+        };
+        let columns = (((width - padding * 2. - f32::from(gutter)).min(1120.) + 16.) / 256.)
             .floor()
             .max(1.) as u16;
         let query = self.project_query.read(cx).value().to_lowercase();
         let page = div()
+            .on_children_prepainted({
+                let scroll = scroll.clone();
+                move |_, window, app| {
+                    let needs_gutter = !cfg!(target_os = "macos") && scroll.max_offset().y > px(0.);
+                    if needs_gutter != reserve_gutter {
+                        window.defer(app, |window, _| window.refresh());
+                    }
+                }
+            })
             .size_full()
             .id("projects")
             .overflow_y_scroll()
-            .px(px(padding))
-            .pt(px(WORKSPACE_HEADER_HEIGHT + vertical_padding))
-            .pb(px(vertical_padding))
+            .track_scroll(scroll)
             .text_size(px(13.))
             .on_click(cx.listener(|library, _, _, cx| library.dismiss_project_menu(cx)));
         let content = div()
@@ -1571,7 +1611,21 @@ impl Library {
                     .text_color(rgb(palette.muted))
                     .child(format!("Couldn’t read projects: {error}")),
             });
-        page.child(content)
+        div()
+            .relative()
+            .size_full()
+            .child(
+                page.child(
+                    div()
+                        .w_full()
+                        .pl(px(padding))
+                        .pr(px(padding) + gutter)
+                        .pt(px(WORKSPACE_HEADER_HEIGHT + vertical_padding))
+                        .pb(px(vertical_padding))
+                        .child(content),
+                ),
+            )
+            .child(desktop_scrollbar(scroll, palette).axis(ScrollbarAxis::Vertical))
     }
 
     fn project_search_field(&self, palette: Palette) -> impl IntoElement {
@@ -1809,9 +1863,12 @@ impl Library {
                     })
                     .child(self.project_actions(project, palette, cx)),
             )
-            .on_click(cx.listener(move |library, _, window, cx| {
-                library.open_project(click_project.clone(), window, cx);
-            }))
+            .on_click(
+                cx.listener(move |library, event: &gpui::ClickEvent, window, cx| {
+                    library.keyboard_focus = event.is_keyboard();
+                    library.open_project(click_project.clone(), window, cx);
+                }),
+            )
             .on_key_down(
                 cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" || event.keystroke.key == "space" {
@@ -1908,7 +1965,12 @@ impl Library {
                             .overflow_hidden()
                             .border_b_1()
                             .border_color(rgb(palette.border))
-                            .child(self.project_name_control(&selection.project, palette, cx))
+                            .child(self.project_name_control(
+                                &selection.project,
+                                window,
+                                palette,
+                                cx,
+                            ))
                             .map(|title| {
                                 #[cfg(windows)]
                                 let title = title.when(!window.is_fullscreen(), |title| {

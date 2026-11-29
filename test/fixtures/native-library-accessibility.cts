@@ -52,7 +52,12 @@ $roles = switch ('${action}') {
         $project = Wait-ForControl 'Open Spectral methods for fluid dynamics' $button
         Invoke-Control $project
         $editor = Wait-ForControl 'Editor content' $edit
-        @{ editor = $editor.Current.ControlType.ProgrammaticName }
+        $projectName = Wait-ForControl 'Spectral methods for fluid dynamics' $button
+        @{
+            editor = $editor.Current.ControlType.ProgrammaticName
+            projectName = $projectName.Current.ControlType.ProgrammaticName
+            projectNameFocused = $projectName.Current.HasKeyboardFocus
+        }
     }
     'create' {
         Invoke-Control (Wait-ForControl 'Your Projects' $button)
@@ -76,7 +81,7 @@ const roles: unknown = JSON.parse(output);
 const expected = {
     create: { search: 'ControlType.Edit', create: 'ControlType.Button', editor: 'ControlType.Edit' },
     settings: { connection: 'ControlType.ComboBox', track: 'ControlType.ComboBox' },
-    workspace: { editor: 'ControlType.Edit' }
-} satisfies Record<typeof action, Record<string, string>>;
+    workspace: { editor: 'ControlType.Edit', projectName: 'ControlType.Button', projectNameFocused: true }
+} satisfies Record<typeof action, Record<string, string | boolean>>;
 assert.deepEqual(roles, expected[action]);
 console.log(JSON.stringify(roles, null, 2));

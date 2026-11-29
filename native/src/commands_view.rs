@@ -1,5 +1,5 @@
 use super::{
-    EditorDocument, Library, Palette,
+    EditorDocument, Library, Palette, desktop_scrollbar,
     editor_find_view::{replace_editor_bytes, selected_bytes},
     monospace_font,
     workspace_tools::tool_button,
@@ -8,12 +8,9 @@ use gpui::{
     App, Bounds, Context, Entity, EntityInputHandler, KeyBinding, MouseButton, Pixels, Point,
     ScrollHandle, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px, rgb,
 };
-use gpui_component::{
-    input::{
-        Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown,
-        MoveUp, OutdentInline, RopeExt,
-    },
-    scroll::{Scrollbar, ScrollbarMode},
+use gpui_component::input::{
+    Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown, MoveUp,
+    OutdentInline, RopeExt,
 };
 use refract_native::latex_commands::{Suggestions, suggest};
 use std::{cell::Cell, rc::Rc};
@@ -27,16 +24,9 @@ actions!(editor, [CompleteLatex]);
 
 pub(super) fn configure_source_scrollbar(state: &mut EditorState) {
     state.set_scrollbar_renderer(Some(Rc::new(|context, window, _| {
-        let thumb = rgb(Palette::for_window(window).input_border);
-        Scrollbar::new(&context)
+        desktop_scrollbar(&context, Palette::for_window(window))
             .axis(context.axis())
             .placement(context.placement())
-            .mode(ScrollbarMode::Always)
-            .styles(|styles| {
-                styles
-                    .track(|track| track.width(px(10.)))
-                    .thumb(|style| style.bg(thumb).width(px(6.)).inset(px(2.)).radius(px(3.)))
-            })
             .into_any_element()
     })));
 }

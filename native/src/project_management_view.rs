@@ -1,12 +1,13 @@
 use super::{Library, Palette};
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, PromptLevel,
-    TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
+    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, PromptLevel, Role,
+    TestSupportExt as _, Window, canvas, div, outline, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     WindowExt,
     dialog::DialogButtonProps,
     input::{Input, InputState},
+    tooltip::Tooltip,
 };
 use refract_native::{
     Project, create_project, duplicate_project, list_projects, rename_project, trash_project,
@@ -396,23 +397,47 @@ impl Library {
     pub(super) fn project_name_control(
         &self,
         project: &Project,
+        window: &Window,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let focus_visible = self.keyboard_focus && self.project_name_focus.is_focused(window);
         div()
             .id("project-name")
             .track_focus(&self.project_name_focus)
             .min_w(px(0.))
-            .truncate()
+            .relative()
+            .py(px(2.))
+            .pr(px(8.))
             .text_size(px(16.))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(project.name.clone())
+            .child(div().truncate().child(project.name.clone()))
             .when(self.can_rename_project(), |button| {
+                let label = format!("Rename project: {}", project.name);
                 button
+                    .role(Role::Button)
+                    .aria_label(project.name.clone())
                     .cursor_pointer()
                     .hover(move |style| style.text_color(rgb(palette.text)).underline())
-                    .when(self.keyboard_focus, |button| {
-                        button.focus(move |style| style.text_color(rgb(palette.text)).underline())
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .when(focus_visible, |button| {
+                        button.underline().child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    let ring = outline(
+                                        bounds.dilate(px(4.)),
+                                        rgb(palette.accent),
+                                        gpui::BorderStyle::default(),
+                                    )
+                                    .border_widths(px(2.))
+                                    .corner_radii(gpui::Corners::all(px(10.)));
+                                    window.paint_quad(ring);
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
                     })
                     .on_click(
                         cx.listener(|library, _, window, cx| {
