@@ -51,6 +51,7 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
     viewport: desktop,
     reducedMotion: 'reduce',
     channel,
+    showScrollbars: true,
   });
   page.setDefaultTimeout(10_000);
   const project = page.getByRole('button', { name: 'Open Spectral methods for fluid dynamics', exact: true });

@@ -363,11 +363,13 @@ jobs:
               -fill black +opaque "$pdf_scrollbar" -fill white -opaque "$pdf_scrollbar" -format '%[fx:round(mean*w*h)]' info:)
             horizontal=$(convert "$zoomed" -crop '550x12+846+888' +repage -alpha off \
               -fill black +opaque "$pdf_scrollbar" -fill white -opaque "$pdf_scrollbar" -format '%[fx:round(mean*w*h)]' info:)
-            if (( vertical >= 250 && horizontal >= 250 )); then break; fi
+            page_ink=$(convert "$zoomed" -crop '300x158+860+115' +repage \
+              -colorspace Gray -threshold 50% -negate -format '%[fx:round(mean*w*h)]' info:)
+            if (( vertical >= 250 && horizontal >= 250 && page_ink >= 120 && page_ink <= 6000 )); then break; fi
             sleep 0.2
           done
-          if (( vertical < 250 || horizontal < 250 )); then
-            echo "The $theme zoomed PDF is missing a scrollbar ($vertical vertical, $horizontal horizontal pixels)" >&2
+          if (( vertical < 250 || horizontal < 250 || page_ink < 120 || page_ink > 6000 )); then
+            echo "The $theme zoomed PDF is incomplete ($vertical vertical, $horizontal horizontal and $page_ink document ink pixels)" >&2
             exit 1
           fi
           click 1280 69

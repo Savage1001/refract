@@ -50,7 +50,7 @@ pub(super) struct PdfViewport {
     text_pages: BTreeMap<u32, TextPage>,
     text_selection: Option<TextSelection>,
     layout: PageStack,
-    frames: BTreeMap<u32, RasterizedPage>,
+    frames: BTreeMap<u32, CachedPage>,
     failed_pages: BTreeMap<u32, String>,
     visible: Range<usize>,
     viewport: Size<Pixels>,
@@ -75,6 +75,11 @@ pub(super) struct RasterizedPage {
     width: f32,
     height: f32,
     pub(super) image: Arc<RenderImage>,
+}
+
+struct CachedPage {
+    generation: u64,
+    raster: RasterizedPage,
 }
 
 enum PdfWork {
@@ -202,7 +207,7 @@ impl Library {
                             {
                                 pane.text_pages.insert(request.index, text);
                             }
-                            pane.accept_page(request, frame);
+                            pane.accept_page(request, frame, window);
                         }
                         _ => {}
                     }
@@ -253,7 +258,7 @@ impl PdfViewport {
 
     pub(super) fn release(&mut self, window: &mut Window) {
         for frame in std::mem::take(&mut self.frames).into_values() {
-            let _ = window.drop_image(frame.image);
+            let _ = window.drop_image(frame.raster.image);
         }
     }
 
@@ -289,13 +294,24 @@ impl PdfViewport {
             .is_some_and(|bytes| bytes.len() / 4 <= self.pixel_budget() as usize)
     }
 
-    fn accept_page(&mut self, request: PageRequest, frame: io::Result<RasterizedPage>) {
+    fn accept_page(
+        &mut self,
+        request: PageRequest,
+        frame: io::Result<RasterizedPage>,
+        window: &mut Window,
+    ) {
         if !self.visible.contains(&(request.index as usize)) {
             return;
         }
         let error = match frame {
             Ok(frame) if frame.current == request.index && self.fits_viewport_budget(&frame) => {
-                self.frames.insert(request.index, frame);
+                let cached = CachedPage {
+                    generation: self.generation,
+                    raster: frame,
+                };
+                if let Some(previous) = self.frames.insert(request.index, cached) {
+                    let _ = window.drop_image(previous.raster.image);
+                }
                 return;
             }
             // A second page became visible while the worker rendered this frame.
@@ -311,8 +327,12 @@ impl PdfViewport {
     }
 
     fn next_visible_page(&self) -> Option<u32> {
-        let need =
-            |index| !self.frames.contains_key(&index) && !self.failed_pages.contains_key(&index);
+        let need = |index| {
+            self.frames
+                .get(&index)
+                .is_none_or(|frame| frame.generation != self.generation)
+                && !self.failed_pages.contains_key(&index)
+        };
         if self.visible.contains(&(self.page as usize)) && need(self.page) {
             Some(self.page)
         } else {
@@ -412,7 +432,7 @@ impl PdfViewport {
             Ok(layout) => {
                 self.generation = self.generation.wrapping_add(1);
                 self.layout = layout;
-                self.release(window);
+                // Keep visible bitmaps scaled to the new layout until their replacements arrive.
                 self.failed_pages.clear();
                 self.error = None;
                 if let Some((index, x, y)) = anchor {
@@ -441,11 +461,12 @@ impl PdfViewport {
         self.frames.retain(|&index, page| {
             let keep = visible.contains(&(index as usize))
                 && page
+                    .raster
                     .image
                     .as_bytes(0)
                     .is_some_and(|bytes| bytes.len() / 4 <= budget);
             if !keep {
-                let _ = window.drop_image(page.image.clone());
+                let _ = window.drop_image(page.raster.image.clone());
             }
             keep
         });
@@ -615,7 +636,7 @@ fn render_page_slot(
     index: u32,
     slot: &PageSlot,
     left: f32,
-    frame: Option<&RasterizedPage>,
+    frame: Option<&CachedPage>,
     links: &[PdfLink],
     preview: &PdfViewport,
     last_sync: Option<PdfPosition>,
@@ -643,9 +664,12 @@ fn render_page_slot(
             spread_radius: px(0.),
         }])
         .children(frame.map(|frame| {
-            img(frame.image.clone())
-                .w(px(frame.width))
-                .h(px(frame.height))
+            let (width, height) = if frame.generation == preview.generation {
+                (frame.raster.width, frame.raster.height)
+            } else {
+                (slot.width, slot.height)
+            };
+            img(frame.raster.image.clone()).w(px(width)).h(px(height))
         }))
         .children(selection::highlights(preview, index, slot))
         .when(preview.document.is_some(), |image| {
@@ -1052,18 +1076,24 @@ mod tests {
                 height: 480.,
             };
             view.set_document(Ok(vec![size; 20]), window);
-            view.accept_page(
-                view.request(0, 1.),
-                Ok(RasterizedPage {
-                    current: 0,
-                    count: 20,
-                    width: 320.,
-                    height: 480.,
-                    image: asset_image::frame_image(image::RgbaImage::new(32, 48)),
-                }),
-            );
+            let frame = || RasterizedPage {
+                current: 0,
+                count: 20,
+                width: 320.,
+                height: 480.,
+                image: asset_image::frame_image(image::RgbaImage::new(32, 48)),
+            };
+            view.accept_page(view.request(0, 1.), Ok(frame()), window);
             assert_eq!(view.visible, 0..1);
-            assert!(view.frames.contains_key(&0));
+            let initial = view.frames[&0].raster.image.clone();
+            assert_eq!(view.next_visible_page(), None);
+
+            view.resize_pages(Zoom::Percentage(125), window);
+            assert!(Arc::ptr_eq(&initial, &view.frames[&0].raster.image));
+            assert_eq!(view.next_visible_page(), Some(0));
+            view.accept_page(view.request(0, 1.), Ok(frame()), window);
+            assert!(!Arc::ptr_eq(&initial, &view.frames[&0].raster.image));
+            assert_eq!(view.next_visible_page(), None);
 
             view.go_to_page(10, window);
             assert_eq!(view.visible, 9..11);

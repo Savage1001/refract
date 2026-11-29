@@ -109,9 +109,12 @@ function fixtureDocument(pageCount: number): {pdf:string;source:string} {
 }
 
 async function openHeadlessUi(colorScheme:'light'|'dark'='light', fixtureData?: ReviewDocument,
-  options: Pick<BrowserContextOptions, 'reducedMotion' | 'recordVideo' | 'viewport'> & {pageCount?:number; channel?:'msedge'|'chromium'} = {}) {
- const {pageCount = 1, channel = 'msedge', ...contextOptions} = options;
- const browser=await playwright.chromium.launch({channel,headless:true,args:['--allow-file-access-from-files']});
+  options: Pick<BrowserContextOptions, 'reducedMotion' | 'recordVideo' | 'viewport'> & {
+    pageCount?:number; channel?:'msedge'|'chromium'; showScrollbars?:boolean;
+  } = {}) {
+ const {pageCount = 1, channel = 'msedge', showScrollbars = false, ...contextOptions} = options;
+ const browser=await playwright.chromium.launch({channel,headless:true,args:['--allow-file-access-from-files'],
+   ignoreDefaultArgs: showScrollbars ? ['--hide-scrollbars'] : undefined});
  try {
   const context=await browser.newContext({viewport:{width:1440,height:900},colorScheme,locale:'en-US',timezoneId:'UTC', ...contextOptions});
   await context.route(/^https?:/,route=>route.abort());
