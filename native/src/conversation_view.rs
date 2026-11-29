@@ -601,14 +601,16 @@ impl Library {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let pane = &selection.conversation;
-        let has_messages = pane.history.as_ref().is_some_and(|chat| {
-            chat.messages.iter().any(|message| {
-                matches!(
-                    message,
-                    Message::User { .. } | Message::Assistant { .. } | Message::Error { .. }
-                )
-            })
-        });
+        let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
+        let has_messages = pending.is_some()
+            || pane.history.as_ref().is_some_and(|chat| {
+                chat.messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        Message::User { .. } | Message::Assistant { .. } | Message::Error { .. }
+                    )
+                })
+            });
         let viewport = window.viewport_size();
         let (width, viewport_height) = (f32::from(viewport.width), f32::from(viewport.height));
         let height = self
@@ -697,7 +699,6 @@ impl Library {
             .pb(px(10.))
             .overflow_y_scroll()
             .track_scroll(&pane.scroll);
-        let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let history = match &pane.history {
             None if pane.error.is_none() => history.child("Loading conversation…"),
             None => history,
@@ -763,6 +764,7 @@ impl Library {
         div()
             .id("conversation")
             .debug_selector(|| "conversation".into())
+            .debug_selector(|| "conversation".into())
             .relative()
             .flex()
             .flex_col()
@@ -793,9 +795,9 @@ impl Library {
             .child(history)
             .child(pane.assistant_status(palette))
             .children(
-                pane.composer
-                    .as_ref()
-                    .map(|composer| self.conversation_composer(pane, composer, palette, cx)),
+                pane.composer.as_ref().map(|composer| {
+                    self.conversation_composer(pane, composer, palette, window, cx)
+                }),
             )
             .when(editor_shown, |panel| {
                 panel.child(self.workspace_divider(Divider::Chat, height, palette, cx))

@@ -701,6 +701,7 @@ mod tests {
             library = Some(view.clone());
             Root::new(view, window, cx)
         });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
         let library = library.unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
@@ -708,6 +709,11 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("conversation").unwrap().size.height,
+            px(280.)
+        );
         let assert_status = |cx: &mut VisualTestContext, text: &str| {
             cx.refresh().unwrap();
             cx.update(|window, _| {
@@ -741,6 +747,10 @@ mod tests {
         });
         assert_status(cx, "Preparing…");
         assert!(cx.debug_bounds("pending-assistant-prompt").is_some());
+        assert_eq!(
+            cx.debug_bounds("conversation").unwrap().size.height,
+            px(380.)
+        );
 
         cx.simulate_input("Second draft");
         cx.update(|window, app| {

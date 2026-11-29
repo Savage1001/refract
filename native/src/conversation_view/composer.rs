@@ -1,9 +1,11 @@
 use super::{ConversationPane, Library, Palette, Provider, attachment_preview, chat_button};
 use gpui::{
-    App, ClipboardEntry, Context, Entity, EntityInputHandler, ImageFormat, KeyBinding,
-    PathPromptOptions, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb, svg,
+    App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, Focusable, ImageFormat,
+    KeyBinding, PathPromptOptions, SharedString, Subscription, Task, Window, div, point,
+    prelude::*, px, rgb, svg,
 };
 use gpui_component::{
+    Sizable, Size,
     input::{Enter, InputEvent, Paste, Textarea, TextareaState},
     tooltip::Tooltip,
 };
@@ -18,7 +20,7 @@ pub(super) struct Composer {
     pub(super) attachments: Vec<Attachment>,
     pub(super) dirty: bool,
     save_timer: Option<Task<()>>,
-    _events: Subscription,
+    _subscriptions: [Subscription; 3],
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -55,12 +57,17 @@ impl Composer {
                 cx.notify();
             }
         });
+        let input_focus = input.read(cx).focus_handle(cx);
         Self {
             input,
             attachments: draft.attachments,
             dirty: false,
             save_timer: None,
-            _events: events,
+            _subscriptions: [
+                events,
+                cx.on_focus(&input_focus, window, |_, _, cx| cx.notify()),
+                cx.on_blur(&input_focus, window, |_, _, cx| cx.notify()),
+            ],
         }
     }
 
@@ -236,11 +243,21 @@ impl Library {
         pane: &ConversationPane,
         composer: &Composer,
         palette: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let remaining = composer.attachments.len() < MAX_ATTACHMENTS;
         let disabled = pane.load_task.is_some() || self.entry_write_task.is_some() || !remaining;
         let can_send = !composer.input.read(cx).value().trim().is_empty();
+        let input_focused = composer.input.read(cx).focus_handle(cx).is_focused(window);
+        let focus_within = input_focused || pane.model_menu.is_some();
+        let border = if focus_within {
+            palette.accent
+        } else if palette.canvas == 0x0a0a0a {
+            0x646464
+        } else {
+            palette.input_border
+        };
         let tooltip = if remaining {
             "Upload files & photos"
         } else {
@@ -254,7 +271,16 @@ impl Library {
             .p_2()
             .rounded(px(8.))
             .border_1()
-            .border_color(rgb(palette.input_border))
+            .border_color(rgb(border))
+            .when(input_focused, |form| {
+                form.shadow(vec![BoxShadow {
+                    inset: false,
+                    color: rgb(palette.accent).into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                }])
+            })
             .when(!composer.attachments.is_empty(), |form| {
                 form.child(
                     div().flex().flex_wrap().gap_2().children(composer.attachments.iter().map(
@@ -314,9 +340,9 @@ impl Library {
                             .aria_label("Ask anything")
                             .appearance(false)
                             .bordered(false)
+                            .with_size(Size::XSmall)
                             .min_h(px(36.))
                             .max_h(px(120.))
-                            .px(px(4.))
                             .py(px(4.))
                             .text_size(px(13.))
                             .line_height(gpui::relative(1.5)),
@@ -375,8 +401,9 @@ mod tests {
         });
         cx.run_until_parked();
         cx.refresh().unwrap();
-        let input = cx.debug_bounds("chat-input").unwrap().center();
-        cx.simulate_click(input, Modifiers::none());
+        let input = cx.debug_bounds("chat-input").unwrap();
+        assert_eq!(input.size.height, px(36.));
+        cx.simulate_click(input.center(), Modifiers::none());
         cx.simulate_input("Continue the draft");
         let mut bytes = Cursor::new(Vec::new());
         image::RgbaImage::new(2, 2)
