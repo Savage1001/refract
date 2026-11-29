@@ -25,7 +25,7 @@ use std::{
 const DISABLED: &str = "Automatic updates are available in the installed Windows app.";
 const TRACK_DESCRIPTION: &str = "Stable receives stable releases. Pre-release receives the newest pre-release or stable version. Updates are checked every 10 minutes and download automatically. Install them when you choose Restart to update.";
 const DIALOG_PADDING: Pixels = px(28.);
-const TITLE_GAP: Pixels = px(24.);
+const TITLE_BOTTOM_PADDING: Pixels = px(16.);
 
 #[derive(Clone)]
 struct TrackChoice(UpdateTrack);
@@ -221,6 +221,7 @@ impl SettingsDialog {
             )
             .child(
                 div()
+                    .mt(px(5.))
                     .text_size(px(13.))
                     .line_height(px(20.8))
                     .text_color(rgb(palette.muted))
@@ -327,7 +328,9 @@ pub(super) fn settings_select<D: SelectDelegate + 'static>(
             Select::new(state)
                 .accessibility_label(label)
                 .w(width)
-                .h_full()
+                .h(px(36.))
+                .pl(px(14.))
+                .pr(px(3.))
                 .text_size(px(13.))
                 .text_color(rgb(palette.text))
                 .bg(rgb(palette.surface))
@@ -404,12 +407,15 @@ impl Library {
             let content_width = (width - DIALOG_PADDING * 2. - px(2.)).max(px(0.));
             let palette = Palette::for_window(window);
             dialog
-                .title(crate::dialog_title("Settings"))
+                .title(
+                    div()
+                        .pb(TITLE_BOTTOM_PADDING)
+                        .child(crate::dialog_title("Settings")),
+                )
                 .w(width)
                 .max_h(max_height)
                 .centered()
                 .p(DIALOG_PADDING)
-                .gap(TITLE_GAP)
                 .rounded(px(12.))
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.input_border))

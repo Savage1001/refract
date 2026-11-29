@@ -411,6 +411,7 @@ impl AccountSection {
                             .flex()
                             .flex_wrap()
                             .gap(px(8.))
+                            .mt(px(5.))
                             .when(self.busy && self.can_cancel, |actions| {
                                 actions.child(
                                     account_action_button("cancel-codex", "Cancel".into(), palette)
