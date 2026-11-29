@@ -15,7 +15,7 @@ use refract_native::conversation::{
     read_conversation_image, rename_conversation,
 };
 use refract_native::workspace_layout::Divider;
-use std::{collections::HashMap, io};
+use std::{cell::Cell, collections::HashMap, io, rc::Rc};
 
 mod assistant;
 mod composer;
@@ -35,6 +35,7 @@ pub(super) struct ConversationPane {
     list_task: Option<Task<()>>,
     image_task: Option<Task<()>>,
     scroll: ScrollHandle,
+    prompt_anchor: Rc<Cell<Option<usize>>>,
     welcome_dismissed: bool,
     draft: Option<NameDraft>,
     composer: Option<Composer>,
@@ -105,13 +106,13 @@ impl ConversationPane {
 
     fn show_history(&mut self, history: Conversation) {
         self.scroll = ScrollHandle::new();
-        if let Some(index) = history
-            .messages
-            .iter()
-            .rposition(|message| matches!(message, Message::User { .. }))
-        {
-            self.scroll.scroll_to_top_of_item(index);
-        } else {
+        self.prompt_anchor = Rc::new(Cell::new(
+            history
+                .messages
+                .iter()
+                .rposition(|message| matches!(message, Message::User { .. })),
+        ));
+        if self.prompt_anchor.get().is_none() {
             self.scroll.scroll_to_bottom();
         }
         self.history = Some(history);
@@ -643,7 +644,30 @@ impl Library {
                 .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
                 .child("+"),
             );
+        let scroll = pane.scroll.clone();
+        let prompt_anchor = pane.prompt_anchor.clone();
         let history = div()
+            .on_children_prepainted(move |_, window, cx| {
+                let viewport = scroll.bounds();
+                if viewport.size.height <= px(0.) {
+                    return;
+                }
+                if let Some(index) = prompt_anchor.get()
+                    && let Some(prompt) = scroll.bounds_for_item(index)
+                {
+                    prompt_anchor.set(None);
+                    let mut offset = scroll.offset();
+                    // GPUI populates the scroll viewport during prepaint. Use the
+                    // measured bounds to keep the same gap above the latest prompt.
+                    let y = (viewport.top() + px(12.) - prompt.top())
+                        .clamp(-scroll.max_offset().height, px(0.));
+                    if offset.y != y {
+                        offset.y = y;
+                        scroll.set_offset(offset);
+                        window.defer(cx, |window, _| window.refresh());
+                    }
+                }
+            })
             .id("chat-messages")
             .relative()
             .flex_1()
@@ -790,7 +814,8 @@ fn message_content(
         .my_2()
         .rounded(px(8.))
         .py(px(10.))
-        .text_size(px(13.));
+        .text_size(px(13.))
+        .line_height(px(21.45));
     match message {
         Message::User { text, attachments } => block
             .ml_6()
@@ -896,10 +921,29 @@ mod tests {
         let project_dir = projects.join(&project.id);
         std::fs::create_dir(project_dir.join(".refract-chats")).unwrap();
         std::fs::write(
+            project_dir.join(".refract-chat.json"),
+            include_bytes!("../../test/fixtures/parity-conversation.json"),
+        )
+        .unwrap();
+        let reply = format!(
+            "It states $x^2$ as the main result.\n\n$$x^2$$\n\n> $$y^2$$\n\n{}",
+            "Details from the methodology section.\n\n".repeat(24),
+        );
+        std::fs::write(
             project_dir
                 .join(".refract-chats")
                 .join(format!("{}.json", existing.as_str())),
-            br#"{"sessionId":"example","provider":"codex","messages":[{"role":"user","text":"Check the abstract."},{"role":"assistant","text":"It states $x^2$ as the main result.\n\n$$x^2$$\n\n> $$y^2$$"}]}"#,
+            serde_json::to_vec(&serde_json::json!({
+                "sessionId": "example",
+                "provider": "codex",
+                "messages": [
+                    {"role": "user", "text": "Review the introduction."},
+                    {"role": "assistant", "text": "The introduction is clear."},
+                    {"role": "user", "text": "Check the abstract."},
+                    {"role": "assistant", "text": reply}
+                ]
+            }))
+            .unwrap(),
         )
         .unwrap();
         cx.update(initialize_app);
@@ -918,6 +962,12 @@ mod tests {
         });
         cx.run_until_parked();
         cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            assert_eq!(chat.active, ConversationId::default());
+            assert!(chat.scroll.max_offset().height > px(0.));
+            assert_eq!(chat.scroll.offset().y, px(0.));
+        });
 
         let tabs = cx.debug_bounds("chats-tab").unwrap().center();
         cx.simulate_click(tabs, Modifiers::none());
@@ -929,13 +979,19 @@ mod tests {
             .center();
         cx.simulate_click(row, Modifiers::none());
         cx.run_until_parked();
+        cx.refresh().unwrap();
         cx.update(|_, app| {
             let chat = &library.read(app).selection.as_ref().unwrap().conversation;
             assert_eq!(chat.active, existing);
-            assert_eq!(chat.history.as_ref().unwrap().messages.len(), 2);
+            assert_eq!(chat.history.as_ref().unwrap().messages.len(), 4);
+            let viewport = chat.scroll.bounds();
+            let prompt = chat.scroll.bounds_for_item(2).unwrap();
+            assert_eq!(
+                prompt.top() + chat.scroll.offset().y - viewport.top(),
+                px(12.)
+            );
         });
 
-        cx.refresh().unwrap();
         let inline = cx.debug_bounds("assistant-inline-math").unwrap();
         let line = cx.debug_bounds("assistant-math-line").unwrap();
         assert!(line.size.height <= px(27.), "{line:?}, formula {inline:?}");

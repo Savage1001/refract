@@ -448,8 +448,7 @@ impl Library {
                                         text: sent.text,
                                         attachments: Some(sent.attachments),
                                     });
-                                    pane.scroll
-                                        .scroll_to_top_of_item(history.messages.len() - 1);
+                                    pane.prompt_anchor.set(Some(history.messages.len() - 1));
                                 }
                                 if let Some(composer) = &mut pane.composer {
                                     composer.dirty = true;
