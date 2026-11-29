@@ -159,6 +159,52 @@ impl ConversationPane {
     }
 }
 
+fn image_preview_close(focus: &FocusHandle, palette: Palette) -> impl IntoElement {
+    div()
+        .id("chat-image-close")
+        .debug_selector(|| "chat-image-close".into())
+        .role(gpui::Role::Button)
+        .aria_label("Close image preview")
+        .track_focus(focus)
+        .absolute()
+        .top(px(5.))
+        .right(px(8.))
+        .w(px(40.))
+        .h(px(32.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .cursor_pointer()
+        .hover(move |style| style.bg(rgb(palette.hover)))
+        .focus_visible(move |style| {
+            style.shadow(vec![
+                BoxShadow {
+                    color: rgb(palette.accent).into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(4.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgb(palette.surface).into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: false,
+                },
+            ])
+        })
+        .on_click(|_, window, app| window.close_dialog(app))
+        .child(
+            svg()
+                .path("refract/close.svg")
+                .size(px(18.))
+                .text_color(rgb(palette.text)),
+        )
+}
+
 impl Library {
     fn preview_conversation_image(
         &mut self,
@@ -188,52 +234,74 @@ impl Library {
                 };
                 selection.conversation.image_task = None;
                 match result {
-                    Ok(bitmap) => window.open_dialog(cx, move |dialog, window, _| {
-                        let viewport = window.viewport_size();
-                        let dimensions = bitmap.size(0);
-                        let image_width = dimensions.width.0 as f32;
-                        let image_height = dimensions.height.0 as f32;
-                        let dialog_width = viewport.width * 0.9;
-                        let max_width = (viewport.width * 0.85)
-                            .min(dialog_width - px(26.))
-                            .max(px(1.));
-                        let max_height = (viewport.height * 0.78)
-                            .min(viewport.height * 0.9 - px(54.))
-                            .max(px(1.));
-                        let scale = (f32::from(max_width) / image_width)
-                            .min(f32::from(max_height) / image_height)
-                            .min(1.);
-                        let width = px(image_width * scale);
-                        let height = px(image_height * scale);
-                        let release = bitmap.clone();
-                        dialog
-                            .centered()
-                            .width(dialog_width)
-                            .min_h(px(0.))
-                            .px(px(12.))
-                            .pt(px(8.))
-                            .pb(px(12.))
-                            .child(
-                                div()
-                                    .id("chat-image-content")
-                                    .role(gpui::Role::Group)
-                                    .aria_label("Image preview")
-                                    .pt(px(32.))
-                                    .child(
-                                        img(bitmap.clone())
-                                            .id("chat-image-full")
-                                            .debug_selector(|| "chat-image-full".into())
-                                            .role(gpui::Role::Image)
-                                            .aria_label(image.name.clone())
-                                            .w(width)
-                                            .h(height)
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
-                            )
-                            .on_close(move |_, window, _| {
-                                let _ = window.drop_image(release.clone());
-                            })
-                    }),
+                    Ok(bitmap) => {
+                        let close_focus = cx.focus_handle().tab_stop(true);
+                        let button_focus = close_focus.clone();
+                        window.open_dialog(cx, move |dialog, window, app| {
+                            let viewport = window.viewport_size();
+                            let palette = Palette::for_theme(app);
+                            let dimensions = bitmap.size(0);
+                            let image_width = dimensions.width.0 as f32;
+                            let image_height = dimensions.height.0 as f32;
+                            let dialog_width = viewport.width * 0.9;
+                            let max_width = (viewport.width * 0.85)
+                                .min(dialog_width - px(26.))
+                                .max(px(1.));
+                            let max_height = (viewport.height * 0.78)
+                                .min(viewport.height * 0.9 - px(54.))
+                                .max(px(1.));
+                            let scale = (f32::from(max_width) / image_width)
+                                .min(f32::from(max_height) / image_height)
+                                .min(1.);
+                            let width = px(image_width * scale);
+                            let height = px(image_height * scale);
+                            let release = bitmap.clone();
+                            dialog
+                                .centered()
+                                .width(dialog_width)
+                                .min_h(px(0.))
+                                .p_0()
+                                .rounded(px(12.))
+                                .bg(rgb(palette.surface))
+                                .border_color(rgb(palette.input_border))
+                                .close_button(false)
+                                .child(
+                                    div()
+                                        .id("chat-image-content")
+                                        .role(gpui::Role::Group)
+                                        .aria_label("Image preview")
+                                        .relative()
+                                        .px(px(12.))
+                                        .pt(px(40.))
+                                        .pb(px(12.))
+                                        .child(
+                                            div()
+                                                .id("chat-image-padding")
+                                                .absolute()
+                                                .inset_0()
+                                                .on_click(|_, window, app| {
+                                                    window.close_dialog(app)
+                                                }),
+                                        )
+                                        .child(
+                                            div().w(width).h(height).occlude().child(
+                                                img(bitmap.clone())
+                                                    .id("chat-image-full")
+                                                    .debug_selector(|| "chat-image-full".into())
+                                                    .role(gpui::Role::Image)
+                                                    .aria_label(image.name.clone())
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            ),
+                                        )
+                                        .child(image_preview_close(&button_focus, palette)),
+                                )
+                                .on_close(move |_, window, _| {
+                                    let _ = window.drop_image(release.clone());
+                                })
+                        });
+                        window.focus(&close_focus, cx);
+                    }
                     Err(error) => {
                         selection.conversation.error =
                             Some(format!("Couldn’t preview {}. {error}", image.name));

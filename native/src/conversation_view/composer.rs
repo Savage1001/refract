@@ -439,7 +439,10 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
-        cx.update(initialize_app);
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
         let mut library = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
@@ -483,11 +486,33 @@ mod tests {
         let viewport = cx.update(|window, _| window.viewport_size());
         let dialog = cx.debug_bounds("dialog-0").unwrap();
         assert!((dialog.size.width - viewport.width * 0.9).abs() <= px(1.));
-        assert_eq!(
-            cx.debug_bounds("chat-image-full").unwrap().size,
-            gpui::size(px(2.), px(2.))
-        );
+        let full = cx.debug_bounds("chat-image-full").unwrap();
+        assert_eq!(full.size, gpui::size(px(2.), px(2.)));
+        let close = cx.debug_bounds("chat-image-close").unwrap();
+        assert_eq!(close.size, gpui::size(px(40.), px(32.)));
+        assert!((close.origin.y - dialog.origin.y - px(6.)).abs() <= px(1.));
+        assert!((dialog.right() - close.right() - px(9.)).abs() <= px(1.));
+
+        cx.simulate_click(full.center(), Modifiers::none());
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+        cx.simulate_click(dialog.center(), Modifiers::none());
+        cx.update(|window, app| assert!(!window.has_active_dialog(app)));
+        cx.refresh().unwrap();
+
+        cx.simulate_click(thumbnail.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| assert!(!window.has_active_dialog(app)));
+        cx.refresh().unwrap();
+
+        cx.simulate_click(thumbnail.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
         cx.simulate_keystrokes("escape");
+        cx.update(|window, app| assert!(!window.has_active_dialog(app)));
         cx.refresh().unwrap();
 
         cx.update(|window, app| {
