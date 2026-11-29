@@ -1,23 +1,28 @@
-use super::{Library, Palette, Selection};
+use super::{
+    Library, Palette, Selection,
+    workspace_motion::{LAYOUT_DURATION, layout_ease},
+};
 use crate::math_image::{self, MathImage};
 use gpui::{
-    Context, DragMoveEvent, Entity, EntityId, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Task, Window, div,
-    img, point, prelude::*, px, rgb, svg,
+    App, Context, DragMoveEvent, Entity, EntityId, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Size,
+    Task, Window, div, img, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::input::{EditorState, RopeExt};
 use katex_native::katex::KatexContext;
 use refract_native::outline::{TitlePart, sections, title_parts};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const EDIT_DELAY: Duration = Duration::from_millis(75);
@@ -35,7 +40,43 @@ pub(super) struct OutlinePane {
     request: Option<OutlineRequest>,
     resize: Option<(Pixels, Pixels)>,
     scroll: ScrollHandle,
+    toggle_focus: FocusHandle,
+    rows_focus: FocusHandle,
+    divider_focus: FocusHandle,
+    measurement: Rc<Cell<Option<OutlineMeasurement>>>,
+    motion: Cell<Option<OutlineMotion>>,
     pub(super) file_scroll: ScrollHandle,
+}
+
+#[derive(Clone, Copy)]
+struct OutlineMeasurement {
+    viewport: Size<Pixels>,
+    sidebar_width: Pixels,
+    height: Pixels,
+}
+
+#[derive(Clone, Copy)]
+struct OutlineMotion {
+    measurement: OutlineMeasurement,
+    from: Pixels,
+    to: Pixels,
+    start: Instant,
+    frame_time: Instant,
+    paused_at: Option<Instant>,
+}
+
+impl OutlineMotion {
+    fn height(self, now: Instant) -> Option<Pixels> {
+        let elapsed = self
+            .paused_at
+            .unwrap_or(now)
+            .saturating_duration_since(self.start);
+        if elapsed >= LAYOUT_DURATION {
+            return None;
+        }
+        let progress = layout_ease(elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32());
+        Some(self.from + (self.to - self.from) * progress)
+    }
 }
 
 struct OutlineRequest {
@@ -81,7 +122,7 @@ impl Render for OutlineDrag {
 }
 
 impl OutlinePane {
-    pub(super) fn new(projects: &Path) -> Self {
+    pub(super) fn new(projects: &Path, cx: &App) -> Self {
         let preferences = projects.with_file_name(".refract-native-outline-height");
         Self {
             expanded: true,
@@ -93,6 +134,11 @@ impl OutlinePane {
             request: None,
             resize: None,
             scroll: ScrollHandle::new(),
+            toggle_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+            rows_focus: cx.focus_handle(),
+            divider_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+            measurement: Rc::default(),
+            motion: Cell::default(),
             file_scroll: ScrollHandle::new(),
         }
     }
@@ -110,6 +156,8 @@ impl OutlinePane {
     }
 
     fn replace_rows(&mut self, rows: Vec<OutlineRow>, window: &mut Window) {
+        self.settle_motion();
+        self.measurement.set(None);
         let current_images: HashSet<_> = rows
             .iter()
             .flat_map(OutlineRow::images)
@@ -122,6 +170,61 @@ impl OutlinePane {
             }
         }
         self.rows = rows;
+    }
+
+    pub(super) fn settle_motion(&self) -> bool {
+        self.motion.take().is_some()
+    }
+
+    pub(super) fn hold_motion(&self) {
+        if let Some(mut motion) = self.motion.get()
+            && motion.paused_at.is_none()
+        {
+            motion.paused_at = Some(motion.frame_time);
+            self.motion.set(Some(motion));
+        }
+    }
+
+    pub(super) fn resume_motion(&self, cx: &App) -> bool {
+        let Some(mut motion) = self.motion.get() else {
+            return false;
+        };
+        let Some(paused_at) = motion.paused_at.take() else {
+            return false;
+        };
+        motion.start += cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(paused_at);
+        self.motion.set(Some(motion));
+        true
+    }
+
+    fn visible_height(
+        &self,
+        sidebar_width: Pixels,
+        skip: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Pixels, Pixels)> {
+        let mut motion = self.motion.get()?;
+        if skip
+            || motion.measurement.viewport != window.viewport_size()
+            || motion.measurement.sidebar_width != sidebar_width
+        {
+            self.settle_motion();
+            return None;
+        }
+        motion.frame_time = cx.background_executor().now();
+        let Some(height) = motion.height(motion.frame_time) else {
+            self.settle_motion();
+            return None;
+        };
+        self.motion.set(Some(motion));
+        if motion.paused_at.is_none() {
+            window.request_animation_frame();
+        }
+        Some((height, motion.measurement.height))
     }
 }
 
@@ -196,7 +299,8 @@ impl Library {
         self.reveal_workspace_pane(refract_native::workspace_layout::Pane::Editor, window, cx);
         let position = editor.read(cx).text().offset_to_position(offset);
         editor.update(cx, |editor, cx| {
-            editor.set_cursor_position(position, window, cx)
+            editor.unfold_at(position, cx);
+            editor.set_selected_range(offset..offset, cx);
         });
         if self.pdf_is_visible(window)
             && self
@@ -210,8 +314,12 @@ impl Library {
 
     fn resize_outline(&mut self, target: Pixels, cx: &mut Context<Self>) {
         let outline = &mut self.outline;
-        let maximum = (outline.scroll.bounds().size.height
-            + outline.file_scroll.bounds().size.height
+        let visible_height = outline
+            .motion
+            .take()
+            .and_then(|motion| motion.height(motion.frame_time))
+            .unwrap_or(outline.scroll.bounds().size.height);
+        let maximum = (visible_height + outline.file_scroll.bounds().size.height
             - MIN_FILE_TREE_HEIGHT)
             .max(MIN_OUTLINE_HEIGHT);
         outline.height = Some(target.clamp(MIN_OUTLINE_HEIGHT, maximum));
@@ -226,14 +334,74 @@ impl Library {
         }
     }
 
+    fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let outline = &mut self.outline;
+        outline.expanded = !outline.expanded;
+        if !outline.expanded
+            && (outline.rows_focus.contains_focused(window, cx)
+                || outline.divider_focus.is_focused(window))
+        {
+            window.focus(&outline.toggle_focus, cx);
+        }
+        let previous = outline.motion.take();
+        let viewport = window.viewport_size();
+        let sidebar_width = px(self
+            .workspace_layout
+            .sidebar_width(f32::from(viewport.width)));
+        if window.is_visible()
+            && !cx.reduce_motion()
+            && let Some(measurement) = outline
+                .measurement
+                .get()
+                .filter(|m| m.viewport == viewport && m.sidebar_width == sidebar_width)
+        {
+            let now = cx.background_executor().now();
+            let from =
+                previous
+                    .and_then(|motion| motion.height(now))
+                    .unwrap_or(if outline.expanded {
+                        px(0.)
+                    } else {
+                        measurement.height
+                    });
+            let to = if outline.expanded {
+                measurement.height
+            } else {
+                px(0.)
+            };
+            if (from - to).abs() >= px(0.5) {
+                outline.motion.set(Some(OutlineMotion {
+                    measurement,
+                    from,
+                    to,
+                    start: now,
+                    frame_time: now,
+                    paused_at: None,
+                }));
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn outline_pane(
         &self,
         selection: &Selection,
+        window: &Window,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let outline = &self.outline;
         let expanded = outline.expanded;
+        let viewport = window.viewport_size();
+        let sidebar_width = px(self
+            .workspace_layout
+            .sidebar_width(f32::from(viewport.width)));
+        let skip = cx.reduce_motion()
+            || !window.is_visible()
+            || (window.last_input_was_keyboard()
+                && self.sidebar_body_focus.contains_focused(window, cx)
+                && !outline.toggle_focus.is_focused(window));
+        let motion = outline.visible_height(sidebar_width, skip, window, cx);
         let mode = if palette.canvas == 0x0a0a0a {
             Theme::Dark
         } else {
@@ -256,7 +424,10 @@ impl Library {
                 div()
                     .id("outline-toggle")
                     .debug_selector(|| "outline-toggle".into())
-                    .tab_index(1)
+                    .role(gpui::Role::Button)
+                    .aria_label("Outline")
+                    .aria_expanded(expanded)
+                    .track_focus(&outline.toggle_focus)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -279,36 +450,58 @@ impl Library {
                             .text_color(rgb(palette.sidebar_muted)),
                     )
                     .child(crate::tracked_label::tracked_label("OUTLINE", 0.05))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.outline.expanded = !view.outline.expanded;
-                        cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                            view.outline.expanded = !view.outline.expanded;
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(cx.listener(|view, _, window, cx| view.toggle_outline(window, cx))),
             )
             .when(expanded, |panel| {
-                panel.child(self.outline_divider(palette, cx)).child(
-                    div()
-                        .id("outline-list")
-                        .debug_selector(|| "outline-list".into())
-                        .track_scroll(&outline.scroll)
-                        .min_h(px(0.))
-                        .overflow_y_scroll()
-                        .when_some(outline.height, |list, height| list.h(height))
-                        .when(selection.file.is_some(), |list| {
-                            list.children(
-                                outline
-                                    .rows
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(index, row)| outline_row(row, index, mode, palette, cx)),
-                            )
-                        }),
-                )
+                panel.child(self.outline_divider(palette, cx))
+            })
+            .when(expanded || motion.is_some(), |panel| {
+                let scroll = outline.scroll.clone();
+                let measurement = outline.measurement.clone();
+                let list = div()
+                    .when(motion.is_none(), |list| {
+                        list.on_children_prepainted(move |_, _, _| {
+                            measurement.set(Some(OutlineMeasurement {
+                                viewport,
+                                sidebar_width,
+                                height: scroll.bounds().size.height,
+                            }));
+                        })
+                    })
+                    .id("outline-list")
+                    .debug_selector(|| "outline-list".into())
+                    .track_scroll(&outline.scroll)
+                    .min_h(px(0.))
+                    .on_scroll(cx.listener(|view, _, _, cx| {
+                        if view.outline.settle_motion() {
+                            cx.notify();
+                        }
+                    }))
+                    .when(expanded, |list| {
+                        list.track_focus(&outline.rows_focus).overflow_y_scroll()
+                    })
+                    .when(!expanded, |list| list.overflow_hidden())
+                    .when_some(
+                        motion.map(|(_, full)| full).or(outline.height),
+                        |list, height| list.h(height),
+                    )
+                    .when(selection.file.is_some(), |list| {
+                        list.children(outline.rows.iter().enumerate().map(|(index, row)| {
+                            outline_row(row, index, mode, palette, expanded, cx)
+                        }))
+                    });
+                if let Some((visible, _)) = motion {
+                    panel.child(
+                        div()
+                            .flex_none()
+                            .h(visible)
+                            .min_h(px(0.))
+                            .overflow_hidden()
+                            .child(list),
+                    )
+                } else {
+                    panel.child(list)
+                }
             })
     }
 
@@ -321,7 +514,7 @@ impl Library {
             .left_0()
             .right_0()
             .h(px(9.))
-            .tab_index(1)
+            .track_focus(&self.outline.divider_focus)
             .cursor_row_resize()
             .border_b_1()
             .border_color(gpui::transparent_black())
@@ -383,24 +576,33 @@ fn outline_row(
     index: usize,
     theme: Theme,
     palette: Palette,
+    interactive: bool,
     cx: &Context<Library>,
 ) -> impl IntoElement {
     div()
         .id(("outline-row", index))
         .debug_selector(|| format!("outline-row-{index}"))
-        .tab_index(1)
         .w_full()
         .rounded(px(6.))
         .border_1()
         .border_color(gpui::transparent_black())
         .px(px(20.))
         .py(px(6.))
-        .cursor_pointer()
         .flex()
         .flex_wrap()
         .items_baseline()
-        .hover(move |style| style.bg(rgb(palette.selection)))
-        .focus(move |style| style.bg(rgb(palette.selection)))
+        .when(interactive, |row_element| {
+            row_element
+                .role(gpui::Role::Button)
+                .aria_label(row.title.clone())
+                .tab_index(1)
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(palette.selection)))
+                .focus(move |style| style.bg(rgb(palette.selection)))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.select_outline_row(index, window, cx)
+                }))
+        })
         .children(row.label.iter().map(|part| {
             match part {
                 OutlineLabel::Text(text) => div()
@@ -420,14 +622,6 @@ fn outline_row(
                         .top(formula.depth)
                         .into_any_element()
                 }
-            }
-        }))
-        .on_click(
-            cx.listener(move |view, _, window, cx| view.select_outline_row(index, window, cx)),
-        )
-        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                view.select_outline_row(index, window, cx);
             }
         }))
 }
@@ -592,21 +786,65 @@ mod tests {
         cx.refresh().unwrap();
         let shorter = cx.debug_bounds("outline-list").unwrap().size.height;
         assert!(shorter <= initial - px(90.));
-        assert_eq!(OutlinePane::new(&projects).height, Some(shorter));
+        assert_eq!(
+            read_height(&projects.with_file_name(".refract-native-outline-height")),
+            Some(shorter)
+        );
         let divider = cx.debug_bounds("outline-resize").unwrap().center();
         cx.simulate_click(divider, Modifiers::none());
         cx.simulate_keystrokes("up");
         cx.refresh().unwrap();
         let taller = cx.debug_bounds("outline-list").unwrap().size.height;
         assert_eq!(taller, shorter + px(10.));
-        let toggle = cx.debug_bounds("outline-toggle").unwrap().center();
-        cx.simulate_click(toggle, Modifiers::none());
+        let opened = cx.debug_bounds("outline-toggle").unwrap();
+        let workspace = cx.debug_bounds("workspace-resize").unwrap();
+        let row = cx.debug_bounds("outline-row-1").unwrap();
+        cx.simulate_click(row.center(), Modifiers::none());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                assert!(view.outline.rows_focus.contains_focused(window, cx));
+                view.toggle_outline(window, cx);
+                assert!(view.outline.toggle_focus.is_focused(window));
+            });
+        });
         cx.refresh().unwrap();
-        cx.update(|_, app| assert!(!library.read(app).outline.expanded));
-        let toggle = cx.debug_bounds("outline-toggle").unwrap().center();
-        cx.simulate_click(toggle, Modifiers::none());
+        assert_eq!(cx.debug_bounds("outline-toggle").unwrap(), opened);
+        cx.update(|window, app| {
+            let outline = &library.read(app).outline;
+            assert!(!outline.expanded);
+            assert!(outline.motion.get().is_some());
+            let nodes = gpui::base::test_support::snapshots(window);
+            assert!(!nodes.iter().any(|node| node.label() == Some("Section 2")));
+        });
+
+        cx.executor().advance_clock(LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
         cx.refresh().unwrap();
-        cx.update(|_, app| assert!(library.read(app).outline.expanded));
+        let midpoint = cx.debug_bounds("outline-toggle").unwrap();
+        assert!(
+            midpoint.top() > opened.top(),
+            "outline top stayed at {midpoint:?} from {opened:?}"
+        );
+        assert_eq!(cx.debug_bounds("workspace-resize").unwrap(), workspace);
+
+        cx.simulate_mouse_down(midpoint.center(), MouseButton::Left, Modifiers::none());
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("outline-toggle").unwrap(), midpoint);
+        cx.simulate_mouse_up(midpoint.center(), MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let reversed = cx.debug_bounds("outline-toggle").unwrap();
+        assert!((reversed.top() - midpoint.top()).abs() <= px(1.));
+        cx.update(|_, app| {
+            assert!(library.read(app).outline.expanded);
+            app.set_reduce_motion(true);
+        });
+        cx.refresh().unwrap();
         assert_eq!(cx.debug_bounds("outline-list").unwrap().size.height, taller);
+        assert_eq!(cx.debug_bounds("outline-toggle").unwrap(), opened);
+        cx.simulate_click(opened.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("outline-list").is_none());
     }
 }

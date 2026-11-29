@@ -200,7 +200,8 @@ impl Library {
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let label = if self.workspace_layout.sidebar_collapsed {
+        let collapsed = self.workspace_layout.sidebar_collapsed;
+        let label = if collapsed {
             "Expand sidebar"
         } else {
             "Collapse sidebar"
@@ -209,6 +210,7 @@ impl Library {
             .id("collapse-sidebar")
             .role(gpui::Role::Button)
             .aria_label(label)
+            .aria_expanded(!collapsed)
             .debug_selector(|| "collapse-sidebar".to_owned())
             .track_focus(&self.sidebar_collapse_focus)
             .size(px(28.))
@@ -227,10 +229,22 @@ impl Library {
             .hover(move |style| style.bg(rgb(palette.selection)))
             .focus(move |style| style.border_1().border_color(rgb(palette.focus)))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.workspace_layout.sidebar_collapsed = !view.workspace_layout.sidebar_collapsed;
-                cx.notify();
-            }))
+            .on_click(cx.listener(|view, _, window, cx| view.toggle_sidebar(window, cx)))
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let collapsed = !self.workspace_layout.sidebar_collapsed;
+        self.workspace_layout.sidebar_collapsed = collapsed;
+        if collapsed {
+            self.outline.settle_motion();
+            if self.sidebar_body_focus.contains_focused(window, cx)
+                || self.sidebar_resize_focus.is_focused(window)
+                || self.home_focus.is_focused(window)
+            {
+                window.focus(&self.sidebar_collapse_focus, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn workspace_divider(
@@ -250,6 +264,9 @@ impl Library {
             .id(id)
             .debug_selector(|| id.to_owned())
             .tab_index(4)
+            .when(divider == Divider::Sidebar, |handle| {
+                handle.track_focus(&self.sidebar_resize_focus)
+            })
             .flex_none()
             .when(horizontal, |handle| {
                 handle
@@ -391,5 +408,20 @@ mod tests {
             keystroke: Keystroke::parse("enter").unwrap(),
         });
         cx.update(|window, app| assert!(library.read(app).pdf_is_visible(window)));
+
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                window.focus(&view.sidebar_resize_focus, cx);
+                view.toggle_sidebar(window, cx);
+                assert!(view.sidebar_collapse_focus.is_focused(window));
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("sidebar-resize").is_none());
+        assert!(cx.debug_bounds("outline-toggle").is_none());
+        let collapse = cx.debug_bounds("collapse-sidebar").unwrap().center();
+        cx.simulate_click(collapse, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("sidebar-resize").is_some());
     }
 }

@@ -161,6 +161,8 @@ struct Library {
     divider_drag: Option<DividerDrag>,
     preview_pane_focus: FocusHandle,
     sidebar_collapse_focus: FocusHandle,
+    sidebar_body_focus: FocusHandle,
+    sidebar_resize_focus: FocusHandle,
     last_tool: WorkspaceTool,
 }
 
@@ -280,13 +282,19 @@ impl Library {
         window.focus(&focus_handle, cx);
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() && view.outline.settle_motion() {
+                cx.notify();
+            }
+        })
+        .detach();
         gpui_component::Theme::sync_system_appearance(Some(window), cx);
         cx.observe_window_appearance(window, |_, window, cx| {
             gpui_component::Theme::sync_system_appearance(Some(window), cx);
             cx.notify();
         })
         .detach();
-        let outline = OutlinePane::new(&projects_dir);
+        let outline = OutlinePane::new(&projects_dir, cx);
         let project_query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search")
@@ -362,6 +370,8 @@ impl Library {
             divider_drag: None,
             preview_pane_focus: cx.focus_handle().tab_stop(true).tab_index(3),
             sidebar_collapse_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+            sidebar_body_focus: cx.focus_handle(),
+            sidebar_resize_focus: cx.focus_handle().tab_stop(true).tab_index(4),
             last_tool: WorkspaceTool::Logs,
         }
     }
@@ -1905,6 +1915,9 @@ impl Library {
     ) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
         let collapsed = self.workspace_layout.sidebar_collapsed;
+        if collapsed || selection.conversation.sidebar_open {
+            self.outline.settle_motion();
+        }
         let sidebar = self.workspace_layout.sidebar_width(width);
         let editor_width = self.workspace_layout.editor_width(width);
         let visible = self.displayed_panes(selection, width);
@@ -2105,6 +2118,8 @@ impl Library {
                     .min_h(px(0.))
                     .child(
                         div()
+                            .id("project-sidebar-body")
+                            .track_focus(&self.sidebar_body_focus)
                             .w(px(sidebar))
                             .flex_none()
                             .flex()
@@ -2136,10 +2151,36 @@ impl Library {
                                     .child(self.project_sidebar_tabs(selection, palette, cx))
                                     .when(!selection.conversation.sidebar_open, |sidebar| {
                                         sidebar
+                                            .capture_any_mouse_down(cx.listener(
+                                                |view, event: &gpui::MouseDownEvent, _, _| {
+                                                    if event.button == gpui::MouseButton::Left {
+                                                        view.outline.hold_motion();
+                                                    }
+                                                },
+                                            ))
+                                            .capture_any_mouse_up(cx.listener(
+                                                |view, event: &gpui::MouseUpEvent, _, cx| {
+                                                    if event.button == gpui::MouseButton::Left
+                                                        && view.outline.resume_motion(cx)
+                                                    {
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_up_out(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(|view, _, _, cx| {
+                                                    if view.outline.resume_motion(cx) {
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )
                                             .children(selection.file_action_error.clone())
                                             .child(self.file_search_panel(selection, palette, cx))
                                             .child(self.file_tree(selection, palette, cx))
-                                            .child(self.outline_pane(selection, palette, cx))
+                                            .child(
+                                                self.outline_pane(selection, window, palette, cx),
+                                            )
                                     })
                                     .when(selection.conversation.sidebar_open, |sidebar| {
                                         sidebar
@@ -2207,7 +2248,12 @@ impl Library {
             .flex_1()
             .min_h(px(48.))
             .pt(px(10.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .on_scroll(cx.listener(|view, _, _, cx| {
+                if view.outline.settle_motion() {
+                    cx.notify();
+                }
+            }));
         match &selection.tree {
             None => tree.child(div().text_color(rgb(palette.muted)).child("Loading files…")),
             Some(Err(error)) => tree.child(format!("Couldn’t list project files: {error}")),

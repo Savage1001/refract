@@ -6,8 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DURATION: Duration = Duration::from_millis(200);
+pub(super) const LAYOUT_DURATION: Duration = Duration::from_millis(200);
 const ENTRY_OPACITY: f32 = 0.82;
+
+pub(super) fn layout_ease(progress: f32) -> f32 {
+    cubic_bezier(0.2, 0.7, 0.2, 1.0)(progress)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Surface {
@@ -32,12 +36,11 @@ struct Fade {
 impl Fade {
     fn opacity(self, now: Instant) -> Option<f32> {
         let elapsed = now.saturating_duration_since(self.start);
-        if elapsed >= DURATION {
+        if elapsed >= LAYOUT_DURATION {
             return None;
         }
-        let progress = elapsed.as_secs_f32() / DURATION.as_secs_f32();
-        let ease = cubic_bezier(0.2, 0.7, 0.2, 1.0);
-        Some(self.from + (1.0 - self.from) * ease(progress))
+        let progress = elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32();
+        Some(self.from + (1.0 - self.from) * layout_ease(progress))
     }
 }
 
@@ -216,7 +219,7 @@ mod tests {
         let no_focus = |_| false;
         let motion = timeline.frame(start, None, Some(Surface::PdfPages), shown, no_focus);
         assert_eq!(motion.for_surface(Surface::PdfPages), Some(ENTRY_OPACITY));
-        let halfway = start + DURATION / 2;
+        let halfway = start + LAYOUT_DURATION / 2;
         let motion = timeline.frame(halfway, None, None, shown, no_focus);
         let pdf_opacity = motion.for_surface(Surface::PdfPages).unwrap();
         assert!(pdf_opacity > ENTRY_OPACITY && pdf_opacity < 1.0);
@@ -233,7 +236,7 @@ mod tests {
         );
         assert_eq!(motion.for_surface(Surface::Shell), Some(pdf_opacity));
         assert_eq!(motion.for_surface(Surface::PdfPages), None);
-        let motion = timeline.frame(halfway + DURATION, None, None, shown, no_focus);
+        let motion = timeline.frame(halfway + LAYOUT_DURATION, None, None, shown, no_focus);
         assert!(motion.0.is_none());
     }
 
@@ -247,7 +250,7 @@ mod tests {
         let shown = |_| true;
         let no_focus = |_| false;
         timeline.frame(start, Some(layout), None, shown, no_focus);
-        let halfway = start + DURATION / 2;
+        let halfway = start + LAYOUT_DURATION / 2;
         let motion = timeline.frame(halfway, None, Some(Surface::Tools), shown, no_focus);
         assert!(motion.for_surface(Surface::Shell).unwrap() > ENTRY_OPACITY);
         assert_eq!(motion.for_surface(Surface::Tools), None);
