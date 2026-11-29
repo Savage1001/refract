@@ -518,11 +518,17 @@ impl PdfViewport {
         self.loading_document || !self.layout.pages.is_empty() || self.error.is_some()
     }
 
+    pub(super) fn has_document(&self) -> bool {
+        !self.layout.pages.is_empty()
+    }
+
     pub(super) fn content(
         &self,
         status: Option<&'static str>,
         palette: Palette,
         sync_ready: bool,
+        pages_focus: &FocusHandle,
+        pages_opacity: Option<f32>,
         cx: &Context<Library>,
     ) -> impl IntoElement {
         let scroll = self.scroll.clone();
@@ -590,6 +596,11 @@ impl PdfViewport {
                             )
                             .child(
                                 div()
+                                    .id("pdf-pages")
+                                    .track_focus(pages_focus)
+                                    .when_some(pages_opacity, |pages, opacity| {
+                                        pages.opacity(opacity)
+                                    })
                                     .relative()
                                     .flex_none()
                                     .w(px(self.layout.width))

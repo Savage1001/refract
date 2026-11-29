@@ -70,6 +70,7 @@ mod version_view;
 #[cfg(windows)]
 mod window_chrome;
 mod workspace_layout_view;
+mod workspace_motion;
 mod workspace_tools;
 use asset_view::{AssetPreview, LoadedFile, load_file};
 use build_log_view::BuildLogView;
@@ -95,6 +96,7 @@ use settings_view::SettingsView;
 use synctex_view::RunningSync;
 use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
+use workspace_motion::{Surface, WorkspaceMotion};
 use workspace_tools::WorkspaceTool;
 
 actions!(editor, [SaveSource]);
@@ -175,8 +177,7 @@ struct Selection {
     asset_preview: Option<AssetPreview>,
     tabs: Vec<FileTab>,
     tool: Option<WorkspaceTool>,
-    tool_body_focus: FocusHandle,
-    tool_body_fade: workspace_tools::ToolBodyFade,
+    workspace_motion: WorkspaceMotion,
     tools_expanded: Option<bool>,
     project_info: Option<ProjectInfoState>,
     build_logs: Option<BuildLogView>,
@@ -395,8 +396,7 @@ impl Library {
             asset_preview: None,
             tabs: Vec::new(),
             tool: None,
-            tool_body_focus: cx.focus_handle(),
-            tool_body_fade: workspace_tools::ToolBodyFade::default(),
+            workspace_motion: WorkspaceMotion::new(cx),
             tools_expanded: None,
             project_info: None,
             build_logs: None,
@@ -1910,6 +1910,69 @@ impl Library {
         let visible = self.displayed_panes(selection, width);
         let left = visible.editor || visible.agent;
         let split = left && (visible.preview || selection.tool.is_some());
+        let opacity = selection
+            .workspace_motion
+            .frame(selection, visible, window, cx);
+        let shell = div()
+            .id("workspace-shell")
+            .track_focus(&selection.workspace_motion.shell_focus)
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when_some(opacity.for_surface(Surface::Shell), |shell, opacity| {
+                shell.opacity(opacity)
+            })
+            .when(left, |shell| {
+                shell.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .when(split, |pane| pane.w(px(editor_width)).flex_none())
+                        .when(!split, |pane| pane.flex_1())
+                        .when(visible.editor, |pane| {
+                            pane.child(self.source_pane(selection, width, palette, cx))
+                        })
+                        .when(visible.agent, |pane| {
+                            pane.child(self.conversation_pane(
+                                selection,
+                                visible.editor,
+                                window,
+                                palette,
+                                opacity.for_surface(Surface::ChatMessages),
+                                cx,
+                            ))
+                        }),
+                )
+            })
+            .when(split, |shell| {
+                shell.child(self.workspace_divider(Divider::Editor, editor_width, palette, cx))
+            })
+            .when_some(selection.tool, |shell, tool| {
+                shell.child(self.workspace_tools_pane(
+                    selection,
+                    tool,
+                    palette,
+                    opacity.for_surface(Surface::Tools),
+                    cx,
+                ))
+            })
+            .when(visible.preview, |shell| {
+                let pane_width = if split {
+                    width - sidebar - editor_width
+                } else {
+                    width - sidebar
+                };
+                shell.child(self.compile_pane(
+                    selection,
+                    pane_width,
+                    palette,
+                    opacity.for_surface(Surface::PdfPages),
+                    cx,
+                ))
+            });
         let home = div()
             .id("home")
             .role(gpui::Role::Button)
@@ -2087,48 +2150,7 @@ impl Library {
                     .when(!collapsed, |body| {
                         body.child(self.workspace_divider(Divider::Sidebar, sidebar, palette, cx))
                     })
-                    .when(left, |body| {
-                        body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w(px(0.))
-                                .min_h(px(0.))
-                                .when(split, |pane| pane.w(px(editor_width)).flex_none())
-                                .when(!split, |pane| pane.flex_1())
-                                .when(visible.editor, |pane| {
-                                    pane.child(self.source_pane(selection, width, palette, cx))
-                                })
-                                .when(visible.agent, |pane| {
-                                    pane.child(self.conversation_pane(
-                                        selection,
-                                        visible.editor,
-                                        window,
-                                        palette,
-                                        cx,
-                                    ))
-                                }),
-                        )
-                    })
-                    .when(split, |body| {
-                        body.child(self.workspace_divider(
-                            Divider::Editor,
-                            editor_width,
-                            palette,
-                            cx,
-                        ))
-                    })
-                    .when_some(selection.tool, |body, tool| {
-                        body.child(self.workspace_tools_pane(selection, tool, window, palette, cx))
-                    })
-                    .when(visible.preview, |body| {
-                        let pane_width = if split {
-                            width - sidebar - editor_width
-                        } else {
-                            width - sidebar
-                        };
-                        body.child(self.compile_pane(selection, pane_width, palette, cx))
-                    }),
+                    .child(shell),
             )
     }
 

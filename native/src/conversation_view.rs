@@ -642,6 +642,7 @@ impl Library {
         editor_shown: bool,
         window: &Window,
         palette: Palette,
+        messages_opacity: Option<f32>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let pane = &selection.conversation;
@@ -734,6 +735,10 @@ impl Library {
                 }
             })
             .id("chat-messages")
+            .track_focus(&selection.workspace_motion.chat_messages_focus)
+            .when_some(messages_opacity, |messages, opacity| {
+                messages.opacity(opacity)
+            })
             .role(gpui::Role::Group)
             .aria_label("Conversation messages")
             .relative()

@@ -1,0 +1,333 @@
+use super::{Selection, WorkspaceTool};
+use gpui::{App, FocusHandle, Window, base::animation::cubic_bezier};
+use refract_native::workspace_layout::PaneVisibility;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+const DURATION: Duration = Duration::from_millis(200);
+const ENTRY_OPACITY: f32 = 0.82;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Surface {
+    Shell,
+    Tools,
+    PdfPages,
+    ChatMessages,
+}
+
+#[derive(Clone, Copy)]
+struct LayoutChange {
+    focus_safe_surface: Option<Surface>,
+}
+
+#[derive(Clone, Copy)]
+struct Fade {
+    surface: Surface,
+    start: Instant,
+    from: f32,
+}
+
+impl Fade {
+    fn opacity(self, now: Instant) -> Option<f32> {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= DURATION {
+            return None;
+        }
+        let progress = elapsed.as_secs_f32() / DURATION.as_secs_f32();
+        let ease = cubic_bezier(0.2, 0.7, 0.2, 1.0);
+        Some(self.from + (1.0 - self.from) * ease(progress))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct WorkspaceOpacity(Option<(Surface, f32)>);
+
+impl WorkspaceOpacity {
+    pub(super) fn for_surface(self, surface: Surface) -> Option<f32> {
+        self.0
+            .filter(|(target, _)| *target == surface)
+            .map(|(_, opacity)| opacity)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Timeline(Option<Fade>);
+
+impl Timeline {
+    fn frame(
+        &mut self,
+        now: Instant,
+        layout: Option<LayoutChange>,
+        entry: Option<Surface>,
+        visible: impl Fn(Surface) -> bool,
+        keyboard_focused: impl Fn(Surface) -> bool,
+    ) -> WorkspaceOpacity {
+        // A pane may already be hidden by the new layout. Its last opacity
+        // still determines where an interrupting transition should start.
+        let previous = self.0.filter(|fade| !keyboard_focused(fade.surface));
+        let sampled = previous.and_then(|fade| fade.opacity(now));
+        let available = |surface| visible(surface) && !keyboard_focused(surface);
+        self.0 = if let Some(layout) = layout {
+            let surface = if keyboard_focused(Surface::Shell) {
+                layout.focus_safe_surface
+            } else {
+                Some(Surface::Shell)
+            };
+            surface
+                .filter(|&surface| available(surface))
+                .map(|surface| Fade {
+                    surface,
+                    start: now,
+                    from: sampled.unwrap_or(ENTRY_OPACITY),
+                })
+        } else if sampled.is_some() && previous.is_some_and(|fade| visible(fade.surface)) {
+            previous
+        } else {
+            entry
+                .filter(|&surface| available(surface))
+                .map(|surface| Fade {
+                    surface,
+                    start: now,
+                    from: ENTRY_OPACITY,
+                })
+        };
+        WorkspaceOpacity(
+            self.0
+                .and_then(|fade| fade.opacity(now).map(|opacity| (fade.surface, opacity))),
+        )
+    }
+}
+
+pub(super) struct WorkspaceMotion {
+    timeline: Cell<Timeline>,
+    layout: Cell<Option<LayoutChange>>,
+    tools_entry: Cell<bool>,
+    last_tools_expanded: Cell<Option<bool>>,
+    pdf_seen: Cell<bool>,
+    pub(super) shell_focus: FocusHandle,
+    pub(super) tools_focus: FocusHandle,
+    pub(super) pdf_focus: FocusHandle,
+    pub(super) chat_messages_focus: FocusHandle,
+}
+
+impl WorkspaceMotion {
+    pub(super) fn new(cx: &App) -> Self {
+        Self {
+            timeline: Cell::default(),
+            layout: Cell::default(),
+            tools_entry: Cell::default(),
+            last_tools_expanded: Cell::default(),
+            pdf_seen: Cell::default(),
+            shell_focus: cx.focus_handle(),
+            tools_focus: cx.focus_handle(),
+            pdf_focus: cx.focus_handle(),
+            chat_messages_focus: cx.focus_handle(),
+        }
+    }
+
+    pub(super) fn request_layout(&self, focus_safe_surface: Option<Surface>) {
+        self.layout.set(Some(LayoutChange { focus_safe_surface }));
+    }
+
+    pub(super) fn request_tools_entry(&self) {
+        self.tools_entry.set(true);
+    }
+
+    pub(super) fn clear_tools_entry(&self) {
+        self.tools_entry.set(false);
+    }
+
+    pub(super) fn frame(
+        &self,
+        selection: &Selection,
+        panes: PaneVisibility,
+        window: &Window,
+        cx: &App,
+    ) -> WorkspaceOpacity {
+        let expanded = selection.tool.map(|_| selection.expanded_tools());
+        let previous_expanded = self.last_tools_expanded.replace(expanded);
+        let layout = self.layout.take().or_else(|| {
+            (expanded.is_some() && previous_expanded.is_some() && expanded != previous_expanded)
+                .then_some(LayoutChange {
+                    focus_safe_surface: Some(Surface::Tools),
+                })
+        });
+        let tools_ready = match selection.tool {
+            Some(WorkspaceTool::ProjectInfo | WorkspaceTool::Logs) => true,
+            Some(WorkspaceTool::Versions) => selection.versions.is_some(),
+            Some(WorkspaceTool::Comments) => selection.comments.is_some(),
+            None => false,
+        };
+        let pdf_ready = selection.build.preview.has_document();
+        let pdf_entry = pdf_ready && !self.pdf_seen.replace(true);
+        let entry = if tools_ready && self.tools_entry.take() {
+            Some(Surface::Tools)
+        } else if panes.preview && pdf_entry {
+            Some(Surface::PdfPages)
+        } else {
+            None
+        };
+        if cx.reduce_motion() || !window.is_visible() {
+            self.timeline.set(Timeline::default());
+            return WorkspaceOpacity::default();
+        }
+        let visible = |surface| match surface {
+            Surface::Shell => true,
+            Surface::Tools => selection.tool.is_some(),
+            Surface::PdfPages => panes.preview && pdf_ready,
+            Surface::ChatMessages => panes.agent,
+        };
+        let keyboard_focused = |surface| {
+            let focus = match surface {
+                Surface::Shell => &self.shell_focus,
+                Surface::Tools => &self.tools_focus,
+                Surface::PdfPages => &self.pdf_focus,
+                Surface::ChatMessages => &self.chat_messages_focus,
+            };
+            window.last_input_was_keyboard() && focus.contains_focused(window, cx)
+        };
+        let mut timeline = self.timeline.get();
+        let frame = timeline.frame(
+            cx.background_executor().now(),
+            layout,
+            entry,
+            visible,
+            keyboard_focused,
+        );
+        self.timeline.set(timeline);
+        if frame.0.is_some() {
+            window.request_animation_frame();
+        }
+        frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_layout_takes_over_a_pdf_fade_at_its_current_opacity() {
+        let mut timeline = Timeline::default();
+        let start = Instant::now();
+        let shown = |_| true;
+        let no_focus = |_| false;
+        let motion = timeline.frame(start, None, Some(Surface::PdfPages), shown, no_focus);
+        assert_eq!(motion.for_surface(Surface::PdfPages), Some(ENTRY_OPACITY));
+        let halfway = start + DURATION / 2;
+        let motion = timeline.frame(halfway, None, None, shown, no_focus);
+        let pdf_opacity = motion.for_surface(Surface::PdfPages).unwrap();
+        assert!(pdf_opacity > ENTRY_OPACITY && pdf_opacity < 1.0);
+
+        let layout = LayoutChange {
+            focus_safe_surface: None,
+        };
+        let motion = timeline.frame(
+            halfway,
+            Some(layout),
+            None,
+            |surface| surface != Surface::PdfPages,
+            no_focus,
+        );
+        assert_eq!(motion.for_surface(Surface::Shell), Some(pdf_opacity));
+        assert_eq!(motion.for_surface(Surface::PdfPages), None);
+        let motion = timeline.frame(halfway + DURATION, None, None, shown, no_focus);
+        assert!(motion.0.is_none());
+    }
+
+    #[test]
+    fn delayed_tools_entry_yields_to_layout_and_keyboard_focus_protects_the_active_surface() {
+        let mut timeline = Timeline::default();
+        let start = Instant::now();
+        let layout = LayoutChange {
+            focus_safe_surface: Some(Surface::Tools),
+        };
+        let shown = |_| true;
+        let no_focus = |_| false;
+        timeline.frame(start, Some(layout), None, shown, no_focus);
+        let halfway = start + DURATION / 2;
+        let motion = timeline.frame(halfway, None, Some(Surface::Tools), shown, no_focus);
+        assert!(motion.for_surface(Surface::Shell).unwrap() > ENTRY_OPACITY);
+        assert_eq!(motion.for_surface(Surface::Tools), None);
+
+        let focus_in_tabs = |surface| surface == Surface::Shell;
+        let motion = timeline.frame(halfway, Some(layout), None, shown, focus_in_tabs);
+        assert_eq!(motion.for_surface(Surface::Shell), None);
+        assert_eq!(motion.for_surface(Surface::Tools), Some(ENTRY_OPACITY));
+        let motion = timeline.frame(halfway, None, None, shown, |surface| {
+            matches!(surface, Surface::Shell | Surface::Tools)
+        });
+        assert!(motion.0.is_none());
+        let motion = timeline.frame(halfway, None, None, shown, no_focus);
+        assert!(motion.0.is_none());
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn workspace_layout_commits_before_the_fade_and_settles_for_keyboard_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{Library, Root, initialize_app};
+        use gpui::{AppContext, Focusable, Modifiers};
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = refract_native::create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx))
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let preview_button = cx.debug_bounds("pane-preview").unwrap().center();
+        cx.simulate_click(preview_button, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let view = library.read(app);
+            assert!(!view.pdf_is_visible(window));
+            let motion = &view.selection.as_ref().unwrap().workspace_motion;
+            assert_eq!(motion.timeline.get().0.unwrap().surface, Surface::Shell);
+            let shell_focus = motion.shell_focus.clone();
+            let focus = view.active_editor().unwrap().read(app).focus_handle(app);
+            window.focus(&focus, app);
+            assert!(shell_focus.contains_focused(window, app));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let view = library.read(app);
+            let motion = &view.selection.as_ref().unwrap().workspace_motion;
+            let focus = view.active_editor().unwrap().read(app).focus_handle(app);
+            assert!(focus.is_focused(window));
+            assert!(motion.timeline.get().0.is_none());
+            app.set_reduce_motion(true);
+        });
+
+        cx.simulate_click(preview_button, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let view = library.read(app);
+            assert!(view.pdf_is_visible(window));
+            assert!(
+                view.selection
+                    .as_ref()
+                    .unwrap()
+                    .workspace_motion
+                    .timeline
+                    .get()
+                    .0
+                    .is_none()
+            );
+        });
+    }
+}

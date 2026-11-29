@@ -181,6 +181,7 @@ impl Library {
         selection: &Selection,
         pane_width: f32,
         palette: Palette,
+        pages_opacity: Option<f32>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let build = &selection.build;
@@ -218,6 +219,8 @@ impl Library {
                     status,
                     palette,
                     build.pdf().is_some() && self.sync_task.is_none(),
+                    &selection.workspace_motion.pdf_focus,
+                    pages_opacity,
                     cx,
                 )
                 .into_any_element()

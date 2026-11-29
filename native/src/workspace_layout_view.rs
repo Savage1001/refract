@@ -1,4 +1,4 @@
-use super::{Library, Palette, Selection};
+use super::{Library, Palette, Selection, workspace_motion::Surface};
 use gpui::{
     Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render, Window, div,
     prelude::*, px, rgb, svg,
@@ -60,6 +60,7 @@ impl Library {
         let width = f32::from(window.viewport_size().width);
         let displayed = self.displayed_panes(selection, width);
         let previous = self.workspace_layout.panes;
+        selection.workspace_motion.request_layout(None);
         self.close_workspace_tools(cx);
         self.workspace_layout.toggle(pane, width, displayed);
         self.save_panes(previous);
@@ -90,6 +91,11 @@ impl Library {
     }
 
     pub(super) fn expand_workspace_chat(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if let Some(selection) = &self.selection {
+            selection
+                .workspace_motion
+                .request_layout(Some(Surface::ChatMessages));
+        }
         let previous = self.workspace_layout.panes;
         self.close_workspace_tools(cx);
         self.workspace_layout.expand_chat(expanded);
