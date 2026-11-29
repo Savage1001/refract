@@ -1,6 +1,6 @@
 use super::{Library, RefractAssets, Root, initialize_app};
 use gpui::{
-    AnyWindowHandle, App, AppContext, HeadlessAppContext, Window,
+    AnyWindowHandle, App, AppContext, ElementId, HeadlessAppContext, Window,
     platform::{current_headless_renderer, current_platform},
     px, size,
     test::TestWindowExt,
@@ -70,9 +70,33 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         initialize_app(app);
         app.set_reduce_motion(true);
     });
+    let compact = capture_viewport(&mut cx, &projects, output, screenshots, &ids, true)?;
+    let desktop = capture_viewport(&mut cx, &projects, output, screenshots, &ids, false)?;
+    fs::write(
+        output.join("native-layout.json"),
+        serde_json::to_vec_pretty(&json!({
+            "imageCaptureError": renderer_error,
+            "fontFamily": cx.update(|cx| gpui_component::Theme::global(cx).font_family.to_string()),
+            "monospaceFamily": super::monospace_font(),
+            "compact": compact,
+            "desktop": desktop,
+        }))?,
+    )?;
+    Ok(())
+}
+
+fn capture_viewport(
+    cx: &mut HeadlessAppContext,
+    projects: &Path,
+    output: &Path,
+    screenshots: bool,
+    ids: &[String],
+    compact: bool,
+) -> Result<Value, Box<dyn Error>> {
+    let (width, height) = if compact { (900., 650.) } else { (1440., 900.) };
     let mut root_library = None;
-    let handle = cx.open_window(size(px(900.), px(650.)), |window, app| {
-        let library = app.new(|cx| Library::new(projects, window, cx));
+    let handle = cx.open_window(size(px(width), px(height)), |window, app| {
+        let library = app.new(|cx| Library::new(projects.to_path_buf(), window, cx));
         root_library = Some(library.clone());
         app.new(|cx| Root::new(library, window, cx))
     })?;
@@ -80,13 +104,18 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let library = root_library.expect("opening the offscreen window built the library");
     cx.simulate_window_scale_factor_change(handle, 2.);
     cx.run_until_parked();
+    cx.update(|app| library.update(app, |view, cx| view.set_library_grid(false, cx)));
     let library_layout = capture(
-        &mut cx,
+        cx,
         handle,
         output,
-        "library-compact",
+        if compact {
+            "library-compact"
+        } else {
+            "library-list"
+        },
         screenshots,
-        &["projects", "settings", &ids[0]],
+        &["projects".into(), "settings".into(), ids[0].clone().into()],
     )?;
 
     cx.update_window(handle, |_, window, app| {
@@ -96,12 +125,16 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     })?;
     cx.run_until_parked();
     let settings_layout = capture(
-        &mut cx,
+        cx,
         handle,
         output,
-        "settings-compact",
+        if compact {
+            "settings-compact"
+        } else {
+            "settings"
+        },
         screenshots,
-        &["settings-scroll"],
+        &["settings-scroll".into()],
     )?;
     cx.update_window(handle, |_, window, cx| window.press("escape", cx))?;
     cx.update_window(handle, |_, window, cx| {
@@ -125,26 +158,31 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         assert_eq!(fs::read(pdf)?, fs::read(reference)?);
         Ok(())
     })?;
+    let mut workspace_ids = vec![
+        "project-name".into(),
+        "document-editor".into(),
+        "chat-composer".into(),
+    ];
+    if !compact {
+        workspace_ids.push(("pdf-page", 0usize).into());
+    }
     let workspace_layout = capture(
-        &mut cx,
+        cx,
         handle,
         output,
-        "workspace-compact",
+        if compact {
+            "workspace-compact"
+        } else {
+            "workspace"
+        },
         screenshots,
-        &["project-name", "document-editor", "chat-composer"],
+        &workspace_ids,
     )?;
-    fs::write(
-        output.join("native-layout.json"),
-        serde_json::to_vec_pretty(&json!({
-            "imageCaptureError": renderer_error,
-            "fontFamily": cx.update(|cx| gpui_component::Theme::global(cx).font_family.to_string()),
-            "monospaceFamily": super::monospace_font(),
-            "library": library_layout,
-            "settings": settings_layout,
-            "workspace": workspace_layout,
-        }))?,
-    )?;
-    Ok(())
+    Ok(json!({
+        "library": library_layout,
+        "settings": settings_layout,
+        "workspace": workspace_layout,
+    }))
 }
 
 fn capture(
@@ -153,23 +191,32 @@ fn capture(
     output: &Path,
     scene: &str,
     screenshots: bool,
-    ids: &[&str],
+    ids: &[ElementId],
 ) -> Result<Vec<Value>, Box<dyn Error>> {
-    let bounds = cx.update_window(handle, |_, window: &mut Window, app: &mut App| {
+    cx.update_window(handle, |_, window, app| window.render_frame(app))?;
+    cx.run_until_parked();
+    let (bounds, dimensions) = cx.update_window(handle, |_, window: &mut Window, app: &mut App| {
         window.render_frame(app);
-        ids.iter()
-            .map(|&id| {
-                let element = window.find(gpui::SharedString::from(id.to_owned()));
+        let bounds = ids.iter()
+            .map(|id| {
+                let element = window.find(id.clone());
                 assert!(element.visible(), "{id} was hidden in {scene}");
                 let rect = element.bounds();
-                json!({"id": id, "left": f32::from(rect.origin.x), "top": f32::from(rect.origin.y),
+                json!({"id": id.to_string(), "left": f32::from(rect.origin.x), "top": f32::from(rect.origin.y),
                     "width": f32::from(rect.size.width), "height": f32::from(rect.size.height)})
             })
-            .collect()
+            .collect();
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor();
+        let dimensions = (
+            (f32::from(viewport.width) * scale).round() as u32,
+            (f32::from(viewport.height) * scale).round() as u32,
+        );
+        (bounds, dimensions)
     })?;
     if screenshots {
         let image = cx.capture_screenshot(handle)?;
-        assert_eq!(image.dimensions(), (1800, 1300));
+        assert_eq!(image.dimensions(), dimensions);
         if scene == "settings-compact" {
             assert!(
                 image.get_pixel(900, 210).0[..3]

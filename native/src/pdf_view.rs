@@ -1,8 +1,8 @@
 use super::{Library, Palette, desktop_scrollbar};
 use gpui::{
     Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Point, RenderImage, ScrollHandle, Size, Window, canvas, div, img, point, prelude::*, px, rgb,
-    rgba, size,
+    Point, RenderImage, ScrollHandle, Size, TestSupportExt as _, Window, canvas, div, img, point,
+    prelude::*, px, rgb, rgba, size,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::{
@@ -750,6 +750,7 @@ fn render_page_slot(
                         .map(|(index, link)| render_pdf_link(index, slot, link, palette, cx)),
                 )
         })
+        .test_support()
 }
 
 fn render_pdf_link(
