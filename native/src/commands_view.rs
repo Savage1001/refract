@@ -497,6 +497,7 @@ impl Library {
     ) -> impl IntoElement {
         let view = cx.weak_entity();
         let gutter = rgb(palette.muted).into();
+        let left_padding = if cfg!(windows) { 7. } else { 4. };
         div()
             .on_children_prepainted(move |child_bounds, window, app| {
                 if let Some(bounds) = child_bounds.first().copied() {
@@ -549,7 +550,7 @@ impl Library {
                     .readonly(self.restore_task.is_some() || self.entry_write_task.is_some())
                     .h(gpui::relative(1.))
                     .appearance(false)
-                    .pl(px(7.))
+                    .pl(px(left_padding))
                     .pr(px(4.))
                     .pt(px(2.))
                     .pb(px(2.))

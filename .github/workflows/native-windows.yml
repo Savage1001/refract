@@ -290,6 +290,20 @@ jobs:
               exit 1
             fi
           }
+          compare_source_position() {
+            local screen=$1 column=$2
+            local reference="$RUNNER_TEMP/refract-electron-reference-linux/$theme-$screen.png"
+            local shot="$output/$theme-$screen.png"
+            local crop="400x190+$column+145" native_x native_y reference_x reference_y
+            read -r native_x native_y < <(convert "$shot" -crop "$crop" +repage -colorspace Gray \
+              -threshold 50% -trim -format '%X %Y\n' info:)
+            read -r reference_x reference_y < <(convert "$reference" -crop "$crop" +repage -colorspace Gray \
+              -threshold 50% -trim -format '%X %Y\n' info:)
+            if (( native_x < reference_x - 1 || native_x > reference_x + 1 || native_y < reference_y - 1 || native_y > reference_y + 1 )); then
+              echo "The $theme $screen source starts at ($native_x, $native_y) in the crop. Electron starts at ($reference_x, $reference_y)." >&2
+              exit 1
+            fi
+          }
           capture library-list 1440 900
           click 1220 284
           sleep 0.4
@@ -327,6 +341,7 @@ jobs:
             sleep 0.25
           done
           capture workspace 1440 900
+          compare_source_position workspace 276
           if [[ $theme == dark ]]; then
             luminance=$(convert "$output/$theme-workspace.png" -crop '80x40+445+440' -colorspace Gray -format '%[fx:mean]' info:)
             if ! awk -v luminance="$luminance" 'BEGIN { exit !(luminance < 0.12) }'; then
@@ -358,6 +373,7 @@ jobs:
           click 1280 69
           timeout 10s xdotool windowsize --sync "$client" 900 650
           capture workspace-compact 900 650
+          compare_source_position workspace-compact 254
 
           # Use a separate disposable profile so the earlier screenshots keep their account state.
           stop_app

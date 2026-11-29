@@ -2554,7 +2554,7 @@ impl Library {
             // The text editor contributes its own top inset before the first line.
             (_, Some(Ok(editor))) => (
                 self.source_editor(editor, palette, cx).into_any_element(),
-                10.,
+                if cfg!(windows) { 10. } else { 9. },
             ),
         };
         let header_inset = if compact_header { 10. } else { 16. };
