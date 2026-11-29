@@ -92,16 +92,18 @@ impl ConversationPane {
             .as_deref()
             .and_then(|name| Provider::parse(name).ok())
             .or(saved)
-            .filter(|kind| {
-                self.providers
-                    .iter()
-                    .any(|provider| provider.kind() == *kind)
-            })
             .or_else(|| self.providers.first().map(InstalledProvider::kind));
         self.model_menu = None;
         self.model_trigger = Some(cx.focus_handle().tab_stop(true));
         self.show_history(history);
         self.composer = Some(Composer::new(draft, window, cx));
+    }
+
+    fn selected_provider(&self) -> Option<&InstalledProvider> {
+        let kind = self.provider?;
+        self.providers
+            .iter()
+            .find(|provider| provider.kind() == kind)
     }
 
     fn show_history(&mut self, history: Conversation) {
@@ -936,6 +938,91 @@ mod tests {
     use crate::{Root, initialize_app};
     use gpui::{Modifiers, TestAppContext};
     use refract_native::create_project;
+
+    #[gpui::test]
+    fn reopening_a_chat_keeps_its_unavailable_provider_and_blocks_sending(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let history_path = projects.join(&project.id).join(".refract-chat.json");
+        let history = |provider: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "provider": provider,
+                "sessionId": "example",
+                "messages": [{"role": "user", "text": "Previous message"}]
+            }))
+            .unwrap()
+        };
+        std::fs::write(&history_path, history("opencode")).unwrap();
+        let id = ConversationId::default();
+        let save_draft = |provider: Option<&str>| {
+            refract_native::conversation::save_conversation_draft(
+                &projects,
+                &project,
+                &id,
+                &ConversationDraft {
+                    text: "New message".into(),
+                    provider: provider.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        save_draft(None);
+
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                #[cfg(windows)]
+                let codex = InstalledProvider::CodexAccount(view.settings.account.service());
+                #[cfg(not(windows))]
+                let codex = InstalledProvider::CodexAccount;
+                let pane = &mut view.selection.as_mut().unwrap().conversation;
+                pane.providers = vec![codex];
+                pane.providers_loaded = true;
+            });
+        });
+
+        // The saved provider and a draft's explicit override can each be unavailable.
+        for (saved, draft) in [("opencode", None), ("codex", Some("opencode"))] {
+            let contents = history(saved);
+            std::fs::write(&history_path, &contents).unwrap();
+            save_draft(draft);
+            cx.update(|window, app| {
+                library.update(app, |view, cx| {
+                    view.load_project_conversation(id.clone(), window, cx)
+                })
+            });
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                library.update(app, |view, cx| {
+                    view.send_assistant_turn(window, cx);
+                    let pane = &view.selection.as_ref().unwrap().conversation;
+                    assert_eq!(pane.provider, Some(Provider::OpenCode));
+                    assert!(pane.selected_provider().is_none());
+                    assert!(pane.running.is_none());
+                    assert_eq!(
+                        pane.composer.as_ref().unwrap().input.read(cx).value(),
+                        "New message"
+                    );
+                });
+            });
+            assert_eq!(std::fs::read(&history_path).unwrap(), contents);
+        }
+    }
 
     #[gpui::test]
     fn opens_existing_chats_and_creates_and_renames_a_conversation(cx: &mut TestAppContext) {

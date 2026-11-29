@@ -368,7 +368,7 @@ impl ModelMenu {
                 if scope == Scope::Provider(provider) {
                     entries.push(ResultItem::Element(
                         status(
-                            "Provider unavailable",
+                            format!("{} unavailable", provider_label(provider)),
                             "Install and authenticate this provider to use it.",
                             colors,
                         )
@@ -593,9 +593,11 @@ impl ModelMenu {
             Some(Ok(Catalog {
                 options: Err(error),
                 ..
-            })) if picker.provider.is_none() => {
-                status("Provider unavailable", error.message().to_owned(), colors)
-            }
+            })) if picker.provider.is_none() => status(
+                format!("{} unavailable", provider_label(picker.kind)),
+                error.message().to_owned(),
+                colors,
+            ),
             Some(Ok(Catalog {
                 options: Err(error),
                 ..
@@ -1128,7 +1130,11 @@ fn speed_control(
     )
 }
 
-fn status(title: &'static str, details: impl Into<SharedString>, colors: &MenuColors) -> gpui::Div {
+fn status(
+    title: impl Into<SharedString>,
+    details: impl Into<SharedString>,
+    colors: &MenuColors,
+) -> gpui::Div {
     div()
         .p(px(7.))
         .flex()
@@ -1138,7 +1144,7 @@ fn status(title: &'static str, details: impl Into<SharedString>, colors: &MenuCo
             div()
                 .text_size(px(13.))
                 .font_weight(FontWeight(520.))
-                .child(title),
+                .child(title.into()),
         )
         .child(
             div()
@@ -1461,15 +1467,14 @@ impl Library {
         let active = pane
             .provider
             .and_then(|kind| pane.models.get(&kind).map(|source| source.read(cx)));
-        let label = active.map(ModelPicker::label).unwrap_or_else(|| {
-            if !pane.providers_loaded {
-                "Checking providers…".into()
-            } else if let Some(kind) = pane.provider {
-                provider_label(kind).into()
-            } else {
-                "No providers found".into()
+        let label = match pane.provider {
+            _ if !pane.providers_loaded => "Checking providers…".into(),
+            Some(kind) if pane.selected_provider().is_none() => {
+                format!("{} unavailable", provider_label(kind))
             }
-        });
+            Some(kind) => active.map_or_else(|| provider_label(kind).into(), ModelPicker::label),
+            None => "No providers found".into(),
+        };
         let (identity, options) = active
             .and_then(ModelPicker::catalog)
             .and_then(|catalog| {

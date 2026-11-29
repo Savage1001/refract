@@ -367,14 +367,10 @@ impl Library {
             return;
         };
         let pane = &mut selection.conversation;
-        let Some(composer) = pane.composer.as_mut() else {
+        let Some(provider) = pane.selected_provider().cloned() else {
             return;
         };
-        let Some(provider) = pane.provider.and_then(|kind| {
-            pane.providers
-                .iter()
-                .find(|provider| provider.kind() == kind)
-        }) else {
+        let Some(composer) = pane.composer.as_mut() else {
             return;
         };
         let Some(model_selection) = pane
@@ -405,7 +401,7 @@ impl Library {
             projects: self.projects_dir.clone(),
             project: selection.project.clone(),
             id: pane.active.clone(),
-            provider: provider.clone(),
+            provider,
             model_selection,
             prompt: pending.clone(),
         };
@@ -574,11 +570,7 @@ impl Library {
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let provider = pane.provider.and_then(|kind| {
-            pane.providers
-                .iter()
-                .find(|provider| provider.kind() == kind)
-        });
+        let provider = pane.selected_provider();
         let actions = div()
             .flex()
             .items_center()
