@@ -329,11 +329,18 @@ impl Library {
         }));
     }
 
-    fn switch_project_sidebar(&mut self, chats: bool, cx: &mut Context<Self>) {
+    fn switch_project_sidebar(&mut self, chats: bool, window: &Window, cx: &mut Context<Self>) {
         if let Some(selection) = &mut self.selection {
-            selection.conversation.sidebar_open = chats;
+            if selection.conversation.sidebar_open != chats {
+                selection.sidebar_disclosure.settle();
+                selection.sidebar_fade.restart(window, cx);
+                selection.conversation.sidebar_open = chats;
+            }
             if chats {
+                selection.file_search.suspend();
                 self.refresh_conversation_list(cx);
+            } else {
+                self.refresh_file_search(window, cx);
             }
             cx.notify();
         }
@@ -520,8 +527,8 @@ impl Library {
                     .into_iter()
                     .map(|(id, title, chats)| {
                         let active = chats == chats_open;
-                        chat_button(id, palette, cx, move |library, _, cx| {
-                            library.switch_project_sidebar(chats, cx);
+                        chat_button(id, palette, cx, move |library, window, cx| {
+                            library.switch_project_sidebar(chats, window, cx);
                         })
                         .aria_label(title)
                         .aria_toggled(if active {
@@ -970,7 +977,7 @@ fn provider_name(provider: &str) -> &str {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::{Root, initialize_app};
+    use crate::{Root, initialize_app, workspace_motion::LAYOUT_DURATION};
     use gpui::{Modifiers, TestAppContext};
     use refract_native::create_project;
 
@@ -1117,6 +1124,36 @@ mod tests {
         });
 
         let tabs = cx.debug_bounds("chats-tab").unwrap().center();
+        let files_tab = cx.debug_bounds("files-tab").unwrap().center();
+        cx.simulate_click(tabs, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("tree/main.tex").is_none());
+        let sidebar_opacity = |_: &mut Window, app: &mut gpui::App| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .sidebar_fade
+                .current_opacity(app)
+        };
+        assert_eq!(cx.update(sidebar_opacity), Some(0.8));
+        cx.executor().advance_clock(LAYOUT_DURATION / 4);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        let before_reversal = cx.update(sidebar_opacity).unwrap();
+        assert!(before_reversal > 0.8 && before_reversal < 1.0);
+        cx.simulate_click(files_tab, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.update(sidebar_opacity), Some(before_reversal));
+        assert!(cx.debug_bounds("tree/main.tex").is_some());
+        assert!(cx.debug_bounds("rename-active-chat").is_none());
+        cx.executor().advance_clock(LAYOUT_DURATION / 2);
+        cx.simulate_click(files_tab, Modifiers::none());
+        cx.executor().advance_clock(LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        assert_eq!(cx.update(sidebar_opacity), None);
+
         cx.simulate_click(tabs, Modifiers::none());
         cx.run_until_parked();
         cx.refresh().unwrap();
@@ -1138,6 +1175,25 @@ mod tests {
                 px(12.)
             );
         });
+        assert_eq!(cx.update(sidebar_opacity), Some(0.8));
+        cx.update(|window, app| {
+            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let focus = chat
+                .rows
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|row| row.summary.id == existing)
+                .unwrap()
+                .rename_focus
+                .clone();
+            window.focus(&focus, app);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert_eq!(cx.update(sidebar_opacity), None);
 
         let inline = cx.debug_bounds("assistant-inline-math").unwrap();
         let line = cx.debug_bounds("assistant-math-line").unwrap();

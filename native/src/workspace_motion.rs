@@ -28,9 +28,68 @@ struct LayoutChange {
 
 #[derive(Clone, Copy)]
 struct Fade {
-    surface: Surface,
     start: Instant,
     from: f32,
+}
+
+pub(super) struct LayoutFade {
+    active: Cell<Option<Fade>>,
+    initial_opacity: f32,
+    pub(super) focus: FocusHandle,
+}
+
+impl LayoutFade {
+    pub(super) fn new(cx: &App, initial_opacity: f32) -> Self {
+        Self {
+            active: Cell::default(),
+            initial_opacity,
+            focus: cx.focus_handle(),
+        }
+    }
+
+    fn enabled(&self, window: &Window, cx: &App) -> bool {
+        !cx.reduce_motion()
+            && window.is_visible()
+            && !(window.last_input_was_keyboard() && self.focus.contains_focused(window, cx))
+    }
+
+    pub(super) fn restart(&self, window: &Window, cx: &App) {
+        let previous = self.active.take();
+        if self.enabled(window, cx) {
+            let now = cx.background_executor().now();
+            let from = previous
+                .and_then(|fade| fade.opacity(now))
+                .unwrap_or(self.initial_opacity);
+            self.active.set(Some(Fade { start: now, from }));
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.active.set(None);
+    }
+
+    pub(super) fn frame(&self, window: &Window, cx: &App) -> Option<f32> {
+        let fade = self.active.get()?;
+        if self.enabled(window, cx)
+            && let Some(opacity) = fade.opacity(cx.background_executor().now())
+        {
+            window.request_animation_frame();
+            return Some(opacity);
+        }
+        self.stop();
+        None
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn current_opacity(&self, cx: &App) -> Option<f32> {
+        self.active.get()?.opacity(cx.background_executor().now())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WorkspaceFade {
+    surface: Surface,
+    fade: Fade,
 }
 
 impl Fade {
@@ -56,7 +115,7 @@ impl WorkspaceOpacity {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Timeline(Option<Fade>);
+struct Timeline(Option<WorkspaceFade>);
 
 impl Timeline {
     fn frame(
@@ -70,7 +129,7 @@ impl Timeline {
         // A pane may already be hidden by the new layout. Its last opacity
         // still determines where an interrupting transition should start.
         let previous = self.0.filter(|fade| !keyboard_focused(fade.surface));
-        let sampled = previous.and_then(|fade| fade.opacity(now));
+        let sampled = previous.and_then(|fade| fade.fade.opacity(now));
         let available = |surface| visible(surface) && !keyboard_focused(surface);
         self.0 = if let Some(layout) = layout {
             let surface = if keyboard_focused(Surface::Shell) {
@@ -80,26 +139,31 @@ impl Timeline {
             };
             surface
                 .filter(|&surface| available(surface))
-                .map(|surface| Fade {
+                .map(|surface| WorkspaceFade {
                     surface,
-                    start: now,
-                    from: sampled.unwrap_or(ENTRY_OPACITY),
+                    fade: Fade {
+                        start: now,
+                        from: sampled.unwrap_or(ENTRY_OPACITY),
+                    },
                 })
         } else if sampled.is_some() && previous.is_some_and(|fade| visible(fade.surface)) {
             previous
         } else {
             entry
                 .filter(|&surface| available(surface))
-                .map(|surface| Fade {
+                .map(|surface| WorkspaceFade {
                     surface,
-                    start: now,
-                    from: ENTRY_OPACITY,
+                    fade: Fade {
+                        start: now,
+                        from: ENTRY_OPACITY,
+                    },
                 })
         };
-        WorkspaceOpacity(
-            self.0
-                .and_then(|fade| fade.opacity(now).map(|opacity| (fade.surface, opacity))),
-        )
+        WorkspaceOpacity(self.0.and_then(|fade| {
+            fade.fade
+                .opacity(now)
+                .map(|opacity| (fade.surface, opacity))
+        }))
     }
 }
 

@@ -98,7 +98,7 @@ use sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarDisclosure, S
 use synctex_view::RunningSync;
 use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
-use workspace_motion::{Surface, WorkspaceMotion};
+use workspace_motion::{LayoutFade, Surface, WorkspaceMotion};
 use workspace_tools::WorkspaceTool;
 
 actions!(editor, [SaveSource]);
@@ -108,6 +108,7 @@ struct Library {
     projects: Option<io::Result<Vec<Project>>>,
     project_query: Entity<InputState>,
     project_scroll: ScrollHandle,
+    project_list_fade: LayoutFade,
     _project_query_events: Subscription,
     project_open_sequence: u64,
     project_library_task: Option<Task<()>>,
@@ -175,6 +176,7 @@ struct Selection {
     file_action_error: Option<String>,
     expanded_folders: HashSet<String>,
     sidebar_disclosure: SidebarDisclosure,
+    sidebar_fade: LayoutFade,
     entry_action_focus: Option<(String, FocusHandle)>,
     file_search: FileSearch,
     conversation: ConversationPane,
@@ -320,6 +322,7 @@ impl Library {
             projects: None,
             project_query,
             project_scroll: ScrollHandle::new(),
+            project_list_fade: LayoutFade::new(cx, 0.72),
             _project_query_events: project_query_events,
             project_open_sequence: 0,
             project_library_task: None,
@@ -389,6 +392,7 @@ impl Library {
             return;
         }
         self.catalog.cancel_edit_scan();
+        self.project_list_fade.stop();
         self.thumbnails.cancel();
         self.project_menu = None;
         self.entry_menu = None;
@@ -405,6 +409,7 @@ impl Library {
             file_action_error: None,
             expanded_folders: HashSet::new(),
             sidebar_disclosure: SidebarDisclosure::default(),
+            sidebar_fade: LayoutFade::new(cx, 0.8),
             entry_action_focus: None,
             file_search: FileSearch::new(window, cx),
             conversation: ConversationPane::default(),
@@ -1641,6 +1646,12 @@ impl Library {
                                 })
                                 .child(
                                     div()
+                                        .id("project-list")
+                                        .track_focus(&self.project_list_fade.focus)
+                                        .when_some(
+                                            self.project_list_fade.frame(window, cx),
+                                            |list, opacity| list.opacity(opacity),
+                                        )
                                         .when(self.catalog.is_grid(), |list| {
                                             list.grid().grid_cols(columns).gap(px(16.)).pt(px(16.))
                                         })
@@ -1794,16 +1805,23 @@ impl Library {
                     .shadow_sm()
             })
             .child(label)
-            .on_click(cx.listener(move |library, _, _, cx| {
-                library.set_library_grid(grid, cx);
+            .on_click(cx.listener(move |library, _, window, cx| {
+                library.change_library_view(grid, window, cx);
             }))
             .on_key_down(
-                cx.listener(move |library, event: &gpui::KeyDownEvent, _, cx| {
+                cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                        library.set_library_grid(grid, cx);
+                        library.change_library_view(grid, window, cx);
                     }
                 }),
             )
+    }
+
+    fn change_library_view(&mut self, grid: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.catalog.is_grid() != grid {
+            self.project_list_fade.restart(window, cx);
+            self.set_library_grid(grid, cx);
+        }
     }
 
     fn project_row(
@@ -1967,6 +1985,12 @@ impl Library {
         let width = f32::from(window.viewport_size().width);
         let collapsed = self.workspace_layout.sidebar_collapsed;
         let sidebar = self.workspace_layout.sidebar_width(width);
+        let sidebar_opacity = if collapsed {
+            selection.sidebar_fade.stop();
+            None
+        } else {
+            selection.sidebar_fade.frame(window, cx)
+        };
         let sidebar_geometry = SidebarGeometry::new(window, sidebar);
         let sidebar_disclosure = if collapsed || selection.conversation.sidebar_open {
             selection.sidebar_disclosure.settle();
@@ -2210,8 +2234,16 @@ impl Library {
                                     )
                                     .children(self.project_action_error.clone())
                                     .child(self.project_sidebar_tabs(selection, palette, cx))
-                                    .when(!selection.conversation.sidebar_open, |sidebar| {
-                                        sidebar
+                                    .child(div()
+                                        .id("sidebar-content")
+                                        .track_focus(&selection.sidebar_fade.focus)
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h(px(0.))
+                                        .when_some(sidebar_opacity, |sidebar, opacity| sidebar.opacity(opacity))
+                                        .when(!selection.conversation.sidebar_open, |sidebar| {
+                                            sidebar
                                             .capture_any_mouse_down(cx.listener(
                                                 |view, event: &gpui::MouseDownEvent, _, _| {
                                                     if event.button == gpui::MouseButton::Left
@@ -2239,7 +2271,7 @@ impl Library {
                                                 }),
                                             )
                                             .children(selection.file_action_error.clone())
-                                            .child(self.file_search_panel(selection, palette, cx))
+                                            .child(self.file_search_panel(selection, window, palette, cx))
                                             .child(self.file_tree(
                                                 selection,
                                                 sidebar_disclosure.as_ref(),
@@ -2253,11 +2285,10 @@ impl Library {
                                                 palette,
                                                 cx,
                                             ))
-                                    })
-                                    .when(selection.conversation.sidebar_open, |sidebar| {
-                                        sidebar
-                                            .child(self.conversation_list(selection, palette, cx))
-                                    })
+                                        })
+                                        .when(selection.conversation.sidebar_open, |sidebar| {
+                                            sidebar.child(self.conversation_list(selection, palette, cx))
+                                        }))
                             }),
                     )
                     .when(!collapsed, |body| {
@@ -3399,7 +3430,38 @@ mod tests {
         cx.update(|_, app| assert!(library.read(app).project_query.read(app).value().is_empty()));
         cx.simulate_input("PAPER");
         click(cx, "Grid");
-        cx.update(|_, app| assert!(library.read(app).catalog.is_grid()));
+        cx.update(|_, app| {
+            assert!(library.read(app).catalog.is_grid());
+            assert_eq!(
+                library.read(app).project_list_fade.current_opacity(app),
+                Some(0.72)
+            );
+        });
+        cx.executor()
+            .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        let before = cx.update(|_, app| library.read(app).project_list_fade.current_opacity(app));
+        click(cx, "List");
+        cx.update(|_, app| {
+            assert!(!library.read(app).catalog.is_grid());
+            assert_eq!(
+                library.read(app).project_list_fade.current_opacity(app),
+                before
+            );
+            app.set_reduce_motion(true);
+        });
+        click(cx, "Grid");
+        cx.update(|_, app| {
+            assert!(library.read(app).catalog.is_grid());
+            assert!(
+                library
+                    .read(app)
+                    .project_list_fade
+                    .current_opacity(app)
+                    .is_none()
+            );
+            app.set_reduce_motion(false);
+        });
         cx.simulate_keystrokes("tab tab enter");
         cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().expect("open project");

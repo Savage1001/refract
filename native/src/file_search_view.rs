@@ -1,4 +1,7 @@
-use super::{Library, Palette, Selection, editor_find_view::extend_editor_selection};
+use super::{
+    Library, Palette, Selection, editor_find_view::extend_editor_selection,
+    workspace_motion::LayoutFade,
+};
 use gpui::{
     AssetSource, Context, Entity, Focusable, FontWeight, HighlightStyle, KeyDownEvent,
     SharedString, StyledText, Subscription, Task, Window, div, prelude::*, px, rgb, svg,
@@ -95,6 +98,7 @@ impl AssetSource for RefractAssets {
 pub(super) struct FileSearch {
     query: Entity<InputState>,
     results: Option<io::Result<Vec<SearchHit>>>,
+    results_fade: LayoutFade,
     request: Option<SearchRequest>,
     pub(super) pending_hit: Option<SearchHit>,
     _query_changed: Subscription,
@@ -123,22 +127,45 @@ impl FileSearch {
             window,
             |library, query, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    library.run_file_search(query.read(cx).value(), window, cx);
+                    library.run_file_search(query.read(cx).value(), SEARCH_DELAY, window, cx);
                 }
             },
         );
         Self {
             query,
             results: None,
+            results_fade: LayoutFade::new(cx, 0.72),
             request: None,
             pending_hit: None,
             _query_changed: query_changed,
         }
     }
+
+    pub(super) fn suspend(&mut self) {
+        self.request = None;
+        self.results_fade.stop();
+    }
 }
 
 impl Library {
-    fn run_file_search(&mut self, query: SharedString, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn refresh_file_search(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(selection) = &self.selection {
+            self.run_file_search(
+                selection.file_search.query.read(cx).value(),
+                Duration::ZERO,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn run_file_search(
+        &mut self,
+        query: SharedString,
+        delay: Duration,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -146,22 +173,36 @@ impl Library {
         view.request = None;
         if query.trim().is_empty() {
             view.results = None;
+            view.results_fade.stop();
             cx.notify();
             return;
         }
         let executor = cx.background_executor().clone();
-        let delay = executor.timer(SEARCH_DELAY);
+        let delay = executor.timer(delay);
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker = cancelled.clone();
+        let current = cancelled.clone();
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
+        let sequence = self.project_open_sequence;
         let task = cx.spawn_in(window, async move |library, cx| {
             delay.await;
             let results = executor
                 .spawn(async move { search_project(&path, &project, &query, &worker) })
                 .await;
-            let _ = library.update_in(cx, |library, _, cx| {
-                if let Some(selection) = &mut library.selection {
+            let _ = library.update_in(cx, |library, window, cx| {
+                if library.project_open_sequence == sequence
+                    && !current.load(Ordering::Relaxed)
+                    && let Some(selection) = &mut library.selection
+                {
+                    if results.is_ok()
+                        && !library.workspace_layout.sidebar_collapsed
+                        && !selection.conversation.sidebar_open
+                    {
+                        selection.file_search.results_fade.restart(window, cx);
+                    } else {
+                        selection.file_search.results_fade.stop();
+                    }
                     selection.file_search.results = Some(results);
                     cx.notify();
                 }
@@ -235,6 +276,7 @@ impl Library {
     pub(super) fn file_search_panel(
         &self,
         selection: &Selection,
+        window: &Window,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -284,6 +326,10 @@ impl Library {
             });
         let results = div()
             .id("file-search-results")
+            .track_focus(&view.results_fade.focus)
+            .when_some(view.results_fade.frame(window, cx), |results, opacity| {
+                results.opacity(opacity)
+            })
             .max_h(px(220.))
             .overflow_y_scroll()
             .text_size(px(12.))
@@ -365,7 +411,7 @@ impl Library {
                 query.set_value("", window, cx);
                 query.focus(window, cx);
             });
-            self.run_file_search("".into(), window, cx);
+            self.run_file_search("".into(), Duration::ZERO, window, cx);
         }
     }
 }
@@ -393,11 +439,8 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
-        fs::write(
-            projects.join(&project.id).join("chapter.tex"),
-            "Unrelated line\r\n𐐀 A.b axb\r\n",
-        )
-        .unwrap();
+        let chapter = projects.join(&project.id).join("chapter.tex");
+        fs::write(&chapter, "Unrelated line\r\n𐐀 A.b axb\r\n").unwrap();
         cx.update(initialize_app);
         let mut library = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -428,6 +471,10 @@ mod tests {
         cx.executor().advance_clock(SEARCH_DELAY);
         cx.run_until_parked();
         cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let search = &library.read(app).selection.as_ref().unwrap().file_search;
+            assert_eq!(search.results_fade.current_opacity(app), Some(0.72));
+        });
         let hit = cx.debug_bounds("file-search-result-0").unwrap();
         cx.simulate_click(hit.center(), Modifiers::none());
         cx.run_until_parked();
@@ -450,6 +497,45 @@ mod tests {
                 );
             });
         });
+        cx.update(focus_query);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_input("sidebar refresh");
+        let chats = cx.debug_bounds("chats-tab").unwrap().center();
+        cx.simulate_click(chats, Modifiers::none());
+        cx.executor().advance_clock(SEARCH_DELAY);
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("file-search-result-0").is_none());
+        cx.update(|_, app| {
+            let search = &library.read(app).selection.as_ref().unwrap().file_search;
+            assert!(search.request.is_none());
+            assert!(search.results_fade.current_opacity(app).is_none());
+            assert!(
+                search.results.as_ref().unwrap().as_ref().unwrap()[0]
+                    .excerpt
+                    .contains("A.b")
+            );
+        });
+
+        fs::write(chapter, "Test sidebar refresh from saved files").unwrap();
+        let files = cx.debug_bounds("files-tab").unwrap().center();
+        cx.simulate_click(files, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let search = &library.read(app).selection.as_ref().unwrap().file_search;
+            assert!(
+                search.results.as_ref().unwrap().as_ref().unwrap()[0]
+                    .excerpt
+                    .contains("sidebar refresh")
+            );
+            assert_eq!(search.results_fade.current_opacity(app), Some(0.72));
+        });
+
         cx.update(focus_query);
         cx.simulate_keystrokes("escape");
         cx.update(|_, app| {
