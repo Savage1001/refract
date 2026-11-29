@@ -26,6 +26,8 @@ const typography = {
   'workspace-comments': ['#tool-comments', '#tool-body', '#tool-body input', '#tool-body textarea'],
   'workspace-project-info': ['#tool-info', '.tool-heading', '.project-facts dt', '.project-facts dd',
     '.fact-link', '.engine-setting select', '#engine-hint', '.engine-setting:has(#draft-mode)'],
+  'workspace-logs': ['#tool-logs', '.tool-heading', '.log-summary', '.raw-output summary'],
+  'workspace-logs-expanded': ['.tool-heading', '.log-summary', '.log-search', '.log-issues', '.log-wrap', '.tool-log'],
   'workspace-compact': workspaceText,
   'model-picker': pickerText,
   'model-picker-favorites': pickerText,
@@ -114,6 +116,13 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
     assert.equal(await page.getByRole('checkbox', { name: /Draft mode/ }).isChecked(), false);
     await page.mouse.move(0, 0);
     await capture(page, output, theme, 'workspace-project-info');
+    await page.locator('#tool-logs').click();
+    await page.mouse.move(0, 0);
+    await capture(page, output, theme, 'workspace-logs');
+    await page.locator('.raw-output summary').click();
+    await page.locator('.tool-log').getByText('Output written on main.pdf.', { exact: true }).waitFor();
+    await page.mouse.move(0, 0);
+    await capture(page, output, theme, 'workspace-logs-expanded');
     await page.locator('#tools').click();
 
     if (process.platform !== 'darwin') {

@@ -125,6 +125,7 @@ jobs:
             esac
           done
           : "${output_directory:?Missing fixture output directory}"
+          test -f "$output_directory/main.pdf" || printf 'Output written on main.pdf.\n'
           cp "$REFRACT_CAPTURE_PDF" "$output_directory/main.pdf"
           PDFLATEX
           chmod +x "$fixture/tex/pdflatex"
@@ -410,6 +411,12 @@ jobs:
           click 890 67
           capture workspace-project-info 1440 900
           require_redraw workspace-comments workspace-project-info
+          click 1115 67
+          capture workspace-logs 1440 900
+          require_redraw workspace-project-info workspace-logs
+          click 917 214
+          capture workspace-logs-expanded 1440 900
+          require_redraw workspace-logs workspace-logs-expanded
           click 1382 21
           timeout 10s xdotool windowsize --sync "$client" 900 650
           capture workspace-compact 900 650

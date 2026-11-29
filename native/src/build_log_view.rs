@@ -1,11 +1,15 @@
 use super::{
-    Library, Palette, ProjectEntry, Selection, monospace_font, workspace_tools::tool_button,
+    DESKTOP_SCROLLBAR_WIDTH, Library, Palette, ProjectEntry, Selection, desktop_scrollbar,
+    monospace_font, workspace_tools::tool_button,
 };
 use gpui::{
-    Context, Entity, HighlightStyle, SharedString, StyledText, Subscription, Window, div,
-    prelude::*, px, rgb,
+    Context, Entity, FontWeight, HighlightStyle, ScrollHandle, SharedString, StyledText,
+    Subscription, Window, div, prelude::*, px, rgb,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{
+    input::{Input, InputEvent, InputState},
+    scroll::ScrollbarAxis,
+};
 use refract_native::tex::diagnostics::{DiagnosticLevel, diagnostic_level, diagnostic_source};
 
 pub(super) struct BuildLogView {
@@ -13,6 +17,7 @@ pub(super) struct BuildLogView {
     pub(super) expanded: bool,
     issues_only: bool,
     wrap: bool,
+    scroll: ScrollHandle,
     _query_change: Subscription,
 }
 
@@ -33,6 +38,7 @@ impl Library {
                 expanded: false,
                 issues_only: false,
                 wrap: true,
+                scroll: ScrollHandle::new(),
                 _query_change: query_change,
             });
         }
@@ -69,10 +75,10 @@ impl Library {
                 DiagnosticLevel::Warning => warnings += 1,
             }
             if errors + warnings <= 20 {
-                if diagnostics.iter().any(|(seen, _)| line == *seen) {
+                if diagnostics.contains(&line) {
                     repeated = true;
                 } else {
-                    diagnostics.push((line, level));
+                    diagnostics.push(line);
                 }
             }
         }
@@ -93,11 +99,8 @@ impl Library {
         };
         let diagnostics = div()
             .id("log-diagnostics")
-            .max_h(px(190.))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_1()
             .when(repeated, |list| {
                 list.child(
                     div()
@@ -105,59 +108,77 @@ impl Library {
                         .child("Repeated diagnostics remain in the full output."),
                 )
             })
-            .children(
-                diagnostics
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (line, level))| {
-                        let source = diagnostic_source(line).filter(|source| {
-                            selection
-                                .tree
-                                .as_ref()
-                                .and_then(|tree| tree.as_ref().ok())
-                                .is_some_and(|tree| tree_has_file(tree, &source.file))
-                        });
+            .children(diagnostics.into_iter().enumerate().map(|(index, line)| {
+                let source = diagnostic_source(line).filter(|source| {
+                    selection
+                        .tree
+                        .as_ref()
+                        .and_then(|tree| tree.as_ref().ok())
+                        .is_some_and(|tree| tree_has_file(tree, &source.file))
+                });
+                div()
+                    .id(SharedString::from(format!("diagnostic-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
                         div()
-                            .id(SharedString::from(format!("diagnostic-{index}")))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_color(rgb(diagnostic_color(level, palette)))
-                                    .child(line.to_owned()),
-                            )
-                            .children(source.map(|source| {
-                                let label =
-                                    format!("Go to line {} in {}", source.line, source.file);
-                                tool_button(
-                                    "diagnostic-source",
-                                    label,
-                                    false,
-                                    palette,
-                                    cx,
-                                    move |library, window, cx| {
-                                        library.jump_to_source_position(source.clone(), window, cx);
-                                    },
-                                )
-                            }))
-                    }),
-            );
+                            .my(px(12.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .border_l(px(3.))
+                            .border_color(rgb(palette.error))
+                            .bg(rgb(palette.error_surface))
+                            .text_size(px(12.))
+                            .child(line.to_owned()),
+                    )
+                    .children(source.map(|source| {
+                        let label = format!("Go to line {} in {}", source.line, source.file);
+                        tool_button(
+                            "diagnostic-source",
+                            label,
+                            false,
+                            palette,
+                            cx,
+                            move |library, window, cx| {
+                                library.jump_to_source_position(source.clone(), window, cx);
+                            },
+                        )
+                    }))
+            }));
+        let view = selection.build_logs.as_ref();
+        let body = div()
+            .flex()
+            .flex_col()
+            .p(px(24.))
+            .when(!cfg!(target_os = "macos"), |body| {
+                body.pr(px(24.) + DESKTOP_SCROLLBAR_WIDTH)
+            })
+            .child(div().mb(px(20.)).child(crate::tool_heading("Build output")))
+            .child(
+                div()
+                    .mb(px(12.))
+                    .font_weight(FontWeight(550.))
+                    .child(summary),
+            )
+            .child(diagnostics)
+            .children(view.map(|view| raw_output(view, text, palette, cx)));
         div()
             .id("build-output")
             .size_full()
-            .flex()
-            .flex_col()
-            .p_4()
-            .gap_2()
-            .child(crate::tool_heading("Build output"))
-            .child(div().text_color(rgb(palette.muted)).child(summary))
-            .child(diagnostics)
+            .relative()
+            .child(
+                div()
+                    .id("build-output-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .when_some(view, |pane, view| pane.track_scroll(&view.scroll))
+                    .child(body),
+            )
             .children(
-                selection
-                    .build_logs
-                    .as_ref()
-                    .map(|view| raw_output(view, text, palette, cx)),
+                view.map(|view| {
+                    desktop_scrollbar(&view.scroll, palette).axis(ScrollbarAxis::Vertical)
+                }),
             )
     }
 }
@@ -170,8 +191,12 @@ fn raw_output(
 ) -> impl IntoElement {
     let disclosure = tool_button(
         "full-build-output",
-        "Full build output",
-        view.expanded,
+        if view.expanded {
+            "▾ Full build output"
+        } else {
+            "▸ Full build output"
+        },
+        false,
         palette,
         cx,
         |library, _, cx| {
@@ -184,13 +209,16 @@ fn raw_output(
                 cx.notify();
             }
         },
-    );
+    )
+    .aria_label("Full build output")
+    .aria_expanded(view.expanded)
+    .px_0()
+    .py(px(10.))
+    .text_size(px(12.))
+    .w_full();
     div()
         .flex()
-        .flex_1()
-        .min_h(px(0.))
         .flex_col()
-        .gap_2()
         .child(disclosure)
         .when(view.expanded, |pane| {
             let query = view.query.read(cx).value().trim().to_lowercase();
@@ -201,13 +229,28 @@ fn raw_output(
             } else {
                 format!("{count} matching lines")
             };
-            pane.child(Input::new(&view.query))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .items_center()
-                        .child(tool_button(
+            pane.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .mb(px(12.))
+                    .gap(px(6.))
+                    .items_center()
+                    .text_size(px(12.))
+                    .child(
+                        Styled::h(Input::new(&view.query), px(36.))
+                            .aria_label("Filter build output")
+                            .appearance(false)
+                            .w(px(180.))
+                            .max_w_full()
+                            .text_size(px(12.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(palette.form_border))
+                            .bg(rgb(palette.surface)),
+                    )
+                    .child(
+                        tool_button(
                             "issues-only",
                             "Issues only",
                             view.issues_only,
@@ -223,8 +266,25 @@ fn raw_output(
                                     cx.notify();
                                 }
                             },
-                        ))
-                        .child(tool_button(
+                        )
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(12.))
+                        .border_1()
+                        .bg(rgb(if view.issues_only {
+                            palette.selection
+                        } else {
+                            palette.surface
+                        }))
+                        .border_color(rgb(if view.issues_only {
+                            palette.accent
+                        } else {
+                            palette.input_border
+                        }))
+                        .aria_toggled(view.issues_only.into()),
+                    )
+                    .child(
+                        tool_button(
                             "wrap-build-output",
                             if view.wrap {
                                 "Disable line wrap"
@@ -244,30 +304,40 @@ fn raw_output(
                                     cx.notify();
                                 }
                             },
-                        ))
-                        .when(filtered, |controls| {
-                            controls.child(div().text_color(rgb(palette.muted)).child(count_label))
-                        }),
-                )
-                .when(filtered && count == 0, |pane| {
-                    pane.child("No output lines match these filters.")
-                })
-                .when(!filtered || count > 0, |pane| {
-                    pane.child(
-                        div()
-                            .id("compile-log")
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_scroll()
-                            .p_3()
-                            .bg(rgb(palette.canvas))
-                            .font_family(monospace_font())
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.text))
-                            .when(!view.wrap, |log| log.whitespace_nowrap())
-                            .child(output),
+                        )
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(12.))
+                        .border_1()
+                        .bg(rgb(palette.surface))
+                        .border_color(rgb(palette.input_border))
+                        .aria_toggled(view.wrap.into()),
                     )
-                })
+                    .when(filtered, |controls| {
+                        controls.child(div().text_color(rgb(palette.muted)).child(count_label))
+                    }),
+            )
+            .when(filtered && count == 0, |pane| {
+                pane.child("No output lines match these filters.")
+            })
+            .when(!filtered || count > 0, |pane| {
+                pane.child(
+                    div()
+                        .id("compile-log")
+                        .overflow_scroll()
+                        .p(px(14.))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .rounded(px(6.))
+                        .bg(rgb(palette.surface))
+                        .font_family(monospace_font())
+                        .text_size(px(12.))
+                        .line_height(px(20.4))
+                        .text_color(rgb(palette.text))
+                        .when(!view.wrap, |log| log.whitespace_nowrap())
+                        .child(output),
+                )
+            })
         })
 }
 
