@@ -300,17 +300,22 @@ impl Library {
             .items_start()
             .child(div().mb(px(20.)).child(crate::tool_heading("All Comments")))
             .child(
-                Input::new(&drafts.search)
-                    .aria_label("Search comments")
-                    .appearance(false)
+                div()
+                    .debug_selector(|| "comments-search".into())
                     .w(px(210.))
                     .max_w_full()
-                    .h(px(38.))
-                    .text_size(px(13.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(palette.input_border))
-                    .bg(rgb(palette.surface)),
+                    .child(
+                        // Input's inherent height setter only applies to multiline inputs.
+                        Styled::h(Input::new(&drafts.search), px(37.5))
+                            .aria_label("Search comments")
+                            .appearance(false)
+                            .w_full()
+                            .text_size(px(13.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(palette.input_border))
+                            .bg(rgb(palette.surface)),
+                    ),
             )
             .child(draft_input(
                 &drafts.new_comment,
@@ -330,7 +335,7 @@ impl Library {
                 )
                 .mt(px(13.))
                 .h(px(40.))
-                .px(px(16.))
+                .px(px(17.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(0xffffff))
                 .bg(rgb(palette.accent)),
@@ -462,6 +467,9 @@ fn comment_card(
             .px_0()
             .py_0()
             .text_size(px(12.))
+            .line_height(px(18.))
+            .border_1()
+            .border_color(gpui::transparent_black())
             .underline()
             .text_color(rgb(palette.focus)),
         )
@@ -490,6 +498,7 @@ fn comment_card(
                 .flex()
                 .items_start()
                 .gap(px(6.))
+                .when(comment.replies.is_empty(), |actions| actions.mt(px(2.)))
                 .child(div().min_w(px(0.)).child(reply_toggle).when_some(
                     reply.filter(|reply| reply.expanded),
                     |form, reply| {
@@ -723,6 +732,8 @@ mod tests {
             });
         });
         cx.refresh().unwrap();
+        let search_height = cx.debug_bounds("comments-search").unwrap().size.height;
+        assert!((f32::from(search_height) - 37.5).abs() <= 0.5);
         let handle = cx
             .debug_bounds("comment-resize-Add a comment")
             .unwrap()

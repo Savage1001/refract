@@ -1,5 +1,5 @@
 use super::{Library, Palette, Selection};
-use gpui::{Context, Window, div, prelude::*, px, rgb, svg};
+use gpui::{BoxShadow, Context, Window, div, point, prelude::*, px, rgb, svg};
 use gpui_component::tooltip::Tooltip;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -248,6 +248,14 @@ where
         .cursor_pointer()
         .when(selected, |button| button.bg(rgb(palette.selection)))
         .hover(move |style| style.bg(rgb(palette.selection)))
-        .focus(move |style| style.text_color(rgb(palette.focus)))
+        .focus_visible(move |style| {
+            style.shadow(vec![BoxShadow {
+                color: rgb(palette.accent).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            }])
+        })
         .on_click(cx.listener(move |library, _, window, cx| activate(library, window, cx)))
 }
