@@ -9,6 +9,7 @@ on:
       - scripts/capture-electron-parity.cts
       - test/fixtures/headless-ui.cts
       - test/fixtures/native-library-accessibility.cts
+      - test/fixtures/parity-comments.json
       - test/fixtures/parity-conversation.json
       - test/fixtures/parity-document.*
       - main.cts

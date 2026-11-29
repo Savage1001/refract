@@ -1,3 +1,4 @@
+import fs = require('node:fs/promises');
 import path = require('node:path');
 import url = require('node:url');
 import playwright = require('playwright');
@@ -10,15 +11,13 @@ interface ReviewWindow extends Window { store:Record<string,unknown>; fixture:Re
 interface ReviewDocument { pdf:string; source:string; version?:string; diagram?:string }
 
 // The real renderer runs against an isolated IPC fixture, with no Electron or native windows.
-function installFixture(data:ReviewDocument):void {
+function installFixture(data:ReviewDocument & { comments: ReviewComment[] }):void {
  const w = window as unknown as ReviewWindow;
  const created = '2026-01-01T12:00:00.000Z';
  const names = ['Spectral methods for fluid dynamics','Conference paper - autumn notes','A short introduction to graph theory'];
  const projects = names.map((name,index) => ({id:`project-${index}`,name,rootFile:'main.tex',created,engine:'pdflatex',draftMode:false}));
- const state:ReviewState = {projects,files:{'main.tex':data.source,'sections/abstract.tex':'% Research notes\nA stable spectral approximation.\n'},comments:[
-  {id:'comment-a',file:'main.tex',quote:'Introduction',text:'Clarify the assumptions before stating the main result.',resolved:false,created,replies:[]},
-  {id:'comment-b',file:'main.tex',quote:'',text:'Check the references in the related work.',resolved:false,created,replies:[]}
- ],counters:{},delay:0};
+ const state:ReviewState = {projects,files:{'main.tex':data.source,'sections/abstract.tex':'% Research notes\nA stable spectral approximation.\n'},
+  comments:data.comments,counters:{},delay:0};
  const diagramPath = 'sections/diagram.svg';
  if (data.diagram) state.files[diagramPath] = data.diagram;
  w.fixture = state;
@@ -109,16 +108,17 @@ function fixtureDocument(pageCount: number): {pdf:string;source:string} {
 }
 
 async function openHeadlessUi(colorScheme:'light'|'dark'='light', fixtureData?: ReviewDocument,
-  options: Pick<BrowserContextOptions, 'reducedMotion' | 'recordVideo' | 'viewport'> & {
+  options: Pick<BrowserContextOptions, 'reducedMotion' | 'recordVideo' | 'viewport' | 'deviceScaleFactor'> & {
     pageCount?:number; channel?:'msedge'|'chromium'; showScrollbars?:boolean;
   } = {}) {
  const {pageCount = 1, channel = 'msedge', showScrollbars = false, ...contextOptions} = options;
+ const comments = JSON.parse(await fs.readFile(path.resolve(__dirname, '../../../test/fixtures/parity-comments.json'), 'utf8')) as ReviewComment[];
  const browser=await playwright.chromium.launch({channel,headless:true,args:['--allow-file-access-from-files'],
    ignoreDefaultArgs: showScrollbars ? ['--hide-scrollbars'] : undefined});
  try {
   const context=await browser.newContext({viewport:{width:1440,height:900},colorScheme,locale:'en-US',timezoneId:'UTC', ...contextOptions});
   await context.route(/^https?:/,route=>route.abort());
-  await context.addInitScript(installFixture,fixtureData ?? fixtureDocument(pageCount));
+  await context.addInitScript(installFixture,{ ...(fixtureData ?? fixtureDocument(pageCount)), comments });
   const page=await context.newPage();const errors:string[]=[];
   page.on('pageerror',error=>errors.push(error.message));
   page.on('dialog',dialog=>{errors.push(dialog.message());void dialog.dismiss();});

@@ -10,6 +10,7 @@ on:
       - scripts/legacy-profile-fixture.cts
       - test/fixtures/headless-ui.cts
       - test/fixtures/native-picker-providers.cts
+      - test/fixtures/parity-comments.json
       - test/fixtures/parity-conversation.json
       - test/fixtures/parity-document.*
 
@@ -207,6 +208,7 @@ jobs:
             printf '{"id":"%s","name":"%s","created":"2026-01-01T12:00:00.000Z","rootFile":"main.tex"}\n' "$id" "${names[$i]}" > "$folder/.refract.json"
             cp ../test/fixtures/parity-document.tex "$folder/main.tex"
             cp ../test/fixtures/parity-document.svg "$folder/sections/diagram.svg"
+            cp ../test/fixtures/parity-comments.json "$folder/.refract-comments.json"
             printf '%% Research notes\nA stable spectral approximation.\n' > "$folder/sections/abstract.tex"
           done
           xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- bash -e -u -o pipefail -s -- "$output" "$theme" "$scheme" "$scheme_id" "$background" "$border" <<'CAPTURE'
@@ -373,6 +375,29 @@ jobs:
             exit 1
           fi
           click 1280 69
+          click 1382 21
+          click 1044 67
+          comment_button='#1b4ed8'
+          comment_link="$comment_button"
+          if [[ $theme == dark ]]; then
+            comment_button='#346bf1'
+            comment_link='#79a8ff'
+          fi
+          for attempt in {1..24}; do
+            capture workspace-comments 1440 900
+            comments="$output/$theme-workspace-comments.png"
+            submit=$(convert "$comments" -crop '120x58+851+293' +repage -alpha off \
+              -fill black +opaque "$comment_button" -fill white -opaque "$comment_button" -format '%[fx:round(mean*w*h)]' info:)
+            reference=$(convert "$comments" -crop '200x44+871+396' +repage -alpha off \
+              -fill black +opaque "$comment_link" -fill white -opaque "$comment_link" -format '%[fx:round(mean*w*h)]' info:)
+            if (( submit >= 1800 && reference >= 15 )); then break; fi
+            sleep 0.2
+          done
+          if (( submit < 1800 || reference < 15 )); then
+            echo "The $theme Comments panel did not paint its submit control and reference ($submit and $reference pixels)" >&2
+            exit 1
+          fi
+          click 1382 21
           timeout 10s xdotool windowsize --sync "$client" 900 650
           capture workspace-compact 900 650
           compare_source_position workspace-compact 254

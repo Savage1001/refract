@@ -49,6 +49,7 @@ interface CaptureDocument {
 async function captureTheme(output: string, theme: 'light' | 'dark', reference: CaptureDocument, channel: 'msedge' | 'chromium'): Promise<void> {
   const { browser, page, errors } = await fixture.openHeadlessUi(theme, reference, {
     viewport: desktop,
+    deviceScaleFactor: process.platform === 'darwin' ? 2 : 1,
     reducedMotion: 'reduce',
     channel,
     showScrollbars: true,
@@ -197,7 +198,7 @@ async function capture(page: Page, output: string, theme: string, screen: keyof 
   const filename = path.join(output, `${theme}-${screen}`);
   await Promise.all([
     fs.writeFile(`${filename}.json`, `${JSON.stringify(samples, null, 2)}\n`),
-    page.screenshot({ path: `${filename}.png`, animations: 'disabled', caret: 'hide', scale: 'css' }),
+    page.screenshot({ path: `${filename}.png`, animations: 'disabled', caret: 'hide', scale: process.platform === 'darwin' ? 'device' : 'css' }),
   ]);
 }
 

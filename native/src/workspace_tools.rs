@@ -163,45 +163,62 @@ impl Library {
             .flex_col()
             .border_l_1()
             .border_color(rgb(palette.border))
-            .bg(rgb(palette.surface))
+            .bg(rgb(palette.canvas))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .gap(px(2.))
                     .p_2()
                     .border_b_1()
                     .border_color(rgb(palette.border))
                     .children(tabs.into_iter().map(|tab| {
+                        let active = tab == tool;
                         tool_button(
                             tab.id(),
                             tab.label(),
-                            tab == tool,
+                            active,
                             palette,
                             cx,
                             move |library, window, cx| {
                                 library.select_workspace_tool(tab, window, cx)
                             },
                         )
-                    }))
-                    .child(tool_button(
-                        "expand-tools",
-                        if expanded {
-                            "Collapse panel"
+                        .aria_toggled(active.into())
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_size(px(12.))
+                        .text_color(rgb(if active {
+                            palette.text
                         } else {
-                            "Expand panel"
-                        },
-                        expanded,
-                        palette,
-                        cx,
-                        |library, _, cx| {
-                            if let Some(selection) = &mut library.selection {
-                                selection.tools_expanded = Some(!selection.expanded_tools());
-                                cx.notify();
-                            }
-                        },
-                    )),
+                            palette.muted
+                        }))
+                    }))
+                    .child(
+                        tool_button(
+                            "expand-tools",
+                            if expanded {
+                                "Collapse panel"
+                            } else {
+                                "Expand panel"
+                            },
+                            expanded,
+                            palette,
+                            cx,
+                            |library, _, cx| {
+                                if let Some(selection) = &mut library.selection {
+                                    selection.tools_expanded = Some(!selection.expanded_tools());
+                                    cx.notify();
+                                }
+                            },
+                        )
+                        .ml_auto()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_size(px(11.))
+                        .text_color(rgb(palette.muted)),
+                    ),
             )
             .child(div().flex_1().min_h(px(0.)).child(body))
     }

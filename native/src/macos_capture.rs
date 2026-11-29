@@ -62,7 +62,10 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     } else {
         HeadlessAppContext::with_asset_source(text_system, assets)
     };
-    cx.update(initialize_app);
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
     let mut root_library = None;
     let handle = cx.open_window(size(px(900.), px(650.)), |window, app| {
         let library = app.new(|cx| Library::new(projects, window, cx));
@@ -71,6 +74,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     })?;
     let handle = handle.into();
     let library = root_library.expect("opening the offscreen window built the library");
+    cx.simulate_window_scale_factor_change(handle, 2.);
     cx.run_until_parked();
     let library_layout = capture(
         &mut cx,
@@ -81,7 +85,12 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         &["projects", "settings", &ids[0]],
     )?;
 
-    cx.update_window(handle, |_, window, cx| window.click("settings", cx))?;
+    cx.update_window(handle, |_, window, app| {
+        library.update(app, |view, cx| view.set_library_grid(true, cx));
+        window.render_frame(app);
+        window.click("settings", app);
+    })?;
+    cx.run_until_parked();
     let settings_layout = capture(
         &mut cx,
         handle,
@@ -145,8 +154,17 @@ fn capture(
             .collect()
     })?;
     if screenshots {
-        cx.capture_screenshot(handle)?
-            .save(output.join(format!("light-{scene}.png")))?;
+        let image = cx.capture_screenshot(handle)?;
+        assert_eq!(image.dimensions(), (1800, 1300));
+        if scene == "settings-compact" {
+            assert!(
+                image.get_pixel(900, 210).0[..3]
+                    .iter()
+                    .all(|&value| value >= 240),
+                "The Settings surface did not paint before capture"
+            );
+        }
+        image.save(output.join(format!("light-{scene}.png")))?;
     }
     Ok(bounds)
 }
