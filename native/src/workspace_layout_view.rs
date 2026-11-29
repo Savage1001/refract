@@ -236,7 +236,7 @@ impl Library {
         let collapsed = !self.workspace_layout.sidebar_collapsed;
         self.workspace_layout.sidebar_collapsed = collapsed;
         if collapsed {
-            self.outline.settle_motion();
+            self.settle_sidebar_disclosure();
             if self.sidebar_body_focus.contains_focused(window, cx)
                 || self.sidebar_resize_focus.is_focused(window)
                 || self.home_focus.is_focused(window)

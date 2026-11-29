@@ -2,9 +2,9 @@
 
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, FontWeight, KeyBinding,
-    PromptLevel, RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _,
-    Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, img, point, prelude::*,
-    px, rgb, size, svg,
+    Pixels, PromptLevel, RenderImage, ScrollHandle, SharedString, Subscription, Task,
+    TestSupportExt as _, Window, WindowAppearance, WindowBounds, WindowOptions, actions, canvas,
+    div, img, point, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root,
@@ -22,7 +22,7 @@ use refract_native::workspace_layout::{
 };
 use refract_native::{Project, ProjectEntry, list_projects, project_tree, save_source};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     env, io,
     path::PathBuf,
@@ -63,6 +63,7 @@ mod project_info_view;
 mod project_management_view;
 mod project_thumbnails;
 mod settings_view;
+mod sidebar_disclosure;
 mod source_theme;
 mod synctex_view;
 mod tracked_label;
@@ -93,6 +94,7 @@ use project_info_view::ProjectInfoState;
 use project_management_view::{ProjectFocus, RenameDraft};
 use project_thumbnails::ProjectThumbnails;
 use settings_view::SettingsView;
+use sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarDisclosure, SidebarGeometry};
 use synctex_view::RunningSync;
 use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
@@ -172,6 +174,7 @@ struct Selection {
     file_thumbnails: FileThumbnails,
     file_action_error: Option<String>,
     expanded_folders: HashSet<String>,
+    sidebar_disclosure: SidebarDisclosure,
     entry_action_focus: Option<(String, FocusHandle)>,
     file_search: FileSearch,
     conversation: ConversationPane,
@@ -198,6 +201,8 @@ struct Selection {
 
 impl Selection {
     fn set_tree(&mut self, tree: io::Result<Vec<ProjectEntry>>) {
+        self.sidebar_disclosure
+            .tree_changed(tree.as_deref().unwrap_or_default());
         self.tree = Some(tree);
         self.file_thumbnails.tree_changed();
     }
@@ -283,7 +288,7 @@ impl Library {
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
         cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() && view.outline.settle_motion() {
+            if !window.is_window_active() && view.settle_sidebar_disclosure() {
                 cx.notify();
             }
         })
@@ -399,6 +404,7 @@ impl Library {
             file_thumbnails: FileThumbnails::default(),
             file_action_error: None,
             expanded_folders: HashSet::new(),
+            sidebar_disclosure: SidebarDisclosure::default(),
             entry_action_focus: None,
             file_search: FileSearch::new(window, cx),
             conversation: ConversationPane::default(),
@@ -703,13 +709,59 @@ impl Library {
         cx.notify();
     }
 
-    fn toggle_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(selection) = &mut self.selection {
-            if !selection.expanded_folders.remove(path) {
-                selection.expanded_folders.insert(path.to_owned());
-            }
-            cx.notify();
+    fn settle_sidebar_disclosure(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.sidebar_disclosure.settle())
+    }
+
+    fn resume_sidebar_disclosure(&self, cx: &App) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.sidebar_disclosure.resume(cx))
+    }
+
+    fn toggle_folder(
+        &mut self,
+        path: &SharedString,
+        row_bottom: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let expanded = !selection.expanded_folders.remove(path.as_ref());
+        if expanded {
+            selection.expanded_folders.insert(path.to_string());
         }
+        let focus = selection.sidebar_disclosure.folder_focus(path, cx);
+        if !expanded && focus.children.contains_focused(window, cx) {
+            window.focus(&focus.trigger, cx);
+        }
+        let scroll_bounds = self.outline.file_scroll.bounds();
+        let limit = (scroll_bounds.bottom() - row_bottom).max(px(0.));
+        let extent = if row_bottom > scroll_bounds.top()
+            && let Some(Ok(entries)) = &selection.tree
+            && let Some(children) = folder_children(entries, path.as_ref())
+        {
+            visible_folder_extent(children, selection, limit, window)
+        } else {
+            px(0.)
+        };
+        let sidebar = self
+            .workspace_layout
+            .sidebar_width(f32::from(window.viewport_size().width));
+        selection.sidebar_disclosure.start(
+            DisclosureTarget::Folder(path.clone()),
+            &focus.trigger,
+            SidebarGeometry::new(window, sidebar),
+            extent,
+            expanded,
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     fn file_to_restore<'a>(&'a self, version: &Version, cx: &App) -> Option<&'a str> {
@@ -1915,10 +1967,20 @@ impl Library {
     ) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
         let collapsed = self.workspace_layout.sidebar_collapsed;
-        if collapsed || selection.conversation.sidebar_open {
-            self.outline.settle_motion();
-        }
         let sidebar = self.workspace_layout.sidebar_width(width);
+        let sidebar_geometry = SidebarGeometry::new(window, sidebar);
+        let sidebar_disclosure = if collapsed || selection.conversation.sidebar_open {
+            selection.sidebar_disclosure.settle();
+            None
+        } else {
+            selection.sidebar_disclosure.frame(
+                sidebar_geometry,
+                self.outline.has_measurement(),
+                &self.sidebar_body_focus,
+                window,
+                cx,
+            )
+        };
         let editor_width = self.workspace_layout.editor_width(width);
         let visible = self.displayed_panes(selection, width);
         let left = visible.editor || visible.agent;
@@ -2153,15 +2215,17 @@ impl Library {
                                         sidebar
                                             .capture_any_mouse_down(cx.listener(
                                                 |view, event: &gpui::MouseDownEvent, _, _| {
-                                                    if event.button == gpui::MouseButton::Left {
-                                                        view.outline.hold_motion();
+                                                    if event.button == gpui::MouseButton::Left
+                                                        && let Some(selection) = &view.selection
+                                                    {
+                                                        selection.sidebar_disclosure.hold();
                                                     }
                                                 },
                                             ))
                                             .capture_any_mouse_up(cx.listener(
                                                 |view, event: &gpui::MouseUpEvent, _, cx| {
                                                     if event.button == gpui::MouseButton::Left
-                                                        && view.outline.resume_motion(cx)
+                                                        && view.resume_sidebar_disclosure(cx)
                                                     {
                                                         cx.notify();
                                                     }
@@ -2170,17 +2234,26 @@ impl Library {
                                             .on_mouse_up_out(
                                                 gpui::MouseButton::Left,
                                                 cx.listener(|view, _, _, cx| {
-                                                    if view.outline.resume_motion(cx) {
+                                                    if view.resume_sidebar_disclosure(cx) {
                                                         cx.notify();
                                                     }
                                                 }),
                                             )
                                             .children(selection.file_action_error.clone())
                                             .child(self.file_search_panel(selection, palette, cx))
-                                            .child(self.file_tree(selection, palette, cx))
-                                            .child(
-                                                self.outline_pane(selection, window, palette, cx),
-                                            )
+                                            .child(self.file_tree(
+                                                selection,
+                                                sidebar_disclosure.as_ref(),
+                                                palette,
+                                                cx,
+                                            ))
+                                            .child(self.outline_pane(
+                                                selection,
+                                                sidebar_geometry,
+                                                sidebar_disclosure.as_ref(),
+                                                palette,
+                                                cx,
+                                            ))
                                     })
                                     .when(selection.conversation.sidebar_open, |sidebar| {
                                         sidebar
@@ -2239,6 +2312,7 @@ impl Library {
     fn file_tree(
         &self,
         selection: &Selection,
+        disclosure: Option<&DisclosureFrame>,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -2250,18 +2324,16 @@ impl Library {
             .pt(px(10.))
             .overflow_y_scroll()
             .on_scroll(cx.listener(|view, _, _, cx| {
-                if view.outline.settle_motion() {
+                if view.settle_sidebar_disclosure() {
                     cx.notify();
                 }
             }));
         match &selection.tree {
             None => tree.child(div().text_color(rgb(palette.muted)).child("Loading files…")),
             Some(Err(error)) => tree.child(format!("Couldn’t list project files: {error}")),
-            Some(Ok(entries)) => tree.children(
-                entries
-                    .iter()
-                    .map(|entry| Self::file_tree_entry(entry, selection, palette, 0, cx)),
-            ),
+            Some(Ok(entries)) => tree.children(entries.iter().map(|entry| {
+                Self::file_tree_entry(entry, selection, palette, 0, disclosure, true, cx)
+            })),
         }
     }
 
@@ -2270,27 +2342,22 @@ impl Library {
         selection: &Selection,
         palette: Palette,
         depth: usize,
+        disclosure: Option<&DisclosureFrame>,
+        live: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let path = entry.path.clone();
-        let keyboard_path = path.clone();
+        let path = SharedString::from(entry.path.clone());
         let is_folder = entry.children.is_some();
         let expanded = selection.expanded_folders.contains(&entry.path);
         let active = selection.file.as_deref() == Some(entry.path.as_str());
         let thumbnail = selection.file_thumbnails.get(entry);
         let inset = if is_folder { 4. } else { 10. } + 12. * depth as f32;
-        let height = if is_folder {
-            31.5
-        } else if thumbnail.is_some() {
-            48.
-        } else {
-            35.5
-        };
+        let height = file_tree_row_height(is_folder, thumbnail.is_some());
+        let folder_focus =
+            (is_folder && live).then(|| selection.sidebar_disclosure.folder_focus(&path, cx));
         let row = div()
             .id(SharedString::from(format!("tree/{}", entry.path)))
             .debug_selector(|| format!("tree/{}", entry.path))
-            .tab_index(1)
-            .cursor_pointer()
             .flex()
             .items_center()
             .relative()
@@ -2299,11 +2366,9 @@ impl Library {
             .rounded(px(if is_folder { 5. } else { 6. }))
             .pl(px(inset))
             .pr(px(32.))
-            .h(px(height))
+            .h(height)
             .text_size(px(13.))
             .line_height(px(19.5))
-            .hover(move |style| style.bg(rgb(palette.hover)))
-            .focus(move |style| style.text_color(rgb(palette.focus)))
             .when(active, |row| {
                 row.bg(rgb(palette.selection))
                     .font_weight(FontWeight(550.))
@@ -2378,49 +2443,107 @@ impl Library {
                         .child(extension.to_uppercase()),
                 )
             })
-            .child(div().min_w(px(0.)).truncate().child(entry.name.clone()))
-            .on_click(cx.listener(move |library, _, window, cx| {
-                if is_folder {
-                    library.toggle_folder(&path, cx);
-                } else {
-                    library.reveal_workspace_pane(Pane::Editor, window, cx);
-                    library.open_file(path.clone(), window, cx);
-                }
-            }))
-            .on_key_down(
-                cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                        if is_folder {
-                            library.toggle_folder(&keyboard_path, cx);
-                        } else {
-                            library.reveal_workspace_pane(Pane::Editor, window, cx);
-                            library.open_file(keyboard_path.clone(), window, cx);
-                        }
+            .child(div().min_w(px(0.)).truncate().child(entry.name.clone()));
+        let row = if live {
+            let row_bottom = Rc::new(Cell::<Pixels>::default());
+            let action_path = path.clone();
+            let action_bottom = row_bottom.clone();
+            let activate =
+                move |library: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    if is_folder {
+                        library.toggle_folder(&action_path, action_bottom.get(), window, cx);
+                    } else {
+                        library.reveal_workspace_pane(Pane::Editor, window, cx);
+                        library.open_file(action_path.to_string(), window, cx);
                     }
-                }),
-            );
-        let actions_focus = selection
-            .entry_action_focus
-            .as_ref()
-            .filter(|(path, _)| *path == entry.path)
-            .map(|(_, focus)| focus);
-        let row = Self::entry_menu(
-            row,
-            entry.path.clone(),
-            is_folder,
-            active,
-            actions_focus,
-            palette,
-            cx,
-        );
+                };
+            let click = activate.clone();
+            let row = row
+                .tab_index(1)
+                .role(gpui::Role::Button)
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(palette.hover)))
+                .focus(move |style| style.text_color(rgb(palette.focus)))
+                .when_some(folder_focus.as_ref(), |row, focus| {
+                    row.track_focus(&focus.trigger)
+                        .aria_label(entry.name.clone())
+                        .aria_expanded(expanded)
+                        .child(
+                            canvas(
+                                move |bounds, _, _| row_bottom.set(bounds.bottom()),
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                })
+                .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
+                .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
+                .on_key_down(cx.listener(
+                    move |library, event: &gpui::KeyDownEvent, window, cx| {
+                        if !event.keystroke.modifiers.modified()
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            window.prevent_default();
+                            activate(library, window, cx);
+                        }
+                    },
+                ));
+            let actions_focus = selection
+                .entry_action_focus
+                .as_ref()
+                .filter(|(path, _)| *path == entry.path)
+                .map(|(_, focus)| focus);
+            Self::entry_menu(
+                row,
+                entry.path.clone(),
+                is_folder,
+                active,
+                actions_focus,
+                palette,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            row.into_any_element()
+        };
         let mut node = div()
             .id(SharedString::from(format!("entry/{}", entry.path)))
+            .when(is_folder && live, |node| {
+                node.tab_index(1).tab_stop(false).tab_group()
+            })
             .child(row);
-        if let Some(children) = entry.children.as_ref().filter(|_| expanded) {
-            node = node.children(
-                children
-                    .iter()
-                    .map(|entry| Self::file_tree_entry(entry, selection, palette, depth + 1, cx)),
+        let frame = disclosure.filter(
+            |frame| matches!(&frame.target, DisclosureTarget::Folder(folder) if folder == &path),
+        );
+        if let Some(children) = entry
+            .children
+            .as_ref()
+            .filter(|_| expanded || frame.is_some())
+        {
+            let live_children = live && expanded;
+            node = node.child(
+                div()
+                    .id("folder-children")
+                    .debug_selector(|| format!("folder-children/{path}"))
+                    .when_some(
+                        folder_focus.as_ref().filter(|_| live_children),
+                        |body, focus| body.track_focus(&focus.children),
+                    )
+                    .when_some(frame, |body, frame| {
+                        body.h(frame.height).min_h(px(0.)).overflow_hidden()
+                    })
+                    .children(children.iter().map(|entry| {
+                        Self::file_tree_entry(
+                            entry,
+                            selection,
+                            palette,
+                            depth + 1,
+                            disclosure,
+                            live_children,
+                            cx,
+                        )
+                    })),
             );
         }
         node.into_any_element()
@@ -2690,6 +2813,56 @@ fn tool_heading(text: &'static str) -> impl gpui::IntoElement {
         .line_height(px(27.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(tracked_label::tracked_label(text, -0.02))
+}
+
+fn file_tree_row_height(folder: bool, thumbnail: bool) -> Pixels {
+    px(if folder {
+        31.5
+    } else if thumbnail {
+        48.
+    } else {
+        35.5
+    })
+}
+
+fn folder_children<'a>(entries: &'a [ProjectEntry], path: &str) -> Option<&'a [ProjectEntry]> {
+    entries.iter().find_map(|entry| {
+        let children = entry.children.as_deref()?;
+        if entry.path == path {
+            Some(children)
+        } else if path
+            .strip_prefix(&entry.path)
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            folder_children(children, path)
+        } else {
+            None
+        }
+    })
+}
+
+fn visible_folder_extent(
+    entries: &[ProjectEntry],
+    selection: &Selection,
+    limit: Pixels,
+    window: &Window,
+) -> Pixels {
+    let mut extent = px(0.);
+    for entry in entries {
+        extent += window.pixel_snap(file_tree_row_height(
+            entry.children.is_some(),
+            selection.file_thumbnails.get(entry).is_some(),
+        ));
+        if extent >= limit {
+            return limit;
+        }
+        if let Some(children) = &entry.children
+            && selection.expanded_folders.contains(&entry.path)
+        {
+            extent += visible_folder_extent(children, selection, limit - extent, window);
+        }
+    }
+    extent.min(limit)
 }
 
 fn collect_expanded_folders(entries: &[ProjectEntry], expanded: &mut HashSet<String>) {
@@ -3245,7 +3418,7 @@ mod tests {
             let selection = library.read(app).selection.as_ref().unwrap();
             assert!(selection.expanded_folders.contains("sections"));
         });
-        cx.simulate_keystrokes("tab tab enter");
+        cx.simulate_keystrokes("tab enter");
         cx.update(|window, app| {
             let selection = library.read(app).selection.as_ref().unwrap();
             assert_eq!(selection.file.as_deref(), Some("sections/abstract.tex"));

@@ -103,8 +103,10 @@ impl Library {
             .child(
                 div()
                     .id("file-tree-actions")
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
                     .debug_selector(move || format!("file-actions/{button_key_path}"))
-                    .tab_index(1)
+                    .tab_index(if is_folder { 2 } else { 1 })
                     .when_some(actions_focus, |button, focus| button.track_focus(focus))
                     .absolute()
                     .top(px(2.))

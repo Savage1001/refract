@@ -1,12 +1,12 @@
 use super::{
     Library, Palette, Selection,
-    workspace_motion::{LAYOUT_DURATION, layout_ease},
+    sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarGeometry},
 };
 use crate::math_image::{self, MathImage};
 use gpui::{
     App, Context, DragMoveEvent, Entity, EntityId, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Size,
-    Task, Window, div, img, point, prelude::*, px, rgb, svg,
+    MouseButton, MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Task,
+    Window, div, img, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::input::{EditorState, RopeExt};
 use katex_native::katex::KatexContext;
@@ -22,7 +22,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const EDIT_DELAY: Duration = Duration::from_millis(75);
@@ -44,39 +44,13 @@ pub(super) struct OutlinePane {
     rows_focus: FocusHandle,
     divider_focus: FocusHandle,
     measurement: Rc<Cell<Option<OutlineMeasurement>>>,
-    motion: Cell<Option<OutlineMotion>>,
     pub(super) file_scroll: ScrollHandle,
 }
 
 #[derive(Clone, Copy)]
 struct OutlineMeasurement {
-    viewport: Size<Pixels>,
-    sidebar_width: Pixels,
+    geometry: SidebarGeometry,
     height: Pixels,
-}
-
-#[derive(Clone, Copy)]
-struct OutlineMotion {
-    measurement: OutlineMeasurement,
-    from: Pixels,
-    to: Pixels,
-    start: Instant,
-    frame_time: Instant,
-    paused_at: Option<Instant>,
-}
-
-impl OutlineMotion {
-    fn height(self, now: Instant) -> Option<Pixels> {
-        let elapsed = self
-            .paused_at
-            .unwrap_or(now)
-            .saturating_duration_since(self.start);
-        if elapsed >= LAYOUT_DURATION {
-            return None;
-        }
-        let progress = layout_ease(elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32());
-        Some(self.from + (self.to - self.from) * progress)
-    }
 }
 
 struct OutlineRequest {
@@ -138,7 +112,6 @@ impl OutlinePane {
             rows_focus: cx.focus_handle(),
             divider_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             measurement: Rc::default(),
-            motion: Cell::default(),
             file_scroll: ScrollHandle::new(),
         }
     }
@@ -156,7 +129,6 @@ impl OutlinePane {
     }
 
     fn replace_rows(&mut self, rows: Vec<OutlineRow>, window: &mut Window) {
-        self.settle_motion();
         self.measurement.set(None);
         let current_images: HashSet<_> = rows
             .iter()
@@ -172,59 +144,8 @@ impl OutlinePane {
         self.rows = rows;
     }
 
-    pub(super) fn settle_motion(&self) -> bool {
-        self.motion.take().is_some()
-    }
-
-    pub(super) fn hold_motion(&self) {
-        if let Some(mut motion) = self.motion.get()
-            && motion.paused_at.is_none()
-        {
-            motion.paused_at = Some(motion.frame_time);
-            self.motion.set(Some(motion));
-        }
-    }
-
-    pub(super) fn resume_motion(&self, cx: &App) -> bool {
-        let Some(mut motion) = self.motion.get() else {
-            return false;
-        };
-        let Some(paused_at) = motion.paused_at.take() else {
-            return false;
-        };
-        motion.start += cx
-            .background_executor()
-            .now()
-            .saturating_duration_since(paused_at);
-        self.motion.set(Some(motion));
-        true
-    }
-
-    fn visible_height(
-        &self,
-        sidebar_width: Pixels,
-        skip: bool,
-        window: &Window,
-        cx: &App,
-    ) -> Option<(Pixels, Pixels)> {
-        let mut motion = self.motion.get()?;
-        if skip
-            || motion.measurement.viewport != window.viewport_size()
-            || motion.measurement.sidebar_width != sidebar_width
-        {
-            self.settle_motion();
-            return None;
-        }
-        motion.frame_time = cx.background_executor().now();
-        let Some(height) = motion.height(motion.frame_time) else {
-            self.settle_motion();
-            return None;
-        };
-        self.motion.set(Some(motion));
-        if motion.paused_at.is_none() {
-            window.request_animation_frame();
-        }
-        Some((height, motion.measurement.height))
+    pub(super) fn has_measurement(&self) -> bool {
+        self.measurement.get().is_some()
     }
 }
 
@@ -314,11 +235,14 @@ impl Library {
 
     fn resize_outline(&mut self, target: Pixels, cx: &mut Context<Self>) {
         let outline = &mut self.outline;
-        let visible_height = outline
-            .motion
-            .take()
-            .and_then(|motion| motion.height(motion.frame_time))
+        let visible_height = self
+            .selection
+            .as_ref()
+            .and_then(|selection| selection.sidebar_disclosure.take_outline_height())
             .unwrap_or(outline.scroll.bounds().size.height);
+        if let Some(selection) = &self.selection {
+            selection.sidebar_disclosure.settle();
+        }
         let maximum = (visible_height + outline.file_scroll.bounds().size.height
             - MIN_FILE_TREE_HEIGHT)
             .max(MIN_OUTLINE_HEIGHT);
@@ -343,41 +267,24 @@ impl Library {
         {
             window.focus(&outline.toggle_focus, cx);
         }
-        let previous = outline.motion.take();
-        let viewport = window.viewport_size();
-        let sidebar_width = px(self
-            .workspace_layout
-            .sidebar_width(f32::from(viewport.width)));
-        if window.is_visible()
-            && !cx.reduce_motion()
-            && let Some(measurement) = outline
-                .measurement
-                .get()
-                .filter(|m| m.viewport == viewport && m.sidebar_width == sidebar_width)
-        {
-            let now = cx.background_executor().now();
-            let from =
-                previous
-                    .and_then(|motion| motion.height(now))
-                    .unwrap_or(if outline.expanded {
-                        px(0.)
-                    } else {
-                        measurement.height
-                    });
-            let to = if outline.expanded {
-                measurement.height
+        if let Some(selection) = &self.selection {
+            let sidebar = self
+                .workspace_layout
+                .sidebar_width(f32::from(window.viewport_size().width));
+            let geometry = SidebarGeometry::new(window, sidebar);
+            if let Some(measurement) = outline.measurement.get().filter(|m| m.geometry == geometry)
+            {
+                selection.sidebar_disclosure.start(
+                    DisclosureTarget::Outline,
+                    &outline.toggle_focus,
+                    geometry,
+                    measurement.height,
+                    outline.expanded,
+                    window,
+                    cx,
+                );
             } else {
-                px(0.)
-            };
-            if (from - to).abs() >= px(0.5) {
-                outline.motion.set(Some(OutlineMotion {
-                    measurement,
-                    from,
-                    to,
-                    start: now,
-                    frame_time: now,
-                    paused_at: None,
-                }));
+                selection.sidebar_disclosure.settle();
             }
         }
         cx.notify();
@@ -386,22 +293,14 @@ impl Library {
     pub(super) fn outline_pane(
         &self,
         selection: &Selection,
-        window: &Window,
+        geometry: SidebarGeometry,
+        motion: Option<&DisclosureFrame>,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let outline = &self.outline;
         let expanded = outline.expanded;
-        let viewport = window.viewport_size();
-        let sidebar_width = px(self
-            .workspace_layout
-            .sidebar_width(f32::from(viewport.width)));
-        let skip = cx.reduce_motion()
-            || !window.is_visible()
-            || (window.last_input_was_keyboard()
-                && self.sidebar_body_focus.contains_focused(window, cx)
-                && !outline.toggle_focus.is_focused(window));
-        let motion = outline.visible_height(sidebar_width, skip, window, cx);
+        let motion = motion.filter(|frame| frame.target == DisclosureTarget::Outline);
         let mode = if palette.canvas == 0x0a0a0a {
             Theme::Dark
         } else {
@@ -462,8 +361,7 @@ impl Library {
                     .when(motion.is_none(), |list| {
                         list.on_children_prepainted(move |_, _, _| {
                             measurement.set(Some(OutlineMeasurement {
-                                viewport,
-                                sidebar_width,
+                                geometry,
                                 height: scroll.bounds().size.height,
                             }));
                         })
@@ -473,7 +371,7 @@ impl Library {
                     .track_scroll(&outline.scroll)
                     .min_h(px(0.))
                     .on_scroll(cx.listener(|view, _, _, cx| {
-                        if view.outline.settle_motion() {
+                        if view.settle_sidebar_disclosure() {
                             cx.notify();
                         }
                     }))
@@ -482,7 +380,7 @@ impl Library {
                     })
                     .when(!expanded, |list| list.overflow_hidden())
                     .when_some(
-                        motion.map(|(_, full)| full).or(outline.height),
+                        motion.map(|frame| frame.extent).or(outline.height),
                         |list, height| list.h(height),
                     )
                     .when(selection.file.is_some(), |list| {
@@ -490,11 +388,11 @@ impl Library {
                             outline_row(row, index, mode, palette, expanded, cx)
                         }))
                     });
-                if let Some((visible, _)) = motion {
+                if let Some(motion) = motion {
                     panel.child(
                         div()
                             .flex_none()
-                            .h(visible)
+                            .h(motion.height)
                             .min_h(px(0.))
                             .overflow_hidden()
                             .child(list),
@@ -694,7 +592,7 @@ fn write_height(path: &Path, height: Pixels) -> std::io::Result<()> {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::{Root, initialize_app};
+    use crate::{Root, initialize_app, workspace_motion::LAYOUT_DURATION};
     use gpui::{Modifiers, TestAppContext};
     use gpui_component::input::Position;
     use refract_native::create_project;
@@ -812,7 +710,15 @@ mod tests {
         cx.update(|window, app| {
             let outline = &library.read(app).outline;
             assert!(!outline.expanded);
-            assert!(outline.motion.get().is_some());
+            assert!(
+                library
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .sidebar_disclosure
+                    .is_animating()
+            );
             let nodes = gpui::base::test_support::snapshots(window);
             assert!(!nodes.iter().any(|node| node.label() == Some("Section 2")));
         });
