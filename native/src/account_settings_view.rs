@@ -367,6 +367,7 @@ impl AccountSection {
             )
             .child(settings_select(
                 "settings-codex-connection",
+                "Codex connection",
                 &self.selector,
                 palette,
                 width,

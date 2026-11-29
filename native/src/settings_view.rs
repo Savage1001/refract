@@ -13,7 +13,7 @@ use refract_native::updates::{
     CHECK_INTERVAL, PreparedUpdate, UpdateTrack, WindowsUpdater, installed_version,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -26,8 +26,6 @@ const DISABLED: &str = "Automatic updates are available in the installed Windows
 const TRACK_DESCRIPTION: &str = "Stable receives stable releases. Pre-release receives the newest pre-release or stable version. Updates are checked every 10 minutes and download automatically. Install them when you choose Restart to update.";
 const DIALOG_PADDING: Pixels = px(28.);
 const TITLE_GAP: Pixels = px(24.);
-// GPUI Component's dialog animation settles 30 pixels below its margin.
-const DIALOG_SLIDE_OFFSET: Pixels = px(30.);
 
 #[derive(Clone)]
 struct TrackChoice(UpdateTrack);
@@ -207,6 +205,7 @@ impl SettingsDialog {
             )
             .child(settings_select(
                 "settings-update-track",
+                "Update track",
                 &self.track_select,
                 palette,
                 width,
@@ -308,11 +307,17 @@ impl SettingsDialog {
 
 pub(super) fn settings_select<D: SelectDelegate + 'static>(
     id: &'static str,
+    label: &'static str,
     state: &Entity<SelectState<D>>,
     palette: Palette,
     width: Pixels,
     disabled: bool,
 ) -> impl IntoElement {
+    let border = if palette.canvas == 0x0a0a0a {
+        0x646464
+    } else {
+        palette.input_border
+    };
     div()
         .debug_selector(move || id.into())
         .w(width)
@@ -320,12 +325,13 @@ pub(super) fn settings_select<D: SelectDelegate + 'static>(
         .flex_none()
         .child(
             Select::new(state)
+                .accessibility_label(label)
                 .w(width)
                 .h_full()
                 .text_size(px(13.))
                 .text_color(rgb(palette.text))
                 .bg(rgb(palette.surface))
-                .border_color(rgb(palette.input_border))
+                .border_color(rgb(border))
                 .disabled(disabled),
         )
 }
@@ -390,26 +396,18 @@ impl Library {
         let owner = cx.weak_entity();
         let contents = Rc::new(RefCell::new(self.settings.dialog_contents()));
         self.settings.dialog = Some(contents.clone());
-        let measured_height = Rc::new(Cell::new(None::<Pixels>));
         window.open_dialog(cx, move |dialog, window, _| {
             let close = owner.clone();
             let viewport = window.viewport_size();
             let max_height = viewport.height * 0.85;
-            let dialog_chrome = DIALOG_PADDING * 2. + px(27.) + TITLE_GAP + px(2.);
-            let height = measured_height
-                .get()
-                .map_or(px(480.), |content_height| content_height + dialog_chrome)
-                .min(max_height);
             let width = (viewport.width - px(48.)).max(px(0.)).min(px(440.));
-            let measurement = measured_height.clone();
-            let measure_owner = owner.clone();
             let content_width = (width - DIALOG_PADDING * 2. - px(2.)).max(px(0.));
             let palette = Palette::for_window(window);
             dialog
                 .title(crate::dialog_title("Settings"))
                 .w(width)
                 .max_h(max_height)
-                .margin_top((viewport.height - height) / 2. - DIALOG_SLIDE_OFFSET)
+                .centered()
                 .p(DIALOG_PADDING)
                 .gap(TITLE_GAP)
                 .rounded(px(12.))
@@ -419,25 +417,9 @@ impl Library {
                 .overlay(false)
                 .overlay_closable(false)
                 .child(
-                    div()
-                        .flex_none()
-                        .on_children_prepainted(move |bounds, window, app| {
-                            if let Some(content) = bounds.first()
-                                && measurement.replace(Some(content.size.height))
-                                    != Some(content.size.height)
-                            {
-                                let measure_owner = measure_owner.clone();
-                                window.defer(app, move |window, app| {
-                                    let _ = measure_owner.update(app, |_, cx| cx.notify());
-                                    window.refresh();
-                                });
-                            }
-                        })
-                        .child(
-                            contents
-                                .borrow()
-                                .contents(owner.clone(), palette, content_width),
-                        ),
+                    contents
+                        .borrow()
+                        .contents(owner.clone(), palette, content_width),
                 )
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| library.settings_closed(window, cx));
@@ -612,7 +594,10 @@ mod tests {
     fn settings_read_and_save_the_existing_update_track(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         UpdateTrack::Beta.save(profile.path()).unwrap();
-        cx.update(crate::initialize_app);
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
         let mut library = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
@@ -620,11 +605,17 @@ mod tests {
             Root::new(view, window, cx)
         });
         let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
         cx.refresh().unwrap();
         let trigger = cx.debug_bounds("settings").unwrap();
         cx.simulate_click(trigger.center(), Modifiers::none());
         cx.refresh().unwrap();
-        assert!(cx.debug_bounds("settings-dialog").is_some());
+        cx.refresh().unwrap();
+        let surface = cx.debug_bounds("dialog-0").expect("Settings surface");
+        assert!(
+            (surface.center().y - px(450.)).abs() <= px(1.),
+            "{surface:?}"
+        );
         cx.update(|window, app| {
             let settings = &library.read(app).settings;
             let selector = settings.track_select.read(app);
