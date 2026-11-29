@@ -510,7 +510,7 @@ impl Library {
                                     .language(refract_native::latex_syntax::NAME)
                                     .searchable(false)
                                     .soft_wrap(false)
-                                    .scroll_beyond_last_line(Some(2))
+                                    .scroll_beyond_last_line(Some(1))
                                     .default_value(source.clone());
                                 commands_view::configure_source_scrollbar(&mut state);
                                 state

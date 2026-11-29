@@ -7,12 +7,13 @@ use super::{
 use gpui::{
     App, Bounds, Context, Entity, EntityInputHandler, KeyBinding, MouseButton, Pixels, Point,
     ScrollHandle, TestSupportExt as _, Window, actions, anchored, canvas, deferred, div, point,
-    prelude::*, px, rgb,
+    prelude::*, px, rgb, size,
 };
 use gpui_component::input::{
     Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown, MoveUp,
     OutdentInline, RopeExt,
 };
+use gpui_component::scroll::ScrollbarHandle;
 use refract_native::latex_commands::{Suggestions, suggest};
 use std::{cell::Cell, rc::Rc};
 
@@ -25,9 +26,19 @@ actions!(editor, [CompleteLatex]);
 
 pub(super) fn configure_source_scrollbar(state: &mut EditorState) {
     state.set_scrollbar_renderer(Some(Rc::new(|context, window, _| {
+        let viewport = context.viewport_bounds();
+        // Extend the track into the editor's outer padding. The extra height
+        // on macOS accounts for Chromium's scrollbar track without end arrows.
+        let top = px(if cfg!(target_os = "macos") { 11. } else { 2. });
+        let extra = size(px(4.), top + px(2.));
         desktop_scrollbar(&context, Palette::for_window(window))
             .axis(context.axis())
             .placement(context.placement())
+            .viewport_bounds(Bounds::new(
+                point(viewport.origin.x, viewport.origin.y - top),
+                viewport.size + extra,
+            ))
+            .scroll_size(context.content_size() + extra)
             .into_any_element()
     })));
 }
