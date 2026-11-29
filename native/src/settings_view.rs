@@ -2,8 +2,8 @@ use super::{Library, Navigation, Palette, deleted_projects_view::recovery_button
 use crate::account_settings_view::{AccountControls, AccountSection};
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
-    SharedString, Size, Subscription, Task, WeakEntity, Window, div, point, prelude::*, px, rgb,
-    svg,
+    SharedString, Size, Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, point,
+    prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -154,6 +154,7 @@ impl SettingsScroll {
                         }
                     })
                     .id("settings-scroll")
+                    .test_support()
                     .w_full()
                     .max_h(max_height)
                     .flex()
@@ -475,6 +476,7 @@ impl Library {
     pub(super) fn settings_button(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
         div()
             .id("settings")
+            .test_support()
             .role(gpui::Role::Button)
             .aria_label("Settings")
             .debug_selector(|| "settings".into())

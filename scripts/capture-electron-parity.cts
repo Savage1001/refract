@@ -13,10 +13,14 @@ const pickerText = ['.model-trigger-label', '.model-trigger-options', '.model-pa
   '.model-group-title', '.model-row-name', '.model-row-source', '.model-shortcut', '.model-settings-heading h3',
   '.model-settings-model', '.model-effort', '.model-effort-default', '.model-speed button[aria-pressed=false]',
   '.model-speed button[aria-pressed=true]', '.model-done'];
+const libraryText = ['.homepage-brand', '.project-header h1', '#import', '#new', '#search', '.table-head', '.project-label', '.project-date'];
+const settingsText = ['#settings-title', '#settings-dialog label', '#codex-connection', '#update-track', '.settings-description', '#update-status', '.dialog-actions button'];
 const typography = {
-  'library-list': ['.homepage-brand', '.project-header h1', '#import', '#new', '#search', '.table-head', '.project-label', '.project-date'],
+  'library-list': libraryText,
+  'library-compact': libraryText,
   'library-grid': ['.homepage-brand', '.project-header h1', '#import', '#new', '.project-label', '.project-date'],
-  settings: ['#settings-title', '#settings-dialog label', '#codex-connection', '#update-track', '.settings-description', '#update-status', '.dialog-actions button'],
+  settings: settingsText,
+  'settings-compact': settingsText,
   workspace: workspaceText,
   'workspace-zoomed-pdf': ['.pdf-zoom-value', '.pdf-fit-controls button', '.pdf-page-frame'],
   'workspace-comments': ['#tool-comments', '#tool-body', '#tool-body input', '#tool-body textarea'],
@@ -54,12 +58,22 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
   try {
     await project.waitFor();
     await capture(page, output, theme, 'library-list');
+    if (process.platform === 'darwin') {
+      await page.setViewportSize(compact);
+      await capture(page, output, theme, 'library-compact');
+      await page.setViewportSize(desktop);
+    }
     await page.locator('#grid-view').click();
     await capture(page, output, theme, 'library-grid');
 
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await settings.waitFor();
     await capture(page, output, theme, 'settings');
+    if (process.platform === 'darwin') {
+      await page.setViewportSize(compact);
+      await capture(page, output, theme, 'settings-compact');
+      await page.setViewportSize(desktop);
+    }
     await settings.getByRole('button', { name: 'Close', exact: true }).click();
     await settings.waitFor({ state: 'hidden' });
 

@@ -104,8 +104,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y fonts-liberation libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
-      - name: Set up Node.js for matching Linux captures
-        if: runner.os == 'Linux'
+      - name: Set up Node.js for matching desktop captures
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -132,6 +131,27 @@ jobs:
         run: |
           cargo +stable build --locked --no-default-features --features installer --bin refract-install-dependencies
           cargo +stable test --locked --no-default-features --features installer --lib managed_tex
+      - name: Capture the macOS renderer reference
+        if: runner.os == 'macOS'
+        working-directory: .
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          npx --no-install playwright install chromium
+          node build/scripts/capture-electron-parity.cjs "$RUNNER_TEMP/refract-macos-parity/electron" --chromium
+      - name: Check macOS native typography and layout offscreen
+        if: runner.os == 'macOS'
+        run: |
+          cargo +stable build --locked --features ui-tests --bin refract-native
+          fixture=$(mktemp -d "$RUNNER_TEMP/refract-macos-fixture.XXXXXX")
+          target/debug/refract-native --capture-macos-parity "$fixture" "$RUNNER_TEMP/refract-macos-parity/native"
+      - name: Upload macOS parity evidence
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: refract-macos-parity
+          path: ${{ runner.temp }}/refract-macos-parity
+          if-no-files-found: error
       - name: Build for visual verification
         if: runner.os == 'Linux'
         run: cargo +stable build --locked --bin refract-native

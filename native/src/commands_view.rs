@@ -6,7 +6,8 @@ use super::{
 };
 use gpui::{
     App, Bounds, Context, Entity, EntityInputHandler, KeyBinding, MouseButton, Pixels, Point,
-    ScrollHandle, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px, rgb,
+    ScrollHandle, TestSupportExt as _, Window, actions, anchored, canvas, deferred, div, point,
+    prelude::*, px, rgb,
 };
 use gpui_component::input::{
     Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown, MoveUp,
@@ -503,6 +504,7 @@ impl Library {
                 }
             })
             .id("document-editor")
+            .test_support()
             .debug_selector(|| "document-editor".into())
             .key_context("RefractSource")
             .on_action(

@@ -2,9 +2,9 @@
 
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, FontWeight, KeyBinding,
-    PromptLevel, RenderImage, ScrollHandle, SharedString, Subscription, Task, Window,
-    WindowAppearance, WindowBounds, WindowOptions, actions, div, img, point, prelude::*, px, rgb,
-    size, svg,
+    PromptLevel, RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _,
+    Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, img, point, prelude::*,
+    px, rgb, size, svg,
 };
 use gpui_component::{
     Root,
@@ -52,6 +52,8 @@ mod file_thumbnails;
 mod file_transfer_view;
 mod file_trash_view;
 mod instance;
+#[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
+mod macos_capture;
 mod math_image;
 mod outline_view;
 mod pdf_view;
@@ -1459,6 +1461,7 @@ impl Library {
             })
             .size_full()
             .id("projects")
+            .test_support()
             .overflow_y_scroll()
             .track_scroll(scroll)
             .text_size(px(13.))
@@ -1786,6 +1789,7 @@ impl Library {
 
         div()
             .id(SharedString::from(project.id.clone()))
+            .test_support()
             .role(gpui::Role::Button)
             .aria_label(format!("Open {}", project.name))
             .track_focus(&self.project_focus[&project.id].open)
@@ -2679,6 +2683,10 @@ fn initialize_app(cx: &mut App) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos-parity")) {
+        return macos_capture::run();
+    }
     let projects_dir = projects_dir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,

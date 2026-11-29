@@ -404,6 +404,7 @@ impl Library {
         let focus_visible = self.keyboard_focus && self.project_name_focus.is_focused(window);
         div()
             .id("project-name")
+            .test_support()
             .track_focus(&self.project_name_focus)
             .min_w(px(0.))
             .relative()

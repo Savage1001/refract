@@ -1,8 +1,8 @@
 use super::{ConversationPane, Library, Palette, Provider, attachment_preview, chat_button};
 use gpui::{
     App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, Focusable, ImageFormat,
-    KeyBinding, PathPromptOptions, SharedString, Subscription, Task, Window, div, point,
-    prelude::*, px, rgb, svg,
+    KeyBinding, PathPromptOptions, SharedString, Subscription, Task, TestSupportExt as _, Window,
+    div, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Sizable, Size,
@@ -265,6 +265,7 @@ impl Library {
         };
         div()
             .id("chat-composer")
+            .test_support()
             .flex()
             .flex_col()
             .flex_none()
