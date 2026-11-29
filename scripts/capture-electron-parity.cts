@@ -2,6 +2,7 @@ import assert = require('node:assert/strict');
 import fs = require('node:fs/promises');
 import path = require('node:path');
 import fixture = require('../test/fixtures/headless-ui.cjs');
+import versionFixture = require('../test/fixtures/parity-versions.cjs');
 import type { Page } from 'playwright';
 
 const desktop = { width: 1440, height: 900 };
@@ -28,6 +29,7 @@ const typography = {
     '.fact-link', '.engine-setting select', '#engine-hint', '.engine-setting:has(#draft-mode)'],
   'workspace-logs': ['#tool-logs', '.tool-heading', '.log-summary', '.raw-output summary'],
   'workspace-logs-expanded': ['.tool-heading', '.log-summary', '.log-search', '.log-issues', '.log-wrap', '.tool-log'],
+  'workspace-versions': ['#tool-versions', '.tool-heading', '.version-row > span', '.version-actions button', '.version-comparison summary'],
   'workspace-compact': workspaceText,
   'model-picker': pickerText,
   'model-picker-favorites': pickerText,
@@ -116,6 +118,20 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
     assert.equal(await page.getByRole('checkbox', { name: /Draft mode/ }).isChecked(), false);
     await page.mouse.move(0, 0);
     await capture(page, output, theme, 'workspace-project-info');
+    await page.evaluate(dates => {
+      const { store } = window as unknown as { store: Record<string, unknown> };
+      const files = ['main.tex', 'sections/abstract.tex', 'sections/diagram.svg'];
+      store.versionList = async () => [
+        { id: 'version-current', created: dates.current, files },
+        { id: 'version-1', created: dates.previous, files },
+      ];
+    }, versionFixture.versionDates);
+    await page.locator('#tool-versions').click();
+    const versionRows = page.locator('.version-row');
+    await versionRows.nth(1).waitFor();
+    assert.equal(await versionRows.count(), 2);
+    await page.mouse.move(0, 0);
+    await capture(page, output, theme, 'workspace-versions');
     await page.locator('#tool-logs').click();
     await page.mouse.move(0, 0);
     await capture(page, output, theme, 'workspace-logs');

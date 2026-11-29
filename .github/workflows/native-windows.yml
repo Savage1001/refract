@@ -13,6 +13,7 @@ on:
       - test/fixtures/parity-comments.json
       - test/fixtures/parity-conversation.json
       - test/fixtures/parity-document.*
+      - test/fixtures/parity-versions.cts
 
 permissions:
   contents: read
@@ -213,9 +214,11 @@ jobs:
             cp ../test/fixtures/parity-comments.json "$folder/.refract-comments.json"
             printf '%% Research notes\nA stable spectral approximation.\n' > "$folder/sections/abstract.tex"
           done
+          node ../build/test/fixtures/parity-versions.cjs "$REFRACT_DATA_DIR/projects/2b98e215-1a9f-4f24-972b-000000000000"
           xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- bash -e -u -o pipefail -s -- "$output" "$theme" "$scheme" "$scheme_id" "$background" "$border" <<'CAPTURE'
           output=$1 theme=$2 scheme=$3 scheme_id=$4 background=$5 border=$6
           gsettings set org.gnome.desktop.interface color-scheme "$scheme"
+          gsettings set org.gnome.desktop.interface enable-animations false
           actual_scheme=$(gdbus call --session --timeout 20 --dest org.freedesktop.portal.Desktop \
             --object-path /org/freedesktop/portal/desktop \
             --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme)
@@ -411,9 +414,27 @@ jobs:
           click 890 67
           capture workspace-project-info 1440 900
           require_redraw workspace-comments workspace-project-info
+          click 967 67
+          version_button_border='#d4d4d8'
+          if [[ $theme == dark ]]; then version_button_border='#1e1e1e'; fi
+          for attempt in {1..24}; do
+            capture workspace-versions 1440 900
+            versions="$output/$theme-workspace-versions.png"
+            first=$(convert "$versions" -crop '220x66+1186+166' +repage -alpha off \
+              -fill black +opaque "$version_button_border" -fill white -opaque "$version_button_border" -format '%[fx:round(mean*w*h)]' info:)
+            second=$(convert "$versions" -crop '220x66+1186+279' +repage -alpha off \
+              -fill black +opaque "$version_button_border" -fill white -opaque "$version_button_border" -format '%[fx:round(mean*w*h)]' info:)
+            if (( first >= 120 && second >= 120 )); then break; fi
+            sleep 0.2
+          done
+          if (( first < 120 || second < 120 )); then
+            echo "The $theme Versions panel did not paint both restore rows ($first and $second border pixels)" >&2
+            exit 1
+          fi
+          require_redraw workspace-project-info workspace-versions
           click 1115 67
           capture workspace-logs 1440 900
-          require_redraw workspace-project-info workspace-logs
+          require_redraw workspace-versions workspace-logs
           click 917 214
           capture workspace-logs-expanded 1440 900
           require_redraw workspace-logs workspace-logs-expanded
