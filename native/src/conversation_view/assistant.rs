@@ -2,7 +2,7 @@ use super::{
     ConversationPane, Library, Palette, chat_button,
     models::{CHECKING_MODELS, ModelSelection},
 };
-use gpui::{Context, FocusHandle, Window, div, prelude::*, px, rgb, svg};
+use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
 use gpui_component::tooltip::Tooltip;
 use refract_native::{
     Project, ProjectEntry,
@@ -152,7 +152,28 @@ pub(super) struct PendingPrompt {
     attachments: Vec<Attachment>,
 }
 
+impl RunningTurn {
+    pub(super) fn pending_message(&self) -> Option<Message> {
+        self.pending.clone().map(PendingPrompt::into_message)
+    }
+
+    fn status(&self) -> &'static str {
+        if self.cancel.load(Ordering::Acquire) {
+            "Stopping…"
+        } else {
+            self.progress
+        }
+    }
+}
+
 impl PendingPrompt {
+    fn into_message(self) -> Message {
+        Message::User {
+            text: self.text,
+            attachments: Some(self.attachments),
+        }
+    }
+
     pub(super) fn prepend_to(self, draft: &mut ConversationDraft) {
         draft.text = if draft.text.is_empty() {
             self.text
@@ -410,6 +431,10 @@ impl Library {
         let (notify, events) = async_channel::bounded(8);
         let background_cancel = cancel.clone();
         pane.error = None;
+        pane.announcement = None;
+        if let Some(history) = &pane.history {
+            pane.prompt_anchor.set(Some(history.messages.len()));
+        }
         pane.running = Some(RunningTurn {
             cancel,
             progress: "Preparing…",
@@ -419,6 +444,7 @@ impl Library {
         composer
             .input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        composer.focus(window, cx);
         composer.dirty = true;
         self.flush_chat_draft(cx);
         let run = cx
@@ -440,11 +466,7 @@ impl Library {
                                 pane.running.as_mut().and_then(|turn| turn.pending.take())
                             {
                                 if let Some(history) = &mut pane.history {
-                                    history.messages.push(Message::User {
-                                        text: sent.text,
-                                        attachments: Some(sent.attachments),
-                                    });
-                                    pane.prompt_anchor.set(Some(history.messages.len() - 1));
+                                    history.messages.push(sent.into_message());
                                 }
                                 if let Some(composer) = &mut pane.composer {
                                     composer.dirty = true;
@@ -499,10 +521,20 @@ impl Library {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                let stopped = running.as_ref().is_some_and(|turn| {
-                    turn.pending.is_some() && turn.cancel.load(Ordering::Acquire)
-                });
-                if let Some(pending) = running.as_mut().and_then(|turn| turn.pending.take())
+                let pending = running.as_mut().and_then(|turn| turn.pending.take());
+                let stopped = pending.is_some()
+                    && running
+                        .as_ref()
+                        .is_some_and(|turn| turn.cancel.load(Ordering::Acquire));
+                if pending.is_some() {
+                    pane.prompt_anchor.set(None);
+                }
+                if stopped {
+                    pane.announcement = Some(
+                        "Message stopped before sending. The composer contains your recovered draft.",
+                    );
+                }
+                if let Some(pending) = pending
                     && let Some(composer) = &mut pane.composer
                 {
                     let mut draft = composer.draft(pane.provider, cx);
@@ -523,7 +555,12 @@ impl Library {
             }
         };
         match result.history {
-            Ok(history) => pane.show_history(history),
+            Ok(history) => {
+                if matches!(history.messages.last(), Some(Message::Assistant { .. })) {
+                    pane.announcement = Some("Assistant response ready.");
+                }
+                pane.show_history(history);
+            }
             Err(error) => pane.error = Some(format!("Couldn’t save the conversation. {error}")),
         }
         if let Some(error) = result.checkpoint_error {
@@ -546,23 +583,6 @@ impl Library {
         }
     }
 
-    pub(super) fn assistant_progress(
-        &self,
-        pane: &ConversationPane,
-        palette: Palette,
-    ) -> Option<impl IntoElement> {
-        pane.running.as_ref().map(|running| {
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette.muted))
-                .child(if running.cancel.load(Ordering::Acquire) {
-                    "Stopping…"
-                } else {
-                    running.progress
-                })
-        })
-    }
-
     pub(super) fn assistant_controls(
         &self,
         pane: &ConversationPane,
@@ -582,7 +602,7 @@ impl Library {
                 chat_button("stop-chat", palette, cx, |library, _, cx| {
                     library.cancel_assistant_turn(cx)
                 })
-                .aria_label("Stop response")
+                .aria_label(if stopping { "Stopping…" } else { "Stop" })
                 .track_focus(&running.stop_focus)
                 .size(px(30.))
                 .flex()
@@ -637,15 +657,40 @@ impl Library {
     }
 }
 
+impl ConversationPane {
+    pub(super) fn assistant_status(&self, palette: Palette) -> impl IntoElement {
+        let progress = self.running.as_ref().map(RunningTurn::status);
+        div()
+            .id("assistant-status")
+            .role(gpui::Role::Status)
+            .when_some(progress.or(self.announcement), |status, label| {
+                status.aria_label(label)
+            })
+            .a11y_synthetic_children(|tree| {
+                tree.parent_node().set_live(gpui::accesskit::Live::Polite);
+            })
+            .when_some(progress, |status, text| {
+                status
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .child(text)
+            })
+            .when(progress.is_none(), |status| {
+                status.absolute().left_0().bottom_0().size(px(1.))
+            })
+            .test_support()
+    }
+}
+
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
     use crate::{Root, initialize_app};
-    use gpui::{Focusable, TestAppContext};
+    use gpui::{Focusable, TestAppContext, VisualTestContext};
     use refract_native::{conversation::load_conversation_draft, create_project};
 
     #[gpui::test]
-    fn keyboard_stop_keeps_the_unsent_draft_and_returns_focus(cx: &mut TestAppContext) {
+    fn keyboard_stop_recovers_the_draft_and_exposes_assistant_status(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -663,6 +708,18 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        let assert_status = |cx: &mut VisualTestContext, text: &str| {
+            cx.refresh().unwrap();
+            cx.update(|window, _| {
+                let nodes = gpui::base::test_support::snapshots(window);
+                assert!(
+                    nodes.iter().any(|node| {
+                        node.role() == Some(gpui::Role::Status) && node.label() == Some(text)
+                    }),
+                    "missing assistant status {text:?}: {nodes:?}"
+                );
+            });
+        };
 
         let cancel = Arc::new(AtomicBool::new(false));
         cx.update(|window, app| {
@@ -682,6 +739,9 @@ mod tests {
                 cx.notify();
             });
         });
+        assert_status(cx, "Preparing…");
+        assert!(cx.debug_bounds("pending-assistant-prompt").is_some());
+
         cx.simulate_input("Second draft");
         cx.update(|window, app| {
             library.update(app, |view, cx| {
@@ -705,6 +765,7 @@ mod tests {
         assert_eq!(draft.text, "First prompt\n\nSecond draft");
         cx.simulate_keystrokes("enter");
         assert!(cancel.load(Ordering::Acquire));
+        assert_status(cx, "Stopping…");
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.complete_assistant_turn(
@@ -722,5 +783,34 @@ mod tests {
                 assert!(input.focus_handle(cx).is_focused(window));
             });
         });
+        assert_status(
+            cx,
+            "Message stopped before sending. The composer contains your recovered draft.",
+        );
+        assert!(cx.debug_bounds("pending-assistant-prompt").is_none());
+
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.complete_assistant_turn(
+                    Ok(CompletedTurn {
+                        history: Ok(Conversation {
+                            messages: vec![Message::Assistant {
+                                text: "The abstract explains the result.".into(),
+                            }],
+                            ..Default::default()
+                        }),
+                        tree: Ok(project_tree(&projects, &project).unwrap()),
+                        versions: Ok(Vec::new()),
+                        checkpoint_error: None,
+                        project,
+                    }),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_status(cx, "Assistant response ready.");
     }
 }

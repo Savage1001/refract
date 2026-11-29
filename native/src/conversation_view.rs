@@ -47,6 +47,7 @@ pub(super) struct ConversationPane {
     model_trigger: Option<FocusHandle>,
     models: HashMap<Provider, Entity<models::ModelPicker>>,
     running: Option<RunningTurn>,
+    announcement: Option<&'static str>,
     error: Option<String>,
 }
 
@@ -78,6 +79,7 @@ impl ConversationPane {
         cx: &mut Context<Library>,
     ) {
         self.active = id;
+        self.announcement = None;
         self.image_task = None;
         let draft = draft.unwrap_or_else(|error| {
             self.error = Some(format!("Couldn’t load chat draft. {error}"));
@@ -685,6 +687,8 @@ impl Library {
                 }
             })
             .id("chat-messages")
+            .role(gpui::Role::Group)
+            .aria_label("Conversation messages")
             .relative()
             .flex_1()
             .min_h(px(0.))
@@ -693,11 +697,12 @@ impl Library {
             .pb(px(10.))
             .overflow_y_scroll()
             .track_scroll(&pane.scroll);
+        let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let history = match &pane.history {
             None if pane.error.is_none() => history.child("Loading conversation…"),
             None => history,
-            Some(history_data) if history_data.messages.is_empty() => {
-                history.when(!pane.welcome_dismissed, |history| {
+            Some(history_data) if history_data.messages.is_empty() && pending.is_none() => history
+                .when(!pane.welcome_dismissed, |history| {
                     history
                         .child(
                             div()
@@ -741,15 +746,19 @@ impl Library {
                                     .text_color(rgb(palette.muted)),
                             ),
                         )
-                })
-            }
-            Some(conversation) => history.children(
-                conversation
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .map(|(index, message)| message_content(index, message, palette, cx)),
-            ),
+                }),
+            Some(conversation) => history
+                .children(
+                    conversation
+                        .messages
+                        .iter()
+                        .enumerate()
+                        .map(|(index, message)| message_content(index, message, palette, cx)),
+                )
+                .children(pending.map(|message| {
+                    message_content(conversation.messages.len(), &message, palette, cx)
+                        .debug_selector(|| "pending-assistant-prompt".into())
+                })),
         };
         div()
             .id("conversation")
@@ -782,7 +791,7 @@ impl Library {
                     .map(|error| div().text_color(rgb(palette.warning)).child(error)),
             )
             .child(history)
-            .children(self.assistant_progress(pane, palette))
+            .child(pane.assistant_status(palette))
             .children(
                 pane.composer
                     .as_ref()
@@ -834,7 +843,7 @@ fn message_content(
     message: &Message,
     palette: Palette,
     cx: &Context<Library>,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let block = div()
         .id(index)
         .my_2()
@@ -844,10 +853,12 @@ fn message_content(
         .line_height(px(21.45));
     match message {
         Message::User { text, attachments } => block
+            .role(gpui::Role::Group)
+            .aria_label("You")
             .ml_6()
             .px_3()
             .bg(rgb(palette.message))
-            .child(text.clone())
+            .child(gpui::text!(id = "prompt-text", text.clone()))
             .children(
                 attachments
                     .as_ref()
