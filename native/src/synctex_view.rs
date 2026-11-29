@@ -1,5 +1,7 @@
 use super::{Library, Palette, Selection};
-use gpui::{Context, Entity, Focusable, KeyDownEvent, Task, Window, div, prelude::*, rgb};
+use gpui::{
+    Context, Entity, Focusable, KeyDownEvent, Pixels, Task, Window, div, prelude::*, px, rgb,
+};
 use gpui_component::input::{EditorState, Position, SelectToEndOfLine};
 use refract_native::tex::{
     TexToolchain,
@@ -27,6 +29,7 @@ impl Library {
     pub(super) fn show_in_pdf_button(
         &self,
         selection: &Selection,
+        padding: Pixels,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -37,10 +40,13 @@ impl Library {
         div()
             .id("show-in-pdf")
             .rounded_md()
-            .px_2()
+            .flex()
+            .items_center()
+            .min_h(px(29.))
+            .px(padding)
             .py_1()
             .child("Show in PDF")
-            .when(!enabled, |button| button.text_color(rgb(palette.muted)))
+            .when(!enabled, |button| button.opacity(0.45))
             .when(enabled, |button| {
                 button
                     .tab_index(5)

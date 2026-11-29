@@ -183,7 +183,14 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
         }
     }
     if ($thumbnailPixels -lt 180 * $Scale * $Scale) { return }
-    return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels }
+    $scrollbarColor = if ($Dark) { 'ff1e1e1e' } else { 'ffd4d4d8' }
+    $scrollbarPixels = 0
+    for ($y = [int] (138 * $Scale); $y -lt [int] (380 * $Scale); $y++) {
+        for ($x = $Bitmap.Width - [int] (16 * $Scale); $x -lt $Bitmap.Width; $x++) {
+            if ($Bitmap.GetPixel($x, $y).Name -eq $scrollbarColor) { $scrollbarPixels++ }
+        }
+    }
+    return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels; scrollbarPixels = $scrollbarPixels }
 }
 
 function Save-ClientCapture(

@@ -8,9 +8,12 @@ use gpui::{
     App, Bounds, Context, Entity, EntityInputHandler, KeyBinding, MouseButton, Pixels, Point,
     ScrollHandle, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px, rgb,
 };
-use gpui_component::input::{
-    Editor, EditorState, Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
-    RopeExt,
+use gpui_component::{
+    input::{
+        Editor, EditorState, Enter, Escape, GutterStyle, IndentInline, InputEvent, MoveDown,
+        MoveUp, OutdentInline, RopeExt,
+    },
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use refract_native::latex_commands::{Suggestions, suggest};
 use std::{cell::Cell, rc::Rc};
@@ -21,6 +24,22 @@ const MENU_MAX_HEIGHT: Pixels = px(240.);
 const MENU_INSET: Pixels = px(4.);
 
 actions!(editor, [CompleteLatex]);
+
+pub(super) fn configure_source_scrollbar(state: &mut EditorState) {
+    state.set_scrollbar_renderer(Some(Rc::new(|context, window, _| {
+        let thumb = rgb(Palette::for_window(window).input_border);
+        Scrollbar::new(&context)
+            .axis(context.axis())
+            .placement(context.placement())
+            .mode(ScrollbarMode::Always)
+            .styles(|styles| {
+                styles
+                    .track(|track| track.width(px(10.)))
+                    .thumb(|style| style.bg(thumb).width(px(6.)).inset(px(2.)).radius(px(3.)))
+            })
+            .into_any_element()
+    })));
+}
 
 pub(super) fn init(cx: &mut App) {
     cx.bind_keys([
@@ -382,12 +401,20 @@ impl Library {
         }
     }
 
-    pub(super) fn commands_button(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn commands_button(
+        &self,
+        padding: Pixels,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         if self.restore_task.is_some() || self.entry_write_task.is_some() {
             return div()
-                .px_1()
+                .flex()
+                .items_center()
+                .min_h(px(29.))
+                .px(padding)
                 .py_1()
-                .text_color(rgb(palette.muted))
+                .opacity(0.45)
                 .child("Commands")
                 .into_any_element();
         }
@@ -399,6 +426,10 @@ impl Library {
             cx,
             Self::open_commands,
         )
+        .flex()
+        .items_center()
+        .min_h(px(29.))
+        .px(padding)
         .into_any_element()
     }
 
@@ -470,9 +501,11 @@ impl Library {
     pub(super) fn source_editor(
         &self,
         editor: &EditorDocument,
+        palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let view = cx.weak_entity();
+        let gutter = rgb(palette.muted).into();
         div()
             .on_children_prepainted(move |child_bounds, window, app| {
                 if let Some(bounds) = child_bounds.first().copied() {
@@ -516,11 +549,18 @@ impl Library {
             .child(
                 Editor::new(&editor.state)
                     .aria_label("Editor content")
+                    .gutter_style(
+                        GutterStyle::default()
+                            .with_line_number_color(gutter)
+                            .with_active_line_number_color(gutter),
+                    )
                     .readonly(self.restore_task.is_some() || self.entry_write_task.is_some())
                     .h(gpui::relative(1.))
                     .appearance(false)
-                    .px(px(4.))
-                    .py(px(2.))
+                    .pl(px(7.))
+                    .pr(px(4.))
+                    .pt(px(2.))
+                    .pb(px(18.))
                     .font_family(monospace_font())
                     .text_size(px(14.))
                     .line_height(px(23.)),

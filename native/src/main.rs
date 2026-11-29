@@ -501,11 +501,13 @@ impl Library {
                         .restore(&selection.project.id, &file, &source, cx)
                         .unwrap_or_else(|| {
                             cx.new(|cx| {
-                                EditorState::new(window, cx)
+                                let mut state = EditorState::new(window, cx)
                                     .language(refract_native::latex_syntax::NAME)
                                     .searchable(false)
                                     .soft_wrap(false)
-                                    .default_value(source.clone())
+                                    .default_value(source.clone());
+                                commands_view::configure_source_scrollbar(&mut state);
+                                state
                             })
                         });
                     let autosave = Self::watch_source(&state, &file, window, cx);
@@ -2433,6 +2435,8 @@ impl Library {
             .iter()
             .find(|tab| &tab.path == path)
             .and_then(|tab| tab.editor.as_ref());
+        let compact_header = viewport_width <= 800.;
+        let action_padding = px(if compact_header { 6. } else { 8. });
         let mut header = div()
             .flex()
             .flex_wrap()
@@ -2442,13 +2446,13 @@ impl Library {
             .py(px(5.))
             .border_t_1()
             .border_color(rgb(palette.border))
-            .text_size(px(12.))
+            .text_size(px(if compact_header { 11. } else { 12. }))
             .text_color(rgb(palette.muted))
-            .child(self.show_in_pdf_button(selection, palette, cx));
+            .child(self.show_in_pdf_button(selection, action_padding, palette, cx));
         if let Some(Ok(editor)) = editor {
             header = header
-                .child(self.commands_button(palette, cx))
-                .child(self.source_find_button(palette, cx));
+                .child(self.commands_button(action_padding, palette, cx))
+                .child(self.source_find_button(action_padding, palette, cx));
             if editor.save_error.is_some() {
                 header = header.child(workspace_tools::tool_button(
                     "save-file",
@@ -2473,9 +2477,12 @@ impl Library {
                 20.,
             ),
             // The text editor contributes its own top inset before the first line.
-            (_, Some(Ok(editor))) => (self.source_editor(editor, cx).into_any_element(), 9.),
+            (_, Some(Ok(editor))) => (
+                self.source_editor(editor, palette, cx).into_any_element(),
+                10.,
+            ),
         };
-        let header_inset = if viewport_width <= 800. { 10. } else { 16. };
+        let header_inset = if compact_header { 10. } else { 16. };
         pane.child(
             div()
                 .flex_none()

@@ -1,7 +1,7 @@
 use super::{Library, Palette, workspace_tools::tool_button};
 use gpui::{
     App, Context, Div, Entity, EntityInputHandler, FocusHandle, Focusable, KeyBinding,
-    KeyDownEvent, Subscription, Window, actions, div, prelude::*, px, rgb,
+    KeyDownEvent, Pixels, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use gpui_component::input::{
     EditorState, Escape, Input, InputEvent, InputState, RopeExt, Search, SelectAll,
@@ -260,6 +260,7 @@ impl Library {
 
     pub(super) fn source_find_button(
         &self,
+        padding: Pixels,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -271,6 +272,10 @@ impl Library {
             cx,
             Self::open_find,
         )
+        .flex()
+        .items_center()
+        .min_h(px(29.))
+        .px(padding)
     }
 
     pub(super) fn source_find_panel(
