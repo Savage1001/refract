@@ -1817,6 +1817,8 @@ impl Library {
         let split = left && (visible.preview || selection.tool.is_some());
         let home = div()
             .id("home")
+            .role(gpui::Role::Button)
+            .aria_label("Your Projects")
             .track_focus(&self.home_focus)
             .cursor_pointer()
             .flex()

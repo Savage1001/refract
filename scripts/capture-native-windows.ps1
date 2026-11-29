@@ -41,6 +41,7 @@ public static class RefractCaptureWindow {
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr order, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
 }
 '@
 
@@ -158,7 +159,61 @@ function Measure-Library([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark
     return $result
 }
 
-function Save-LibraryCapture([string] $Runtime, [string] $Executable, [string] $FixtureProfile, [string] $Theme) {
+function Measure-Settings([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark) {
+    # The 440px dialog is centered in the 900px client area.
+    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((255 * $Scale), (70 * $Scale), (145 * $Scale), (51 * $Scale))) $Dark
+    $fields = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((256 * $Scale), (122 * $Scale), (350 * $Scale), (325 * $Scale))) $Dark
+    if ($title.pixels -lt 35 -or $fields.pixels -lt 100) { return }
+    return @{ title = $title; fields = $fields }
+}
+
+function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark) {
+    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((220 * $Scale), (8 * $Scale), (300 * $Scale), (29 * $Scale))) $Dark
+    $source = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((230 * $Scale), (140 * $Scale), (520 * $Scale), (144 * $Scale))) $Dark
+    if ($title.pixels -lt 35 -or $source.pixels -lt 100) { return }
+    return @{ title = $title; source = $source }
+}
+
+function Save-ClientCapture(
+    [Diagnostics.Process] $App, [IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale,
+    [string] $Name, [bool] $Dark, [scriptblock] $Measure
+) {
+    $bitmap = [Drawing.Bitmap]::new($Client.Width, $Client.Height, [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $unobstructed = $false
+        $path = Join-Path $OutputDirectory $Name
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while ($deadline.Elapsed.TotalSeconds -lt 20 -and !$App.HasExited) {
+            Start-Sleep -Milliseconds 250
+            if (!(Test-ClientVisible $Window $Client)) { continue }
+            $unobstructed = $false
+            $graphics.CopyFromScreen($Client.Location, [Drawing.Point]::Empty, $Client.Size)
+            if (!(Test-ClientVisible $Window $Client)) { continue }
+            $unobstructed = $true
+            $sample = & $Measure $bitmap $Scale $Dark
+            if (!$sample) { continue }
+            $bitmap.Save("$path.png", [Drawing.Imaging.ImageFormat]::Png)
+            @{ width = $Client.Width; height = $Client.Height; dpi = $Scale * 96; ink = $sample } |
+                ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$path.json" -Encoding utf8NoBOM
+            return
+        }
+        if ($unobstructed) { $bitmap.Save("$path-unverified.png", [Drawing.Imaging.ImageFormat]::Png) }
+        throw "No unobstructed $Name frame showed the expected text."
+    } finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+}
+
+function Invoke-DesktopAction([IntPtr] $Window, [string] $Action, [string] $Report) {
+    $verify = Join-Path $workspace 'build/test/fixtures/native-library-accessibility.cjs'
+    $automation = & node $verify ($Window.ToInt64()) $Action
+    if ($LASTEXITCODE -ne 0) { throw "Windows UI Automation could not verify the $Action action." }
+    $automation | Set-Content -LiteralPath (Join-Path $OutputDirectory $Report) -Encoding utf8NoBOM
+}
+
+function Save-DesktopCaptures([string] $Runtime, [string] $Executable, [string] $FixtureProfile, [string] $Theme) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.WorkingDirectory = $workspace
     $start.UseShellExecute = $false
@@ -166,6 +221,7 @@ function Save-LibraryCapture([string] $Runtime, [string] $Executable, [string] $
     $start.Environment['REFRACT_DATA_DIR'] = $FixtureProfile
     $start.Environment['REFRACT_TEX_BIN'] = $FixtureProfile
     if ($Runtime -eq 'electron') {
+        $start.ArgumentList.Add('--force-renderer-accessibility')
         $start.ArgumentList.Add($workspace)
         $start.Environment.Remove('REFRACT_TEST_HIDDEN') | Out-Null
         $start.Environment.Remove('ELECTRON_RUN_AS_NODE') | Out-Null
@@ -184,37 +240,22 @@ function Save-LibraryCapture([string] $Runtime, [string] $Executable, [string] $
         $scale = [RefractCaptureWindow]::GetDpiForWindow($window) / 96.0
         if ($scale -le 0) { throw 'Could not determine the Refract display DPI.' }
         $client = Set-ClientSize $window ([int] (900 * $scale)) ([int] (650 * $scale))
-        $bitmap = [Drawing.Bitmap]::new($client.Width, $client.Height, [Drawing.Imaging.PixelFormat]::Format32bppRgb)
-        $graphics = [Drawing.Graphics]::FromImage($bitmap)
-        try {
-            $unobstructed = $false
-            $name = Join-Path $OutputDirectory "$Runtime-$Theme-library"
-            $deadline.Restart()
-            while ($deadline.Elapsed.TotalSeconds -lt 20 -and !$app.HasExited) {
-                Start-Sleep -Milliseconds 250
-                if (!(Test-ClientVisible $window $client)) { continue }
-                $unobstructed = $false
-                $graphics.CopyFromScreen($client.Location, [Drawing.Point]::Empty, $client.Size)
-                if (!(Test-ClientVisible $window $client)) { continue }
-                $unobstructed = $true
-                $sample = Measure-Library $bitmap $scale ($Theme -eq 'dark')
-                if (!$sample) { continue }
-                $bitmap.Save("$name.png", [Drawing.Imaging.ImageFormat]::Png)
-                @{ width = $client.Width; height = $client.Height; dpi = $scale * 96; ink = $sample } |
-                    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$name.json" -Encoding utf8NoBOM
-                if ($Runtime -eq 'native' -and $Theme -eq 'light') {
-                    $verify = Join-Path $workspace 'build/test/fixtures/native-library-accessibility.cjs'
-                    $automation = & node $verify ($window.ToInt64())
-                    if ($LASTEXITCODE -ne 0) { throw 'Windows UI Automation did not verify the native library and source editor.' }
-                    $automation | Set-Content -LiteralPath (Join-Path $OutputDirectory 'native-library-accessibility.json') -Encoding utf8NoBOM
-                }
-                return
-            }
-            if ($unobstructed) { $bitmap.Save("$name-unverified.png", [Drawing.Imaging.ImageFormat]::Png) }
-            throw "No unobstructed $Theme $Runtime frame contained the Refract logo, title bar symbols, and library text."
-        } finally {
-            $graphics.Dispose()
-            $bitmap.Dispose()
+        $dark = $Theme -eq 'dark'
+        $name = "$Runtime-$Theme"
+        Save-ClientCapture $app $window $client $scale "$name-library" $dark ${function:Measure-Library}
+
+        Invoke-DesktopAction $window settings "$name-settings-automation.json"
+        Save-ClientCapture $app $window $client $scale "$name-settings" $dark ${function:Measure-Settings}
+        if ([RefractCaptureWindow]::GetForegroundWindow() -ne $window) {
+            throw "The $name window lost focus before the Settings keyboard test."
+        }
+        [RefractCaptureWindow]::keybd_event(0x1b, 0, 0, [UIntPtr]::Zero)
+        [RefractCaptureWindow]::keybd_event(0x1b, 0, 2, [UIntPtr]::Zero)
+
+        Invoke-DesktopAction $window workspace "$name-workspace-automation.json"
+        Save-ClientCapture $app $window $client $scale "$name-workspace" $dark ${function:Measure-Workspace}
+        if ($Runtime -eq 'native' -and $Theme -eq 'light') {
+            Invoke-DesktopAction $window create 'native-library-accessibility.json'
         }
     } finally {
         if (!$app.HasExited) {
@@ -248,7 +289,7 @@ try {
                 Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.tex') -Destination (Join-Path $project 'main.tex')
             }
             $relativeExe = if ($runtime -eq 'native') { 'native/target/debug/refract-native.exe' } else { 'node_modules/electron/dist/electron.exe' }
-            Save-LibraryCapture $runtime (Join-Path $workspace $relativeExe) $fixtureProfile $theme
+            Save-DesktopCaptures $runtime (Join-Path $workspace $relativeExe) $fixtureProfile $theme
         }
     }
 } finally {
