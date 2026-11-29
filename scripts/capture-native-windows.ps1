@@ -196,8 +196,18 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
         }
     }
     if ($thumbnailPixels -lt 180 * $Scale * $Scale) { return }
+    $focusRingPixels = 0
+    for ($y = [int] (2 * $Scale); $y -lt [int] (41 * $Scale); $y++) {
+        if ($y -ge 12 * $Scale -and $y -lt 31 * $Scale) { continue }
+        for ($x = [int] (218 * $Scale); $x -lt [int] (520 * $Scale); $x++) {
+            $color = $Bitmap.GetPixel($x, $y)
+            if (([int] $color.B - [int] $color.R) -ge 80 -and
+                ([int] $color.B - [int] $color.G) -ge 45) { $focusRingPixels++ }
+        }
+    }
+    if ($focusRingPixels -lt 500 * $Scale * $Scale) { return }
     $scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark 138 380
-    return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels; scrollbarPixels = $scrollbarPixels }
+    return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels; scrollbarPixels = $scrollbarPixels; focusRingPixels = $focusRingPixels }
 }
 
 function Save-ClientCapture(

@@ -509,6 +509,7 @@ impl Library {
                                     .language(refract_native::latex_syntax::NAME)
                                     .searchable(false)
                                     .soft_wrap(false)
+                                    .scroll_beyond_last_line(Some(2))
                                     .default_value(source.clone());
                                 commands_view::configure_source_scrollbar(&mut state);
                                 state
@@ -1745,6 +1746,8 @@ impl Library {
     ) -> impl IntoElement {
         let keyboard_project = project.clone();
         let click_project = project.clone();
+        let accessible_project = project.clone();
+        let accessible_library = cx.weak_entity();
         let grid = self.catalog.is_grid();
         let date = project
             .created
@@ -1869,6 +1872,12 @@ impl Library {
                     library.open_project(click_project.clone(), window, cx);
                 }),
             )
+            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, app| {
+                let _ = accessible_library.update(app, |library, cx| {
+                    library.keyboard_focus = true;
+                    library.open_project(accessible_project.clone(), window, cx);
+                });
+            })
             .on_key_down(
                 cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" || event.keystroke.key == "space" {

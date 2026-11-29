@@ -550,7 +550,7 @@ impl Library {
                     .pl(px(7.))
                     .pr(px(4.))
                     .pt(px(2.))
-                    .pb(px(18.))
+                    .pb(px(2.))
                     .font_family(monospace_font())
                     .text_size(px(14.))
                     .line_height(px(23.)),
