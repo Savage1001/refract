@@ -1,10 +1,10 @@
 import assert = require('node:assert/strict');
-import { execFileSync } from 'node:child_process';
+import childProcess = require('node:child_process');
 
 const handle = Number(process.argv[2]);
 assert.ok(Number.isSafeInteger(handle) && handle > 0, 'Expected the hosted native window handle');
 
-const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+const output = childProcess.execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
