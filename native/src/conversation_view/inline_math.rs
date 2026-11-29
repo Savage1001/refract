@@ -1,4 +1,4 @@
-use super::{ReplyMath, nodes, safe_link, span};
+use super::{REPLY_FONT_SIZE, REPLY_LINE_HEIGHT, ReplyMath, nodes, safe_link, span};
 use crate::{Palette, math_image, monospace_font};
 use ::markdown::{ParseOptions, mdast::Node};
 use gpui::{
@@ -12,8 +12,6 @@ use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::LazyLock};
 
 const FIRST_MARKER: u32 = 0xf0000;
 const MAX_FORMULAS: usize = 32;
-const FONT_SIZE: Pixels = px(13.);
-const LINE_HEIGHT: Pixels = px(21.45);
 
 #[derive(Clone)]
 struct InlineFormula {
@@ -106,8 +104,8 @@ impl Paragraph {
         let font = cx.text_system().resolve_font(&window.text_style().font());
         let baseline = cx
             .text_system()
-            .baseline_offset(font, FONT_SIZE, LINE_HEIGHT)
-            - LINE_HEIGHT / 2.;
+            .baseline_offset(font, REPLY_FONT_SIZE, REPLY_LINE_HEIGHT)
+            - REPLY_LINE_HEIGHT / 2.;
         let mut hits = Vec::new();
         let lines: Vec<_> = runs
             .into_iter()
@@ -120,7 +118,7 @@ impl Paragraph {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .min_h(LINE_HEIGHT)
+                    .min_h(REPLY_LINE_HEIGHT)
                     .children(words.into_iter().enumerate().map(|(word, runs)| {
                         div().id(word).flex_none().flex().items_center().children(
                             runs.into_iter().enumerate().map(|(index, (range, run))| {
@@ -370,13 +368,9 @@ fn text_run(
         .id(index)
         .flex_none()
         .whitespace_nowrap()
-        .text_size(FONT_SIZE)
-        .line_height(LINE_HEIGHT)
-        .when(marks.code, |text| {
-            text.font_family(monospace_font())
-                .bg(rgb(palette.canvas))
-                .rounded(px(3.))
-        })
+        .text_size(REPLY_FONT_SIZE)
+        .line_height(REPLY_LINE_HEIGHT)
+        .when(marks.code, |text| text.font_family(monospace_font()))
         .when_some(link, |text, url| {
             let anchor = selection.anchor.clone();
             let head = selection.head.clone();

@@ -1,7 +1,7 @@
 use crate::{Palette, math_image, monospace_font};
 use ::markdown::{ParseOptions, mdast::Node};
 use gpui::{
-    App, IntoElement, RenderOnce, SharedString, Styled, Window, WindowAppearance, div, img,
+    App, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, WindowAppearance, div, img,
     prelude::*, px, rems, rgb,
 };
 use gpui_component::{
@@ -13,6 +13,9 @@ use katex_native::katex::KatexContext;
 use regex::Regex;
 use std::{borrow::Cow, collections::HashMap, ops::Range, sync::LazyLock};
 use url::Url;
+
+const REPLY_FONT_SIZE: Pixels = px(13.);
+const REPLY_LINE_HEIGHT: Pixels = px(21.45);
 
 #[path = "inline_math.rs"]
 mod inline_math;
@@ -106,6 +109,7 @@ impl RenderOnce for AssistantReply {
             .children(ReplyLayout { palette, style }.elements(
                 parts,
                 &format!("assistant/{}", self.index),
+                0,
                 window,
                 cx,
             ))
@@ -122,6 +126,7 @@ impl ReplyLayout {
         &self,
         parts: Vec<ReplyPart>,
         scope: &str,
+        list_depth: usize,
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<gpui::AnyElement> {
@@ -131,14 +136,24 @@ impl ReplyLayout {
             .map(|(part, content)| {
                 let id = SharedString::from(format!("{scope}/{part}"));
                 match content {
-                    ReplyPart::Markdown(markup) => TextView::markdown(id, markup)
-                        .style(self.style.clone())
-                        .selectable(true)
-                        .text_size(px(13.))
-                        .line_height(px(21.45))
-                        .into_any_element(),
+                    ReplyPart::Markdown(markup) => {
+                        let mut code = div()
+                            .font_family(monospace_font())
+                            .bg(gpui::transparent_black())
+                            .p_0()
+                            .rounded(px(0.));
+                        TextView::markdown(id, markup)
+                            .style(self.style.clone())
+                            .inline_code_style(Styled::style(&mut code).clone())
+                            .selectable(true)
+                            .text_size(REPLY_FONT_SIZE)
+                            .line_height(REPLY_LINE_HEIGHT)
+                            .into_any_element()
+                    }
                     ReplyPart::Inline(paragraph) => paragraph.element(id, self.palette, window, cx),
-                    ReplyPart::Container(container) => container.element(id, self, window, cx),
+                    ReplyPart::Container(container) => {
+                        container.element(id, self, list_depth, window, cx)
+                    }
                     ReplyPart::Formula { source, image } => div()
                         .id(id)
                         .role(gpui::Role::Math)
