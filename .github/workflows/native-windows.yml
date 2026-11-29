@@ -487,29 +487,28 @@ jobs:
           start_app "$output/native-$theme-assistant-math.log"
           (output="$REFRACT_DATA_DIR"; capture library-list 1440 900)
           click 340 615
+          shot="$output/$theme-assistant-math.png"
+          mask="$REFRACT_DATA_DIR/conversation-thumbnail-mask.png"
+          ink_mode=()
+          if [[ $theme == light ]]; then ink_mode=(-negate); fi
           for attempt in {1..24}; do
             capture assistant-math 1440 900
-            thumbnail_pixels=$(convert "$output/$theme-assistant-math.png" -crop '160x110+275+580' +repage \
-              -fx 'max(max(r,g),b)-min(min(r,g),b)' -threshold 25% -format '%[fx:round(mean*w*h)]' info:)
-            if (( thumbnail_pixels >= 100 )); then break; fi
+            # The fixture's red stripe separates the attachment from subpixel text colors.
+            convert "$shot" -crop '160x110+275+580' +repage -alpha off \
+              -fx 'max(0,r-max(g,b))' -threshold 30% "$mask"
+            thumbnail_pixels=$(identify -format '%[fx:round(mean*w*h)]' "$mask")
+            ink=$(convert "$shot" -crop '500x80+265+692' +repage \
+              -colorspace Gray -threshold 50% "${ink_mode[@]}" -scale '1x80!' -format '%[fx:round(maxima*500)]' info:)
+            if (( thumbnail_pixels >= 40 && ink >= 48 )); then break; fi
             sleep 0.2
           done
-          if (( thumbnail_pixels < 100 )); then
-            echo "The $theme conversation did not paint its image attachment ($thumbnail_pixels colored pixels)" >&2
+          if (( thumbnail_pixels < 40 || ink < 48 )); then
+            echo "The $theme transcript did not paint its attachment and reply ($thumbnail_pixels red pixels, $ink peak ink pixels)" >&2
             exit 1
           fi
           require_redraw workspace assistant-math
-          # An equation can render even if surrounding words collapse into narrow columns.
-          # Measure the widest row of text ink inside the transcript in both themes.
-          ink_mode=()
-          if [[ $theme == light ]]; then ink_mode=(-negate); fi
-          ink=$(convert "$output/$theme-assistant-math.png" -crop '500x80+265+692' +repage \
-            -colorspace Gray -threshold 50% "${ink_mode[@]}" -scale '1x80!' -format '%[fx:round(maxima*500)]' info:)
-          if (( ink < 48 )); then
-            echo "The $theme assistant transcript did not lay out normal lines of text ($ink peak ink pixels)" >&2
-            exit 1
-          fi
-          click 347 638
+          read -r thumbnail_x thumbnail_y thumbnail_width thumbnail_height < <(convert "$mask" -trim -format '%X %Y %w %h\n' info:)
+          click "$((275+thumbnail_x+thumbnail_width/2))" "$((580+thumbnail_y+thumbnail_height/2))"
           for attempt in {1..24}; do
             capture assistant-image 1440 900
             preview_pixels=$(convert "$output/$theme-assistant-image.png" -crop '500x400+470+250' +repage \

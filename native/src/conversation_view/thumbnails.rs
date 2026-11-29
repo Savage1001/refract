@@ -137,6 +137,8 @@ impl<'a> AttachmentPreviews<'a> {
                 },
             )
             .aria_label(label.clone())
+            .w(px(92.))
+            .h(px(66.))
             .rounded(px(6.))
             .border_1()
             .border_color(rgb(palette.input_border))
@@ -147,6 +149,7 @@ impl<'a> AttachmentPreviews<'a> {
                     .id("attachment-thumbnail")
                     .w(px(90.))
                     .h(px(64.))
+                    .aspect_ratio(90. / 64.)
                     .object_fit(ObjectFit::Cover),
             ),
         )

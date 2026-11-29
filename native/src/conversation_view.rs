@@ -214,6 +214,7 @@ impl Library {
                             .pb(px(12.))
                             .child(
                                 div()
+                                    .id("chat-image-content")
                                     .role(gpui::Role::Group)
                                     .aria_label("Image preview")
                                     .pt(px(32.))
