@@ -566,7 +566,7 @@ impl Library {
         if let Some(error) = result.checkpoint_error {
             pane.error = Some(format!("Couldn’t save the assistant session. {error}"));
         }
-        selection.tree = Some(result.tree);
+        selection.set_tree(result.tree);
         selection.versions = Some(result.versions);
         selection.project = result.project;
         selection.build.invalidate();

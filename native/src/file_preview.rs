@@ -1,5 +1,5 @@
 use crate::{Project, SOURCE_LIMIT, project_directory, read_local_file, source_path};
-use std::{io, path::Path};
+use std::{fs, io, path::Path, time::SystemTime};
 
 pub const NOT_TEXT: &str = "This file cannot be previewed as text.";
 const TOO_LARGE: &str = "This file is too large to preview.";
@@ -12,6 +12,27 @@ pub enum ImageKind {
     Png,
     Svg,
     WebP,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ThumbnailStamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+pub(crate) fn thumbnail_stamp(entry: &fs::DirEntry, name: &str) -> Option<ThumbnailStamp> {
+    let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
+    ) {
+        return None;
+    }
+    let metadata = entry.metadata().ok()?;
+    Some(ThumbnailStamp {
+        size: metadata.len(),
+        modified: metadata.modified().ok()?,
+    })
 }
 
 #[derive(Debug, Eq, PartialEq)]

@@ -271,7 +271,7 @@ impl Library {
                 if let Some(selection) = &mut library.selection
                     && selection.project.id == id
                 {
-                    selection.tree = Some(tree);
+                    selection.set_tree(tree);
                     match result {
                         Ok(path) => {
                             selection.build.invalidate();
@@ -353,7 +353,7 @@ impl Library {
                 {
                     if let Some(tree) = tree {
                         library.tree_task = None;
-                        selection.tree = Some(tree);
+                        selection.set_tree(tree);
                         selection.file_action_error = None;
                         selection.build.invalidate();
                     }

@@ -44,6 +44,7 @@ mod editor_views;
 mod file_creation_view;
 mod file_move_view;
 mod file_search_view;
+mod file_thumbnails;
 mod file_transfer_view;
 mod file_trash_view;
 mod instance;
@@ -76,6 +77,7 @@ use editor_views::EditorViews;
 use file_creation_view::EntryDraft;
 use file_move_view::{EntryMenu, EntryMoveDraft};
 use file_search_view::{FileSearch, RefractAssets};
+use file_thumbnails::FileThumbnails;
 use file_trash_view::DeletedFilesDialog;
 use outline_view::OutlinePane;
 use project_catalog_view::ProjectCatalogView;
@@ -157,6 +159,7 @@ struct Library {
 struct Selection {
     project: Project,
     tree: Option<io::Result<Vec<ProjectEntry>>>,
+    file_thumbnails: FileThumbnails,
     file_action_error: Option<String>,
     expanded_folders: HashSet<String>,
     entry_action_focus: Option<(String, FocusHandle)>,
@@ -180,6 +183,13 @@ struct Selection {
     pending_source_jump: Option<refract_native::tex::synctex::SourcePosition>,
     comment_status: Option<&'static str>,
     build: WorkspaceBuild,
+}
+
+impl Selection {
+    fn set_tree(&mut self, tree: io::Result<Vec<ProjectEntry>>) {
+        self.tree = Some(tree);
+        self.file_thumbnails.tree_changed();
+    }
 }
 
 struct FileTab {
@@ -360,9 +370,13 @@ impl Library {
         self.entry_menu = None;
         self.project_open_sequence = self.project_open_sequence.wrapping_add(1);
         let file = project.root_file().replace('\\', "/");
+        if let Some(selection) = &mut self.selection {
+            selection.file_thumbnails.clear(window);
+        }
         self.selection = Some(Selection {
             project: project.clone(),
             tree: None,
+            file_thumbnails: FileThumbnails::default(),
             file_action_error: None,
             expanded_folders: HashSet::new(),
             entry_action_focus: None,
@@ -400,7 +414,7 @@ impl Library {
                     if let Ok(entries) = &tree {
                         collect_expanded_folders(entries, &mut selection.expanded_folders);
                     }
-                    selection.tree = Some(tree);
+                    selection.set_tree(tree);
                     selection.retained_restore_stages = retained;
                     cx.notify();
                 }
@@ -637,6 +651,7 @@ impl Library {
         self.comments_task = None;
         self.comparison_task = None;
         if let Some(mut previous) = self.selection.take() {
+            previous.file_thumbnails.clear(window);
             for tab in previous.tabs.drain(..) {
                 if let Some(Ok(editor)) = tab.editor {
                     self.editor_views
@@ -789,7 +804,7 @@ impl Library {
                     library.tree_task = None;
                     library.comparison_task = None;
                     selection.comparison = None;
-                    selection.tree = Some(tree);
+                    selection.set_tree(tree);
                     selection.versions = Some(versions);
                     let mut reload_source = None;
                     match result {
@@ -1315,6 +1330,7 @@ impl Render for Library {
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
         source_theme::set_editor_focus(editor_focused, cx);
         self.thumbnails.release_replaced(window);
+        self.refresh_file_thumbnails(window, cx);
         if !self.pdf_is_visible(window)
             && let Some(selection) = &mut self.selection
         {
@@ -2106,7 +2122,15 @@ impl Library {
         let is_folder = entry.children.is_some();
         let expanded = selection.expanded_folders.contains(&entry.path);
         let active = selection.file.as_deref() == Some(entry.path.as_str());
+        let thumbnail = selection.file_thumbnails.get(entry);
         let inset = if is_folder { 4. } else { 10. } + 12. * depth as f32;
+        let height = if is_folder {
+            31.5
+        } else if thumbnail.is_some() {
+            48.
+        } else {
+            35.5
+        };
         let row = div()
             .id(SharedString::from(format!("tree/{}", entry.path)))
             .debug_selector(|| format!("tree/{}", entry.path))
@@ -2120,7 +2144,7 @@ impl Library {
             .rounded(px(if is_folder { 5. } else { 6. }))
             .pl(px(inset))
             .pr(px(32.))
-            .h(px(if is_folder { 31.5 } else { 35.5 }))
+            .h(px(height))
             .text_size(px(13.))
             .line_height(px(19.5))
             .hover(move |style| style.bg(rgb(palette.hover)))
@@ -2157,7 +2181,24 @@ impl Library {
                             .text_color(rgb(palette.muted)),
                     )
             })
-            .when(!is_folder, |row| {
+            .when_some(thumbnail, |row, image| {
+                row.child(
+                    div()
+                        .id("file-thumbnail")
+                        .debug_selector(|| format!("thumbnail/{}", entry.path))
+                        .flex_none()
+                        .size(px(32.))
+                        .rounded(px(4.))
+                        .bg(gpui::rgba(0x88888822))
+                        .child(
+                            img(image.clone())
+                                .size_full()
+                                .rounded(px(4.))
+                                .object_fit(gpui::ObjectFit::Contain),
+                        ),
+                )
+            })
+            .when(!is_folder && thumbnail.is_none(), |row| {
                 let extension: String = entry
                     .name
                     .rsplit('.')

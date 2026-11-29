@@ -275,7 +275,12 @@ mod tests {
         });
         cx.run_until_parked();
         cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
         assert!(cx.debug_bounds("project-image").is_some());
+        let thumbnail = cx.debug_bounds("thumbnail/diagram.svg").unwrap();
+        assert_eq!(thumbnail.size, gpui::size(px(32.), px(32.)));
+        assert!(cx.debug_bounds("thumbnail/broken.png").is_none());
         cx.update(|_, app| {
             let view = library.read(app);
             assert!(view.active_editor().is_none());
@@ -310,6 +315,34 @@ mod tests {
                 library.read(app).active_editor().unwrap().entity_id(),
                 initial.entity_id()
             );
+        });
+
+        fs::write(folder.join("diagram.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="blue"/></svg>"#).unwrap();
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                let selection = view.selection.as_mut().unwrap();
+                selection.set_tree(refract_native::project_tree(
+                    &view.projects_dir,
+                    &selection.project,
+                ));
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            let entry = selection
+                .tree
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|entry| entry.path == "diagram.svg")
+                .unwrap();
+            let thumbnail = selection.file_thumbnails.get(entry).unwrap();
+            assert_eq!(thumbnail.as_bytes(0).unwrap()[..4], [255, 0, 0, 255]);
         });
     }
 }

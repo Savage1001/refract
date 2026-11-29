@@ -77,6 +77,7 @@ pub struct ProjectEntry {
     pub name: String,
     pub path: String,
     pub children: Option<Vec<ProjectEntry>>,
+    pub thumbnail_stamp: Option<file_preview::ThumbnailStamp>,
 }
 
 pub fn list_projects(projects_dir: &Path) -> io::Result<Vec<Project>> {
@@ -147,6 +148,11 @@ fn read_project_entries(root: &Path, parent: &str) -> io::Result<Vec<ProjectEntr
         entries.push(ProjectEntry {
             name: name.to_owned(),
             path,
+            thumbnail_stamp: if children.is_none() {
+                file_preview::thumbnail_stamp(&entry, name)
+            } else {
+                None
+            },
             children,
         });
     }

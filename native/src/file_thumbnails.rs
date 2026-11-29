@@ -1,0 +1,140 @@
+use super::{Library, asset_image};
+use gpui::{Context, RenderImage, Task, Window};
+use refract_native::{
+    ProjectEntry,
+    file_preview::{Preview, ThumbnailStamp, inspect_file},
+};
+use std::{collections::HashMap, sync::Arc};
+
+const RASTER_SIDE: u32 = 64;
+
+#[derive(Default)]
+pub(super) struct FileThumbnails {
+    entries: HashMap<String, Thumbnail>,
+    dirty: bool,
+    scan: Option<Task<()>>,
+}
+
+struct Thumbnail {
+    stamp: ThumbnailStamp,
+    image: Option<Arc<RenderImage>>,
+}
+
+impl FileThumbnails {
+    pub(super) fn tree_changed(&mut self) {
+        self.scan = None;
+        self.dirty = true;
+    }
+
+    pub(super) fn get(&self, entry: &ProjectEntry) -> Option<&Arc<RenderImage>> {
+        let thumbnail = self.entries.get(&entry.path)?;
+        (Some(thumbnail.stamp) == entry.thumbnail_stamp)
+            .then_some(thumbnail.image.as_ref())
+            .flatten()
+    }
+
+    pub(super) fn clear(&mut self, window: &mut Window) {
+        self.scan = None;
+        for thumbnail in self.entries.drain().map(|(_, thumbnail)| thumbnail) {
+            if let Some(image) = thumbnail.image {
+                let _ = window.drop_image(image);
+            }
+        }
+    }
+}
+
+impl Library {
+    pub(super) fn refresh_file_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_layout.sidebar_collapsed {
+            return;
+        }
+        let Some(selection) = self.selection.as_mut() else {
+            return;
+        };
+        let thumbnails = &mut selection.file_thumbnails;
+        if selection.conversation.sidebar_open || !std::mem::take(&mut thumbnails.dirty) {
+            return;
+        }
+        let Some(Ok(tree)) = &selection.tree else {
+            thumbnails.clear(window);
+            return;
+        };
+        let mut requests = Vec::new();
+        collect_images(tree, &mut requests);
+        let stamps: HashMap<_, _> = requests
+            .iter()
+            .map(|(path, stamp)| (path.as_str(), *stamp))
+            .collect();
+        thumbnails.entries.retain(|path, thumbnail| {
+            let keep = stamps.get(path.as_str()) == Some(&thumbnail.stamp);
+            if !keep && let Some(image) = thumbnail.image.take() {
+                let _ = window.drop_image(image);
+            }
+            keep
+        });
+        requests.retain(|(path, _)| !thumbnails.entries.contains_key(path));
+        if requests.is_empty() {
+            return;
+        }
+
+        let root = self.projects_dir.clone();
+        let project = selection.project.clone();
+        let (send, receive) = async_channel::bounded(8);
+        let worker = cx.background_executor().spawn(async move {
+            for (path, stamp) in requests {
+                if send.is_closed() {
+                    break;
+                }
+                let image = match inspect_file(&root, &project, &path) {
+                    Ok(Preview::Image(kind, bytes)) => {
+                        asset_image::decode_thumbnail(bytes, kind, RASTER_SIDE).ok()
+                    }
+                    _ => None,
+                };
+                if send.send((path, Thumbnail { stamp, image })).await.is_err() {
+                    break;
+                }
+            }
+        });
+        thumbnails.scan = Some(cx.spawn(async move |library, cx| {
+            while let Ok((path, thumbnail)) = receive.recv().await {
+                let mut batch = vec![(path, thumbnail)];
+                batch.extend((0..7).map_while(|_| receive.try_recv().ok()));
+                if library
+                    .update(cx, |library, cx| {
+                        if let Some(selection) = &mut library.selection {
+                            let thumbnails = &mut selection.file_thumbnails;
+                            let ready =
+                                batch.iter().any(|(_, thumbnail)| thumbnail.image.is_some());
+                            thumbnails.entries.extend(batch);
+                            if ready {
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drop(receive);
+            worker.await;
+            let _ = library.update(cx, |library, _| {
+                if let Some(selection) = &mut library.selection {
+                    selection.file_thumbnails.scan = None;
+                }
+            });
+        }));
+    }
+}
+
+fn collect_images(entries: &[ProjectEntry], requests: &mut Vec<(String, ThumbnailStamp)>) {
+    for entry in entries {
+        if let Some(stamp) = entry.thumbnail_stamp {
+            requests.push((entry.path.clone(), stamp));
+        }
+        if let Some(children) = &entry.children {
+            collect_images(children, requests);
+        }
+    }
+}
