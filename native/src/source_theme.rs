@@ -85,6 +85,7 @@ mod tests {
                 (ThemeMode::Dark, [0x79a8ff, 0xd8ba8e, 0xe5b567, 0x8fb58a]),
             ] {
                 Theme::change(mode, None, app);
+                assert_eq!(Theme::global(app).overlay, rgba(0x00000066).into());
                 assert!(
                     Theme::global(app)
                         .highlight_theme
@@ -146,6 +147,7 @@ fn configure(
     config.colors.muted_foreground = Some(muted.into());
     config.colors.popover = Some(surface.into());
     config.colors.popover_foreground = Some(text.into());
+    config.colors.overlay = Some("#00000066".into());
     config.colors.ring = Some(ring.into());
     let style = config
         .highlight

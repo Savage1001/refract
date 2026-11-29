@@ -480,6 +480,9 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, app| assert!(window.has_active_dialog(app)));
         cx.refresh().unwrap();
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let dialog = cx.debug_bounds("dialog-0").unwrap();
+        assert!((dialog.size.width - viewport.width * 0.9).abs() <= px(1.));
         assert_eq!(
             cx.debug_bounds("chat-image-full").unwrap().size,
             gpui::size(px(2.), px(2.))

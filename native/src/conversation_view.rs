@@ -193,8 +193,9 @@ impl Library {
                         let dimensions = bitmap.size(0);
                         let image_width = dimensions.width.0 as f32;
                         let image_height = dimensions.height.0 as f32;
+                        let dialog_width = viewport.width * 0.9;
                         let max_width = (viewport.width * 0.85)
-                            .min(viewport.width * 0.9 - px(26.))
+                            .min(dialog_width - px(26.))
                             .max(px(1.));
                         let max_height = (viewport.height * 0.78)
                             .min(viewport.height * 0.9 - px(54.))
@@ -207,7 +208,7 @@ impl Library {
                         let release = bitmap.clone();
                         dialog
                             .centered()
-                            .width(width + px(26.))
+                            .width(dialog_width)
                             .min_h(px(0.))
                             .px(px(12.))
                             .pt(px(8.))
