@@ -239,11 +239,13 @@ impl Library {
         let view = &selection.file_search;
         let query = view.query.clone();
         let input = Input::new(&query)
+            .aria_label("Search project")
             .appearance(false)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.))
             .line_height(px(19.5))
-            .h(px(36.))
+            .min_h(px(36.))
+            .gap(px(9.))
             .rounded(px(8.))
             .tab_index(1)
             .prefix(
@@ -406,6 +408,8 @@ mod tests {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });
         cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("file-search").unwrap().size.height, px(48.));
         let focus_query = |window: &mut Window, app: &mut gpui::App| {
             let query = library
                 .read(app)

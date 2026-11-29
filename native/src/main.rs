@@ -1,9 +1,9 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, PromptLevel,
-    RenderImage, SharedString, Subscription, Task, Window, WindowAppearance, WindowBounds,
-    WindowOptions, actions, div, img, prelude::*, px, rgb, size, svg,
+    AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, FontWeight, KeyBinding,
+    PromptLevel, RenderImage, SharedString, Subscription, Task, Window, WindowAppearance,
+    WindowBounds, WindowOptions, actions, div, img, point, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root,
@@ -1960,7 +1960,7 @@ impl Library {
                                     .child(
                                         div()
                                             .flex_none()
-                                            .pt(px(59.))
+                                            .pt(px(61.))
                                             .pb_2()
                                             .px(px(10.))
                                             .text_size(px(11.))
@@ -2106,7 +2106,7 @@ impl Library {
         let is_folder = entry.children.is_some();
         let expanded = selection.expanded_folders.contains(&entry.path);
         let active = selection.file.as_deref() == Some(entry.path.as_str());
-        let inset = if is_folder { 4. } else { 9. } + 12. * depth as f32;
+        let inset = if is_folder { 4. } else { 10. } + 12. * depth as f32;
         let row = div()
             .id(SharedString::from(format!("tree/{}", entry.path)))
             .debug_selector(|| format!("tree/{}", entry.path))
@@ -2117,10 +2117,10 @@ impl Library {
             .relative()
             .overflow_hidden()
             .gap_2()
-            .rounded(px(5.))
+            .rounded(px(if is_folder { 5. } else { 6. }))
             .pl(px(inset))
             .pr(px(32.))
-            .h(px(if is_folder { 31.5 } else { 34.5 }))
+            .h(px(if is_folder { 31.5 } else { 35.5 }))
             .text_size(px(13.))
             .line_height(px(19.5))
             .hover(move |style| style.bg(rgb(palette.hover)))
@@ -2128,15 +2128,13 @@ impl Library {
             .when(active, |row| {
                 row.bg(rgb(palette.selection))
                     .font_weight(FontWeight(550.))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(2.))
-                            .bg(rgb(palette.accent)),
-                    )
+                    .shadow(vec![BoxShadow {
+                        inset: true,
+                        color: rgb(palette.accent).into(),
+                        offset: point(px(2.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(0.),
+                    }])
             })
             .when(is_folder, |row| {
                 row.text_color(rgb(palette.muted))
@@ -2179,7 +2177,7 @@ impl Library {
                         .font_family(monospace_font())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(8.))
-                        .line_height(px(12.))
+                        .line_height(px(9.))
                         .text_color(rgb(palette.muted))
                         .child(extension.to_uppercase()),
                 )

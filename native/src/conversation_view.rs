@@ -493,6 +493,8 @@ impl Library {
                         })
                         .px_2()
                         .py(px(6.))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .when(active, |button| {
                             button
                                 .bg(rgb(palette.selection))
@@ -503,8 +505,13 @@ impl Library {
                     }),
             )
             .child(div().flex_1())
-            .child(self.add_items_button(palette, cx))
-            .child(self.deleted_files_button(palette, cx))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(self.add_items_button(palette, cx))
+                    .child(self.deleted_files_button(palette, cx)),
+            )
     }
 
     pub(super) fn conversation_list(
