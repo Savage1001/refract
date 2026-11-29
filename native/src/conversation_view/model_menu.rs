@@ -282,13 +282,16 @@ impl ModelMenu {
             .border_color(rgb(colors.divider))
             .bg(rgb(colors.rail))
             .children(FILTERS.into_iter().enumerate().map(|(index, scope)| {
-                let (id, label) = match scope {
-                    Scope::Favorites => ("filter-favorites", "Favorites"),
-                    Scope::Provider(Provider::Codex) => ("filter-codex", "Codex"),
-                    _ => ("filter-opencode", "OpenCode"),
+                let (id, label, accessible_label) = match scope {
+                    Scope::Favorites => ("filter-favorites", "Favorites", "Favorite models"),
+                    Scope::Provider(Provider::Codex) => ("filter-codex", "Codex", "Codex models"),
+                    _ => ("filter-opencode", "OpenCode", "OpenCode models"),
                 };
                 div()
                     .id(id)
+                    .role(gpui::Role::Button)
+                    .aria_label(accessible_label)
+                    .aria_toggled((self.scope == scope).into())
                     .debug_selector(move || id.into())
                     .relative()
                     .tab_index(1)
@@ -325,7 +328,7 @@ impl ModelMenu {
                             .into_any_element(),
                     })
                     .on_click(cx.listener(move |menu, event: &ClickEvent, window, cx| {
-                        if matches!(event, ClickEvent::Mouse(_)) {
+                        if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
                             menu.switch_scope(scope, window, cx);
                         }
                     }))
@@ -512,6 +515,8 @@ impl ModelMenu {
         let mut nth_choice = 0;
         div()
             .id("model-results")
+            .role(gpui::Role::Group)
+            .aria_label("Model results")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -734,6 +739,22 @@ impl ModelMenu {
             .child(
                 div()
                     .id("choose-model")
+                    .role(gpui::Role::Button)
+                    .aria_label(name.clone())
+                    .aria_toggled(active.into())
+                    .when_some(detail.clone(), |choice, description| {
+                        choice.aria_description(description)
+                    })
+                    .when(!available, |choice| {
+                        let description = detail.as_ref().map_or_else(
+                            || "Unavailable".to_owned(),
+                            |source| format!("Unavailable. {source}"),
+                        );
+                        choice.aria_description(description)
+                    })
+                    .when_some(shortcut, |choice, number| {
+                        choice.aria_keyshortcuts(format!("Control+{number}"))
+                    })
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(33.))
@@ -759,7 +780,7 @@ impl ModelMenu {
                                 style.bg(rgb(selection)).border_1().border_color(rgb(ring))
                             })
                             .on_click(cx.listener(move |menu, event: &ClickEvent, _, cx| {
-                                if matches!(event, ClickEvent::Mouse(_)) {
+                                if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
                                     menu.choose_key(&choice_click, cx);
                                 }
                             }))
@@ -812,6 +833,10 @@ impl ModelMenu {
             .child(
                 div()
                     .id("toggle-favorite")
+                    .role(gpui::Role::Button)
+                    .aria_label(star_label.clone())
+                    .aria_description(provider_label(key.0))
+                    .aria_toggled(favorite.into())
                     .tab_index(2)
                     .tab_stop(tab_stop || !available)
                     .track_focus(&handles.star)
@@ -835,7 +860,7 @@ impl ModelMenu {
                     .tooltip(move |window, cx| Tooltip::new(star_label.clone()).build(window, cx))
                     .child(if favorite { "\u{2605}" } else { "\u{2606}" })
                     .on_click(cx.listener(move |menu, event: &ClickEvent, _, cx| {
-                        if matches!(event, ClickEvent::Mouse(_)) {
+                        if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
                             menu.set_favorite(&favorite_click, !favorite, cx);
                         }
                     })),
@@ -869,6 +894,8 @@ impl ModelMenu {
             .min_h(px(0.))
             .flex_none()
             .id("model-details")
+            .role(gpui::Role::Group)
+            .aria_label("Current model settings")
             .overflow_y_scroll()
             .border_l_1()
             .border_color(rgb(colors.divider))
@@ -982,6 +1009,11 @@ impl ModelMenu {
             pane = pane.child(
                 div()
                     .id(SharedString::from(format!("effort/{effort}")))
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(title_case(effort))
+                    .aria_toggled(selected.into())
+                    .when(default, |button| button.aria_description("Default"))
+                    .when(!enabled, |button| button.aria_description("Unavailable"))
                     .w_full()
                     .h(px(33.))
                     .mb(px(1.))
@@ -999,7 +1031,7 @@ impl ModelMenu {
                             .hover(move |style| style.bg(rgb(selection)))
                             .focus(move |style| style.border_1().border_color(rgb(ring)))
                             .on_click(cx.listener(move |menu, event: &ClickEvent, _, cx| {
-                                if matches!(event, ClickEvent::Mouse(_)) {
+                                if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
                                     menu.choose_effort(provider, &value, cx);
                                 }
                             }))
@@ -1050,6 +1082,10 @@ fn speed_control(
     let disabled = picker.loading.is_some();
     Some(
         div()
+            .id("codex-speed")
+            .role(gpui::Role::Group)
+            .aria_label("Codex speed")
+            .aria_description("Fast may use more of your limit.")
             .flex()
             .gap(px(1.))
             .p(px(2.))
@@ -1063,6 +1099,8 @@ fn speed_control(
                     .h(px(23.))
                     .px(px(7.))
                     .disabled(disabled)
+                    .accessibility_label(label)
+                    .toggled(current == fast)
                     .when(current == fast, |button| button.bg(rgb(colors.selected)))
                     .when(fast, |button| {
                         button.tooltip("Fast may use more of your limit.")
@@ -1222,6 +1260,7 @@ impl Render for ModelMenu {
                         .size(px(27.))
                         .px(px(0.))
                         .tooltip("Close model picker")
+                        .accessibility_label("Close model picker")
                         .child(
                             div()
                                 .text_size(px(16.))
@@ -1236,6 +1275,8 @@ impl Render for ModelMenu {
                 );
         let panel = div()
             .id("model-menu")
+            .role(gpui::Role::Dialog)
+            .aria_label("Choose a model")
             .debug_selector(|| "model-menu".into())
             .track_focus(&self.focus)
             .tab_group()
@@ -1306,6 +1347,7 @@ impl Render for ModelMenu {
                                         }))
                                         .child(
                                             Input::new(&self.query)
+                                                .aria_label("Search models")
                                                 .appearance(false)
                                                 .cleanable(true)
                                                 .h_full()
@@ -1452,10 +1494,22 @@ impl Library {
                 ))
             })
             .unwrap_or_default();
+        let accessible_label = std::iter::once(label.as_str())
+            .chain(identity.as_deref())
+            .chain(options.as_deref())
+            .collect::<Vec<_>>()
+            .join(", ");
         let bounds = pane.model_anchor.clone();
         let anchor_owner = cx.weak_entity();
         let mut trigger = div()
             .id("model-picker-trigger")
+            .role(gpui::Role::Button)
+            .aria_label(format!("Choose provider and model. {accessible_label}"))
+            .aria_expanded(pane.model_menu.is_some())
+            .when(
+                pane.model_trigger.is_none() || pane.running.is_some(),
+                |button| button.aria_description("Unavailable"),
+            )
             .debug_selector(|| "model-picker-trigger".into())
             .relative()
             .flex()
@@ -1523,7 +1577,7 @@ impl Library {
                 .hover(move |style| style.bg(rgb(palette.hover)))
                 .focus(move |style| style.border_1().border_color(rgb(palette.accent)))
                 .on_click(cx.listener(|library, event: &ClickEvent, window, cx| {
-                    if matches!(event, ClickEvent::Mouse(_)) {
+                    if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
                         library.toggle_model_menu(window, cx);
                     }
                 }))

@@ -8,6 +8,7 @@ on:
       - scripts/capture-native-windows.ps1
       - scripts/capture-electron-parity.cts
       - test/fixtures/headless-ui.cts
+      - test/fixtures/native-library-accessibility.cts
       - test/fixtures/parity-conversation.json
       - test/fixtures/parity-document.*
       - main.cts
@@ -54,7 +55,7 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx --no-install install-electron
-      - name: Capture the window controls and library fonts from both apps
+      - name: Capture desktop visuals and verify Windows UI Automation
         shell: pwsh
         timeout-minutes: 5
         run: ./scripts/capture-native-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/refract-window-captures/desktop"

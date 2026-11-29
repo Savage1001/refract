@@ -202,6 +202,12 @@ function Save-LibraryCapture([string] $Runtime, [string] $Executable, [string] $
                 $bitmap.Save("$name.png", [Drawing.Imaging.ImageFormat]::Png)
                 @{ width = $client.Width; height = $client.Height; dpi = $scale * 96; ink = $sample } |
                     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$name.json" -Encoding utf8NoBOM
+                if ($Runtime -eq 'native' -and $Theme -eq 'light') {
+                    $verify = Join-Path $workspace 'build/test/fixtures/native-library-accessibility.cjs'
+                    $automation = & node $verify ($window.ToInt64())
+                    if ($LASTEXITCODE -ne 0) { throw 'Windows UI Automation did not verify the native library and source editor.' }
+                    $automation | Set-Content -LiteralPath (Join-Path $OutputDirectory 'native-library-accessibility.json') -Encoding utf8NoBOM
+                }
                 return
             }
             if ($unobstructed) { $bitmap.Save("$name-unverified.png", [Drawing.Imaging.ImageFormat]::Png) }
