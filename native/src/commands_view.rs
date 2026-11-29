@@ -516,7 +516,7 @@ impl Library {
             .child(
                 Editor::new(&editor.state)
                     .aria_label("Editor content")
-                    .disabled(self.restore_task.is_some() || self.entry_write_task.is_some())
+                    .readonly(self.restore_task.is_some() || self.entry_write_task.is_some())
                     .h(gpui::relative(1.))
                     .appearance(false)
                     .px(px(4.))

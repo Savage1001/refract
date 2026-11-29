@@ -2757,6 +2757,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn source_can_be_selected_and_copied_during_a_project_write(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = refract_native::create_project(&projects, "Paper").unwrap();
+        let source = "Sample source";
+        let file = projects.join(&project.id).join("main.tex");
+        fs::write(&file, source).unwrap();
+
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx))
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.entry_write_task = Some(cx.spawn_in(window, async |_, _| {
+                    std::future::pending::<()>().await;
+                }));
+                view.active_editor().unwrap().update(cx, |editor, cx| {
+                    editor.set_cursor_position(
+                        gpui_component::input::Position::new(0, 6),
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+
+        cx.simulate_keystrokes(&["shift-left"; 6].join(" "));
+        cx.simulate_input("This would overwrite the selection");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        cx.update(|_, app| {
+            let editor = library.read(app).active_editor().unwrap();
+            assert_eq!(editor.read(app).value().as_ref(), source);
+            assert_eq!(
+                app.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("Sample")
+            );
+        });
+        assert_eq!(fs::read_to_string(file).unwrap(), source);
+    }
+
+    #[gpui::test]
     fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
         cx: &mut TestAppContext,
     ) {
