@@ -147,13 +147,23 @@ jobs:
           IMAGE: ${{ matrix.image }}
           PACKAGE_MANAGER: ${{ matrix.package-manager }}
         run: |
-          docker run --rm --init -i -e PACKAGE_MANAGER \
+          apt_tls=()
+          if [[ "$IMAGE" = ubuntu:* ]]; then
+            apt_tls=(-v /etc/ssl/certs/ca-certificates.crt:/ci-ca-certificates.crt:ro)
+          fi
+          docker run --rm --init -i -e PACKAGE_MANAGER "${apt_tls[@]}" \
             -v "$RUNNER_TEMP/refract-native-linux-packages:/packages:ro" \
             -v "$RUNNER_TEMP/refract-native-linux-upgrade:/upgrade:ro" \
             -v "$PWD/test/fixtures:/fixtures:ro" "$IMAGE" bash -euxo pipefail -s <<'LINUX'
           export DEBIAN_FRONTEND=noninteractive
           if [[ "$PACKAGE_MANAGER" = apt ]]; then
-            apt-get update
+            if [[ -f /ci-ca-certificates.crt ]]; then
+              # Use Ubuntu's Azure mirror over TLS. Keep the image's suites and archive keyring.
+              sed -i -E 's~http://(archive|security)[.]ubuntu[.]com/ubuntu~https://azure.archive.ubuntu.com/ubuntu~g' \
+                /etc/apt/sources.list.d/ubuntu.sources
+              printf '%s\n' 'Acquire::https::CAInfo "/ci-ca-certificates.crt";' > /etc/apt/apt.conf.d/80-ci-https
+            fi
+            apt-get -o APT::Update::Error-Mode=any update
             apt-get install -y --no-install-recommends desktop-file-utils x11-utils xauth xdotool xvfb
             package=(/packages/Refract-*-linux-amd64.deb)
             test "$(dpkg-deb -f "${package[0]}" Package)" = refract
