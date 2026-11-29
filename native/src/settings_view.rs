@@ -428,11 +428,6 @@ pub(super) fn settings_select<D: SelectDelegate + 'static>(
     width: Pixels,
     disabled: bool,
 ) -> impl IntoElement {
-    let border = if palette.canvas == 0x0a0a0a {
-        0x646464
-    } else {
-        palette.input_border
-    };
     div()
         .debug_selector(move || id.into())
         .w(width)
@@ -448,7 +443,7 @@ pub(super) fn settings_select<D: SelectDelegate + 'static>(
                 .text_size(px(13.))
                 .text_color(rgb(palette.text))
                 .bg(rgb(palette.surface))
-                .border_color(rgb(border))
+                .border_color(rgb(palette.form_border))
                 .disabled(disabled),
         )
 }

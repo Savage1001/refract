@@ -147,11 +147,6 @@ impl ProjectCatalogView {
     }
 
     pub(super) fn sort_control(&self, palette: Palette) -> impl IntoElement {
-        let border = if palette.library == 0x000000 {
-            0x646464
-        } else {
-            palette.input_border
-        };
         div()
             .flex()
             .flex_none()
@@ -191,7 +186,7 @@ impl ProjectCatalogView {
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(rgb(palette.text))
-                                .border_color(rgb(border)),
+                                .border_color(rgb(palette.form_border)),
                         ),
                     ),
             )

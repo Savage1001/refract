@@ -313,7 +313,7 @@ impl Library {
                             .text_size(px(13.))
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(rgb(palette.input_border))
+                            .border_color(rgb(palette.form_border))
                             .bg(rgb(palette.surface)),
                     ),
             )
@@ -580,7 +580,7 @@ fn draft_input(
                 .h(size.height.get())
                 .text_size(px(13.))
                 .rounded(px(6.))
-                .border_color(rgb(palette.input_border))
+                .border_color(rgb(palette.form_border))
                 .bg(rgb(palette.surface)),
         )
         .child(

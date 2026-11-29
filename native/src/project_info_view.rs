@@ -300,6 +300,7 @@ impl Library {
                     .child(Select::new(&info.engine)
                         .accessibility_label("LaTeX engine")
                         .w(px(240.)).max_w_full().h(px(36.)).text_size(px(12.))
+                        .border_color(rgb(palette.form_border))
                         .disabled(engine_pending))
                     .child(
                         div()

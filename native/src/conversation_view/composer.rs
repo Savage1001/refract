@@ -253,10 +253,8 @@ impl Library {
         let focus_within = input_focused || pane.model_menu.is_some();
         let border = if focus_within {
             palette.accent
-        } else if palette.canvas == 0x0a0a0a {
-            0x646464
         } else {
-            palette.input_border
+            palette.form_border
         };
         let tooltip = if remaining {
             "Upload files & photos"
