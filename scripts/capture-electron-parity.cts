@@ -48,9 +48,10 @@ interface CaptureDocument {
   conversation: CaptureConversation;
 }
 
-async function captureTheme(output: string, theme: 'light' | 'dark', reference: CaptureDocument, channel: 'msedge' | 'chromium'): Promise<void> {
+async function captureTheme(output: string, theme: 'light' | 'dark', reference: CaptureDocument,
+  channel: 'msedge' | 'chromium', compactOnly = false): Promise<void> {
   const { browser, page, errors } = await fixture.openHeadlessUi(theme, reference, {
-    viewport: desktop,
+    viewport: compactOnly ? compact : desktop,
     deviceScaleFactor: process.platform === 'darwin' ? 2 : 1,
     reducedMotion: 'reduce',
     channel,
@@ -61,32 +62,20 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
   const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
   try {
     await project.waitFor();
-    await capture(page, output, theme, 'library-list');
-    if (process.platform === 'darwin') {
-      await page.setViewportSize(compact);
-      await capture(page, output, theme, 'library-compact');
-      await page.setViewportSize(desktop);
-    }
+    await capture(page, output, theme, compactOnly ? 'library-compact' : 'library-list');
     await page.locator('#grid-view').click();
-    await capture(page, output, theme, 'library-grid');
+    if (!compactOnly) await capture(page, output, theme, 'library-grid');
 
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     await settings.waitFor();
-    await capture(page, output, theme, 'settings');
-    if (process.platform === 'darwin') {
-      await page.setViewportSize(compact);
-      await capture(page, output, theme, 'settings-compact');
-      await page.setViewportSize(desktop);
-    }
+    await capture(page, output, theme, compactOnly ? 'settings-compact' : 'settings');
     await settings.getByRole('button', { name: 'Close', exact: true }).click();
     await settings.waitFor({ state: 'hidden' });
 
     await project.click();
     await page.mouse.move(0, 0);
     await page.locator('#workspace').waitFor({ state: 'visible' });
-    await page.getByRole('button', { name: 'Compiled', exact: true }).waitFor();
-    await page.locator('.pdf-pages canvas[data-render-scale]').first().waitFor({ state: 'visible' });
-    await page.locator('.pdf-text-layer').first().waitFor({ state: 'attached' });
+    await page.locator('#compile').filter({ hasText: /^Compiled$/ }).waitFor({ state: 'attached' });
     const imageRow = page.getByRole('button', { name: 'Open sections/diagram.svg', exact: true });
     const thumbnail = imageRow.locator('.tree-image-thumbnail');
     await thumbnail.waitFor({ state: 'visible' });
@@ -94,6 +83,13 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
     assert.equal(bounds?.width, 32);
     assert.equal(bounds.height, 32);
     await imageRow.locator('.tree-file-icon').waitFor({ state: 'hidden' });
+    if (compactOnly) {
+      await capture(page, output, theme, 'workspace-compact');
+      assert.deepEqual(errors, []);
+      return;
+    }
+    await page.locator('.pdf-pages canvas[data-render-scale]').first().waitFor({ state: 'visible' });
+    await page.locator('.pdf-text-layer').first().waitFor({ state: 'attached' });
     await capture(page, output, theme, 'workspace');
 
     await page.getByRole('button', { name: 'Zoom in compiled PDF' }).click();
@@ -118,8 +114,10 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
     await capture(page, output, theme, 'workspace-project-info');
     await page.locator('#tools').click();
 
-    await page.setViewportSize(compact);
-    await capture(page, output, theme, 'workspace-compact');
+    if (process.platform !== 'darwin') {
+      await page.setViewportSize(compact);
+      await capture(page, output, theme, 'workspace-compact');
+    }
     await captureModelPicker(page, output, theme);
     await captureAssistantMath(page, output, theme, reference.conversation);
     assert.deepEqual(errors, []);
@@ -228,8 +226,11 @@ async function main(): Promise<void> {
   const document = { source: source.replace(/\r\n/g, '\n'), pdf: pdf.replace(/\s+/g, ''), diagram, version: metadata.version as string,
     conversation: JSON.parse(conversation) as CaptureConversation };
   await fs.mkdir(output, { recursive: true });
+  const channel = browser === '--chromium' ? 'chromium' : 'msedge';
   for (const theme of ['light', 'dark'] as const) {
-    await captureTheme(output, theme, document, browser === '--chromium' ? 'chromium' : 'msedge');
+    await captureTheme(output, theme, document, channel);
+    // A fresh viewport avoids repeated tiles in the Retina workspace capture after resizing Chromium.
+    if (process.platform === 'darwin') await captureTheme(output, theme, document, channel, true);
   }
 }
 
