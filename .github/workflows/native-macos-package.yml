@@ -25,8 +25,6 @@ concurrency:
 
 jobs:
   macos-package:
-    # Verify Windows parity first on the GPUI port PR.
-    if: ${{ github.event.pull_request.number != 115 }}
     name: Native macOS package (${{ matrix.arch }})
     strategy:
       fail-fast: false
