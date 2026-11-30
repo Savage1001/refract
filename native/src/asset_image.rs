@@ -17,6 +17,27 @@ pub(super) fn decode(bytes: Vec<u8>, kind: ImageKind) -> io::Result<Arc<RenderIm
     decode_image(bytes, kind, None)
 }
 
+#[cfg(windows)]
+pub(super) fn decode_pdf_png(
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> io::Result<Arc<RenderImage>> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    reader.limits(limits());
+    let decoder = reader.into_decoder().map_err(io::Error::other)?;
+    let (decoded_width, decoded_height) = decoder.dimensions();
+    check_dimensions((decoded_width, decoded_height))?;
+    let image = image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+    // WinRT's output dimensions can differ from the requested raster size.
+    let image = if decoded_width > width || decoded_height > height {
+        image.thumbnail(width, height)
+    } else {
+        image
+    };
+    Ok(frame_image(image.into_rgba8()))
+}
+
 pub(super) fn decode_thumbnail(
     bytes: Vec<u8>,
     kind: ImageKind,

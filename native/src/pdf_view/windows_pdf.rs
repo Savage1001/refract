@@ -1,7 +1,6 @@
 use super::{PageRequest, RasterizedPage, io};
 use crate::asset_image;
 use refract_native::{
-    file_preview::ImageKind,
     pdf_raster::{PageSize, page_layout},
     tex::RetainedPdf,
 };
@@ -142,7 +141,7 @@ fn render_document(
         count,
         width: layout.width,
         height: layout.height,
-        image: asset_image::decode(png, ImageKind::Png)?,
+        image: asset_image::decode_pdf_png(png, pixels_wide, pixels_high)?,
     })
 }
 
