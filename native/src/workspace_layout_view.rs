@@ -379,6 +379,40 @@ mod tests {
         });
         cx.run_until_parked();
         cx.refresh().unwrap();
+        let home = cx.debug_bounds("workspace-home").unwrap();
+        let logo = cx.debug_bounds("workspace-home-logo").unwrap();
+        let collapse = cx.debug_bounds("collapse-sidebar").unwrap();
+        assert_eq!(logo.left(), px(18.));
+        assert_eq!(logo.top(), px(18.));
+        assert_eq!(logo.left() - home.left(), px(8.));
+        assert_eq!(logo.top() - home.top(), px(6.));
+        assert_eq!(home.bottom() - logo.bottom(), px(6.));
+        assert_eq!(home.center().y, collapse.center().y);
+        assert!(home.right() < collapse.left());
+
+        cx.update(|window, app| window.simulate_mouse_move(home.center(), app));
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            // Sample the padded edge below the title bar, where the sidebar
+            // background previously painted over the hover highlight.
+            let sample =
+                point(home.center().x, home.bottom() - px(3.)).scale(window.scale_factor());
+            let background = window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
+                })
+                .filter_map(|quad| Some((quad.order, quad.background.as_solid()?)))
+                .filter(|(_, color)| color.a == 1.)
+                .max_by_key(|(order, _)| *order)
+                .map(|(_, color)| color);
+            assert_eq!(
+                background,
+                Some(rgb(Palette::for_theme(app).selection).into())
+            );
+        });
+
         let divider = cx.debug_bounds("workspace-resize").unwrap().center();
         let across = |offset| point(divider.x + px(offset), divider.y);
         cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());

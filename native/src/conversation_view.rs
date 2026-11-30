@@ -674,8 +674,8 @@ impl Library {
                         })
                         .flex_1()
                         .min_w(px(0.))
-                        .px_2()
-                        .py_1()
+                        .px(px(10.))
+                        .py(px(6.))
                         .when(pane.active == *id, |button| {
                             button
                                 .bg(rgb(palette.selection))
