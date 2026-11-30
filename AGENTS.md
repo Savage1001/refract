@@ -1,6 +1,6 @@
 # Project instructions
 
-All application and test code must be written in TypeScript. Do not introduce JavaScript source files. Keep TypeScript checking enabled and add stronger types as code evolves. Keep development and verification processes in the background without opening windows unless the user explicitly requests them.
+Write application and test code in TypeScript. The opt-in GPUI port under `native/` uses Rust for its application and tests. Do not introduce JavaScript source files. Keep TypeScript checking enabled and add stronger types as code evolves. Keep development and verification processes in the background without opening windows unless the user explicitly requests them.
 
 Every task in TODO.md must have a unique `RF-` ID. Allocate new IDs using and advancing the counter in TODO.md. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them; do not allocate independently from stale counters. Never reuse an allocated ID, even if its task is removed, and do not change an existing task's ID when editing, moving, or completing it.
 
@@ -10,7 +10,7 @@ When asked for a new release, increment the patch (third) version number by defa
 
 Keep descriptions for stable releases, pre-releases, and betas brief: include only the version name and a concise summary of the changes made in that version.
 
-Every stable release, pre-release, and beta must include installers for Windows, macOS, Debian and Ubuntu (`.deb`), and Arch Linux (`.pkg.tar.zst`). Verify each installer before publishing.
+Every stable release, pre-release, and beta must include installers for Windows, Apple Silicon macOS (arm64), Debian and Ubuntu (`.deb`), and Arch Linux (`.pkg.tar.zst`). Build, test, and publish macOS packages for Apple Silicon only across Electron and native builds. Verify each installer before publishing.
 
 Every Windows, macOS, and Linux installer must set up TeX and SyncTeX automatically as part of the same installation. Installers may retrieve dependencies online from verified upstream sources or through the system package manager. Keep Codex and OpenCode CLIs optional.
 

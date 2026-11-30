@@ -1,3 +1,4 @@
+import fs = require('node:fs/promises');
 import path = require('node:path');
 import url = require('node:url');
 import playwright = require('playwright');
@@ -7,17 +8,18 @@ interface ReviewProject { id:string; name:string; rootFile:string; created:strin
 interface ReviewComment { id:string; file:string; quote:string; text:string; resolved:boolean; created:string; replies:{text:string}[] }
 interface ReviewState { projects:ReviewProject[]; files:Record<string,string>; comments:ReviewComment[]; counters:Record<string,number>; delay:number }
 interface ReviewWindow extends Window { store:Record<string,unknown>; fixture:ReviewState }
+interface ReviewDocument { pdf:string; source:string; version?:string; diagram?:string }
 
 // The real renderer runs against an isolated IPC fixture, with no Electron or native windows.
-function installFixture(data:{pdf:string; source:string}):void {
+function installFixture(data:ReviewDocument & { comments: ReviewComment[] }):void {
  const w = window as unknown as ReviewWindow;
  const created = '2026-01-01T12:00:00.000Z';
  const names = ['Spectral methods for fluid dynamics','Conference paper - autumn notes','A short introduction to graph theory'];
  const projects = names.map((name,index) => ({id:`project-${index}`,name,rootFile:'main.tex',created,engine:'pdflatex',draftMode:false}));
- const state:ReviewState = {projects,files:{'main.tex':data.source,'sections/abstract.tex':'% Research notes\nA stable spectral approximation.\n'},comments:[
-  {id:'comment-a',file:'main.tex',quote:'Introduction',text:'Clarify the assumptions before stating the main result.',resolved:false,created,replies:[]},
-  {id:'comment-b',file:'main.tex',quote:'',text:'Check the references in the related work.',resolved:false,created,replies:[]}
- ],counters:{},delay:0};
+ const state:ReviewState = {projects,files:{'main.tex':data.source,'sections/abstract.tex':'% Research notes\nA stable spectral approximation.\n'},
+  comments:data.comments,counters:{},delay:0};
+ const diagramPath = 'sections/diagram.svg';
+ if (data.diagram) state.files[diagramPath] = data.diagram;
  w.fixture = state;
  const pause = async (name:string):Promise<void> => { state.counters[name] = (state.counters[name] ?? 0)+1; if(state.delay) await new Promise(resolve=>setTimeout(resolve,state.delay)); };
  const project = (id:string):ReviewProject => { const value=projects.find(p=>p.id===id);if(!value)throw new Error('Missing fixture project');return value; };
@@ -29,21 +31,28 @@ function installFixture(data:{pdf:string; source:string}):void {
    return names.map(name=>{
     const file=prefix+name, folder=Object.keys(state.files).some(candidate=>candidate.startsWith(file+'/'));
     return folder ? {name,path:file,children:make(file+'/')} : {name,path:file};
-   });
+   }).sort((left,right)=>
+      Number(Boolean(right.children))-Number(Boolean(left.children)) || left.name.localeCompare(right.name));
   }; return make('');
  };
  let updateTrack: 'stable' | 'beta' = 'stable';
+ const updateStatus = () => data.version ? {
+  track:updateTrack, phase:'disabled', message:`Installed: ${data.version}. Automatic updates are available in the installed Windows app.`
+ } : {track:updateTrack,phase:'idle',message:'You are up to date. Checking every 10 minutes.'};
  w.store = {
   onShutdownNotice:()=>{}, onImportRoot:()=>{},
   updateRestart:async()=>{await pause('updateRestart');},
-  updateCheck:async()=>{await pause('updateCheck');return {track:updateTrack,phase:'idle',message:'You are up to date. Checking every 10 minutes.'};},
-  updateStatus:async()=>({track:updateTrack,phase:'idle',message:'You are up to date. Checking every 10 minutes.'}),
-  updateTrack:async(track:'stable' | 'beta')=>{updateTrack=track;return {track,phase:'idle',message:'You are up to date. Checking every 10 minutes.'};},
+  updateCheck:async()=>{await pause('updateCheck');return updateStatus();},
+  updateStatus:async()=>updateStatus(),
+  updateTrack:async(track:'stable' | 'beta')=>{updateTrack=track;return updateStatus();},
+  ...(data.version ? {codexAccountStatus:async()=>({mode:'account',phase:'idle',installed:false,signedIn:false,hasRegistration:false})} : {}),
   list:async()=>structuredClone(projects), projectPreview:async()=>null,
   create:async(name:string)=>{await pause('create');const value={...projects[0],id:`project-${projects.length}`,name};projects.push(value);return value;},
   rename:async(id:string,name:string)=>{await pause('rename');project(id).name=name;return project(id);},
   tree:async()=>tree(), files:async()=>Object.keys(state.files),
-  openFile:async(_id:string,name:string)=>({kind:'text',text:state.files[name] ?? ''}),
+  openFile:async(_id:string,name:string)=> name === diagramPath && state.files[name]
+    ? {kind:'image',data:`data:image/svg+xml,${encodeURIComponent(state.files[name])}`}
+    : {kind:'text',text:state.files[name] ?? ''},
   read:async(_id:string,name:string)=>state.files[name] ?? '',
   write:async(_id:string,name:string,text:string)=>{state.files[name]=text;},
   createFile:async(_id:string,name:string)=>{await pause('createFile');state.files[name]='';},
@@ -55,7 +64,8 @@ function installFixture(data:{pdf:string; source:string}):void {
   versionCompare:async()=>[{name:'main.tex',status:'changed',previous:data.source.replace('Introduction','Background and scope'),current:data.source}],
   chatLoad:async(id:string)=>id==='project-1'?structuredClone(chat):{sessionId:null,messages:[]},
   chatList:async()=>[{id:'default',title:'Research conversation'}], onChatProgress:()=>{}, onProjectEngineChanged:()=>{},
-  discoverProviders:async()=>({codex:true,opencode:true}),
+  discoverProviders:async()=>data.version ? {codex:false,opencode:false,codexMode:'account',codexSetupRequired:true,codexSignInRequired:true}
+   : {codex:true,opencode:true},
   discoverCodexModels:async()=>({ok:true,models:[{id:'model-a',model:'model-a',displayName:'Research model',description:'Sample model for UI verification',supportedReasoningEfforts:[{effort:'low',description:''},{effort:'medium',description:''},{effort:'high',description:''}],defaultReasoningEffort:'medium',isDefault:true}]}),
   discoverOpenCodeModels:async()=>({ok:true,models:[{id:'opencode/research',name:'Research model',variants:['low','high']}]}),
   codexPreferencesLoad:async()=>structuredClone(preferences), codexPreferencesSave:async(value:typeof preferences)=>{preferences=structuredClone(value);},
@@ -97,14 +107,18 @@ function fixtureDocument(pageCount: number): {pdf:string;source:string} {
  return {pdf:Buffer.from(pdf, 'ascii').toString('base64'),source};
 }
 
-async function openHeadlessUi(colorScheme:'light'|'dark'='light', fixtureData?: {pdf:string;source:string},
-  options: Pick<BrowserContextOptions, 'reducedMotion' | 'recordVideo' | 'viewport'> & {pageCount?:number} = {}) {
- const browser=await playwright.chromium.launch({channel:'msedge',headless:true,args:['--allow-file-access-from-files']});
+async function openHeadlessUi(colorScheme:'light'|'dark'='light', fixtureData?: ReviewDocument,
+  options: Pick<BrowserContextOptions, 'reducedMotion' | 'recordVideo' | 'viewport' | 'deviceScaleFactor'> & {
+    pageCount?:number; channel?:'msedge'|'chromium'; showScrollbars?:boolean;
+  } = {}) {
+ const {pageCount = 1, channel = 'msedge', showScrollbars = false, ...contextOptions} = options;
+ const comments = JSON.parse(await fs.readFile(path.resolve(__dirname, '../../../test/fixtures/parity-comments.json'), 'utf8')) as ReviewComment[];
+ const browser=await playwright.chromium.launch({channel,headless:true,args:['--allow-file-access-from-files'],
+   ignoreDefaultArgs: showScrollbars ? ['--hide-scrollbars'] : undefined});
  try {
-  const {pageCount = 1, ...contextOptions} = options;
   const context=await browser.newContext({viewport:{width:1440,height:900},colorScheme,locale:'en-US',timezoneId:'UTC', ...contextOptions});
   await context.route(/^https?:/,route=>route.abort());
-  await context.addInitScript(installFixture,fixtureData ?? fixtureDocument(pageCount));
+  await context.addInitScript(installFixture,{ ...(fixtureData ?? fixtureDocument(pageCount)), comments });
   const page=await context.newPage();const errors:string[]=[];
   page.on('pageerror',error=>errors.push(error.message));
   page.on('dialog',dialog=>{errors.push(dialog.message());void dialog.dismiss();});

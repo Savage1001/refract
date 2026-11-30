@@ -1,0 +1,20 @@
+[
+  {
+    "id": "comment-a",
+    "file": "main.tex",
+    "quote": "Introduction",
+    "text": "Clarify the assumptions before stating the main result.",
+    "resolved": false,
+    "created": "2026-01-01T12:00:00.000Z",
+    "replies": []
+  },
+  {
+    "id": "comment-b",
+    "file": "main.tex",
+    "quote": "",
+    "text": "Check the references in the related work.",
+    "resolved": false,
+    "created": "2026-01-01T12:00:00.000Z",
+    "replies": []
+  }
+]

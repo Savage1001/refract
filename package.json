@@ -14,7 +14,7 @@
     "benchmark:changes": "npm run build && node build/scripts/benchmark-agent-changes.cjs",
     "build:win": "npm run build && electron-builder --win --dir",
     "build:installer": "npm run build && electron-builder --win nsis",
-    "build:mac": "npm run build && electron-builder --mac pkg --publish never",
+    "build:mac": "npm run build && electron-builder --mac pkg --arm64 --publish never",
     "build:linux": "npm run build && electron-builder --linux deb --publish never",
     "build:arch": "npm run build && electron-builder --linux pacman --x64 --publish never"
   },
@@ -66,7 +66,7 @@
       "signAndEditExecutable": true
     },
     "mac": {
-      "target": "pkg",
+      "target": [{ "target": "pkg", "arch": ["arm64"] }],
       "icon": "resources/logo.png",
       "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
     },
