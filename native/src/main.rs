@@ -2095,6 +2095,7 @@ impl Library {
             });
         let home = div()
             .id("home")
+            .debug_selector(|| "workspace-home".into())
             .role(gpui::Role::Button)
             .aria_label("Your Projects")
             .track_focus(&self.home_focus)
@@ -2105,16 +2106,27 @@ impl Library {
             })
             .cursor_pointer()
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(10.))
             .rounded_md()
-            .py_1()
+            .ml(px(-8.))
+            .px(px(8.))
+            .py(px(6.))
             .text_size(px(15.))
             .font_weight(FontWeight(650.))
             .focus(move |style| style.bg(rgb(palette.selection)))
             .hover(move |style| style.bg(rgb(palette.selection)))
-            .child(img(REFRACT_LOGO.clone()).size(px(28.)).rounded(px(7.)))
-            .child(tracked_label::tracked_label("Refract", -0.02))
+            .child(
+                img(REFRACT_LOGO.clone())
+                    .debug_selector(|| "workspace-home-logo".into())
+                    .size(px(28.))
+                    .rounded(px(7.)),
+            )
+            // Electron hides the label below 140 px of sidebar content width.
+            .when(sidebar > 165., |home| {
+                home.child(tracked_label::tracked_label("Refract", -0.02))
+            })
             .on_click(cx.listener(|library, _, window, cx| {
                 library.request_navigation(Navigation::Projects, window, cx)
             }))
@@ -2126,9 +2138,21 @@ impl Library {
                 }),
             );
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
+            // The branding row sits 11 px lower than the title bar. Paint the
+            // sidebar behind both rows so the body can't cover its controls.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(sidebar_edge))
+                    .bg(rgb(palette.sidebar)),
+            )
             .child(
                 div()
                     .flex()
@@ -2238,7 +2262,6 @@ impl Library {
                             .flex_none()
                             .flex()
                             .flex_col()
-                            .bg(rgb(palette.sidebar))
                             .border_r_1()
                             .border_color(rgb(palette.border))
                             .overflow_hidden()
