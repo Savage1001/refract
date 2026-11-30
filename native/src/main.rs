@@ -2326,7 +2326,7 @@ impl Library {
                                         })))
                             }),
                     )
-                    .when(!collapsed && slide.is_none(), |body| {
+                    .when(!collapsed, |body| {
                         body.child(self.workspace_divider(Divider::Sidebar, sidebar, palette, cx))
                     })
                     .child(shell),
