@@ -99,7 +99,7 @@ use synctex_view::RunningSync;
 use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
 use workspace_motion::{LayoutFade, Surface, WorkspaceMotion};
-use workspace_tools::WorkspaceTool;
+use workspace_tools::{ToolsExpansion, WorkspaceTool};
 
 actions!(editor, [SaveSource]);
 
@@ -185,7 +185,7 @@ struct Selection {
     tabs: Vec<FileTab>,
     tool: Option<WorkspaceTool>,
     workspace_motion: WorkspaceMotion,
-    tools_expanded: Option<bool>,
+    tools_expansion: Option<ToolsExpansion>,
     project_info: Option<ProjectInfoState>,
     build_logs: Option<BuildLogView>,
     focus_source_on_load: bool,
@@ -418,7 +418,7 @@ impl Library {
             tabs: Vec::new(),
             tool: None,
             workspace_motion: WorkspaceMotion::new(cx),
-            tools_expanded: None,
+            tools_expansion: None,
             project_info: None,
             build_logs: None,
             focus_source_on_load: false,
@@ -883,7 +883,7 @@ impl Library {
                     && let Some(selection) = &mut library.selection
                 {
                     library.tree_task = None;
-                    selection.comparisons.clear();
+                    selection.clear_comparisons();
                     selection.set_tree(tree);
                     selection.versions = Some(versions);
                     let mut reload_source = None;

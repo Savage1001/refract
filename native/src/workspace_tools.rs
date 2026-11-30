@@ -1,6 +1,7 @@
 use super::{Library, Palette, Selection};
 use gpui::{BoxShadow, Context, Window, div, point, prelude::*, px, rgb, svg};
 use gpui_component::tooltip::Tooltip;
+use refract_native::workspace_layout::WorkspaceLayout;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WorkspaceTool {
@@ -30,13 +31,40 @@ impl WorkspaceTool {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ToolsExpansion {
+    Manual,
+    Comparison,
+    Logs,
+}
+
 impl Selection {
     pub(super) fn expanded_tools(&self) -> bool {
-        self.tools_expanded.unwrap_or_else(|| {
-            !self.comparisons.is_empty()
-                || self.tool == Some(WorkspaceTool::Logs)
-                    && self.build_logs.as_ref().is_some_and(|view| view.expanded)
-        })
+        self.tools_expansion.is_some()
+    }
+
+    pub(super) fn update_tools_expansion(
+        &mut self,
+        reason: ToolsExpansion,
+        open: bool,
+        window: &Window,
+    ) {
+        if open {
+            if self.tools_expansion.is_none()
+                && !WorkspaceLayout::compact(window.viewport_size().width.into())
+            {
+                self.tools_expansion = Some(reason);
+            }
+        } else if self.tools_expansion == Some(reason) {
+            self.tools_expansion = None;
+        }
+    }
+
+    pub(super) fn clear_comparisons(&mut self) {
+        self.comparisons.clear();
+        if self.tools_expansion == Some(ToolsExpansion::Comparison) {
+            self.tools_expansion = None;
+        }
     }
 }
 
@@ -60,11 +88,11 @@ impl Library {
         }
         selection.tool = Some(tool);
         self.last_tool = tool;
-        if selection.tools_expanded != Some(true) {
-            selection.tools_expanded = None;
+        if selection.tools_expansion != Some(ToolsExpansion::Manual) {
+            selection.tools_expansion = None;
         }
         if tool != WorkspaceTool::Versions {
-            selection.comparisons.clear();
+            selection.clear_comparisons();
         }
         match tool {
             WorkspaceTool::ProjectInfo => self.load_project_info(window, cx),
@@ -80,8 +108,8 @@ impl Library {
             && selection.tool.take().is_some()
         {
             selection.workspace_motion.clear_tools_entry();
-            selection.comparisons.clear();
-            selection.tools_expanded = None;
+            selection.clear_comparisons();
+            selection.tools_expansion = None;
             cx.notify();
         }
     }
@@ -212,7 +240,8 @@ impl Library {
                             cx,
                             |library, _, cx| {
                                 if let Some(selection) = &mut library.selection {
-                                    selection.tools_expanded = Some(!selection.expanded_tools());
+                                    selection.tools_expansion = (!selection.expanded_tools())
+                                        .then_some(ToolsExpansion::Manual);
                                     cx.notify();
                                 }
                             },

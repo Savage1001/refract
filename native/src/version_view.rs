@@ -1,4 +1,4 @@
-use super::{Library, Palette, RestoreKind, monospace_font};
+use super::{Library, Palette, RestoreKind, Selection, ToolsExpansion, monospace_font};
 use gpui::{
     AnyElement, Context, ElementId, FontWeight, KeyDownEvent, ListAlignment, ListState,
     PathBuilder, SharedString, Task, Window, canvas, div, list, point, prelude::*, px, rgb,
@@ -60,11 +60,14 @@ impl LineList {
 }
 
 impl Library {
-    fn toggle_comparison(&mut self, version_id: &str, cx: &mut Context<Self>) {
+    fn toggle_comparison(&mut self, version_id: &str, window: &Window, cx: &mut Context<Self>) {
         let Some(selection) = &mut self.selection else {
             return;
         };
         if selection.comparisons.remove(version_id).is_some() {
+            if selection.comparisons.is_empty() {
+                selection.update_tools_expansion(ToolsExpansion::Comparison, false, window);
+            }
             cx.notify();
             return;
         }
@@ -96,6 +99,7 @@ impl Library {
                 _task: task,
             },
         );
+        selection.update_tools_expansion(ToolsExpansion::Comparison, true, window);
         cx.notify();
     }
 
@@ -273,8 +277,8 @@ impl Library {
                         "Compare with current",
                         palette,
                         cx,
-                        move |library, _, cx| {
-                            library.toggle_comparison(&version_id, cx);
+                        move |library, window, cx| {
+                            library.toggle_comparison(&version_id, window, cx);
                         },
                     ),
                     comparison.is_some(),
@@ -363,6 +367,10 @@ impl Library {
             None => pane.child("Loading file…"),
             Some(Err(error)) => pane.child(format!("Couldn’t open version text: {error}")),
             Some(Ok(lines)) => {
+                let side_by_side = self
+                    .selection
+                    .as_ref()
+                    .is_some_and(Selection::expanded_tools);
                 let filter_version = version_id.to_owned();
                 let wrap_version = version_id.to_owned();
                 let hint = if lines.skipped_alignment {
@@ -427,7 +435,8 @@ impl Library {
                 .child(
                     div()
                         .flex()
-                        .gap_2()
+                        .when(side_by_side, |columns| columns.gap(px(16.)))
+                        .when(!side_by_side, |columns| columns.flex_col())
                         .child(line_column(
                             "Version",
                             lines.previous.as_ref(),
@@ -638,11 +647,21 @@ mod tests {
             Root::new(view, window, cx)
         });
         let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(900.), px(650.)));
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.open_project(project, window, cx);
-                view.toggle_comparison(&first.id, cx);
-                view.toggle_comparison(&second.id, cx);
+                view.select_workspace_tool(crate::WorkspaceTool::Versions, window, cx);
+                view.toggle_comparison(&first.id, window, cx);
+                assert!(!view.selection.as_ref().unwrap().expanded_tools());
+            });
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                assert!(!view.selection.as_ref().unwrap().expanded_tools());
+                view.toggle_comparison(&second.id, window, cx);
+                assert!(view.selection.as_ref().unwrap().expanded_tools());
             });
         });
         cx.run_until_parked();
@@ -654,7 +673,7 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        cx.update(|_, app| {
+        cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.comparison_setting(&first.id, 0, ComparisonSetting::Wrap, cx);
                 let comparisons = &view.selection.as_ref().unwrap().comparisons;
@@ -674,10 +693,13 @@ mod tests {
                     );
                 }
                 view.toggle_compared_file(&first.id, 0, cx);
-                view.toggle_comparison(&second.id, cx);
-                let comparisons = &view.selection.as_ref().unwrap().comparisons;
-                assert_eq!(comparisons.len(), 1);
-                assert!(comparisons[&first.id].files.contains_key(&1));
+                view.toggle_comparison(&second.id, window, cx);
+                let selection = view.selection.as_ref().unwrap();
+                assert_eq!(selection.comparisons.len(), 1);
+                assert!(selection.comparisons[&first.id].files.contains_key(&1));
+                assert!(selection.expanded_tools());
+                view.toggle_comparison(&first.id, window, cx);
+                assert!(!view.selection.as_ref().unwrap().expanded_tools());
             });
         });
     }

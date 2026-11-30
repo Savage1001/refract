@@ -1,6 +1,6 @@
 use super::{
-    DESKTOP_SCROLLBAR_WIDTH, Library, Palette, ProjectEntry, Selection, desktop_scrollbar,
-    monospace_font, workspace_tools::tool_button,
+    DESKTOP_SCROLLBAR_WIDTH, Library, Palette, ProjectEntry, Selection, ToolsExpansion,
+    desktop_scrollbar, monospace_font, workspace_tools::tool_button,
 };
 use gpui::{
     Context, Entity, FontWeight, HighlightStyle, ScrollHandle, SharedString, StyledText,
@@ -42,6 +42,11 @@ impl Library {
                 _query_change: query_change,
             });
         }
+        let expanded = selection
+            .build_logs
+            .as_ref()
+            .is_some_and(|view| view.expanded);
+        selection.update_tools_expansion(ToolsExpansion::Logs, expanded, window);
     }
 
     pub(super) fn build_output_pane(
@@ -199,13 +204,13 @@ fn raw_output(
         false,
         palette,
         cx,
-        |library, _, cx| {
-            if let Some(view) = library
-                .selection
-                .as_mut()
-                .and_then(|selection| selection.build_logs.as_mut())
+        |library, window, cx| {
+            if let Some(selection) = &mut library.selection
+                && let Some(view) = &mut selection.build_logs
             {
                 view.expanded = !view.expanded;
+                let expanded = view.expanded;
+                selection.update_tools_expansion(ToolsExpansion::Logs, expanded, window);
                 cx.notify();
             }
         },
