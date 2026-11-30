@@ -247,14 +247,17 @@ impl Library {
             .child(
                 div()
                     .id("project-actions-toggle")
+                    .debug_selector(|| "project-actions-toggle".into())
                     .track_focus(&self.project_focus[&project.id].actions)
-                    .rounded_md()
+                    .rounded(px(5.))
                     .size(px(32.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(palette.selection)))
+                    .hover(move |style| style.border_color(rgb(palette.input_border)))
                     .focus(move |style| style.bg(rgb(palette.selection)))
                     .child(
                         svg()
@@ -565,6 +568,42 @@ mod tests {
     use crate::initialize_app;
     use gpui::TestAppContext;
     use gpui_component::Root;
+
+    #[gpui::test]
+    fn outlines_the_project_actions_button_only_while_hovered(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("project-actions-toggle").unwrap();
+        let has_outline = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| {
+                let bounds = button.scale(window.scale_factor());
+                let color: gpui::Hsla = rgb(Palette::for_theme(app).input_border).into();
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds.size == bounds.size
+                        && quad.bounds.contains(&bounds.center())
+                        && quad.border_color == color
+                        && quad.border_widths.top == px(1.).scale(window.scale_factor())
+                })
+            })
+        };
+
+        assert!(!has_outline(cx));
+        cx.update(|window, app| window.simulate_mouse_move(button.center(), app));
+        cx.refresh().unwrap();
+        assert!(has_outline(cx));
+        let row = gpui::point(button.left() - px(8.), button.center().y);
+        cx.update(|window, app| window.simulate_mouse_move(row, app));
+        cx.refresh().unwrap();
+        assert!(!has_outline(cx));
+    }
 
     #[gpui::test]
     fn moves_a_project_to_deleted_projects_and_restores_it_by_keyboard(cx: &mut TestAppContext) {
