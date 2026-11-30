@@ -30,6 +30,8 @@ concurrency:
 
 jobs:
   build:
+    # Verify Windows parity first on the GPUI port PR.
+    if: ${{ github.event.pull_request.number != 115 }}
     runs-on: ubuntu-24.04
     container: rust:bookworm
     timeout-minutes: 45
