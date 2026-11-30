@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_component::{
     WindowExt,
-    dialog::DialogTitle,
+    dialog::{DialogEntrance, DialogTitle},
     scroll::{Scrollbar, ScrollbarMode},
     select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState},
     tooltip::Tooltip,
@@ -546,6 +546,7 @@ impl Library {
             dialog
                 .w(width)
                 .centered()
+                .entrance(DialogEntrance::Fade)
                 .p_0()
                 .rounded(px(12.))
                 .bg(rgb(palette.surface))
@@ -730,6 +731,30 @@ mod tests {
     use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext};
     use gpui_component::Root;
     use refract_native::codex_connection::CodexMode;
+
+    #[gpui::test]
+    fn settings_opens_at_its_centered_position_with_motion_enabled(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(false);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+
+        let surface = cx.debug_bounds("dialog-0").expect("Settings surface");
+        assert!(
+            (surface.center().y - px(450.)).abs() <= px(1.),
+            "{surface:?}"
+        );
+    }
 
     #[gpui::test]
     fn settings_read_and_save_the_existing_update_track(cx: &mut TestAppContext) {
