@@ -1,5 +1,6 @@
 use super::{
-    Catalog, Library, ModelPicker, Provider, format_model_name, open_code_source, title_case,
+    CHECKING_MODELS, Catalog, Library, ModelPicker, Provider, format_model_name, open_code_source,
+    title_case,
 };
 use crate::{Palette, account_settings_view::AccountAction, conversation_view::ConversationPane};
 use gpui::{
@@ -1095,6 +1096,11 @@ fn speed_control(
             .bg(rgb(colors.base.selection))
             .children([(false, "Standard"), (true, "Fast")].map(|(fast, label)| {
                 let pick = source.downgrade();
+                let text = rgb(if current == fast {
+                    colors.base.text
+                } else {
+                    colors.muted
+                });
                 Button::new(label)
                     .ghost()
                     .with_size(gpui_component::Size::Size(px(23.)))
@@ -1109,6 +1115,9 @@ fn speed_control(
                     })
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
                             .text_size(px(11.))
                             .line_height(px(16.5))
                             .font_weight(if current == fast {
@@ -1116,12 +1125,17 @@ fn speed_control(
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(rgb(if current == fast {
-                                colors.base.text
-                            } else {
-                                colors.muted
-                            }))
-                            .child(if fast { "⚡︎ Fast" } else { label }),
+                            .text_color(text)
+                            .when(fast, |content| {
+                                content.child(
+                                    svg()
+                                        .path("refract/bolt.svg")
+                                        .w(px(6.))
+                                        .h(px(9.))
+                                        .text_color(text),
+                                )
+                            })
+                            .child(label),
                     )
                     .on_click(move |_, _, app| {
                         let _ = pick.update(app, |picker, cx| picker.set_fast_mode(fast, cx));
@@ -1603,7 +1617,47 @@ impl Library {
                     }
                 }));
         }
-        trigger
+        let notice = active
+            .filter(|picker| {
+                pane.running.is_none()
+                    && pane.model_menu.is_none()
+                    && pane.selected_provider().is_some()
+                    && !picker.account_setup_required()
+            })
+            .and_then(ModelPicker::send_issue);
+        div()
+            .relative()
+            .child(trigger)
+            .children(notice.map(|issue| {
+                let (background, border, text) = if issue == CHECKING_MODELS {
+                    (palette.surface, palette.input_border, palette.text)
+                } else {
+                    (palette.error_surface, palette.error, palette.error)
+                };
+                crate::conversation_view::chat_button(
+                    "model-readiness",
+                    palette,
+                    cx,
+                    |library, window, cx| {
+                        library.toggle_model_menu(window, cx);
+                    },
+                )
+                .aria_label(issue)
+                .absolute()
+                .right_0()
+                .bottom(px(38.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(background))
+                .text_color(rgb(text))
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .whitespace_nowrap()
+                .child(issue)
+            }))
     }
 }
 

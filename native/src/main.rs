@@ -3048,6 +3048,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui_component::WindowExt as _;
     use std::fs;
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
@@ -3626,7 +3627,10 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, app| assert!(library.read(app).selection.is_some()));
         cx.simulate_keystrokes("enter");
-        prompt_view::answer(cx, true);
+        cx.refresh().unwrap();
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+        cx.simulate_keystrokes("tab space");
+        cx.update(|window, app| assert!(!window.has_active_dialog(app)));
         cx.run_until_parked();
         cx.update(|window, app| {
             let library = library.read(app);

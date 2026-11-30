@@ -1,7 +1,6 @@
 use crate::Palette;
 use gpui::{
-    App, BoxShadow, FocusHandle, FontWeight, SharedString, TestSupportExt as _, Window, div, point,
-    prelude::*, px, rgb,
+    App, BoxShadow, FocusHandle, FontWeight, SharedString, Window, div, point, prelude::*, px, rgb,
 };
 use gpui_component::{WindowExt, dialog::DialogTitle};
 
@@ -23,6 +22,8 @@ pub(super) fn open(
         let palette = Palette::for_theme(app);
         let width = (window.viewport_size().width - px(32.)).clamp(px(0.), px(440.));
         let dismissed = sender.clone();
+        let keyboard_answer = sender.clone();
+        let keyboard_confirm = confirm_focus.clone();
         dialog
             .width(width)
             .centered()
@@ -33,6 +34,11 @@ pub(super) fn open(
             .border_color(rgb(palette.input_border))
             .close_button(false)
             .overlay_closable(false)
+            .on_ok(move |_, window, app| {
+                let _ = keyboard_answer.try_send(keyboard_confirm.is_focused(window));
+                window.close_dialog(app);
+                false
+            })
             .child(
                 div()
                     .p(px(28.))
@@ -174,4 +180,5 @@ pub(super) fn answer(cx: &mut gpui::VisualTestContext, accepted: bool) {
         cx.simulate_keystrokes("enter");
     }
     cx.update(|window, app| assert!(!window.has_active_dialog(app)));
+    cx.refresh().unwrap();
 }

@@ -95,6 +95,18 @@ impl InstalledProvider {
         }
     }
 
+    pub(super) fn available_for_new_chat(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::CodexAccount(account) => account
+                .status()
+                .is_ok_and(|status| status.installed && status.signed_in),
+            #[cfg(not(windows))]
+            Self::CodexAccount => false,
+            Self::Codex(_) | Self::OpenCode(_) => true,
+        }
+    }
+
     pub(super) fn prepare(&self, cancel: &AtomicBool) -> io::Result<PreparedProvider<'_>> {
         #[cfg(not(windows))]
         let _ = cancel;
@@ -134,7 +146,15 @@ pub(super) fn installed_providers(
         }
     }
     if let Ok(cli) = discover_opencode_cli() {
-        providers.push(InstalledProvider::OpenCode(cli));
+        let opencode = InstalledProvider::OpenCode(cli);
+        if providers
+            .first()
+            .is_some_and(|provider| !provider.available_for_new_chat())
+        {
+            providers.insert(0, opencode);
+        } else {
+            providers.push(opencode);
+        }
     }
     providers
 }

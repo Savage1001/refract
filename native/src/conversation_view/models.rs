@@ -432,9 +432,7 @@ impl ModelPicker {
             None => menu::provider_label(self.kind).into(),
             Some(Err(_)) => "Preferences unavailable".into(),
             Some(Ok(catalog)) => {
-                if let Err(error) = &catalog.options
-                    && self.needs_account_setup(error.message())
-                {
+                if self.account_setup_required() {
                     return "Sign in".into();
                 }
                 if let Some(model) = catalog.selected() {
@@ -449,6 +447,12 @@ impl ModelPicker {
                 }
             }
         }
+    }
+
+    fn account_setup_required(&self) -> bool {
+        self.catalog()
+            .and_then(|catalog| catalog.options.as_ref().err())
+            .is_some_and(|error| self.needs_account_setup(error.message()))
     }
 
     fn needs_account_setup(&self, error: &str) -> bool {

@@ -235,7 +235,7 @@ impl Library {
                             } else {
                                 "Expand panel"
                             },
-                            expanded,
+                            false,
                             palette,
                             cx,
                             |library, _, cx| {
@@ -246,6 +246,12 @@ impl Library {
                                 }
                             },
                         )
+                        .aria_expanded(expanded)
+                        .aria_label(if expanded {
+                            "Collapse tools panel"
+                        } else {
+                            "Expand tools panel"
+                        })
                         .ml_auto()
                         .px(px(10.))
                         .py(px(8.))
