@@ -287,13 +287,15 @@ where
         .id(id)
         .role(gpui::Role::Button)
         .when(!label.is_empty(), |button| {
-            button.aria_label(label.clone()).child(label)
+            button
+                .px(px(8.))
+                .py(px(6.))
+                .aria_label(label.clone())
+                .child(label)
         })
         .debug_selector(|| id.to_owned())
         .tab_index(3)
         .rounded_md()
-        .px_1()
-        .py_1()
         .cursor_pointer()
         .when(selected, |button| button.bg(rgb(palette.selection)))
         .hover(move |style| style.bg(rgb(palette.selection)))

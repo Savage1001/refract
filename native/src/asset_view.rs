@@ -229,8 +229,8 @@ fn page_button(
         .into_any_element()
     } else {
         div()
-            .px_1()
-            .py_1()
+            .px(px(8.))
+            .py(px(6.))
             .text_color(rgb(palette.muted))
             .child(label)
             .into_any_element()
