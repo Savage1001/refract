@@ -4,7 +4,8 @@ use super::{
     workspace_tools::tool_button,
 };
 use gpui::{
-    ClickEvent, Context, FontWeight, KeyDownEvent, Task, Window, div, prelude::*, px, rgb, svg,
+    ClickEvent, Context, FontWeight, KeyDownEvent, Task, TimedTransformation, Transformation,
+    Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::tex::BuildResult;
@@ -20,6 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 #[cfg(all(test, feature = "ui-tests"))]
@@ -274,7 +276,15 @@ impl Library {
                                 svg()
                                     .path("refract/compile.svg")
                                     .size(px(16.))
-                                    .text_color(rgb(palette.muted)),
+                                    .text_color(rgb(palette.muted))
+                                    .when(compiling && !cx.reduce_motion(), |icon| {
+                                        icon.with_timed_transformation(
+                                            TimedTransformation::rotation(
+                                                Duration::from_secs(1),
+                                                Transformation::default(),
+                                            ),
+                                        )
+                                    }),
                             )
                             .child(compile_label),
                     )

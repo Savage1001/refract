@@ -197,6 +197,7 @@ impl Library {
 
     pub(super) fn sidebar_collapse_button(
         &self,
+        openness: f32,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -223,7 +224,7 @@ impl Library {
             .child(
                 svg()
                     .path("refract/menu.svg")
-                    .size(px(18.))
+                    .size(px(18. * (0.86 + 0.14 * openness)))
                     .text_color(rgb(palette.muted)),
             )
             .hover(move |style| style.bg(rgb(palette.selection)))
@@ -233,8 +234,22 @@ impl Library {
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = f32::from(window.viewport_size().width);
+        let from = self.workspace_layout.sidebar_width(viewport);
         let collapsed = !self.workspace_layout.sidebar_collapsed;
         self.workspace_layout.sidebar_collapsed = collapsed;
+        if let Some(selection) = &self.selection {
+            let previous = selection.sidebar_slide.take();
+            if !cx.reduce_motion() && window.is_visible() {
+                selection.sidebar_slide.set(Some(super::SidebarSlide::new(
+                    previous,
+                    viewport,
+                    from,
+                    self.workspace_layout.sidebar_width(viewport),
+                    cx,
+                )));
+            }
+        }
         if collapsed {
             self.settle_sidebar_disclosure();
             if self.sidebar_body_focus.contains_focused(window, cx)

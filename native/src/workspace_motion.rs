@@ -13,6 +13,58 @@ pub(super) fn layout_ease(progress: f32) -> f32 {
     cubic_bezier(0.2, 0.7, 0.2, 1.0)(progress)
 }
 
+pub(super) fn layout_progress(start: Instant, now: Instant) -> Option<f32> {
+    let elapsed = now.saturating_duration_since(start);
+    (elapsed < LAYOUT_DURATION)
+        .then(|| layout_ease(elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32()))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SidebarSlide {
+    start: Instant,
+    from: f32,
+    to: f32,
+    viewport: f32,
+}
+
+impl SidebarSlide {
+    pub(super) fn new(previous: Option<Self>, viewport: f32, from: f32, to: f32, cx: &App) -> Self {
+        let start = cx.background_executor().now();
+        let from = previous
+            .and_then(|slide| slide.width(viewport, from, start))
+            .unwrap_or(from);
+        Self {
+            start,
+            from,
+            to,
+            viewport,
+        }
+    }
+
+    fn width(self, viewport: f32, target: f32, now: Instant) -> Option<f32> {
+        if self.viewport != viewport || self.to != target {
+            return None;
+        }
+        let progress = layout_progress(self.start, now)?;
+        Some(self.from + (self.to - self.from) * progress)
+    }
+
+    pub(super) fn frame(
+        self,
+        viewport: f32,
+        target: f32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<f32> {
+        if cx.reduce_motion() || !window.is_visible() {
+            return None;
+        }
+        let width = self.width(viewport, target, cx.background_executor().now())?;
+        window.request_animation_frame();
+        Some(width)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Surface {
     Shell,
@@ -94,12 +146,8 @@ struct WorkspaceFade {
 
 impl Fade {
     fn opacity(self, now: Instant) -> Option<f32> {
-        let elapsed = now.saturating_duration_since(self.start);
-        if elapsed >= LAYOUT_DURATION {
-            return None;
-        }
-        let progress = elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32();
-        Some(self.from + (1.0 - self.from) * layout_ease(progress))
+        let progress = layout_progress(self.start, now)?;
+        Some(self.from + (1.0 - self.from) * progress)
     }
 }
 
@@ -228,10 +276,9 @@ impl WorkspaceMotion {
             None => false,
         };
         let pdf_ready = selection.build.preview.has_document();
-        let pdf_entry = pdf_ready && !self.pdf_seen.replace(true);
         let entry = if tools_ready && self.tools_entry.take() {
             Some(Surface::Tools)
-        } else if panes.preview && pdf_entry {
+        } else if panes.preview && pdf_ready && !self.pdf_seen.replace(true) {
             Some(Surface::PdfPages)
         } else {
             None
@@ -329,6 +376,58 @@ mod tests {
         assert!(motion.0.is_none());
         let motion = timeline.frame(halfway, None, None, shown, no_focus);
         assert!(motion.0.is_none());
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn sidebar_reverses_in_place_and_settles_when_motion_is_disabled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{Library, Root, initialize_app};
+        use gpui::{AppContext, Modifiers, px};
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = refract_native::create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.update(|window, app| {
+            library
+                .unwrap()
+                .update(app, |view, cx| view.open_project(project, window, cx))
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let initial = cx.debug_bounds("project-sidebar-body").unwrap().size.width;
+
+        let button = cx.debug_bounds("collapse-sidebar").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let halfway = cx.debug_bounds("project-sidebar-body").unwrap().size.width;
+        assert!(halfway > px(56.) && halfway < initial);
+
+        let button = cx.debug_bounds("collapse-sidebar").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-sidebar-body").unwrap().size.width,
+            halfway
+        );
+
+        cx.update(|_, app| app.set_reduce_motion(true));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-sidebar-body").unwrap().size.width,
+            initial
+        );
     }
 
     #[cfg(feature = "ui-tests")]

@@ -1,12 +1,12 @@
 use super::{
     Library, Palette, Selection,
-    sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarGeometry},
+    sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarGeometry, disclosure_chevron},
 };
 use crate::math_image::{self, MathImage};
 use gpui::{
     App, Context, DragMoveEvent, Entity, EntityId, FocusHandle, FontWeight, KeyDownEvent,
     MouseButton, MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Task,
-    Window, div, img, point, prelude::*, px, rgb, svg,
+    Window, div, img, point, prelude::*, px, rgb,
 };
 use gpui_component::input::{EditorState, RopeExt};
 use katex_native::katex::KatexContext;
@@ -339,12 +339,7 @@ impl Library {
                     .hover(move |style| style.bg(rgb(palette.selection)))
                     .focus(move |style| style.bg(rgb(palette.selection)))
                     .child(
-                        svg()
-                            .path(if expanded {
-                                "refract/chevron-down.svg"
-                            } else {
-                                "refract/chevron-right.svg"
-                            })
+                        disclosure_chevron(expanded, motion)
                             .size(px(14.))
                             .text_color(rgb(palette.sidebar_muted)),
                     )
