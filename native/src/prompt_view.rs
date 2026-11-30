@@ -64,29 +64,23 @@ pub(super) fn open(
                             .justify_end()
                             .gap(px(6.))
                             .children(cancel.zip(cancel_focus.as_ref()).map(|(label, focus)| {
-                                let sender = sender.clone();
-                                prompt_button("prompt-cancel", label, focus, palette, false)
-                                    .on_click(move |_, window, app| {
-                                        let _ = sender.try_send(false);
-                                        window.close_dialog(app);
-                                    })
-                            }))
-                            .child(
                                 prompt_button(
-                                    "prompt-confirm",
-                                    action,
-                                    &confirm_focus,
+                                    "prompt-cancel",
+                                    label,
+                                    focus,
                                     palette,
-                                    true,
+                                    false,
+                                    sender.clone(),
                                 )
-                                .on_click({
-                                    let sender = sender.clone();
-                                    move |_, window, app| {
-                                        let _ = sender.try_send(true);
-                                        window.close_dialog(app);
-                                    }
-                                }),
-                            ),
+                            }))
+                            .child(prompt_button(
+                                "prompt-confirm",
+                                action,
+                                &confirm_focus,
+                                palette,
+                                true,
+                                sender.clone(),
+                            )),
                     ),
             )
             .on_close(move |_, _, _| {
@@ -103,18 +97,32 @@ fn prompt_button(
     focus: &FocusHandle,
     palette: Palette,
     primary: bool,
+    sender: async_channel::Sender<bool>,
 ) -> gpui::Stateful<gpui::Div> {
     let (background, border, hover) = if primary {
         (palette.accent, palette.accent, palette.accent_hover)
     } else {
         (palette.surface, palette.input_border, palette.hover)
     };
+    let respond = move |window: &mut Window, app: &mut App| {
+        let _ = sender.try_send(primary);
+        window.close_dialog(app);
+    };
+    let respond_to_key = respond.clone();
     div()
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
         .debug_selector(|| id.into())
         .track_focus(focus)
+        .on_click(move |_, window, app| respond(window, app))
+        .on_key_down(move |event, window, app| {
+            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                window.prevent_default();
+                app.stop_propagation();
+                respond_to_key(window, app);
+            }
+        })
         .cursor_pointer()
         .min_w(px(76.))
         .px(px(12.))
@@ -165,4 +173,5 @@ pub(super) fn answer(cx: &mut gpui::VisualTestContext, accepted: bool) {
     } else {
         cx.simulate_keystrokes("enter");
     }
+    cx.update(|window, app| assert!(!window.has_active_dialog(app)));
 }
