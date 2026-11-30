@@ -2,9 +2,9 @@
 
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, FontWeight, KeyBinding,
-    Pixels, PromptLevel, RenderImage, ScrollHandle, SharedString, Subscription, Task,
-    TestSupportExt as _, Window, WindowBounds, WindowOptions, actions, canvas, div, img, point,
-    prelude::*, px, rgb, size, svg,
+    Pixels, RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _,
+    Window, WindowBounds, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb,
+    size, svg,
 };
 use gpui_component::{
     Root, Theme, ThemeMode,
@@ -62,6 +62,7 @@ mod project_import_view;
 mod project_info_view;
 mod project_management_view;
 mod project_thumbnails;
+mod prompt_view;
 mod settings_view;
 mod sidebar_disclosure;
 mod source_theme;
@@ -847,17 +848,11 @@ impl Library {
                 "Restore project",
             ),
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            detail,
-            &["Cancel", action],
-            cx,
-        );
+        let answer = prompt_view::open(window, cx, message, detail, action, Some("Cancel"));
         let executor = cx.background_executor().clone();
         let path = self.projects_dir.clone();
         self.restore_task = Some(cx.spawn_in(window, async move |library, cx| {
-            let restored = if matches!(answer.await, Ok(1)) {
+            let restored = if answer.recv().await.unwrap_or(false) {
                 let restored_file = file.clone();
                 Some(
                     executor
@@ -1225,15 +1220,18 @@ impl Library {
             self.navigate(navigation, window, cx);
             return;
         }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Discard unsaved changes?",
-            Some("Refract couldn’t save these changes. You can return to the editor to keep your draft."),
-            &["Keep editing", "Discard changes"],
+        let answer = prompt_view::open(
+            window,
             cx,
+            "Discard unsaved changes?",
+            Some(
+                "Refract couldn’t save these changes. You can return to the editor to keep your draft.",
+            ),
+            "Discard changes",
+            Some("Keep editing"),
         );
         self.discard_prompt = Some(cx.spawn_in(window, async move |library, cx| {
-            let should_discard = matches!(answer.await, Ok(1));
+            let should_discard = answer.recv().await.unwrap_or(false);
             let _ = library.update_in(cx, |library, window, cx| {
                 library.discard_prompt = None;
                 if should_discard {
@@ -1251,12 +1249,13 @@ impl Library {
         if !matches!(&navigation, Navigation::CloseFile(_)) {
             let saved = self.flush_chat_draft(cx);
             if !saved && navigation.exits() {
-                let _ = window.prompt(
-                    PromptLevel::Warning,
+                let _ = prompt_view::open(
+                    window,
+                    cx,
                     "Refract could not finish closing safely.",
                     Some("Refract couldn’t save your chat draft. Try again before closing."),
-                    &["Return to Refract"],
-                    cx,
+                    "Return to Refract",
+                    None,
                 );
                 return;
             }
@@ -3343,14 +3342,12 @@ mod tests {
             });
         };
         cx.update(request);
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
+        prompt_view::answer(cx, false);
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(&source).unwrap(), "Current\n");
 
         cx.update(request);
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Restore file");
+        prompt_view::answer(cx, true);
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(&source).unwrap(), "Original\n");
         cx.update(|_, app| {
@@ -3375,8 +3372,7 @@ mod tests {
                 library.request_version_restore(&version.id, RestoreKind::Project, window, cx)
             });
         });
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Restore project");
+        prompt_view::answer(cx, true);
         cx.run_until_parked();
         assert!(!notes.exists());
         cx.update(|_, app| {
@@ -3626,13 +3622,11 @@ mod tests {
             window.focus(&focus, app);
         });
         cx.simulate_keystrokes("enter");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Keep editing");
+        prompt_view::answer(cx, false);
         cx.run_until_parked();
         cx.update(|_, app| assert!(library.read(app).selection.is_some()));
         cx.simulate_keystrokes("enter");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Discard changes");
+        prompt_view::answer(cx, true);
         cx.run_until_parked();
         cx.update(|window, app| {
             let library = library.read(app);

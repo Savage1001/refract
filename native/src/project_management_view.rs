@@ -1,7 +1,7 @@
 use super::{Library, Palette};
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, PromptLevel, Role,
-    TestSupportExt as _, Window, canvas, div, outline, prelude::*, px, rgb, svg,
+    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, Role, TestSupportExt as _,
+    Window, canvas, div, outline, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -192,21 +192,16 @@ impl Library {
         if !self.can_create_project() || self.project_menu.as_deref() != Some(project.id.as_str()) {
             return;
         }
-        let (level, title, confirm) = match action {
-            ProjectAction::Duplicate => (
-                PromptLevel::Info,
-                format!("Duplicate {}?", project.name),
-                "Duplicate",
-            ),
+        let (title, confirm) = match action {
+            ProjectAction::Duplicate => (format!("Duplicate {}?", project.name), "Duplicate"),
             ProjectAction::Delete => (
-                PromptLevel::Warning,
                 format!("Move {} to Deleted projects?", project.name),
                 "Delete project",
             ),
         };
-        let answer = window.prompt(level, &title, None, &["Cancel", confirm], cx);
+        let answer = crate::prompt_view::open(window, cx, title, None, confirm, Some("Cancel"));
         self.project_action_prompt = Some(cx.spawn_in(window, async move |library, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
+            let confirmed = answer.recv().await.unwrap_or(false);
             let _ = library.update_in(cx, |library, window, cx| {
                 library.project_action_prompt = None;
                 if confirmed
@@ -592,8 +587,7 @@ mod tests {
             window.focus(&focus, app);
         });
         cx.simulate_keystrokes("enter tab tab enter");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Delete project");
+        crate::prompt_view::answer(cx, true);
         cx.run_until_parked();
         assert!(list_projects(&projects).unwrap().is_empty());
         assert_eq!(
@@ -653,8 +647,7 @@ mod tests {
             assert!(view.selection.is_none());
         });
         cx.simulate_keystrokes("tab enter");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
+        crate::prompt_view::answer(cx, false);
         cx.run_until_parked();
         assert_eq!(list_projects(&projects).unwrap().len(), 2);
         cx.simulate_keystrokes("escape");
@@ -666,8 +659,7 @@ mod tests {
 
         cx.update(|_, app| library.update(app, |view, cx| view.set_library_grid(true, cx)));
         cx.simulate_keystrokes("enter tab enter");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Duplicate");
+        crate::prompt_view::answer(cx, true);
         cx.run_until_parked();
         cx.update(|window, app| {
             let view = library.read(app);

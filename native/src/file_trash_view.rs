@@ -2,8 +2,8 @@ use super::{Library, Palette, ProjectEntry};
 use crate::deleted_projects_view::recovery_button;
 use chrono::Local;
 use gpui::{
-    App, Context, FocusHandle, KeyBinding, KeyDownEvent, PromptLevel, SharedString, WeakEntity,
-    Window, actions, div, prelude::*, px, rgb, svg,
+    App, Context, FocusHandle, KeyBinding, KeyDownEvent, SharedString, WeakEntity, Window, actions,
+    div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::{
@@ -102,15 +102,9 @@ impl Library {
                 "Delete folder",
             ),
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            None,
-            &["Cancel", confirm],
-            cx,
-        );
+        let answer = crate::prompt_view::open(window, cx, message, None, confirm, Some("Cancel"));
         self.entry_delete_prompt = Some(cx.spawn_in(window, async move |library, cx| {
-            let confirmed = matches!(answer.await, Ok(1));
+            let confirmed = answer.recv().await.unwrap_or(false);
             let _ = library.update_in(cx, |library, window, cx| {
                 library.entry_delete_prompt = None;
                 if confirmed {
@@ -605,13 +599,11 @@ mod tests {
         cx.simulate_mouse_down(folder.center(), gpui::MouseButton::Right, Modifiers::none());
         cx.simulate_mouse_up(folder.center(), gpui::MouseButton::Right, Modifiers::none());
         cx.simulate_keystrokes("up enter");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
+        crate::prompt_view::answer(cx, false);
         cx.run_until_parked();
         assert!(source.exists());
         cx.simulate_keystrokes("shift-f10 up enter");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Delete folder");
+        crate::prompt_view::answer(cx, true);
         cx.run_until_parked();
         assert!(!source.exists());
         cx.update(|window, app| {

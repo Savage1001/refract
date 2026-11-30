@@ -482,7 +482,7 @@ where
         .px(px(10.))
         .py(px(6.))
         .text_size(px(12.))
-        .hover(move |style| style.bg(rgb(palette.selection)))
+        .hover(move |style| style.bg(rgb(palette.hover)))
         .focus(move |style| style.text_color(rgb(palette.focus)))
         .child(label)
         .on_click(cx.listener(move |library, _, window, cx| action(library, window, cx)))
@@ -508,7 +508,6 @@ fn comparison_disclosure(
         .py(px(8.))
         .line_height(px(18.))
         .rounded(px(5.))
-        .hover(move |style| style.bg(rgb(palette.hover)))
         .child(
             canvas(
                 |_, _, _| (),

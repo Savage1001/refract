@@ -442,6 +442,23 @@ jobs:
             exit 1
           fi
           require_redraw workspace-project-info workspace-versions
+          click 1350 322
+          restore_accent='#1b4ed8'
+          if [[ $theme == dark ]]; then restore_accent='#346bf1'; fi
+          for attempt in {1..24}; do
+            capture workspace-version-restore 1440 900
+            restore_action=$(convert "$output/$theme-workspace-version-restore.png" \
+              -crop '175x85+740+450' +repage -alpha off \
+              -fill black +opaque "$restore_accent" -fill white -opaque "$restore_accent" -format '%[fx:round(mean*w*h)]' info:)
+            if (( restore_action >= 1000 )); then break; fi
+            sleep 0.2
+          done
+          if (( restore_action < 1000 )); then
+            echo "The $theme project restore dialog did not paint its confirm button ($restore_action accent pixels)" >&2
+            exit 1
+          fi
+          require_redraw workspace-versions workspace-version-restore
+          xdotool key --clearmodifiers Escape
           click 1115 67
           capture workspace-logs 1440 900
           require_redraw workspace-versions workspace-logs

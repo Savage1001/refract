@@ -30,6 +30,7 @@ const typography = {
   'workspace-logs': ['#tool-logs', '.tool-heading', '.log-summary', '.raw-output summary'],
   'workspace-logs-expanded': ['.tool-heading', '.log-summary', '.log-search', '.log-issues', '.log-wrap', '.tool-log'],
   'workspace-versions': ['#tool-versions', '.tool-heading', '.version-row > span', '.version-actions button', '.version-comparison summary'],
+  'workspace-version-restore': ['#app-dialog', '#app-dialog h2', '#app-dialog-message', '#app-dialog .dialog-actions button'],
   'workspace-compact': workspaceText,
   'model-picker': pickerText,
   'model-picker-favorites': pickerText,
@@ -132,6 +133,14 @@ async function captureTheme(output: string, theme: 'light' | 'dark', reference: 
     assert.equal(await versionRows.count(), 2);
     await page.mouse.move(0, 0);
     await capture(page, output, theme, 'workspace-versions');
+    await versionRows.nth(1).getByRole('button', { name: 'Restore project' }).click();
+    const restoreDialog = page.getByRole('dialog', { name: 'Restore all project files from this version?' });
+    await restoreDialog.waitFor();
+    assert.equal(await restoreDialog.locator(':focus').textContent(), 'Cancel');
+    await page.mouse.move(0, 0);
+    await capture(page, output, theme, 'workspace-version-restore');
+    await page.keyboard.press('Escape');
+    await restoreDialog.waitFor({ state: 'hidden' });
     await page.locator('#tool-logs').click();
     await page.mouse.move(0, 0);
     await capture(page, output, theme, 'workspace-logs');
