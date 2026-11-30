@@ -1568,7 +1568,10 @@ impl Library {
                             .line_height(px(42.))
                             .mb(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(tracked_label::tracked_label("Your projects", -0.025)),
+                            .child(tracked_label::tracked_label(
+                                "Your projects",
+                                if cfg!(windows) { -0.037 } else { -0.025 },
+                            )),
                     )
                     .child(self.project_library_actions(palette, cx)),
             )

@@ -249,6 +249,25 @@ function Invoke-DesktopAction([IntPtr] $Window, [string] $Action, [string] $Repo
     $automation | Set-Content -LiteralPath (Join-Path $OutputDirectory $Report) -Encoding utf8NoBOM
 }
 
+function Assert-CompactVisualParity([string] $Theme) {
+    foreach ($view in @('library', 'workspace')) {
+        $reference = Get-Content -LiteralPath (Join-Path $OutputDirectory "electron-$Theme-$view.json") -Raw | ConvertFrom-Json
+        $native = Get-Content -LiteralPath (Join-Path $OutputDirectory "native-$Theme-$view.json") -Raw | ConvertFrom-Json
+        if ($reference.dpi -ne $native.dpi -or $reference.width -ne $native.width -or $reference.height -ne $native.height) {
+            throw "The $Theme $view captures used different viewport sizes or DPI."
+        }
+        if ($view -eq 'library') {
+            $widthDelta = [Math]::Abs($native.ink.heading.width - $reference.ink.heading.width) * 96 / $reference.dpi
+            if ($widthDelta -gt 3) { throw "The $Theme library heading width differs by $widthDelta CSS pixels." }
+        } else {
+            $scrollbarDelta = [Math]::Abs($native.ink.scrollbarPixels - $reference.ink.scrollbarPixels)
+            if ($reference.ink.scrollbarPixels -eq 0 -or $scrollbarDelta -gt $reference.ink.scrollbarPixels * 0.1) {
+                throw "The $Theme editor scrollbar differs from Electron: $($native.ink.scrollbarPixels) native pixels and $($reference.ink.scrollbarPixels) reference pixels."
+            }
+        }
+    }
+}
+
 function Save-DesktopCaptures([string] $Runtime, [string] $Executable, [string] $FixtureProfile, [string] $Theme) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.WorkingDirectory = $workspace
@@ -330,6 +349,7 @@ try {
             $relativeExe = if ($runtime -eq 'native') { 'native/target/debug/refract-native.exe' } else { 'node_modules/electron/dist/electron.exe' }
             Save-DesktopCaptures $runtime (Join-Path $workspace $relativeExe) $fixtureProfile $theme
         }
+        Assert-CompactVisualParity $theme
     }
 } finally {
     if ($null -eq $original) { Remove-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -ErrorAction SilentlyContinue }
