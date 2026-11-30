@@ -109,9 +109,6 @@ fn capture_viewport(
     let mut root_library = None;
     let handle = cx.open_window(size(px(width), px(height)), |window, app| {
         let library = app.new(|cx| Library::new(projects.to_path_buf(), window, cx));
-        // The simulated platform reports light appearance. Select the fixture
-        // theme after Library initializes it from the offscreen window.
-        Theme::change(theme, Some(window), app);
         root_library = Some(library.clone());
         app.new(|cx| Root::new(library, window, cx))
     })?;
@@ -119,7 +116,12 @@ fn capture_viewport(
     let library = root_library.expect("opening the offscreen window built the library");
     cx.simulate_window_scale_factor_change(handle, 2.);
     cx.run_until_parked();
-    cx.update(|app| library.update(app, |view, cx| view.set_library_grid(false, cx)));
+    cx.update(|app| {
+        // Let the simulated window deliver its initial light appearance before
+        // selecting the fixture theme.
+        Theme::change(theme, None, app);
+        library.update(app, |view, cx| view.set_library_grid(false, cx));
+    });
     let library_layout = capture(
         cx,
         handle,
@@ -215,6 +217,11 @@ fn capture(
     cx.update_window(handle, |_, window, app| window.render_frame(app))?;
     cx.run_until_parked();
     let (bounds, dimensions) = cx.update_window(handle, |_, window: &mut Window, app: &mut App| {
+        assert_eq!(
+            Theme::global(app).mode,
+            theme,
+            "{scene} selected the wrong theme"
+        );
         window.render_frame(app);
         let bounds = ids.iter()
             .map(|id| {
@@ -236,6 +243,7 @@ fn capture(
     if screenshots {
         let image = cx.capture_screenshot(handle)?;
         assert_eq!(image.dimensions(), dimensions);
+        image.save(output.join(format!("{}-{scene}.png", theme.name())))?;
         if scene == "settings-compact" {
             let [red, green, blue, _] = image.get_pixel(900, 210).0;
             let surface = [red, green, blue];
@@ -249,7 +257,6 @@ fn capture(
                 theme.name()
             );
         }
-        image.save(output.join(format!("{}-{scene}.png", theme.name())))?;
     }
     Ok(bounds)
 }
