@@ -383,6 +383,7 @@ impl SettingsDialog {
                             "Restart to update",
                             &self.restart_focus,
                             palette,
+                            true,
                             self.restart_available,
                             move |window, app| {
                                 let _ = restart.update(app, |library, cx| {
@@ -396,6 +397,7 @@ impl SettingsDialog {
                         "Check for updates",
                         &self.check_focus,
                         palette,
+                        false,
                         self.check_available,
                         move |window, app| {
                             let _ =
@@ -407,6 +409,7 @@ impl SettingsDialog {
                         "Close",
                         &self.close_focus,
                         palette,
+                        false,
                         true,
                         move |window, app| {
                             let _ = library.update(app, |library, cx| {
@@ -453,10 +456,12 @@ fn settings_action(
     label: &'static str,
     focus: &FocusHandle,
     palette: Palette,
+    primary: bool,
     enabled: bool,
     activate: impl Fn(&mut Window, &mut gpui::App) + Clone + 'static,
 ) -> impl IntoElement {
     recovery_button(id, label, focus, palette, enabled, activate)
+        .debug_selector(move || id.into())
         .flex()
         .items_center()
         .justify_center()
@@ -465,6 +470,20 @@ fn settings_action(
         .text_size(px(12.))
         .line_height(px(18.))
         .border_color(rgb(palette.input_border))
+        .when(primary, |button| {
+            button
+                .bg(rgb(palette.accent))
+                .border_color(rgb(palette.accent))
+                .text_color(rgb(0xffffff))
+                .font_weight(FontWeight::SEMIBOLD)
+                .focus(move |style| style.border_color(rgb(palette.text)))
+                .when(!enabled, |button| button.opacity(0.45))
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgb(palette.accent_hover)))
+                })
+        })
 }
 
 impl Library {
@@ -806,6 +825,50 @@ mod tests {
             let settings = &library.read(app).settings;
             assert!(settings.dialog.is_none());
             assert!(settings.open_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn ready_update_action_paints_the_primary_color(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        // Render the ready state without creating or launching an installer.
+        cx.update(|window, app| {
+            let mut settings = library.read(app).settings.dialog_contents();
+            settings.restart_visible = true;
+            settings.restart_available = true;
+            window.open_dialog(app, move |dialog, _, app| {
+                dialog.child(settings.contents(
+                    library.downgrade(),
+                    Palette::for_theme(app),
+                    px(380.),
+                ))
+            });
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let restart = cx.debug_bounds("restart-update").unwrap();
+        cx.update(|window, app| {
+            let palette = Palette::for_theme(app);
+            let sample =
+                point(restart.left() + px(6.), restart.center().y).scale(window.scale_factor());
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.bounds.contains(&sample)
+                    && quad.content_mask.bounds.contains(&sample)
+                    && quad.background.as_solid() == Some(rgb(palette.accent).into())
+            }));
         });
     }
 }

@@ -357,7 +357,7 @@ pub(super) fn recovery_button(
     palette: Palette,
     enabled: bool,
     activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
-) -> impl IntoElement + Styled {
+) -> gpui::Stateful<gpui::Div> {
     let keyboard = activate.clone();
     div()
         .id(id)
