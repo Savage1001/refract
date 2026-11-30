@@ -1,6 +1,6 @@
 {
   "name": "refract",
-  "version": "0.3.3",
+  "version": "0.3.5-pre-release-2",
   "private": true,
   "homepage": "https://github.com/Savage1001/refract",
   "main": "build/main.cjs",
