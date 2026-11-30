@@ -1,7 +1,7 @@
 use super::{Library, Palette, RestoreKind, monospace_font};
 use gpui::{
     AnyElement, Context, ElementId, FontWeight, KeyDownEvent, ListAlignment, ListState,
-    SharedString, Task, Window, div, list, prelude::*, px, rgb,
+    PathBuilder, SharedString, Task, Window, canvas, div, list, point, prelude::*, px, rgb,
 };
 use refract_native::versions::{
     ComparisonSide, Difference, DifferenceLines, Version, compare_lines, compare_project,
@@ -267,21 +267,19 @@ impl Library {
                     ])),
             )
             .child(
-                comparison_button(
-                    "compare",
-                    if comparison.is_some() {
-                        "▾ Compare with current"
-                    } else {
-                        "▸ Compare with current"
-                    },
+                comparison_disclosure(
+                    comparison_button(
+                        "compare",
+                        "Compare with current",
+                        palette,
+                        cx,
+                        move |library, _, cx| {
+                            library.toggle_comparison(&version_id, cx);
+                        },
+                    ),
+                    comparison.is_some(),
                     palette,
-                    cx,
-                    move |library, _, cx| {
-                        library.toggle_comparison(&version_id, cx);
-                    },
                 )
-                .aria_label("Compare with current")
-                .aria_expanded(comparison.is_some())
                 .my(px(12.))
                 .debug_selector(|| format!("compare-version-{}", version.sequence)),
             )
@@ -313,7 +311,6 @@ impl Library {
                         let file = comparison.files.get(&index);
                         let label = format!("{}: {}", difference.kind.label(), difference.name);
                         let version_id = version.id.clone();
-                        let marker = if file.is_some() { "▾" } else { "▸" };
                         div()
                             .id(("difference", index))
                             .p(px(8.))
@@ -322,17 +319,19 @@ impl Library {
                             .border_color(rgb(palette.border))
                             .bg(rgb(palette.surface))
                             .child(
-                                comparison_button(
-                                    "select-file",
-                                    format!("{marker} {label}"),
+                                comparison_disclosure(
+                                    comparison_button(
+                                        "select-file",
+                                        label,
+                                        palette,
+                                        cx,
+                                        move |library, _, cx| {
+                                            library.toggle_compared_file(&version_id, index, cx);
+                                        },
+                                    ),
+                                    file.is_some(),
                                     palette,
-                                    cx,
-                                    move |library, _, cx| {
-                                        library.toggle_compared_file(&version_id, index, cx);
-                                    },
                                 )
-                                .aria_label(label)
-                                .aria_expanded(file.is_some())
                                 .debug_selector(|| {
                                     format!("compared-file-{}-{index}", version.sequence)
                                 }),
@@ -484,6 +483,46 @@ where
                     by_key(library, window, cx);
                 }
             }),
+        )
+}
+
+fn comparison_disclosure(
+    button: gpui::Stateful<gpui::Div>,
+    expanded: bool,
+    palette: Palette,
+) -> gpui::Stateful<gpui::Div> {
+    button
+        .aria_expanded(expanded)
+        .relative()
+        .pl(px(21.))
+        .pr(px(8.))
+        .py(px(8.))
+        .line_height(px(18.))
+        .rounded(px(5.))
+        .hover(move |style| style.bg(rgb(palette.hover)))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let (second, third) = if expanded {
+                        (point(px(8.), px(0.)), point(px(4.), px(7.)))
+                    } else {
+                        (point(px(7.), px(4.)), point(px(0.), px(8.)))
+                    };
+                    let mut marker = PathBuilder::fill();
+                    marker.move_to(bounds.origin);
+                    marker.line_to(bounds.origin + second);
+                    marker.line_to(bounds.origin + third);
+                    marker.close();
+                    if let Ok(path) = marker.build() {
+                        window.paint_path(path, rgb(palette.text));
+                    }
+                },
+            )
+            .absolute()
+            .top(px(13.))
+            .left(px(8.))
+            .size(px(8.)),
         )
 }
 

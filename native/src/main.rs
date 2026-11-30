@@ -3332,6 +3332,11 @@ mod tests {
             })
         });
         cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("compare-version-1").unwrap().size.height,
+            px(34.)
+        );
         let request = |window: &mut Window, app: &mut App| {
             library.update(app, |library, cx| {
                 library.request_version_restore(&version.id, RestoreKind::File, window, cx)
