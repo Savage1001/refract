@@ -44,9 +44,9 @@ function addIcon(stage: string, resources: string): void {
   run('/usr/bin/iconutil', '-c', 'icns', iconset, '-o', path.join(resources, 'Refract.icns'));
 }
 
-function minimumMacOS(binary: string, architecture: string): string {
-  run('/usr/bin/lipo', binary, '-verify_arch', architecture);
-  const loadCommands = run('/usr/bin/xcrun', 'vtool', '-arch', architecture, '-show-build', binary);
+function minimumMacOS(binary: string): string {
+  run('/usr/bin/lipo', binary, '-verify_arch', 'arm64');
+  const loadCommands = run('/usr/bin/xcrun', 'vtool', '-arch', 'arm64', '-show-build', binary);
   const minimum = loadCommands.match(/^\s*(?:minos|version)\s+(\d+\.\d+(?:\.\d+)?)\s*$/m)?.[1];
   if (!minimum) throw new Error(`Couldn't read the macOS deployment target for ${binary}`);
   return minimum;
@@ -75,7 +75,7 @@ function packageReleaseImage(stage: string, pkg: string, stem: string): void {
   fs.renameSync(image, path.join(distributions, `${stem}.dmg`));
 }
 
-function packageApp(stage: string, metadata: AppMetadata, archiveArch: string, machArch: string, releaseAssets: boolean): void {
+function packageApp(stage: string, metadata: AppMetadata, releaseAssets: boolean): void {
   const { appId, productName } = metadata.build;
   const [shortVersion, prerelease] = metadata.version.split('-pre-release-');
   const bundleVersion = prerelease ? `${shortVersion}b${prerelease}` : shortVersion;
@@ -90,7 +90,7 @@ function packageApp(stage: string, metadata: AppMetadata, archiveArch: string, m
   const appBinary = path.join(binaries, 'refract-native');
   const installerBinary = path.join(binaries, helper);
   const minimum = [appBinary, installerBinary]
-    .map(binary => minimumMacOS(binary, machArch))
+    .map(minimumMacOS)
     .sort((left, right) => left.localeCompare(right, 'en', { numeric: true }))[1];
 
   fs.copyFileSync(appBinary, path.join(executables, productName));
@@ -142,7 +142,7 @@ function packageApp(stage: string, metadata: AppMetadata, archiveArch: string, m
   fs.writeFileSync(distribution, `<?xml version="1.0" encoding="UTF-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>${productName}</title>
-  <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="${machArch}"/>
+  <options customize="never" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64"/>
   <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
   <volume-check script="true">
     <allowed-os-versions><os-version min="${minimum}"/></allowed-os-versions>
@@ -153,19 +153,19 @@ function packageApp(stage: string, metadata: AppMetadata, archiveArch: string, m
   <pkg-ref id="${appId}"><must-close><app id="${appId}"/></must-close></pkg-ref>
 </installer-gui-script>
 `);
-  const artifact = `${productName}-native-${metadata.version}-mac-${archiveArch}.pkg`;
+  const artifact = `${productName}-native-${metadata.version}-mac-arm64.pkg`;
   run('/usr/bin/productbuild', '--distribution', distribution, '--package-path', stage, path.join(stage, artifact));
   const pkg = path.join(output, artifact);
   fs.renameSync(path.join(stage, artifact), pkg);
-  if (releaseAssets) packageReleaseImage(stage, pkg, `${productName}-${metadata.version}-mac-${archiveArch}`);
+  if (releaseAssets) packageReleaseImage(stage, pkg, `${productName}-${metadata.version}-mac-arm64`);
 }
 
 function main(): void {
   const args = process.argv.slice(2);
   const releaseAssets = args.length === 1 && args[0] === '--release-assets';
   if (args.length && !releaseAssets) throw new Error('Expected no arguments or --release-assets');
-  if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(process.arch)) {
-    throw new Error('Build the macOS package on an Apple Silicon or Intel Mac');
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+    throw new Error('Build the macOS package with native arm64 Node.js on an Apple Silicon Mac');
   }
   const metadata = JSON.parse(fs.readFileSync(path.join(repository, 'package.json'), 'utf8')) as AppMetadata;
   if (!/^\d+\.\d+\.\d+(?:-pre-release-[1-9]\d*)?$/.test(metadata.version) ||
@@ -175,7 +175,7 @@ function main(): void {
   fs.mkdirSync(output, { recursive: true });
   const stage = fs.mkdtempSync(path.join(output, 'stage-'));
   try {
-    packageApp(stage, metadata, process.arch, process.arch === 'arm64' ? 'arm64' : 'x86_64', releaseAssets);
+    packageApp(stage, metadata, releaseAssets);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
   }

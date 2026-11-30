@@ -25,18 +25,8 @@ concurrency:
 
 jobs:
   macos-package:
-    name: Native macOS package (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-            mach_arch: arm64
-          - runner: macos-15-intel
-            arch: x64
-            mach_arch: x86_64
-    runs-on: ${{ matrix.runner }}
+    name: Native macOS package (arm64)
+    runs-on: macos-15
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,13 +46,13 @@ jobs:
       - name: Verify installation and replacement without launching the app
         run: |
           version="$(node -p 'require("./package.json").version')"
-          stem="Refract-$version-mac-${{ matrix.arch }}"
+          stem="Refract-$version-mac-arm64"
           dmg="dist/$stem.dmg"
           mount="$RUNNER_TEMP/refract-dmg"
           hdiutil attach "$dmg" -readonly -nobrowse -noautoopen -mountpoint "$mount"
           trap 'hdiutil detach "$mount"' EXIT
           pkg="$mount/$stem.pkg"
-          cmp "dist/native-macos/Refract-native-$version-mac-${{ matrix.arch }}.pkg" "$pkg"
+          cmp "dist/native-macos/Refract-native-$version-mac-arm64.pkg" "$pkg"
           bundle='/Applications/Refract.app'
           tex='/Library/Refract/dependencies/TinyTeX/bin/universal-darwin'
           test ! -e "$bundle"
@@ -70,8 +60,8 @@ jobs:
           sudo -n installer -verboseR -pkg "$pkg" -target /
           test "$(plutil -extract CFBundleIdentifier raw -o - "$bundle/Contents/Info.plist")" = app.refract.desktop
           pkgutil --pkg-info app.refract.desktop
-          lipo "$bundle/Contents/MacOS/Refract" -verify_arch ${{ matrix.mach_arch }}
-          lipo "$bundle/Contents/MacOS/refract-install-dependencies" -verify_arch ${{ matrix.mach_arch }}
+          lipo "$bundle/Contents/MacOS/Refract" -verify_arch arm64
+          lipo "$bundle/Contents/MacOS/refract-install-dependencies" -verify_arch arm64
           codesign --verify --deep --strict "$bundle"
           for tool in pdflatex xelatex lualatex synctex kpsewhich bibtex biber; do
             test -x "$tex/$tool"
@@ -95,11 +85,11 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.release-ref == ''
         with:
-          name: refract-native-macos-${{ matrix.arch }}
-          path: dist/native-macos/Refract-native-*-mac-${{ matrix.arch }}.pkg
+          name: refract-native-macos-arm64
+          path: dist/native-macos/Refract-native-*-mac-arm64.pkg
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ inputs.release-ref && format('macos-{0}-installer', matrix.arch) || format('refract-native-macos-{0}-dmg', matrix.arch) }}
-          path: dist/Refract-*-mac-${{ matrix.arch }}.dmg
+          name: ${{ inputs.release-ref && 'macos-arm64-installer' || 'refract-native-macos-arm64-dmg' }}
+          path: dist/Refract-*-mac-arm64.dmg
           if-no-files-found: error

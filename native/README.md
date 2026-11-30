@@ -36,7 +36,7 @@ Versions lists existing and newly captured snapshots. Refract captures a snapsho
 
 When opening a project, the preview retries cleanup of temporary restore data recorded by Electron. It shows a notice if a stage still contains data that could not be verified or removed.
 
-From the repository root, use stable Rust and the platform’s GPUI build dependencies. On Windows, use the MSVC toolchain. Running the binary opens a desktop window.
+From the repository root, use stable Rust and the platform’s GPUI build dependencies. On Windows, use the MSVC toolchain. On macOS, use an Apple Silicon Mac and the arm64 toolchain. Running the binary opens a desktop window.
 
 ```sh
 cargo build --locked --manifest-path native/Cargo.toml
@@ -61,7 +61,7 @@ Select **Chats** in the sidebar to open or rename conversations saved by Electro
 
 On first launch from an existing Refract profile, the native app imports the saved project view and sort order, workspace pane visibility, outline height, and chat drafts. It reads a bounded copy of Electron’s local storage and preserves preferences and drafts already saved by the native app.
 
-The native package workflows build Windows x64, macOS Intel and Apple Silicon, Debian and Ubuntu, and Arch installers as pull request artifacts. Verification installs packages in disposable runners or containers. Windows and macOS packages bundle the dependency setup helper. Linux packages declare TeX and SyncTeX dependencies for the system package manager.
+The native package workflows build Windows x64, Apple Silicon macOS (arm64), Debian and Ubuntu, and Arch installers as pull request artifacts. Verification installs packages in disposable runners or containers. Windows and macOS packages bundle the dependency setup helper. Linux packages declare TeX and SyncTeX dependencies for the system package manager.
 
 ## Verification against Electron
 
