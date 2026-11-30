@@ -304,7 +304,10 @@ impl PdfViewport {
             return;
         }
         let error = match frame {
-            Ok(frame) if frame.current == request.index && self.fits_viewport_budget(&frame) => {
+            Ok(frame) if frame.current != request.index => {
+                "The PDF renderer returned a different page than requested.".to_owned()
+            }
+            Ok(frame) if self.fits_viewport_budget(&frame) => {
                 let cached = CachedPage {
                     generation: self.generation,
                     raster: frame,
@@ -315,12 +318,8 @@ impl PdfViewport {
                 return;
             }
             // A second page became visible while the worker rendered this frame.
-            Ok(frame)
-                if frame.current == request.index && request.pixel_budget > self.pixel_budget() =>
-            {
-                return;
-            }
-            Ok(_) => "Couldn’t render the requested PDF page.".to_owned(),
+            Ok(_) if request.pixel_budget > self.pixel_budget() => return,
+            Ok(_) => "The rendered PDF page exceeds the preview size limit.".to_owned(),
             Err(error) => error.to_string(),
         };
         self.failed_pages.insert(request.index, error);
