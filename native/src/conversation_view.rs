@@ -15,7 +15,7 @@ use refract_native::conversation::{
     read_conversation_image, rename_conversation,
 };
 use refract_native::workspace_layout::Divider;
-use std::{cell::Cell, collections::HashMap, io, rc::Rc};
+use std::{cell::Cell, collections::HashMap, io, rc::Rc, time::Instant};
 
 mod assistant;
 mod composer;
@@ -39,6 +39,7 @@ pub(super) struct ConversationPane {
     thumbnails: ConversationThumbnails,
     scroll: ScrollHandle,
     prompt_anchor: Rc<Cell<Option<usize>>>,
+    arriving_message: Cell<Option<(usize, Instant)>>,
     welcome_dismissed: bool,
     draft: Option<NameDraft>,
     composer: Option<Composer>,
@@ -117,6 +118,7 @@ impl ConversationPane {
     }
 
     fn show_history(&mut self, history: Conversation) {
+        self.arriving_message.set(None);
         self.scroll = ScrollHandle::new();
         self.prompt_anchor = Rc::new(Cell::new(
             history
@@ -788,6 +790,35 @@ impl Library {
         let scroll = pane.scroll.clone();
         let prompt_anchor = pane.prompt_anchor.clone();
         let previews = AttachmentPreviews::new(&pane.thumbnails);
+        let arrival = pane.arriving_message.get().and_then(|(index, start)| {
+            if !cx.reduce_motion()
+                && window.is_visible()
+                && !(window.last_input_was_keyboard()
+                    && selection
+                        .workspace_motion
+                        .chat_messages_focus
+                        .contains_focused(window, cx))
+                && let Some(progress) =
+                    super::workspace_motion::layout_progress(start, cx.background_executor().now())
+            {
+                window.request_animation_frame();
+                return Some((index, progress));
+            }
+            pane.arriving_message.set(None);
+            None
+        });
+        let render_message = |index, message: &Message| {
+            message_content(index, message, &previews, palette, cx).when_some(
+                arrival.filter(|(target, _)| *target == index),
+                |block, (_, progress)| {
+                    block
+                        .opacity(progress)
+                        .when(matches!(message, Message::User { .. }), |block| {
+                            block.relative().top(px(5. * (1. - progress)))
+                        })
+                },
+            )
+        };
         let history = div()
             .on_children_prepainted(move |_, window, cx| {
                 let viewport = scroll.bounds();
@@ -880,19 +911,11 @@ impl Library {
                         .messages
                         .iter()
                         .enumerate()
-                        .map(|(index, message)| {
-                            message_content(index, message, &previews, palette, cx)
-                        }),
+                        .map(|(index, message)| render_message(index, message)),
                 )
                 .children(pending.map(|message| {
-                    message_content(
-                        conversation.messages.len(),
-                        &message,
-                        &previews,
-                        palette,
-                        cx,
-                    )
-                    .debug_selector(|| "pending-assistant-prompt".into())
+                    render_message(conversation.messages.len(), &message)
+                        .debug_selector(|| "pending-assistant-prompt".into())
                 })),
         };
         previews

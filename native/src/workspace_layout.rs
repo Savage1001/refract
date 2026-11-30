@@ -160,6 +160,10 @@ impl WorkspaceLayout {
         if self.sidebar_collapsed {
             return 56.;
         }
+        self.expanded_sidebar_width(viewport)
+    }
+
+    pub fn expanded_sidebar_width(&self, viewport: f32) -> f32 {
         let default = if viewport <= 800. {
             180.
         } else if Self::compact(viewport) {

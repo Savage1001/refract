@@ -232,6 +232,12 @@ impl Library {
             if !Rc::ptr_eq(measurement, &preview.measurement) {
                 return;
             }
+            // The sidebar can move every frame. Keep the current PDF raster
+            // layout until the sidebar settles, then measure the final viewport.
+            if selection.sidebar_slide.get().is_some() && preview.viewport != viewport {
+                preview.measurement.set(None);
+                return;
+            }
             if preview.viewport != viewport {
                 preview.viewport = viewport;
                 let zoom = match preview.zoom {

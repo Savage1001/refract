@@ -1,8 +1,7 @@
-use super::{
-    collect_expanded_folders,
-    workspace_motion::{LAYOUT_DURATION, layout_ease},
+use super::{collect_expanded_folders, workspace_motion::layout_progress};
+use gpui::{
+    App, FocusHandle, Pixels, SharedString, Size, Svg, Transformation, Window, px, radians, svg,
 };
-use gpui::{App, FocusHandle, Pixels, SharedString, Size, Window, px};
 use refract_native::ProjectEntry;
 use std::{
     cell::RefCell,
@@ -45,14 +44,7 @@ struct Motion {
 
 impl Motion {
     fn height(&self, now: Instant) -> Option<Pixels> {
-        let elapsed = self
-            .paused_at
-            .unwrap_or(now)
-            .saturating_duration_since(self.start);
-        if elapsed >= LAYOUT_DURATION {
-            return None;
-        }
-        let progress = layout_ease(elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32());
+        let progress = layout_progress(self.start, self.paused_at.unwrap_or(now))?;
         Some(self.from + (self.to - self.from) * progress)
     }
 }
@@ -61,6 +53,17 @@ pub(super) struct DisclosureFrame {
     pub(super) target: DisclosureTarget,
     pub(super) height: Pixels,
     pub(super) extent: Pixels,
+}
+
+pub(super) fn disclosure_chevron(expanded: bool, frame: Option<&DisclosureFrame>) -> Svg {
+    let openness = frame
+        .filter(|frame| frame.extent > px(0.))
+        .map_or(f32::from(u8::from(expanded)), |frame| {
+            (frame.height / frame.extent).clamp(0., 1.)
+        });
+    svg().path("refract/chevron-right.svg").with_transformation(
+        Transformation::default().with_rotation(radians(openness * std::f32::consts::FRAC_PI_2)),
+    )
 }
 
 #[derive(Clone)]
@@ -225,6 +228,7 @@ impl SidebarDisclosure {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
+    use crate::workspace_motion::LAYOUT_DURATION;
     use crate::{Library, Root, initialize_app};
     use gpui::{
         AppContext, KeyUpEvent, Keystroke, Modifiers, MouseButton, TestAppContext,

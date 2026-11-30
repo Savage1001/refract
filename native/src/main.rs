@@ -99,7 +99,7 @@ use sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarDisclosure, S
 use synctex_view::RunningSync;
 use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
-use workspace_motion::{LayoutFade, Surface, WorkspaceMotion};
+use workspace_motion::{LayoutFade, SidebarSlide, Surface, WorkspaceMotion};
 use workspace_tools::{ToolsExpansion, WorkspaceTool};
 
 actions!(editor, [SaveSource]);
@@ -178,6 +178,7 @@ struct Selection {
     expanded_folders: HashSet<String>,
     sidebar_disclosure: SidebarDisclosure,
     sidebar_fade: LayoutFade,
+    sidebar_slide: Cell<Option<SidebarSlide>>,
     entry_action_focus: Option<(String, FocusHandle)>,
     file_search: FileSearch,
     conversation: ConversationPane,
@@ -411,6 +412,7 @@ impl Library {
             expanded_folders: HashSet::new(),
             sidebar_disclosure: SidebarDisclosure::default(),
             sidebar_fade: LayoutFade::new(cx, 0.8),
+            sidebar_slide: Cell::default(),
             entry_action_focus: None,
             file_search: FileSearch::new(window, cx),
             conversation: ConversationPane::default(),
@@ -1987,6 +1989,24 @@ impl Library {
         let width = f32::from(window.viewport_size().width);
         let collapsed = self.workspace_layout.sidebar_collapsed;
         let sidebar = self.workspace_layout.sidebar_width(width);
+        let slide = selection.sidebar_slide.get().and_then(|slide| {
+            if window.last_input_was_keyboard()
+                && (self.sidebar_body_focus.contains_focused(window, cx)
+                    || self.home_focus.is_focused(window)
+                    || self.sidebar_resize_focus.is_focused(window))
+            {
+                None
+            } else {
+                slide.frame(width, sidebar, window, cx)
+            }
+        });
+        if slide.is_none() {
+            selection.sidebar_slide.set(None);
+        }
+        let sidebar_edge = slide.unwrap_or(sidebar);
+        let sidebar_openness = ((sidebar_edge - 56.)
+            / (self.workspace_layout.expanded_sidebar_width(width) - 56.))
+            .clamp(0., 1.);
         let sidebar_opacity = if collapsed {
             selection.sidebar_fade.stop();
             None
@@ -2078,6 +2098,11 @@ impl Library {
             .role(gpui::Role::Button)
             .aria_label("Your Projects")
             .track_focus(&self.home_focus)
+            .when(slide.is_some(), |home| {
+                home.absolute()
+                    .left(px(18.))
+                    .opacity(((sidebar_edge - 134.) / (sidebar - 134.)).clamp(0., 1.))
+            })
             .cursor_pointer()
             .flex()
             .items_center()
@@ -2113,16 +2138,17 @@ impl Library {
                     .bg(rgb(palette.sidebar))
                     .child(
                         div()
-                            .w(px(sidebar))
+                            .w(px(sidebar_edge))
                             .flex_none()
                             .h_full()
                             .flex()
                             .items_center()
                             .relative()
                             .top(px(11.))
-                            .px(px(18.))
+                            .px(px(14. + 4. * sidebar_openness))
                             .when(collapsed, |bar| bar.justify_center())
                             .when(!collapsed, |bar| bar.justify_between().child(home))
+                            .when(slide.is_some(), |bar| bar.justify_end())
                             .map(|bar| {
                                 #[cfg(windows)]
                                 let bar = bar.when(!collapsed && !window.is_fullscreen(), |bar| {
@@ -2133,7 +2159,7 @@ impl Library {
                                 });
                                 bar
                             })
-                            .child(self.sidebar_collapse_button(palette, cx)),
+                            .child(self.sidebar_collapse_button(sidebar_openness, palette, cx)),
                     )
                     .child(
                         div()
@@ -2206,20 +2232,27 @@ impl Library {
                     .child(
                         div()
                             .id("project-sidebar-body")
+                            .debug_selector(|| "project-sidebar-body".into())
                             .track_focus(&self.sidebar_body_focus)
-                            .w(px(sidebar))
+                            .w(px(sidebar_edge))
                             .flex_none()
                             .flex()
                             .flex_col()
                             .bg(rgb(palette.sidebar))
                             .border_r_1()
                             .border_color(rgb(palette.border))
+                            .overflow_hidden()
                             .when(!collapsed, |panel| {
                                 let palette = Palette {
                                     muted: palette.sidebar_muted,
                                     ..palette
                                 };
-                                panel
+                                panel.child(div()
+                                    .w(px(sidebar - 1.))
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(0.))
                                     .px_3()
                                     .pb_3()
                                     .child(
@@ -2290,10 +2323,10 @@ impl Library {
                                         })
                                         .when(selection.conversation.sidebar_open, |sidebar| {
                                             sidebar.child(self.conversation_list(selection, palette, cx))
-                                        }))
+                                        })))
                             }),
                     )
-                    .when(!collapsed, |body| {
+                    .when(!collapsed && slide.is_none(), |body| {
                         body.child(self.workspace_divider(Divider::Sidebar, sidebar, palette, cx))
                     })
                     .child(shell),
@@ -2387,6 +2420,9 @@ impl Library {
         let height = file_tree_row_height(is_folder, thumbnail.is_some());
         let folder_focus =
             (is_folder && live).then(|| selection.sidebar_disclosure.folder_focus(&path, cx));
+        let frame = disclosure.filter(
+            |frame| matches!(&frame.target, DisclosureTarget::Folder(target) if target == &path),
+        );
         let row = div()
             .id(SharedString::from(format!("tree/{}", entry.path)))
             .debug_selector(|| format!("tree/{}", entry.path))
@@ -2415,12 +2451,7 @@ impl Library {
             .when(is_folder, |row| {
                 row.text_color(rgb(palette.muted))
                     .child(
-                        svg()
-                            .path(if expanded {
-                                "refract/chevron-down.svg"
-                            } else {
-                                "refract/chevron-right.svg"
-                            })
+                        sidebar_disclosure::disclosure_chevron(expanded, frame)
                             .size(px(14.))
                             .flex_none()
                             .text_color(rgb(palette.muted)),
@@ -2545,9 +2576,6 @@ impl Library {
                 node.tab_index(1).tab_stop(false).tab_group()
             })
             .child(row);
-        let frame = disclosure.filter(
-            |frame| matches!(&frame.target, DisclosureTarget::Folder(folder) if folder == &path),
-        );
         if let Some(children) = entry
             .children
             .as_ref()

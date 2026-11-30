@@ -455,6 +455,10 @@ impl Library {
         pane.announcement = None;
         if let Some(history) = &pane.history {
             pane.prompt_anchor.set(Some(history.messages.len()));
+            pane.arriving_message.set(
+                (!cx.reduce_motion())
+                    .then(|| (history.messages.len(), cx.background_executor().now())),
+            );
         }
         pane.running = Some(RunningTurn {
             cancel,
@@ -549,6 +553,7 @@ impl Library {
                         .is_some_and(|turn| turn.cancel.load(Ordering::Acquire));
                 if pending.is_some() {
                     pane.prompt_anchor.set(None);
+                    pane.arriving_message.set(None);
                 }
                 if stopped {
                     pane.announcement = Some(
@@ -578,10 +583,23 @@ impl Library {
         };
         match result.history {
             Ok(history) => {
+                let reply = history.messages.len().checked_sub(1).filter(|&last| {
+                    pane.history
+                        .as_ref()
+                        .is_none_or(|current| last >= current.messages.len())
+                        && matches!(
+                            history.messages[last],
+                            Message::Assistant { .. } | Message::Error { .. }
+                        )
+                });
                 if matches!(history.messages.last(), Some(Message::Assistant { .. })) {
                     pane.announcement = Some("Assistant response ready.");
                 }
                 pane.show_history(history);
+                if !cx.reduce_motion() {
+                    pane.arriving_message
+                        .set(reply.map(|index| (index, cx.background_executor().now())));
+                }
             }
             Err(error) => pane.error = Some(format!("Couldn’t save the conversation. {error}")),
         }
