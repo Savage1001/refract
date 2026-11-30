@@ -82,8 +82,6 @@ jobs:
           cargo +stable test --locked --no-default-features --features codex-account,legacy-profile --lib legacy_profile::tests::imports_local_storage_written_by_the_packaged_electron_version -- --ignored
 
   unix:
-    # Verify Windows parity first on the GPUI port PR.
-    if: ${{ github.event.pull_request.number != 115 }}
     name: native (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
