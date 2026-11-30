@@ -1,13 +1,12 @@
 use super::{PageRequest, RasterizedPage, io};
 use crate::asset_image;
 use refract_native::{
-    file_preview::ImageKind,
     pdf_raster::{PageSize, page_layout},
     tex::RetainedPdf,
 };
 use std::{path::Path, sync::Arc, thread};
 use windows::{
-    Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+    Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions},
     Graphics::Imaging::BitmapEncoder,
     Storage::{
         StorageFile,
@@ -115,35 +114,79 @@ fn render_document(
     let layout = page_layout(point_width, point_height, request)?;
     let pixels_wide = layout.pixel_width;
     let pixels_high = layout.pixel_height;
-    let target = InMemoryRandomAccessStream::new()?;
-    let settings = PdfPageRenderOptions::new()?;
-    settings.SetDestinationWidth(pixels_wide)?;
-    settings.SetDestinationHeight(pixels_high)?;
-    settings.SetBitmapEncoderId(BitmapEncoder::PngEncoderId()?)?;
-    page.RenderWithOptionsToStreamAsync(&target, &settings)?
-        .get()?;
-
-    let bytes = target.Size()?;
-    if bytes > u64::from(pixels_wide) * u64::from(pixels_high) * 4 + 1024 * 1024 {
-        return Err("The rendered PDF page is too large.".into());
-    }
-    let stream = target.GetInputStreamAt(0)?;
-    let data = DataReader::CreateDataReader(&stream)?;
-    if u64::from(data.LoadAsync(bytes as u32)?.get()?) != bytes {
-        return Err("The PDF page image is incomplete.".into());
-    }
-    let mut png = vec![0; bytes as usize];
-    data.ReadBytes(&mut png)?;
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("The PDF page did not render as a PNG.".into());
-    }
+    let png = render_bounded_png(pixels_wide, pixels_high, |width, height| {
+        render_png_stream(&page, width, height)
+    })?;
     Ok(RasterizedPage {
         current,
         count,
         width: layout.width,
         height: layout.height,
-        image: asset_image::decode(png, ImageKind::Png)?,
+        image: asset_image::decode_pdf_png(png, pixels_wide, pixels_high)?,
     })
+}
+
+fn render_bounded_png(
+    width: u32,
+    height: u32,
+    mut render: impl FnMut(u32, u32) -> windows::core::Result<InMemoryRandomAccessStream>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let (mut requested_width, mut requested_height) = (width, height);
+    for retry in [false, true] {
+        let target = render(requested_width, requested_height)?;
+        let stream = target.GetInputStreamAt(0)?;
+        let data = DataReader::CreateDataReader(&stream)?;
+        let mut header = [0; 24];
+        if data.LoadAsync(header.len() as u32)?.get()? != header.len() as u32 {
+            return Err("The PDF page image is incomplete.".into());
+        }
+        data.ReadBytes(&mut header)?;
+        if !header.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") {
+            return Err("The PDF page did not render as a PNG.".into());
+        }
+        let actual_width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+        let actual_height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+        if actual_width == 0 || actual_height == 0 {
+            return Err("The rendered PDF page has invalid dimensions.".into());
+        }
+        if !retry && (actual_width > width || actual_height > height) {
+            // Use the observed scaling, since WinRT can return a larger PNG on high-DPI systems.
+            requested_width = ((u64::from(width) * u64::from(width)) / u64::from(actual_width))
+                .clamp(1, u64::from(width)) as u32;
+            requested_height = ((u64::from(height) * u64::from(height)) / u64::from(actual_height))
+                .clamp(1, u64::from(height)) as u32;
+            continue;
+        }
+        let bytes = target.Size()?;
+        if bytes > u64::from(width) * u64::from(height) * 4 + 1024 * 1024 {
+            return Err("The rendered PDF page image exceeds the preview size limit.".into());
+        }
+        let remaining = (bytes - header.len() as u64) as u32;
+        if data.LoadAsync(remaining)?.get()? != remaining {
+            return Err("The PDF page image is incomplete.".into());
+        }
+        let mut png = vec![0; bytes as usize];
+        png[..header.len()].copy_from_slice(&header);
+        data.ReadBytes(&mut png[header.len()..])?;
+        return Ok(png);
+    }
+    unreachable!("the second render either returns the PNG or reports an error")
+}
+
+fn render_png_stream(
+    page: &PdfPage,
+    width: u32,
+    height: u32,
+) -> windows::core::Result<InMemoryRandomAccessStream> {
+    let target = InMemoryRandomAccessStream::new()?;
+    let settings = PdfPageRenderOptions::new()?;
+    settings.SetDestinationWidth(width)?;
+    settings.SetDestinationHeight(height)?;
+    settings.SetBitmapEncoderId(BitmapEncoder::PngEncoderId()?)?;
+    page.RenderWithOptionsToStreamAsync(&target, &settings)?
+        .get()?;
+
+    Ok(target)
 }
 
 struct Apartment;
@@ -185,6 +228,36 @@ impl Drop for Apartment {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn retries_an_oversized_winrt_bitmap_without_opening_a_window() {
+        let width = 1388;
+        let height = 1797;
+        let mut requests = Vec::new();
+        let png = with_mta(|| {
+            render_bounded_png(width, height, |width, height| {
+                requests.push((width, height));
+                let stream = InMemoryRandomAccessStream::new()?;
+                let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
+                let mut header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+                header.extend_from_slice(&(2 * width).to_be_bytes());
+                header.extend_from_slice(&(2 * height).to_be_bytes());
+                // The size probe reads only the header. A sentinel checks that the
+                // rest of the retried stream is preserved for the decoder.
+                header.push(42);
+                writer.WriteBytes(&header)?;
+                writer.StoreAsync()?.get()?;
+                writer.DetachStream()?;
+                Ok(stream)
+            })
+            .map_err(|error| io::Error::other(error.to_string()))
+        })
+        .unwrap();
+        assert_eq!(requests, [(1388, 1797), (694, 898)]);
+        assert_eq!(&png[16..20], &width.to_be_bytes());
+        assert_eq!(&png[20..24], &(height - 1).to_be_bytes());
+        assert_eq!(png[24], 42);
+    }
 
     #[test]
     fn renders_and_fits_a_page_without_opening_a_window() {
