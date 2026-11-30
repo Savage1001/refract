@@ -105,7 +105,11 @@ async function verifyInstaller(output: string, mode?: string, electronOutput?: s
 
   const installer = path.resolve(output, `${productName}${releaseAssets ? '' : '-Native'}-Setup-${version}.exe`);
   const executable = path.join(installDir, `${productName}.exe`);
-  const fontLicense = path.join(installDir, 'Inter-OFL.txt');
+  const notices = {
+    'Inter-OFL.txt': 'resources/fonts/Inter-OFL.txt',
+    'KaTeX-OFL.txt': 'native/licenses/KaTeX-OFL.txt',
+    'Tree-sitter-MIT.txt': 'native/licenses/Tree-sitter-MIT.txt',
+  };
   const installedVersion = path.join(installDir, 'refract-native-installed');
   const uninstaller = path.join(installDir, `Uninstall ${productName}.exe`);
   const uninstallerCopy = path.join(root, 'uninstaller-copy.exe');
@@ -116,8 +120,10 @@ async function verifyInstaller(output: string, mode?: string, electronOutput?: s
   verifyRegistration(true);
   await fs.access(executable);
   await fs.access(uninstaller);
-  assert.equal(await fs.readFile(fontLicense, 'utf8'),
-    await fs.readFile(path.resolve(__dirname, '../../resources/fonts/Inter-OFL.txt'), 'utf8'));
+  for (const [name, source] of Object.entries(notices)) {
+    assert.equal(await fs.readFile(path.join(installDir, name), 'utf8'),
+      await fs.readFile(path.resolve(__dirname, '../..', source), 'utf8'), name);
+  }
   assert.equal((await fs.readFile(installedVersion, 'utf8')).trim(), version);
   const dependencies = path.join(localAppData, productName, 'dependencies');
   const bin = path.join(dependencies, 'TinyTeX', 'bin', 'windows');
@@ -159,7 +165,8 @@ async function verifyInstaller(output: string, mode?: string, electronOutput?: s
   assert.equal(await run(uninstallerCopy, ['/S', '--delete-app-data', `_?=${installDir}`], env), 2);
   assert.equal(await run(uninstallerCopy, uninstallArgs, env), 0);
   verifyRegistration(false);
-  for (const file of [executable, fontLicense, installedVersion, uninstaller]) {
+  for (const file of [executable, installedVersion, uninstaller,
+    ...Object.keys(notices).map(name => path.join(installDir, name))]) {
     await assert.rejects(fs.access(file), { code: 'ENOENT' });
   }
   assert.equal(await fs.readFile(project, 'utf8'), 'Fixture project');

@@ -41,6 +41,9 @@ async function packageWindows([app, dependencyHelper, output, mode]: string[]): 
     await fs.copyFile(path.resolve(app), executable);
     await fs.copyFile(path.join(root, 'LICENSE'), path.join(stage, 'LICENSE'));
     await fs.copyFile(path.join(root, 'resources/fonts/Inter-OFL.txt'), path.join(stage, 'Inter-OFL.txt'));
+    for (const notice of ['KaTeX-OFL.txt', 'Tree-sitter-MIT.txt']) {
+      await fs.copyFile(path.join(root, 'native/licenses', notice), path.join(stage, notice));
+    }
     await fs.writeFile(path.join(stage, 'refract-native-installed'), `${manifest.version}\n`);
     await editWindowsResources({
       file: executable,

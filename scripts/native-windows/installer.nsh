@@ -68,6 +68,8 @@
   Delete "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Inter-OFL.txt"
+  Delete "$INSTDIR\KaTeX-OFL.txt"
+  Delete "$INSTDIR\Tree-sitter-MIT.txt"
   Delete "$INSTDIR\uninstallerIcon.ico"
   Delete "$INSTDIR\${UNINSTALL_FILENAME}"
   ${If} ${Errors}
