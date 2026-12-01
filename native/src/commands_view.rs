@@ -146,6 +146,25 @@ mod tests {
             assert!(library.read(app).commands.open.is_none());
             assert_eq!(editor.read(app).cursor_position(), Position::new(0, 4));
         });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("latex-commands").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let popup = cx.debug_bounds("latex-completions").unwrap();
+        assert_eq!(popup.left(), button.left());
+        assert_eq!(popup.top(), button.bottom() + MENU_INSET);
+        cx.simulate_resize(size(px(780.), px(650.)));
+        cx.refresh().unwrap();
+        let moved_button = cx.debug_bounds("latex-commands").unwrap();
+        let popup = cx.debug_bounds("latex-completions").unwrap();
+        assert_ne!(moved_button.origin, button.origin);
+        assert_eq!(popup.left(), moved_button.left());
+        assert_eq!(popup.top(), moved_button.bottom() + MENU_INSET);
+        cx.simulate_click(moved_button.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("latex-completions").is_none());
+
         for tab_key in ["tab", "shift-tab"] {
             cx.update(|window, app| {
                 editor.update(app, |state, cx| state.focus(window, cx));
@@ -172,6 +191,7 @@ struct CommandMenu {
     selected: usize,
     caret: usize,
     position: Point<Pixels>,
+    from_toolbar: bool,
     scroll: ScrollHandle,
 }
 
@@ -183,13 +203,29 @@ impl Commands {
 }
 
 impl Library {
-    fn open_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_commands(&mut self, from_toolbar: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.restore_task.is_some() || self.entry_write_task.is_some() {
             return;
         }
         if let Some(editor) = self.active_editor() {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
             self.update_commands(&editor, true, window, cx);
+            if let Some(menu) = &mut self.commands.open {
+                menu.from_toolbar = from_toolbar;
+            }
+        }
+    }
+
+    fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .commands
+            .open
+            .as_ref()
+            .is_some_and(|menu| menu.from_toolbar)
+        {
+            self.dismiss_commands(cx);
+        } else {
+            self.open_commands(true, window, cx);
         }
     }
 
@@ -237,6 +273,7 @@ impl Library {
                 suggestions,
                 selected,
                 caret: selection.start,
+                from_toolbar: previous.as_ref().is_some_and(|menu| menu.from_toolbar),
                 position: previous.map_or(self.commands.pane.get().origin, |menu| menu.position),
                 scroll,
             }
@@ -376,6 +413,9 @@ impl Library {
         let Some(menu) = self.commands.open.as_mut() else {
             return;
         };
+        if menu.from_toolbar {
+            return;
+        }
         let caret = editor.update(cx, |editor, cx| {
             let caret = editor.text().offset_to_offset_utf16(menu.caret);
             editor.bounds_for_range(caret..caret, editor_bounds, window, cx)
@@ -429,12 +469,31 @@ impl Library {
             self.commands.open.is_some(),
             palette,
             cx,
-            Self::open_commands,
+            Self::toggle_commands,
         )
         .flex()
         .items_center()
         .min_h(px(29.))
         .px(padding)
+        .relative()
+        .children(
+            self.commands
+                .open
+                .as_ref()
+                .filter(|menu| menu.from_toolbar)
+                .map(|menu| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_full()
+                        .mt(MENU_INSET)
+                        .child(deferred(
+                            anchored()
+                                .snap_to_window()
+                                .child(Self::command_options(menu, palette, cx)),
+                        ))
+                }),
+        )
         .into_any_element()
     }
 
@@ -443,7 +502,11 @@ impl Library {
         palette: Palette,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
-        let menu = self.commands.open.as_ref()?;
+        let menu = self
+            .commands
+            .open
+            .as_ref()
+            .filter(|menu| !menu.from_toolbar)?;
         let bounds = self.commands.pane.clone();
         Some(
             div()
@@ -460,47 +523,61 @@ impl Library {
                     .size_full(),
                 )
                 .child(deferred(
-                    anchored().position(menu.position).snap_to_window().child(
-                        div()
-                            .id("latex-completions")
-                            .debug_selector(|| "latex-completions".into())
-                            .occlude()
-                            .w(MENU_WIDTH)
-                            .max_h(MENU_MAX_HEIGHT)
-                            .track_scroll(&menu.scroll)
-                            .overflow_y_scroll()
-                            .p(px(5.))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(palette.input_border))
-                            .bg(rgb(palette.surface))
-                            .shadow_lg()
-                            .font_family(monospace_font())
-                            .text_size(px(12.))
-                            .children(menu.suggestions.items.iter().enumerate().map(
-                                |(index, command)| {
-                                    div()
-                                        .id(("latex-suggestion", index))
-                                        .debug_selector(|| format!("latex-suggestion-{index}"))
-                                        .h(OPTION_HEIGHT)
-                                        .px_2()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .when(index == menu.selected, |option| {
-                                            option.bg(rgb(palette.selection))
-                                        })
-                                        .hover(move |style| style.bg(rgb(palette.selection)))
-                                        .child(format!("\\{}", command.name))
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.accept_command(index, window, cx)
-                                        }))
-                                },
-                            )),
-                    ),
+                    anchored()
+                        .position(menu.position)
+                        .snap_to_window()
+                        .child(Self::command_options(menu, palette, cx)),
                 )),
         )
+    }
+
+    fn command_options(
+        menu: &CommandMenu,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("latex-completions")
+            .debug_selector(|| "latex-completions".into())
+            .occlude()
+            .w(MENU_WIDTH)
+            .max_h(MENU_MAX_HEIGHT)
+            .track_scroll(&menu.scroll)
+            .overflow_y_scroll()
+            .p(px(5.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(palette.input_border))
+            .bg(rgb(palette.surface))
+            .shadow_lg()
+            .font_family(monospace_font())
+            .text_size(px(12.))
+            .children(
+                menu.suggestions
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, command)| {
+                        div()
+                            .id(("latex-suggestion", index))
+                            .debug_selector(|| format!("latex-suggestion-{index}"))
+                            .h(OPTION_HEIGHT)
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(index == menu.selected, |option| {
+                                option.bg(rgb(palette.selection))
+                            })
+                            .hover(move |style| style.bg(rgb(palette.selection)))
+                            .child(format!("\\{}", command.name))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.accept_command(index, window, cx);
+                                cx.stop_propagation();
+                            }))
+                    }),
+            )
     }
 
     pub(super) fn source_editor(
@@ -522,9 +599,9 @@ impl Library {
             .test_support()
             .debug_selector(|| "document-editor".into())
             .key_context("RefractSource")
-            .on_action(
-                cx.listener(|view, _: &CompleteLatex, window, cx| view.open_commands(window, cx)),
-            )
+            .on_action(cx.listener(|view, _: &CompleteLatex, window, cx| {
+                view.open_commands(false, window, cx)
+            }))
             .capture_action(cx.listener(|view, _: &MoveUp, _, cx| view.move_command(true, cx)))
             .capture_action(cx.listener(|view, _: &MoveDown, _, cx| view.move_command(false, cx)))
             .capture_action(
