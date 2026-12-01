@@ -503,7 +503,8 @@ fn execute_build(
     }
     let bibliography = bcf || aux.bibliography;
     let second_pass = bibliography
-        || !first_pass_complete(dir, output, settings.engine, aux.plain, &build.result.log);
+        || !aux.single_pass_candidate
+        || !first_pass_complete(dir, output, settings.engine, &build.result.log);
     if (second_pass && !build.latex(dir, settings.engine)?)
         || (bibliography && !build.latex(dir, settings.engine)?)
     {
@@ -793,7 +794,7 @@ fn remove_outputs<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> i
 }
 
 struct AuxInfo {
-    plain: bool,
+    single_pass_candidate: bool,
     bibliography: bool,
 }
 
@@ -802,13 +803,14 @@ fn inspect_aux(path: &Path) -> io::Result<AuxInfo> {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(AuxInfo {
-                plain: false,
+                single_pass_candidate: false,
                 bibliography: false,
             });
         }
         Err(error) => return Err(error),
     };
     const NEEDLE: &[u8] = br"\bibdata{";
+    const AUX_LIMIT: usize = 1024 * 1024;
     let mut sample = Vec::new();
     let mut buffer = [0u8; 8192];
     let mut carry = 0;
@@ -818,9 +820,8 @@ fn inspect_aux(path: &Path) -> io::Result<AuxInfo> {
         if read == 0 {
             break;
         }
-        if sample.len() <= 256 {
-            sample.extend_from_slice(&buffer[carry..carry + read]);
-        }
+        let keep = read.min(AUX_LIMIT + 1 - sample.len());
+        sample.extend_from_slice(&buffer[carry..carry + keep]);
         let end = carry + read;
         if buffer[..end]
             .windows(NEEDLE.len())
@@ -832,35 +833,72 @@ fn inspect_aux(path: &Path) -> io::Result<AuxInfo> {
         carry = end.min(NEEDLE.len() - 1);
         buffer.copy_within(end - carry..end, 0);
     }
-    let mut lines = std::str::from_utf8(&sample).unwrap_or_default().lines();
-    let first = lines
-        .next()
-        .is_some_and(|line| line.trim_end_matches([' ', '\t']) == r"\relax");
-    let last = lines.next().and_then(|line| {
-        line.strip_prefix(r"\gdef \@abspage@last{")?
-            .strip_suffix('}')
-    });
-    let plain = sample.len() <= 256
-        && first
-        && last.is_some_and(|pages| {
-            matches!(pages.as_bytes().first(), Some(b'1'..=b'9'))
-                && pages.bytes().all(|byte| byte.is_ascii_digit())
-        })
-        && lines.next().is_none();
     Ok(AuxInfo {
-        plain,
+        single_pass_candidate: !bibliography
+            && sample.len() <= AUX_LIMIT
+            && std::str::from_utf8(&sample).is_ok_and(simple_aux),
         bibliography,
     })
 }
 
-fn first_pass_complete(
-    dir: &Path,
-    output: &Path,
-    engine: LatexEngine,
-    plain_aux: bool,
-    log: &str,
-) -> bool {
-    if !plain_aux || needs_rerun(log) {
+fn simple_aux(aux: &str) -> bool {
+    let mut lines = aux.lines();
+    if !lines
+        .next()
+        .is_some_and(|line| line.trim_end_matches([' ', '\t']) == r"\relax")
+    {
+        return false;
+    }
+    let Some(pages) = lines
+        .next_back()
+        .and_then(|line| line.strip_prefix(r"\gdef \@abspage@last{"))
+        .and_then(|line| line.strip_suffix('}'))
+    else {
+        return false;
+    };
+    matches!(pages.as_bytes().first(), Some(b'1'..=b'9'))
+        && pages.bytes().all(|byte| byte.is_ascii_digit())
+        && lines.all(contents_record)
+}
+
+fn contents_record(line: &str) -> bool {
+    // Headings and captions write \contentsline records even when the document
+    // never opens a table of contents or list. The recorder check still requires
+    // that TeX didn't open any such output stream.
+    let Some(contents) = [
+        r"\@writefile{toc}{",
+        r"\@writefile{lof}{",
+        r"\@writefile{lot}{",
+    ]
+    .into_iter()
+    .find_map(|prefix| line.strip_prefix(prefix))
+    .filter(|contents| contents.starts_with(r"\contentsline "))
+    .and_then(|contents| contents.strip_suffix('}')) else {
+        return false;
+    };
+    if contents.contains("^^") {
+        return false;
+    }
+    let mut nesting = 0usize;
+    let mut bytes = contents.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                if bytes.next().is_none() {
+                    return false;
+                }
+            }
+            b'{' => nesting += 1,
+            b'}' if nesting > 0 => nesting -= 1,
+            b'}' | b'%' => return false,
+            _ => {}
+        }
+    }
+    nesting == 0
+}
+
+fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str) -> bool {
+    if needs_rerun(log) {
         return false;
     }
     let Ok(file) = build_file(&output.join("main.fls")) else {

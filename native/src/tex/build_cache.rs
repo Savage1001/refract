@@ -16,7 +16,6 @@ const MAX_ENTRIES: usize = 3;
 const MAX_FILES: usize = 10_000;
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RECORDER_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_PDF_BYTES: u64 = 12 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(60);
 
 static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new());
@@ -88,13 +87,8 @@ pub(super) fn record(
     build: &BuildResult,
     cancel: &AtomicBool,
 ) {
-    let Some(pdf) = build.pdf.as_deref() else {
-        return;
-    };
-    if build.exit_code != Some(0)
-        || !pdf.metadata().is_ok_and(|info| info.len() < MAX_PDF_BYTES)
-        || check_preview_cancel(cancel).is_err()
-    {
+    // The cache stores a path and stamps. The PDF itself stays on disk.
+    if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
         return;
     }
     if let Ok(dependencies) = dependencies(dir, output, &key.executable, cancel)
