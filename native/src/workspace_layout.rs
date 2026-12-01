@@ -177,7 +177,11 @@ impl WorkspaceLayout {
     }
 
     pub fn editor_width(&self, viewport: f32) -> f32 {
-        let width = viewport - self.sidebar_width(viewport);
+        self.editor_width_at_sidebar(viewport, self.sidebar_width(viewport))
+    }
+
+    pub fn editor_width_at_sidebar(&self, viewport: f32, sidebar_width: f32) -> f32 {
+        let width = viewport - sidebar_width;
         self.editor_width.unwrap_or(width * 0.5).clamp(
             MIN_EDITOR_WIDTH,
             (width - PDF_CLEARANCE).max(MIN_EDITOR_WIDTH),

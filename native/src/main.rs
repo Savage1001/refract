@@ -2026,7 +2026,10 @@ impl Library {
                 cx,
             )
         };
-        let editor_width = self.workspace_layout.editor_width(width);
+        let editor_width = slide.map_or_else(
+            || self.workspace_layout.editor_width(width),
+            |edge| self.workspace_layout.editor_width_at_sidebar(width, edge),
+        );
         let visible = self.displayed_panes(selection, width);
         let left = visible.editor || visible.agent;
         let split = left && (visible.preview || selection.tool.is_some());
@@ -2081,9 +2084,9 @@ impl Library {
             })
             .when(visible.preview, |shell| {
                 let pane_width = if split {
-                    width - sidebar - editor_width
+                    width - sidebar_edge - editor_width
                 } else {
-                    width - sidebar
+                    width - sidebar_edge
                 };
                 shell.child(self.compile_pane(
                     selection,

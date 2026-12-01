@@ -1,4 +1,4 @@
-use super::{Library, Palette, desktop_scrollbar};
+use super::{Library, Palette, Selection, desktop_scrollbar};
 use gpui::{
     Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     Point, RenderImage, ScrollHandle, Size, TestSupportExt as _, Window, canvas, div, img, point,
@@ -23,6 +23,13 @@ pub(super) use controls::init;
 use selection::TextSelection;
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
+
+#[derive(Clone, Copy, PartialEq)]
+struct PdfMeasurement {
+    offset: Point<Pixels>,
+    viewport: Size<Pixels>,
+    sidebar_moving: bool,
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Zoom {
@@ -54,7 +61,7 @@ pub(super) struct PdfViewport {
     failed_pages: BTreeMap<u32, String>,
     visible: Range<usize>,
     viewport: Size<Pixels>,
-    measurement: Rc<Cell<Option<(Point<Pixels>, Size<Pixels>)>>>,
+    measurement: Rc<Cell<Option<PdfMeasurement>>>,
     generation: u64,
     document: Option<Arc<RetainedPdf>>,
     pending_document: Option<Arc<RetainedPdf>>,
@@ -146,6 +153,7 @@ impl Library {
         let work = if let Some(document) = preview.pending_document.take() {
             PdfWork::ReadDocument(document)
         } else if visible
+            && selection.sidebar_slide.get().is_none()
             && let Some(document) = preview.document.as_ref()
             && let Some(index) = preview.next_visible_page()
         {
@@ -200,7 +208,9 @@ impl Library {
                             }
                         }
                         PdfUpdate::Page(request, frame, text)
-                            if visible && pane.generation == generation =>
+                            if visible
+                                && selection.sidebar_slide.get().is_none()
+                                && pane.generation == generation =>
                         {
                             if let Some(text) = text
                                 && pane.visible.contains(&(request.index as usize))
@@ -222,7 +232,7 @@ impl Library {
 
     fn pdf_scroll_changed(
         &mut self,
-        measurement: &Rc<Cell<Option<(Point<Pixels>, Size<Pixels>)>>>,
+        measurement: &Rc<Cell<Option<PdfMeasurement>>>,
         viewport: Size<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -230,12 +240,6 @@ impl Library {
         if let Some(selection) = &mut self.selection {
             let preview = &mut selection.build.preview;
             if !Rc::ptr_eq(measurement, &preview.measurement) {
-                return;
-            }
-            // The sidebar can move every frame. Keep the current PDF raster
-            // layout until the sidebar settles, then measure the final viewport.
-            if selection.sidebar_slide.get().is_some() && preview.viewport != viewport {
-                preview.measurement.set(None);
                 return;
             }
             if preview.viewport != viewport {
@@ -461,6 +465,15 @@ impl PdfViewport {
         if let Some(index) = self.layout.nearest(top + height / 2.) {
             self.page = index as u32;
         }
+        // Keep the existing cache through the slide. The visible range and its
+        // per-page budget can change while raster work is paused.
+        if self
+            .measurement
+            .get()
+            .is_some_and(|frame| frame.sidebar_moving)
+        {
+            return;
+        }
         let visible = &self.visible;
         let budget = self.pixel_budget() as usize;
         self.frames.retain(|&index, page| {
@@ -532,13 +545,14 @@ impl PdfViewport {
         status: Option<&'static str>,
         palette: Palette,
         sync_ready: bool,
-        pages_focus: &FocusHandle,
+        selection: &Selection,
         pages_opacity: Option<f32>,
         cx: &Context<Library>,
     ) -> impl IntoElement {
         let scroll = self.scroll.clone();
         let measurement = self.measurement.clone();
         let view = cx.weak_entity();
+        let sidebar_moving = selection.sidebar_slide.get().is_some();
         let sync_ready = sync_ready
             && !self.loading_document
             && self.document_generation == self.committed_document_generation;
@@ -569,7 +583,13 @@ impl PdfViewport {
                     .child(
                         div()
                             .on_children_prepainted(move |_, window, app| {
-                                let frame = (scroll.offset(), scroll.bounds().size);
+                                // Measure the settled frame even when its size rounds to
+                                // the same pixels, so raster work resumes after the slide.
+                                let frame = PdfMeasurement {
+                                    offset: scroll.offset(),
+                                    viewport: scroll.bounds().size,
+                                    sidebar_moving,
+                                };
                                 if measurement.replace(Some(frame)) != Some(frame) {
                                     let view = view.clone();
                                     let measurement = measurement.clone();
@@ -577,7 +597,7 @@ impl PdfViewport {
                                         let _ = view.update(app, |view, cx| {
                                             view.pdf_scroll_changed(
                                                 &measurement,
-                                                frame.1,
+                                                frame.viewport,
                                                 window,
                                                 cx,
                                             )
@@ -602,7 +622,7 @@ impl PdfViewport {
                             .child(
                                 div()
                                     .id("pdf-pages")
-                                    .track_focus(pages_focus)
+                                    .track_focus(&selection.workspace_motion.pdf_focus)
                                     .when_some(pages_opacity, |pages, opacity| {
                                         pages.opacity(opacity)
                                     })
@@ -952,6 +972,70 @@ mod tests {
         let bounds = cx.debug_bounds(id).expect(id);
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sidebar_slide_resizes_the_pdf_using_its_cached_bitmap(cx: &mut TestAppContext) {
+        use crate::workspace_motion::LAYOUT_DURATION;
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Animated preview").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(compile_then_fail);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let snapshot = |_: &mut Window, app: &mut gpui::App| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            let preview = &selection.build.preview;
+            (
+                preview.layout.pages[0].width,
+                preview.frames[&0].raster.image.clone(),
+            )
+        };
+        let divider_x =
+            |cx: &mut VisualTestContext| cx.debug_bounds("workspace-resize").unwrap().origin.x;
+        let (initial_width, initial_bitmap) = cx.update(snapshot);
+        let initial_divider = divider_x(cx);
+
+        click(cx, "collapse-sidebar");
+        cx.refresh().unwrap();
+        let (start_width, _) = cx.update(snapshot);
+        assert_eq!(start_width, initial_width);
+        assert_eq!(divider_x(cx), initial_divider);
+
+        cx.executor().advance_clock(LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let (middle_width, middle_bitmap) = cx.update(snapshot);
+        assert!(middle_width > initial_width);
+        let middle_divider = divider_x(cx);
+        assert!(middle_divider < initial_divider);
+        assert!(Arc::ptr_eq(&middle_bitmap, &initial_bitmap));
+
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let (final_width, final_bitmap) = cx.update(snapshot);
+        assert!(final_width > middle_width);
+        assert!(divider_x(cx) < middle_divider);
+        assert!(!Arc::ptr_eq(&final_bitmap, &initial_bitmap));
     }
 
     #[gpui::test]
