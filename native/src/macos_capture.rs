@@ -198,30 +198,10 @@ fn capture_viewport(
         screenshots,
         &workspace_ids,
     )?;
-    cx.update_window(handle, |_, window, app| window.click("add-items", app))?;
-    let add_to_project_layout = capture(
-        cx,
-        handle,
-        output,
-        if compact {
-            "add-to-project-compact"
-        } else {
-            "add-to-project"
-        },
-        theme,
-        screenshots,
-        &[
-            "create-file-mode".into(),
-            "create-folder-mode".into(),
-            "upload-files".into(),
-            "upload-folder".into(),
-        ],
-    )?;
     Ok(json!({
         "library": library_layout,
         "settings": settings_layout,
         "workspace": workspace_layout,
-        "addToProject": add_to_project_layout,
     }))
 }
 
