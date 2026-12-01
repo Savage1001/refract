@@ -23,6 +23,7 @@ const STARTUP_LIMIT: usize = 16 * 1024;
 const MAX_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MODELS: usize = 2000;
 const TIMEOUT: Duration = Duration::from_secs(20);
+const PLUGIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenCodeCatalogModel {
@@ -78,11 +79,7 @@ pub fn discover_opencode_models(
             }
             match address.recv_timeout(remaining.min(CANCEL_POLL)) {
                 Ok(Ok(address)) => {
-                    break request_catalog(
-                        address,
-                        &password,
-                        deadline.saturating_duration_since(Instant::now()),
-                    );
+                    break request_catalog(address, &password, workspace, deadline, cancel);
                 }
                 Ok(Err(error)) => break Err(error.into()),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -131,23 +128,56 @@ fn parse_listening_port(line: &str) -> Option<u16> {
 fn request_catalog(
     address: SocketAddrV4,
     password: &str,
-    remaining: Duration,
+    workspace: &Path,
+    deadline: Instant,
+    cancel: &AtomicBool,
 ) -> Result<Vec<OpenCodeCatalogModel>, String> {
-    if remaining.is_zero() {
-        return Err("OpenCode model discovery timed out".into());
-    }
+    let directory = workspace
+        .to_str()
+        .ok_or("OpenCode requires a Unicode project path")?;
     let client = zed_reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(zed_reqwest::redirect::Policy::none())
-        .connect_timeout(remaining.min(Duration::from_secs(3)))
-        .timeout(remaining.min(Duration::from_secs(15)))
+        .connect_timeout(Duration::from_secs(3))
         .build()
         .map_err(|_| "Could not start the OpenCode catalog client")?;
-    let response = client
-        .get(format!("http://{address}/api/model"))
-        .basic_auth("opencode", Some(password))
-        .send()
-        .map_err(|_| "Could not load OpenCode model catalog")?;
+    let get = |path, deadline: Instant| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("OpenCode model discovery timed out".into());
+        }
+        let mut url = url::Url::parse(&format!("http://{address}{path}"))
+            .expect("loopback address and static API path form a URL");
+        url.query_pairs_mut()
+            .append_pair("location[directory]", directory);
+        let response = client
+            .get(url)
+            .basic_auth("opencode", Some(password))
+            .timeout(remaining)
+            .send()
+            .map_err(|_| "Could not load OpenCode model catalog")?;
+        read_response(response)
+    };
+
+    // Like the OpenCode CLI, give the project's plugins time to activate before
+    // querying the catalog. A cold location can return a successful empty list.
+    let plugin_deadline = (Instant::now() + PLUGIN_TIMEOUT).min(deadline);
+    while Instant::now() < plugin_deadline {
+        check_cancelled(cancel)?;
+        match get("/api/plugin", plugin_deadline) {
+            Ok(plugins) if plugins["data"].as_array().is_some_and(Vec::is_empty) => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            _ => break,
+        }
+    }
+
+    check_cancelled(cancel)?;
+    let catalog = get("/api/model", deadline)?;
+    parse_models(&catalog).map_err(str::to_owned)
+}
+
+fn read_response(response: zed_reqwest::blocking::Response) -> Result<Value, String> {
     if !response.status().is_success() {
         return Err("Could not load OpenCode model catalog".into());
     }
@@ -159,8 +189,7 @@ fn request_catalog(
     if bytes.len() as u64 > MAX_CATALOG_BYTES {
         return Err("OpenCode model catalog is too large".into());
     }
-    let catalog = serde_json::from_slice(&bytes).map_err(|_| "Invalid OpenCode model catalog")?;
-    parse_models(&catalog).map_err(str::to_owned)
+    serde_json::from_slice(&bytes).map_err(|_| "Invalid OpenCode model catalog".into())
 }
 
 fn parse_models(catalog: &Value) -> Result<Vec<OpenCodeCatalogModel>, &'static str> {
@@ -231,6 +260,59 @@ mod tests {
                 .is_none()
         );
         assert!(parse_listening_port("server listening on http://127.0.0.1:0").is_none());
+    }
+
+    #[test]
+    fn waits_for_project_plugins_before_fetching_models() {
+        use std::{io::Write, net::TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!("bound to IPv4 loopback");
+        };
+        let server = thread::spawn(move || {
+            for (path, body) in [
+                ("plugin", r#"{"data":[]}"#),
+                ("plugin", r#"{"data":[{"id":"provider"}]}"#),
+                (
+                    "model",
+                    r#"{"data":[{"providerID":"local","id":"model","variants":[{"id":"high"}]}]}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = BufReader::new(&mut stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim_end(),
+                    format!("GET /api/{path}?location%5Bdirectory%5D=Project+%26+notes HTTP/1.1"),
+                );
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                )
+                .unwrap();
+            }
+        });
+        let models = request_catalog(
+            address,
+            "test",
+            Path::new("Project & notes"),
+            Instant::now() + TIMEOUT,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(models[0].id, "local/model");
+        assert_eq!(models[0].variants, ["high"]);
     }
 
     #[test]

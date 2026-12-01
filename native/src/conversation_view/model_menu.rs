@@ -553,7 +553,9 @@ impl ModelMenu {
         let retry_button = |id, label| {
             Button::new(id)
                 .small()
-                .ghost()
+                .outline()
+                .self_start()
+                .mt(px(4.))
                 .label(label)
                 .on_click(move |_, _, app| {
                     let _ = retry.update(app, |picker, cx| picker.load(cx));

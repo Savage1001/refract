@@ -35,13 +35,16 @@ function serveOpenCode(): void {
   if (username !== 'opencode' || !password) throw new Error('Missing synthetic OpenCode server configuration');
   const authorization = 'Basic ' + Buffer.from(username + ':' + password).toString('base64');
   const server = http.createServer((request, response) => {
-    if (request.method !== 'GET' || request.url !== '/api/model') {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    if (request.method !== 'GET' || !url.searchParams.get('location[directory]') ||
+        !['/api/plugin', '/api/model'].includes(url.pathname)) {
       response.writeHead(404).end();
     } else if (request.headers.authorization !== authorization) {
       response.writeHead(401).end();
     } else {
       response.writeHead(200, { 'Content-Type': 'application/json' });
-      response.end(JSON.stringify({ data: [openCodeModel] }));
+      const data = url.pathname === '/api/plugin' ? [{ id: 'opencode' }] : [openCodeModel];
+      response.end(JSON.stringify({ data }));
     }
   });
   server.listen(0, '127.0.0.1', () => {
