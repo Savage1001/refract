@@ -1,10 +1,11 @@
 use super::{Library, Palette};
 use gpui::{
     App, Context, Entity, KeyBinding, KeyDownEvent, PathPromptOptions, SharedString, Subscription,
-    WeakEntity, Window, actions, div, prelude::*, px, rgb, svg,
+    Window, actions, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
-    WindowExt,
+    Selectable, WindowExt,
+    button::{Button, ButtonVariants},
     dialog::DialogButtonProps,
     input::{Input, InputEvent, InputState},
     select::{Select, SelectItem, SelectState},
@@ -168,7 +169,7 @@ impl Library {
             select.set_selected_value(&folder, window, cx);
             select
         });
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. references.bib"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a name"));
         let error = Rc::new(RefCell::new(None::<String>));
         let clear_error = error.clone();
         let watch_input = cx.subscribe(&name, move |_, _, event: &InputEvent, cx| {
@@ -185,34 +186,91 @@ impl Library {
 
         let library = cx.weak_entity();
         let field = name.clone();
-        let alternatives = Rc::new(Cell::new(false));
+        let kind = Rc::new(Cell::new(ProjectEntryKind::File));
         window.open_alert_dialog(cx, move |dialog, _, app| {
             let submit = library.clone();
             let close = library.clone();
+            let palette = Palette::for_theme(app);
+            let selected = kind.get();
+            let (name_label, create_label) = match selected {
+                ProjectEntryKind::File => ("File name", "Create file"),
+                ProjectEntryKind::Folder => ("Folder name", "Create folder"),
+            };
+            let submit_kind = kind.clone();
+            let modes = [
+                ("create-file-mode", "File", ProjectEntryKind::File),
+                ("create-folder-mode", "Folder", ProjectEntryKind::Folder),
+            ]
+            .into_iter()
+            .map(|(id, label, option)| {
+                let kind = kind.clone();
+                let library = library.clone();
+                let error = error.clone();
+                panel_button(id, label, move |_, app| {
+                    if kind.replace(option) != option {
+                        error.borrow_mut().take();
+                        let _ = library.update(app, |_, cx| cx.notify());
+                    }
+                })
+                .selected(selected == option)
+                .toggled(selected == option)
+            });
+            let uploads = [
+                ("upload-files", Upload::Files),
+                ("upload-folder", Upload::Folder),
+            ]
+            .into_iter()
+            .map(|(id, upload)| {
+                let library = library.clone();
+                panel_button(id, upload.label(), move |window, app| {
+                    let _ =
+                        library.update(app, |library, cx| library.pick_upload(upload, window, cx));
+                })
+            });
             dialog
-                .title(crate::dialog_title("New file"))
+                .title(crate::dialog_title("Add to project"))
                 .confirm()
-                .button_props(DialogButtonProps::default().ok_text("Create file"))
+                .button_props(DialogButtonProps::default().ok_text(create_label))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .child("Folder")
-                        .child(Select::new(&destination))
-                        .child("File name")
-                        .child(Input::new(&field))
-                        .children(error.borrow().clone())
-                        .child(file_alternatives(
-                            &alternatives,
-                            &library,
-                            Palette::for_theme(app),
-                        )),
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(section_label("Destination", palette))
+                                .child(Select::new(&destination)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(section_label("Create new", palette))
+                                .child(div().flex().gap_2().children(modes))
+                                .child(section_label(name_label, palette))
+                                .child(Input::new(&field).aria_label(name_label))
+                                .children(error.borrow().clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(rgb(palette.border))
+                                .pt_3()
+                                .child(section_label("Upload existing", palette))
+                                .child(div().flex().gap_2().children(uploads)),
+                        ),
                 )
                 .on_ok(move |_, window, app| {
                     submit
                         .update(app, |library, cx| {
-                            library.submit_create_entry(ProjectEntryKind::File, window, cx)
+                            library.submit_create_entry(submit_kind.get(), window, cx)
                         })
                         .unwrap_or(true)
                 })
@@ -387,82 +445,22 @@ fn collect_folders(entries: &[ProjectEntry], folders: &mut Vec<FolderChoice>) {
     }
 }
 
-fn file_alternatives(
-    alternatives: &Rc<Cell<bool>>,
-    library: &WeakEntity<Library>,
-    palette: Palette,
-) -> impl IntoElement {
-    let toggle = library.clone();
-    let action = library.clone();
-    let shown = alternatives.get();
-    let alternatives = alternatives.clone();
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(alternative_button(
-            "file-alternatives",
-            "More file options",
-            palette,
-            move |_, app| {
-                alternatives.set(!alternatives.get());
-                let _ = toggle.update(app, |_, cx| cx.notify());
-            },
-        ))
-        .when(shown, |container| {
-            container
-                .child(alternative_button(
-                    "create-folder",
-                    "Create folder",
-                    palette,
-                    move |window, app| {
-                        let _ = action.update(app, |library, cx| {
-                            if library.submit_create_entry(ProjectEntryKind::Folder, window, cx) {
-                                library.entry_draft = None;
-                                window.close_dialog(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                ))
-                .children(
-                    [
-                        ("upload-files", Upload::Files),
-                        ("upload-folder", Upload::Folder),
-                    ]
-                    .into_iter()
-                    .map(|(id, upload)| {
-                        let library = library.clone();
-                        alternative_button(id, upload.label(), palette, move |window, app| {
-                            let _ = library
-                                .update(app, |library, cx| library.pick_upload(upload, window, cx));
-                        })
-                    }),
-                )
-        })
-}
-
-fn alternative_button(
+fn panel_button(
     id: &'static str,
     label: &'static str,
-    palette: Palette,
     activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
-) -> impl IntoElement {
+) -> Button {
     let keyboard = activate.clone();
-    div()
-        .id(id)
-        .debug_selector(|| id.to_owned())
-        .tab_index(0)
+    Button::new(id)
+        .outline()
+        .label(label)
         .key_context("FileCreationAlternative")
-        .cursor_pointer()
-        .rounded_md()
-        .px_2()
-        .py_1()
-        .hover(move |style| style.bg(rgb(palette.selection)))
-        .focus(move |style| style.bg(rgb(palette.selection)))
-        .child(label)
-        .on_click(move |_, window, app| activate(window, app))
         .on_action(move |_: &ActivateAlternative, window, app| keyboard(window, app))
+        .on_click(move |_, window, app| activate(window, app))
+}
+
+fn section_label(label: &'static str, palette: Palette) -> impl IntoElement {
+    div().text_sm().text_color(rgb(palette.muted)).child(label)
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
@@ -504,11 +502,24 @@ mod tests {
                 Some("Enter a file or folder name.")
             );
         });
+        // The creation modes precede the name field in tab order.
+        cx.simulate_keystrokes("shift-tab enter");
+        cx.update(|window, app| {
+            assert!(window.has_active_dialog(app));
+            assert!(
+                library
+                    .read(app)
+                    .entry_draft
+                    .as_ref()
+                    .unwrap()
+                    .error
+                    .borrow()
+                    .is_none()
+            );
+        });
+        cx.simulate_keystrokes("tab");
         cx.simulate_input("sections");
-        cx.simulate_keystrokes("tab enter");
-        assert!(cx.debug_bounds("upload-files").is_some());
-        assert!(cx.debug_bounds("upload-folder").is_some());
-        cx.simulate_keystrokes("tab enter");
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(folder.join("sections").is_dir());
         cx.update(|window, app| {

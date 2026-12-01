@@ -6,7 +6,7 @@ Use **Search** to filter project names in either library view. **Sort** offers n
 
 The library shows a first-page thumbnail after a project compiles. It reuses cached images when the PDF is unchanged. Documents over 64 MiB keep their existing thumbnail or use the TeX icon.
 
-Use **+** in Files to create a file at the project root or in a selected folder. Open **More file options** to create a folder. A folder’s **Add items** menu preselects that destination.
+Use **+** in Files to open **Add to project**. Choose a destination, select **File** or **Folder**, and enter a name. A folder's **Add items** menu preselects that destination.
 
 Right-click a file or folder or focus its row and press `Shift+F10` to open its actions. Open tabs, the root document, and comment references follow a renamed or moved path. Use **Deleted files** in the sidebar to restore files and folders to their original paths.
 
@@ -26,7 +26,7 @@ Use **Download file** to save a copy of a project file or **Export project ZIP**
 
 Open an image from the file tree to view it in its tab. Open a project PDF in a tab and use **Previous** and **Next** to browse its pages. Oversized or unsupported files show a preview message.
 
-Use **More file options** in the New file dialog to upload files or a folder into the selected project folder. Existing files at the destination are preserved.
+Under **Upload existing** in **Add to project**, choose **Upload file** or **Upload folder** to add items to the selected destination. Existing files at the destination are preserved.
 
 Use **Import** in the project library to open a ZIP archive. Select a root document when the archive has multiple candidates. **Import all** creates a separate project for each root in its own top-level folder.
 
