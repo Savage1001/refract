@@ -966,6 +966,15 @@ fn chat_button(
     cx: &Context<Library>,
     callback: impl Fn(&mut Library, &mut Window, &mut Context<Library>) + Clone + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    chat_button_base(id, palette, cx, callback).hover(move |style| style.bg(rgb(palette.selection)))
+}
+
+fn chat_button_base(
+    id: &'static str,
+    palette: Palette,
+    cx: &Context<Library>,
+    callback: impl Fn(&mut Library, &mut Window, &mut Context<Library>) + Clone + 'static,
+) -> gpui::Stateful<gpui::Div> {
     let keyboard = callback.clone();
     div()
         .id(id)
@@ -976,7 +985,6 @@ fn chat_button(
         .cursor_pointer()
         .text_size(px(12.))
         .text_color(rgb(palette.muted))
-        .hover(move |style| style.bg(rgb(palette.selection)))
         .focus(move |style| style.text_color(rgb(palette.focus)))
         .on_click(cx.listener(move |library, event, window, cx| {
             if matches!(

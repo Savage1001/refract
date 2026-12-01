@@ -1,5 +1,5 @@
 use super::{
-    ConversationPane, Library, Palette, chat_button,
+    ConversationPane, Library, Palette, chat_button, chat_button_base,
     models::{CHECKING_MODELS, ModelSelection},
 };
 use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
@@ -638,12 +638,25 @@ impl Library {
             .child(self.model_picker_button(pane, palette, cx));
         if let Some(running) = &pane.running {
             let stopping = running.cancel.load(Ordering::Acquire);
+            // Match T3 Code's default destructive color in each theme.
+            let stop_red = match gpui_component::Theme::global(cx).mode {
+                gpui_component::ThemeMode::Dark => 0xfb414a,
+                gpui_component::ThemeMode::Light => 0xfb2c36,
+            };
             actions.child(
-                chat_button("stop-chat", palette, cx, |library, _, cx| {
+                chat_button_base("stop-chat", palette, cx, |library, _, cx| {
                     library.cancel_assistant_turn(cx)
                 })
                 .aria_label(if stopping { "Stopping…" } else { "Stop" })
                 .track_focus(&running.stop_focus)
+                .bg(gpui::rgba((stop_red << 8) | 0xe6))
+                .hover(move |style| {
+                    if stopping {
+                        style.bg(gpui::rgba((stop_red << 8) | 0xe6))
+                    } else {
+                        style.bg(rgb(stop_red))
+                    }
+                })
                 .size(px(30.))
                 .flex()
                 .items_center()
@@ -657,7 +670,7 @@ impl Library {
                     })
                     .build(window, cx)
                 })
-                .child(div().size(px(10.)).rounded(px(2.)).bg(rgb(palette.muted))),
+                .child(div().size(px(10.)).rounded(px(2.)).bg(gpui::white())),
             )
         } else {
             let model_issue =
