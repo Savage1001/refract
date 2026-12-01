@@ -248,6 +248,8 @@ mod tests {
                 assert!(view.toasts[1].error);
             });
         });
+        cx.executor()
+            .advance_clock(crate::workspace_motion::LAYOUT_DURATION / 4);
         cx.refresh().unwrap();
         let dismiss = cx
             .debug_bounds(
@@ -257,10 +259,25 @@ mod tests {
         cx.simulate_click(dismiss.center(), Modifiers::none());
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                assert_eq!(view.toasts.len(), 1);
+                assert_eq!(view.toasts.len(), 2);
                 assert_eq!(view.toasts[0].message, "File downloaded");
+                assert!(view.toasts[1].exit_at <= cx.background_executor().now());
                 view.show_toast("Export blocked", true, window, cx);
             });
+        });
+        cx.executor().advance_clock(
+            crate::workspace_motion::LAYOUT_DURATION - std::time::Duration::from_millis(1),
+        );
+        cx.run_until_parked();
+        cx.update(|_, app| assert_eq!(library.read(app).toasts.len(), 3));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let view = library.read(app);
+            assert_eq!(view.toasts.len(), 2);
+            assert_eq!(view.toasts[0].message, "File downloaded");
+            assert_eq!(view.toasts[1].message, "Export blocked");
         });
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(2250));

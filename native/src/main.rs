@@ -107,13 +107,27 @@ use workspace_tools::{ToolsExpansion, WorkspaceTool};
 
 actions!(editor, [SaveSource]);
 
-const TOAST_FADE: Duration = Duration::from_millis(250);
-
 struct Toast {
     message: SharedString,
     error: bool,
-    fade_at: std::time::Instant,
+    enter_at: std::time::Instant,
+    enter_from: f32,
+    exit_at: std::time::Instant,
+    exit_from: f32,
+    height: Rc<Cell<Pixels>>,
     _expiry: Task<()>,
+}
+
+impl Toast {
+    fn visibility(&self, now: std::time::Instant) -> f32 {
+        if now >= self.exit_at {
+            self.exit_from
+                * (1. - workspace_motion::layout_progress(self.exit_at, now).unwrap_or(1.))
+        } else {
+            let progress = workspace_motion::layout_progress(self.enter_at, now).unwrap_or(1.);
+            self.enter_from + (1. - self.enter_from) * progress
+        }
+    }
 }
 
 struct SourceSave {
@@ -1113,46 +1127,78 @@ impl Library {
     ) {
         let message = message.into();
         let duration = Duration::from_secs(if error { 6 } else { 2 });
+        let now = cx.background_executor().now();
+        let existing = self
+            .toasts
+            .iter()
+            .position(|toast| toast.message == message);
+        let enter_from = existing.map_or(0., |index| self.toasts[index].visibility(now));
+        let height =
+            existing.map_or_else(Default::default, |index| self.toasts[index].height.clone());
+        let toast = Toast {
+            _expiry: Self::toast_expiry(message.clone(), duration, window, cx),
+            message,
+            error,
+            enter_at: now,
+            enter_from,
+            exit_at: now + duration,
+            exit_from: 1.,
+            height,
+        };
+        if let Some(index) = existing {
+            self.toasts[index] = toast;
+        } else {
+            self.toasts.push(toast);
+        }
+        let active = || self.toasts.iter().filter(|toast| toast.exit_at > now);
+        if active().count() > 3
+            && let Some(oldest) = active().next()
+        {
+            let message = oldest.message.clone();
+            self.dismiss_toast(&message, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toast_expiry(
+        message: SharedString,
+        hold: Duration,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         let executor = cx.background_executor();
-        let fade_at = executor.now() + duration;
-        let hold = executor.timer(duration);
+        let wake = executor.timer(hold);
         let expiry = executor.timer(
-            duration
-                + if cx.reduce_motion() {
-                    Duration::ZERO
-                } else {
-                    TOAST_FADE
-                },
+            hold + if cx.reduce_motion() {
+                Duration::ZERO
+            } else {
+                workspace_motion::LAYOUT_DURATION
+            },
         );
-        let expired_message = message.clone();
-        let task = cx.spawn_in(window, async move |library, cx| {
-            hold.await;
+        cx.spawn_in(window, async move |library, cx| {
+            wake.await;
             let _ = library.update_in(cx, |_, _, cx| cx.notify());
             expiry.await;
             let _ = library.update_in(cx, |library, _, cx| {
-                library
-                    .toasts
-                    .retain(|toast| toast.message != expired_message);
+                library.toasts.retain(|toast| toast.message != message);
                 cx.notify();
             });
-        });
-        let toast = Toast {
-            message,
-            error,
-            fade_at,
-            _expiry: task,
-        };
-        if let Some(existing) = self
+        })
+    }
+
+    fn dismiss_toast(&mut self, message: &SharedString, window: &Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if cx.reduce_motion() {
+            self.toasts.retain(|toast| &toast.message != message);
+        } else if let Some(toast) = self
             .toasts
             .iter_mut()
-            .find(|item| item.message == toast.message)
+            .find(|toast| &toast.message == message)
+            && now < toast.exit_at
         {
-            *existing = toast;
-        } else {
-            if self.toasts.len() == 3 {
-                self.toasts.remove(0);
-            }
-            self.toasts.push(toast);
+            toast.exit_from = toast.visibility(now);
+            toast.exit_at = now;
+            toast._expiry = Self::toast_expiry(message.clone(), Duration::ZERO, window, cx);
         }
         cx.notify();
     }
@@ -1164,26 +1210,29 @@ impl Library {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let now = cx.background_executor().now();
-        div()
-            .absolute()
-            .right(px(16.))
-            .bottom(px(16.))
-            .w(px(310.).min(window.viewport_size().width - px(32.)))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .children(self.toasts.iter().map(|toast| {
-                let opacity = if now < toast.fade_at {
-                    1.
-                } else if cx.reduce_motion() {
-                    0.
+        let mut stack_height = px(0.);
+        let cards: Vec<_> = self
+            .toasts
+            .iter()
+            .rev()
+            .map(|toast| {
+                let visibility = if cx.reduce_motion() {
+                    if now < toast.exit_at { 1. } else { 0. }
                 } else {
-                    let elapsed = now.duration_since(toast.fade_at);
-                    if elapsed < TOAST_FADE {
+                    let start = if now < toast.exit_at {
+                        toast.enter_at
+                    } else {
+                        toast.exit_at
+                    };
+                    if workspace_motion::layout_progress(start, now).is_some() {
                         window.request_animation_frame();
                     }
-                    (1. - elapsed.as_secs_f32() / TOAST_FADE.as_secs_f32()).max(0.)
+                    toast.visibility(now)
                 };
+                // Cards above this one follow its visible, measured height.
+                let height = toast.height.clone();
+                let bottom = stack_height - px(8.) * (1. - visibility);
+                stack_height += (height.get() + px(6.)) * visibility;
                 let status = rgb(if toast.error {
                     palette.error
                 } else if Theme::global(cx).mode == ThemeMode::Dark {
@@ -1192,9 +1241,35 @@ impl Library {
                     0x18744f
                 });
                 let message = toast.message.clone();
+                let close_icon = svg()
+                    .path("refract/close.svg")
+                    .size(px(12.))
+                    .text_color(rgb(palette.sidebar_muted));
+                let close = if now < toast.exit_at && visibility > 0. {
+                    Button::new("dismiss-toast")
+                        .ghost()
+                        .with_size(gpui_component::Size::Size(px(20.)))
+                        .size(px(20.))
+                        .px(px(0.))
+                        .accessibility_label("Dismiss notification")
+                        .child(close_icon)
+                        .on_click(cx.listener(move |library, _, window, cx| {
+                            library.dismiss_toast(&message, window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(close_icon)
+                        .into_any_element()
+                };
                 div()
-                    .id(message.clone())
-                    .relative()
+                    .id(toast.message.clone())
+                    .absolute()
+                    .bottom(bottom)
                     .w_full()
                     .overflow_hidden()
                     .flex()
@@ -1207,7 +1282,19 @@ impl Library {
                     .border_color(rgb(palette.input_border))
                     .bg(rgb(palette.surface))
                     .shadow_md()
-                    .opacity(opacity)
+                    .opacity(visibility)
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                if height.replace(bounds.size.height) != bounds.size.height {
+                                    window.request_animation_frame();
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .child(
                         div()
                             .absolute()
@@ -1231,26 +1318,16 @@ impl Library {
                             .id("toast-dismiss-target")
                             .debug_selector(|| format!("dismiss-toast/{}", toast.message))
                             .flex_shrink_0()
-                            .child(
-                                Button::new("dismiss-toast")
-                                    .ghost()
-                                    .with_size(gpui_component::Size::Size(px(20.)))
-                                    .size(px(20.))
-                                    .px(px(0.))
-                                    .accessibility_label("Dismiss notification")
-                                    .child(
-                                        svg()
-                                            .path("refract/close.svg")
-                                            .size(px(12.))
-                                            .text_color(rgb(palette.sidebar_muted)),
-                                    )
-                                    .on_click(cx.listener(move |library, _, _, cx| {
-                                        library.toasts.retain(|toast| toast.message != message);
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(close),
                     )
-            }))
+            })
+            .collect();
+        div()
+            .absolute()
+            .right(px(16.))
+            .bottom(px(16.))
+            .w(px(310.).min(window.viewport_size().width - px(32.)))
+            .children(cards.into_iter().rev())
     }
 
     fn schedule_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
