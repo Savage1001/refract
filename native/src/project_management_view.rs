@@ -95,7 +95,6 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.project_action_error = None;
         self.project_menu = None;
         self.project_action_source = source.as_ref().map(|(project, _)| project.id.clone());
         let action = match &source {
@@ -149,8 +148,12 @@ impl Library {
                         }
                     }
                     Err(error) => {
-                        library.project_action_error =
-                            Some(format!("Couldn’t {action} project. {error}"));
+                        library.show_toast(
+                            format!("Couldn’t {action} project. {error}"),
+                            true,
+                            window,
+                            cx,
+                        );
                         if library.selection.is_none()
                             && library.project_open_sequence == sequence
                             && let Some(focus) =
@@ -529,7 +532,7 @@ impl Library {
         }
         let name = name.to_owned();
         let project = selection.project.clone();
-        self.project_action_error = None;
+
         let path = self.projects_dir.clone();
         let rename = cx.background_executor().spawn(async move {
             let project = rename_project(&path, &project, &name)?;
@@ -548,10 +551,12 @@ impl Library {
                         }
                         library.set_projects(projects, cx);
                     }
-                    Err(error) => {
-                        library.project_action_error =
-                            Some(format!("Couldn’t rename project. {error}"))
-                    }
+                    Err(error) => library.show_toast(
+                        format!("Couldn’t rename project. {error}"),
+                        true,
+                        window,
+                        cx,
+                    ),
                 }
                 library.resume_navigation(window, cx);
                 cx.notify();

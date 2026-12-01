@@ -140,11 +140,15 @@ impl Library {
                     .is_some_and(|editor| editor.saved != editor.state.read(cx).value().as_ref())
         });
         if !ready || has_edits {
-            selection.file_action_error =
-                Some("Save pending changes before deleting this item.".into());
+            self.show_toast(
+                "Save pending changes before deleting this item.",
+                true,
+                window,
+                cx,
+            );
             return;
         }
-        selection.file_action_error = None;
+
         let project = selection.project.clone();
         let dir = self.projects_dir.clone();
         let operation = cx.background_executor().spawn(async move {
@@ -179,7 +183,7 @@ impl Library {
         let (entry, tree) = match result {
             Ok(moved) => moved,
             Err(error) => {
-                selection.file_action_error = Some(format!("Couldn’t delete item. {error}"));
+                self.show_toast(format!("Couldn’t delete item. {error}"), true, window, cx);
                 return;
             }
         };
