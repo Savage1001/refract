@@ -1,6 +1,5 @@
 use super::{BuildResult, BuildSettings, build_file, check_preview_cancel, invalid, recorder_path};
 use crate::{ProjectEntry, read_project_entries, source_path};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
@@ -16,7 +15,6 @@ const MAX_ENTRIES: usize = 3;
 const MAX_FILES: usize = 10_000;
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RECORDER_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_PDF_BYTES: u64 = 12 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(60);
 
 static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new());
@@ -27,7 +25,7 @@ pub(super) struct BuildKey {
     settings: BuildSettings,
     minute: i64,
     environment: Vec<(OsString, OsString)>,
-    files: BTreeMap<String, (FileStamp, [u8; 32])>,
+    files: BTreeMap<String, (FileStamp, blake3::Hash)>,
 }
 
 type Dependencies = BTreeMap<PathBuf, (PathBuf, FileStamp)>;
@@ -88,13 +86,8 @@ pub(super) fn record(
     build: &BuildResult,
     cancel: &AtomicBool,
 ) {
-    let Some(pdf) = build.pdf.as_deref() else {
-        return;
-    };
-    if build.exit_code != Some(0)
-        || !pdf.metadata().is_ok_and(|info| info.len() < MAX_PDF_BYTES)
-        || check_preview_cancel(cancel).is_err()
-    {
+    // The cache stores a path and stamps. The PDF itself stays on disk.
+    if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
         return;
     }
     if let Ok(dependencies) = dependencies(dir, output, &key.executable, cancel)
@@ -162,7 +155,7 @@ pub(super) fn build_key(
 fn read_sources(
     dir: &Path,
     entries: &[ProjectEntry],
-    files: &mut BTreeMap<String, (FileStamp, [u8; 32])>,
+    files: &mut BTreeMap<String, (FileStamp, blake3::Hash)>,
     remaining: &mut u64,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
@@ -181,7 +174,7 @@ fn read_sources(
         if before.size > *remaining {
             return Err(invalid("The project is too large to cache"));
         }
-        let mut hash = Sha256::new();
+        let mut hash = blake3::Hasher::new();
         let mut chunk = [0; 32 * 1024];
         loop {
             check_preview_cancel(cancel)?;
@@ -197,7 +190,7 @@ fn read_sources(
         if before != file_stamp(&build_file(&path)?)? {
             return Err(invalid("A project input changed during verification"));
         }
-        files.insert(entry.path.clone(), (before, hash.finalize().into()));
+        files.insert(entry.path.clone(), (before, hash.finalize()));
     }
     Ok(())
 }

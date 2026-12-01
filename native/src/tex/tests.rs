@@ -154,6 +154,10 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
                 ] {
                     fs::write(fixture.output.join(name), data)?;
                 }
+                File::options()
+                    .write(true)
+                    .open(fixture.output.join("main.pdf"))?
+                    .set_len(16 * 1024 * 1024)?;
                 fs::write(
                     fixture.output.join("main.fls"),
                     format!(
@@ -175,6 +179,8 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
     fs::write(&dependency, "change").unwrap();
     assert!(!compile(false, true));
     fs::write(fixture.dir.join("extra.tex"), "a newly visible file").unwrap();
+    assert!(!compile(false, true));
+    fs::write(fixture.output.join("main.pdf"), b"%PDF-replaced").unwrap();
     assert!(!compile(false, true));
     fs::remove_file(fixture.output.join("main.synctex.gz")).unwrap();
     assert!(!compile(false, true));
@@ -270,7 +276,40 @@ fn loads_engine_root_and_draft_mode_from_current_metadata() {
 
 #[test]
 fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
-    for (extra, passes) in [("", 1), ("OUTPUT extra.toc\n", 2), ("INPUT main.aux\n", 2)] {
+    let headings = concat!(
+        "\\@writefile{toc}{\\contentsline {section}{\\numberline {1}Results}{1}{}\\protected@file@percent }\r\n",
+        "\\@writefile{lof}{\\contentsline {figure}{\\numberline {1}Image with \\{braces\\}}{1}{}\\protected@file@percent }\r\n",
+        "\\@writefile{lot}{\\contentsline {table}{\\numberline {1}Measurements}{1}{}\\protected@file@percent }\r\n",
+    );
+    for (records, extra, warning, passes) in [
+        ("", "", "", 1),
+        (headings, "", "", 1),
+        (headings, "OUTPUT .refract-build/main.toc\n", "", 2),
+        (headings, "OUTPUT .refract-build/main.lof\n", "", 2),
+        (headings, "OUTPUT .refract-build/main.lot\n", "", 2),
+        (
+            headings,
+            "",
+            "LaTeX Warning: Rerun to get cross-references right.",
+            2,
+        ),
+        (r"\newlabel{figure}{{1}{2}}", "", "", 2),
+        (r"\@input{sections/chapter.aux}", "", "", 2),
+        (
+            r"\@writefile{custom}{\contentsline {x}{Title}{1}{}}",
+            "",
+            "",
+            2,
+        ),
+        (
+            r"\@writefile{toc}{\contentsline {section}{Title}{1}{}}\custom{extra}",
+            "",
+            "",
+            2,
+        ),
+        ("", "OUTPUT extra.toc\n", "", 2),
+        ("", "INPUT main.aux\n", "", 2),
+    ] {
         let project = Fixture::new();
         let mut actual = 0;
         let result = project
@@ -281,7 +320,8 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
                 actual += 1;
                 fs::write(
                     project.output.join("main.aux"),
-                    "\\relax\r\n\\gdef \\@abspage@last{1}\r\n",
+                    format!("\\relax\r\n{records}\r\n\\gdef \\@abspage@last{{1}}\r\n")
+                        .replace("\r\n\r\n", "\r\n"),
                 )
                 .unwrap();
                 fs::write(
@@ -292,7 +332,7 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
                 )
                 .unwrap();
                 fs::write(project.output.join("main.pdf"), b"%PDF-fixture").unwrap();
-                Ok(success("No file main.aux.\n"))
+                Ok(success(&format!("No file main.aux.\n{warning}\n")))
             })
             .unwrap();
         assert!(result.pdf.is_some());
@@ -405,6 +445,7 @@ fn compiles_with_the_configured_toolchain() {
         project.dir.join("main.tex"),
         r"\documentclass{article}
 \begin{document}
+\section{Illustrated results}
 \input{sections/résumé}
 \end{document}
 ",
@@ -423,6 +464,7 @@ fn compiles_with_the_configured_toolchain() {
         panic!("Compilation failed. {}", result.log);
     };
     assert_eq!(result.exit_code, Some(0));
+    assert_eq!(result.log.matches("This is pdfTeX").count(), 1);
     assert!(fs::read(pdf).unwrap().starts_with(b"%PDF-"));
     assert!(project.output.join("main.synctex.gz").is_file());
     let cached = compile_project(
@@ -457,4 +499,22 @@ fn compiles_with_the_configured_toolchain() {
     .unwrap();
     assert_eq!(source.file, "sections/résumé.tex");
     assert_eq!(source.line, 1);
+
+    fs::write(
+        project.dir.join("sections/résumé.tex"),
+        r"\typeout{Previous page count: \PreviousTotalPages}
+Total pages: \PreviousTotalPages",
+    )
+    .unwrap();
+    let pages = compile_project(
+        &project.projects,
+        &project.project,
+        &toolchain,
+        &AtomicBool::new(false),
+        true,
+    )
+    .unwrap();
+    assert_eq!(pages.exit_code, Some(0), "{}", pages.log);
+    assert_eq!(pages.log.matches("This is pdfTeX").count(), 2);
+    assert!(pages.log.contains("Previous page count: 1"));
 }
