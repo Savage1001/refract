@@ -135,12 +135,17 @@ struct SourceSave {
     explicit: bool,
 }
 
+const PROJECT_VIEW_WIDTH: f32 = 42.;
+const PROJECT_VIEW_HEIGHT: f32 = 30.;
+const PROJECT_VIEW_GAP: f32 = 2.;
+
 struct Library {
     projects_dir: PathBuf,
     projects: Option<io::Result<Vec<Project>>>,
     project_query: Entity<InputState>,
     project_scroll: ScrollHandle,
     project_list_fade: LayoutFade,
+    project_view_slide: Cell<Option<(std::time::Instant, f32, bool)>>,
     _project_query_events: Subscription,
     project_open_sequence: u64,
     project_library_task: Option<Task<()>>,
@@ -357,6 +362,7 @@ impl Library {
             project_query,
             project_scroll: ScrollHandle::new(),
             project_list_fade: LayoutFade::new(cx, 0.72),
+            project_view_slide: Cell::default(),
             _project_query_events: project_query_events,
             project_open_sequence: 0,
             project_library_task: None,
@@ -428,6 +434,7 @@ impl Library {
         }
         self.catalog.cancel_edit_scan();
         self.project_list_fade.stop();
+        self.project_view_slide.set(None);
         self.thumbnails.cancel();
         self.project_menu = None;
         self.entry_menu = None;
@@ -1858,17 +1865,7 @@ impl Library {
                     .child(self.project_search_field(palette))
                     .child(div().flex_1())
                     .child(self.catalog.sort_control(palette))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .border_1()
-                            .border_color(rgb(palette.border))
-                            .rounded_md()
-                            .child(self.view_toggle(false, "List", palette, cx))
-                            .child(self.view_toggle(true, "Grid", palette, cx)),
-                    )
+                    .child(self.project_view_switch(window, palette, cx))
                     .child(self.deleted_projects_button(palette, cx)),
             )
             .child(match &self.projects {
@@ -2038,6 +2035,51 @@ impl Library {
             ))
     }
 
+    fn project_view_switch(
+        &self,
+        window: &Window,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let position = if let Some(position) = self.project_view_slide_position(window, cx) {
+            window.request_animation_frame();
+            position
+        } else if self.catalog.is_grid() {
+            1.
+        } else {
+            0.
+        };
+        let offset = position * (PROJECT_VIEW_WIDTH + PROJECT_VIEW_GAP);
+        div()
+            .p(px(2.))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .rounded_md()
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .gap(px(PROJECT_VIEW_GAP))
+                    .child(
+                        div()
+                            .id("project-view-highlight")
+                            .debug_selector(|| "project-view-highlight".into())
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(offset))
+                            .w(px(PROJECT_VIEW_WIDTH))
+                            .h(px(PROJECT_VIEW_HEIGHT))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(palette.input_border))
+                            .bg(rgb(palette.surface))
+                            .shadow_sm(),
+                    )
+                    .child(self.view_toggle(false, "List", palette, cx))
+                    .child(self.view_toggle(true, "Grid", palette, cx)),
+            )
+    }
+
     fn view_toggle(
         &self,
         grid: bool,
@@ -2060,21 +2102,17 @@ impl Library {
             .rounded_md()
             .border_1()
             .border_color(gpui::transparent_black())
-            .w(px(42.))
-            .h(px(30.))
+            .w(px(PROJECT_VIEW_WIDTH))
+            .h(px(PROJECT_VIEW_HEIGHT))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(12.))
             .text_color(rgb(palette.muted))
-            .focus(move |style| style.bg(rgb(palette.selection)))
-            .hover(move |style| style.bg(rgb(palette.selection)))
+            .focus(move |style| style.border_color(rgb(palette.muted)))
+            .hover(move |style| style.text_color(rgb(palette.text)))
             .when(self.catalog.is_grid() == grid, |button| {
-                button
-                    .bg(rgb(palette.surface))
-                    .border_color(rgb(palette.input_border))
-                    .text_color(rgb(palette.text))
-                    .shadow_sm()
+                button.text_color(rgb(palette.text))
             })
             .child(label)
             .on_click(cx.listener(move |library, _, window, cx| {
@@ -2089,8 +2127,34 @@ impl Library {
             )
     }
 
+    fn project_view_slide_position(&self, window: &Window, cx: &App) -> Option<f32> {
+        let (start, from, destination) = self.project_view_slide.get()?;
+        if !cx.reduce_motion()
+            && window.is_visible()
+            && destination == self.catalog.is_grid()
+            && let Some(progress) =
+                workspace_motion::layout_progress(start, cx.background_executor().now())
+        {
+            let target = if destination { 1. } else { 0. };
+            return Some(from + (target - from) * progress);
+        }
+        self.project_view_slide.set(None);
+        None
+    }
+
     fn change_library_view(&mut self, grid: bool, window: &Window, cx: &mut Context<Self>) {
         if self.catalog.is_grid() != grid {
+            let slide = if !cx.reduce_motion() && window.is_visible() {
+                Some((
+                    cx.background_executor().now(),
+                    self.project_view_slide_position(window, cx)
+                        .unwrap_or(if grid { 0. } else { 1. }),
+                    grid,
+                ))
+            } else {
+                None
+            };
+            self.project_view_slide.set(slide);
             self.project_list_fade.restart(window, cx);
             self.set_library_grid(grid, cx);
         }
@@ -3770,6 +3834,13 @@ mod tests {
         click(cx, "clear-project-search");
         cx.update(|_, app| assert!(library.read(app).project_query.read(app).value().is_empty()));
         cx.simulate_input("PAPER");
+        cx.refresh().unwrap();
+        let list_bounds = cx.debug_bounds("List").unwrap();
+        let grid_bounds = cx.debug_bounds("Grid").unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-view-highlight").unwrap(),
+            list_bounds
+        );
         click(cx, "Grid");
         cx.update(|_, app| {
             assert!(library.read(app).catalog.is_grid());
@@ -3782,15 +3853,53 @@ mod tests {
             .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
         cx.update(|window, app| window.simulate_next_frame(app));
         let before = cx.update(|_, app| library.read(app).project_list_fade.current_opacity(app));
+        cx.refresh().unwrap();
+        let highlight = cx.debug_bounds("project-view-highlight").unwrap();
+        assert!(list_bounds.origin.x < highlight.origin.x);
+        assert!(highlight.origin.x < grid_bounds.origin.x);
         click(cx, "List");
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-view-highlight").unwrap(),
+            highlight
+        );
         cx.update(|_, app| {
             assert!(!library.read(app).catalog.is_grid());
             assert_eq!(
                 library.read(app).project_list_fade.current_opacity(app),
                 before
             );
-            app.set_reduce_motion(true);
         });
+        cx.executor()
+            .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        let reversing = cx.debug_bounds("project-view-highlight").unwrap();
+        assert!(list_bounds.origin.x < reversing.origin.x);
+        assert!(reversing.origin.x < highlight.origin.x);
+        cx.executor()
+            .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        assert_eq!(
+            cx.debug_bounds("project-view-highlight").unwrap(),
+            list_bounds
+        );
+
+        click(cx, "Grid");
+        cx.update(|_, app| app.set_reduce_motion(true));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-view-highlight").unwrap(),
+            grid_bounds
+        );
+        cx.update(|_, app| app.set_reduce_motion(false));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-view-highlight").unwrap(),
+            grid_bounds
+        );
+
+        cx.update(|_, app| app.set_reduce_motion(true));
+        click(cx, "List");
         click(cx, "Grid");
         cx.update(|_, app| {
             assert!(library.read(app).catalog.is_grid());
@@ -3803,6 +3912,11 @@ mod tests {
             );
             app.set_reduce_motion(false);
         });
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-view-highlight").unwrap(),
+            grid_bounds
+        );
         cx.simulate_keystrokes("tab tab enter");
         cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().expect("open project");
