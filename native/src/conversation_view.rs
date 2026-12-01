@@ -949,8 +949,7 @@ impl Library {
                     .clone()
                     .map(|error| div().text_color(rgb(palette.warning)).child(error)),
             )
-            .child(history)
-            .child(pane.assistant_status(palette))
+            .child(history.child(pane.assistant_status(palette)))
             .children(pane.composer.as_ref().map(|composer| {
                 self.conversation_composer(pane, composer, &previews, palette, window, cx)
             }))

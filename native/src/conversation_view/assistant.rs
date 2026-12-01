@@ -724,6 +724,12 @@ impl ConversationPane {
             })
             .when_some(progress, |status, text| {
                 status
+                    .debug_selector(|| "inline-assistant-status".into())
+                    .w_full()
+                    .border_l_2()
+                    .border_color(rgb(palette.accent))
+                    .pl_2()
+                    .py_1()
                     .text_size(px(12.))
                     .text_color(rgb(palette.muted))
                     .child(text)
@@ -799,7 +805,10 @@ mod tests {
             });
         });
         assert_status(cx, "Preparing…");
-        assert!(cx.debug_bounds("pending-assistant-prompt").is_some());
+        let prompt = cx.debug_bounds("pending-assistant-prompt").unwrap();
+        let status = cx.debug_bounds("inline-assistant-status").unwrap();
+        assert!(status.top() >= prompt.bottom());
+        assert!(status.bottom() < cx.debug_bounds("chat-input").unwrap().top());
         assert_eq!(
             cx.debug_bounds("conversation").unwrap().size.height,
             px(380.)
