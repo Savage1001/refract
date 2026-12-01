@@ -197,8 +197,7 @@ impl Library {
         } else {
             34.
         };
-        let zoom_group_width =
-            28. * 2. + 6. * 2. + zoom_readout_width + if show_labels { 36. } else { 0. };
+        let zoom_group_width = 28. * 2. + 6. * 2. + zoom_readout_width;
         Some(
             div()
                 .flex()
@@ -256,7 +255,6 @@ impl Library {
                         .items_center()
                         .gap(px(6.))
                         .ml(px(group_margin))
-                        .when(show_labels, |group| group.child(pdf_label("Zoom", palette)))
                         .child(
                             pdf_button(
                                 "pdf-zoom-out",
