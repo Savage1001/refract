@@ -1,4 +1,5 @@
 use super::{Library, Palette, PdfViewport, Zoom};
+use crate::workspace_motion::layout_progress;
 use gpui::{
     App, BoxShadow, Context, Entity, Focusable, KeyBinding, KeyDownEvent, Subscription, Window,
     actions, div, point, prelude::*, px, rgb, svg,
@@ -7,6 +8,49 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, SelectAll},
     tooltip::Tooltip,
 };
+
+use std::time::Instant;
+
+const PAGE_EDIT_WIDTH: f32 = 40.;
+const PAGE_SEPARATOR_WIDTH: f32 = 8.;
+const PAGE_READOUT_GAP: f32 = 3.;
+
+fn page_number_width(count: usize) -> f32 {
+    (count.max(1).ilog10() + 1) as f32 * 8. + 16.
+}
+
+pub(super) struct PageNumberMotion {
+    start: Instant,
+    from: f32,
+    to: f32,
+}
+
+impl PageNumberMotion {
+    fn width(&self, now: Instant) -> Option<f32> {
+        let progress = layout_progress(self.start, now)?;
+        Some(self.from + (self.to - self.from) * progress)
+    }
+}
+
+impl PdfViewport {
+    fn animate_page_number(&mut self, opening: bool, window: &Window, cx: &App) {
+        let compact = page_number_width(self.layout.pages.len());
+        let expanded = PAGE_EDIT_WIDTH.max(compact);
+        let (from, to) = if opening {
+            (compact, expanded)
+        } else {
+            (expanded, compact)
+        };
+        let previous = self.page_number_motion.take();
+        if !cx.reduce_motion() && window.is_visible() {
+            let start = cx.background_executor().now();
+            let from = previous
+                .and_then(|motion| motion.width(start))
+                .unwrap_or(from);
+            self.page_number_motion = Some(PageNumberMotion { start, from, to });
+        }
+    }
+}
 
 actions!(refract_pdf, [SubmitPage, CancelPage]);
 
@@ -76,7 +120,7 @@ impl Library {
         };
         let value = (preview.page + 1).to_string();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
-        let events = cx.subscribe_in(&input, window, |library, input, event, _, cx| {
+        let events = cx.subscribe_in(&input, window, |library, input, event, window, cx| {
             let Some(preview) = library
                 .selection
                 .as_mut()
@@ -92,7 +136,10 @@ impl Library {
                 return;
             };
             match event {
-                InputEvent::Blur => preview.page_edit = None,
+                InputEvent::Blur => {
+                    library.finish_pdf_page_edit(false, window, cx);
+                    return;
+                }
                 InputEvent::Change => edit.invalid = false,
                 _ => return,
             }
@@ -103,6 +150,7 @@ impl Library {
             invalid: false,
             _events: events,
         });
+        preview.animate_page_number(true, window, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         let focus = input.read(cx).focus_handle(cx);
         window.defer(cx, move |window, app| {
@@ -136,7 +184,7 @@ impl Library {
             .filter(|&index| (index as usize) < preview.layout.pages.len());
         if let Some(index) = index {
             preview.go_to_page(index, window);
-            self.close_pdf_page_edit(window, cx);
+            self.finish_pdf_page_edit(true, window, cx);
             self.start_pdf_frame(window, cx);
         } else {
             edit.invalid = true;
@@ -148,12 +196,22 @@ impl Library {
         }
     }
 
-    fn close_pdf_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_pdf_page_edit(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(selection) = &mut self.selection {
             let preview = &mut selection.build.preview;
-            preview.page_edit = None;
-            if let Some(focus) = &preview.page_focus {
+            let Some(edit) = preview.page_edit.take() else {
+                return;
+            };
+            preview.animate_page_number(false, window, cx);
+            if restore_focus && let Some(focus) = &preview.page_focus {
                 window.focus(focus, cx);
+            } else if edit.input.read(cx).focus_handle(cx).is_focused(window) {
+                window.blur(cx);
             }
             cx.notify();
         }
@@ -176,6 +234,7 @@ impl Library {
         &self,
         view: &PdfViewport,
         pane_width: f32,
+        window: &Window,
         palette: Palette,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
@@ -183,8 +242,12 @@ impl Library {
         if count == 0 {
             return None;
         }
+        let compact_page_width = page_number_width(count as usize);
+        let page_readout_width = PAGE_EDIT_WIDTH.max(compact_page_width)
+            + compact_page_width
+            + PAGE_SEPARATOR_WIDTH
+            + 2. * PAGE_READOUT_GAP;
         let narrow = pane_width <= 650.;
-        let show_labels = pane_width > 575.;
         let group_margin = if narrow { 6. } else { 12. };
         let zoom = view.zoom.percentage();
         let label = if view.zoom == Zoom::FitWidth {
@@ -213,8 +276,6 @@ impl Library {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.))
-                        .when(show_labels, |group| group.child(pdf_label("Page", palette)))
                         .child(
                             pdf_button(
                                 "pdf-prev",
@@ -231,9 +292,22 @@ impl Library {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .min_w(px(40.))
-                                .child(self.pdf_page_number(view, palette, cx))
-                                .child(format!(" / {count}")),
+                                .w(px(page_readout_width))
+                                .gap(px(PAGE_READOUT_GAP))
+                                .child(self.pdf_page_number(view, window, palette, cx))
+                                .child(
+                                    div()
+                                        .w(px(PAGE_SEPARATOR_WIDTH))
+                                        .text_center()
+                                        .text_color(rgb(palette.muted))
+                                        .child("/"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(compact_page_width))
+                                        .text_center()
+                                        .child(count.to_string()),
+                                ),
                         )
                         .child(
                             pdf_button(
@@ -327,9 +401,26 @@ impl Library {
     fn pdf_page_number(
         &self,
         view: &PdfViewport,
+        window: &Window,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let compact = page_number_width(view.layout.pages.len());
+        let target = if view.page_edit.is_some() {
+            PAGE_EDIT_WIDTH.max(compact)
+        } else {
+            compact
+        };
+        let width = view
+            .page_number_motion
+            .as_ref()
+            .filter(|_| !cx.reduce_motion() && window.is_visible())
+            .and_then(|motion| motion.width(cx.background_executor().now()))
+            .map(|width| {
+                window.request_animation_frame();
+                width
+            })
+            .unwrap_or(target);
         if let Some(edit) = &view.page_edit {
             return div()
                 .key_context("RefractPdfPage")
@@ -337,9 +428,18 @@ impl Library {
                     view.submit_pdf_page(window, cx);
                 }))
                 .on_action(cx.listener(|view, _: &CancelPage, window, cx| {
-                    view.close_pdf_page_edit(window, cx);
+                    view.finish_pdf_page_edit(true, window, cx);
                 }))
-                .rounded_sm()
+                .on_mouse_down_out(cx.listener(|view, _, window, cx| {
+                    view.finish_pdf_page_edit(false, window, cx);
+                }))
+                .id("pdf-page-edit")
+                .debug_selector(|| "pdf-page-edit".to_owned())
+                .flex_none()
+                .w(px(width))
+                .h(px(28.))
+                .overflow_hidden()
+                .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(if edit.invalid {
                     palette.warning
@@ -350,9 +450,16 @@ impl Library {
                     Input::new(&edit.input)
                         .aria_label("Go to compiled PDF page")
                         .appearance(false)
+                        .px(px(2.))
+                        .pt(px(0.))
+                        // Align the single-line editor baseline with the page button.
+                        .pb(px(6.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_center()
                         .tab_index(5)
-                        .h(px(24.))
-                        .w(px(36.)),
+                        .h_full()
+                        .w_full(),
                 )
                 .into_any_element();
         }
@@ -364,9 +471,13 @@ impl Library {
             cx,
             Self::edit_pdf_page,
         )
-        .min_w(px(28.))
+        .min_w(px(0.))
+        .w(px(width))
+        .border_1()
+        .border_color(rgb(palette.border))
         .text_center()
         .text_size(px(12.))
+        .line_height(px(16.))
         .child((view.page + 1).to_string())
         .when_some(view.page_focus.as_ref(), |button, focus| {
             button.track_focus(focus)
@@ -433,13 +544,6 @@ fn pdf_button(
         })
 }
 
-fn pdf_label(label: &'static str, palette: Palette) -> impl IntoElement {
-    div()
-        .text_size(px(11.))
-        .text_color(rgb(palette.muted))
-        .child(label)
-}
-
 fn pdf_icon(path: &'static str, palette: Palette) -> impl IntoElement {
     svg()
         .path(path)
@@ -470,9 +574,10 @@ fn fit_button(
 
 #[cfg(all(test, feature = "ui-tests", windows))]
 mod tests {
+    use super::PAGE_EDIT_WIDTH;
     use super::*;
     use crate::initialize_app;
-    use gpui::{Modifiers, TestAppContext};
+    use gpui::{Modifiers, TestAppContext, px};
     use gpui_component::Root;
     use refract_native::{Project, create_project, tex::BuildResult};
     use std::{fs, io, io::Write, path::Path, sync::atomic::AtomicBool};
@@ -567,8 +672,19 @@ mod tests {
             let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
             assert_eq!(preview.zoom.percentage(), 175);
         });
-        let page_button = cx.debug_bounds("pdf-current-page").unwrap().center();
+        let compact = cx.debug_bounds("pdf-current-page").unwrap();
+        let page_button = compact.center();
+        let next_button = cx.debug_bounds("pdf-next").unwrap();
         cx.simulate_click(page_button, Modifiers::none());
+        assert_eq!(cx.debug_bounds("pdf-next").unwrap(), next_button);
+        cx.executor()
+            .advance_clock(crate::workspace_motion::LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let editing = cx.debug_bounds("pdf-page-edit").unwrap();
+        assert!(editing.size.width > compact.size.width);
+        assert!(editing.size.width < px(PAGE_EDIT_WIDTH));
+        assert_eq!(cx.debug_bounds("pdf-next").unwrap(), next_button);
         cx.simulate_input("0");
         cx.simulate_keystrokes("enter");
         cx.update(|_, app| {
@@ -606,6 +722,16 @@ mod tests {
             assert_eq!(preview.page, 2);
             assert!(preview.page_edit.is_none());
             assert!(preview.page_focus.as_ref().unwrap().is_focused(window));
+        });
+        cx.simulate_click(page_button, Modifiers::none());
+        cx.simulate_input("1");
+        let outside = cx.debug_bounds("pdf-zoom-in").unwrap().center();
+        cx.simulate_click(outside, Modifiers::none());
+        cx.update(|_, app| {
+            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            assert_eq!(preview.page, 2);
+            assert!(preview.page_edit.is_none());
+            assert_eq!(preview.zoom.percentage(), 200);
         });
     }
 }

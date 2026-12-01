@@ -2280,6 +2280,7 @@ impl Library {
                 shell.child(self.compile_pane(
                     selection,
                     pane_width,
+                    window,
                     palette,
                     opacity.for_surface(Surface::PdfPages),
                     cx,
