@@ -182,6 +182,7 @@ impl Library {
         &self,
         selection: &Selection,
         pane_width: f32,
+        window: &Window,
         palette: Palette,
         pages_opacity: Option<f32>,
         cx: &Context<Self>,
@@ -288,7 +289,13 @@ impl Library {
                             )
                             .child(compile_label),
                     )
-                    .children(self.pdf_controls(&build.preview, pane_width - 1., palette, cx))
+                    .children(self.pdf_controls(
+                        &build.preview,
+                        pane_width - 1.,
+                        window,
+                        palette,
+                        cx,
+                    ))
                     .child(
                         preview_button(
                             "download-pdf",

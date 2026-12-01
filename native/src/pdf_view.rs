@@ -18,8 +18,8 @@ use std::{cell::Cell, collections::BTreeMap, io, ops::Range, rc::Rc, sync::Arc};
 
 mod controls;
 mod selection;
-use controls::PageEdit;
 pub(super) use controls::init;
+use controls::{PageEdit, PageNumberMotion};
 use selection::TextSelection;
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
@@ -74,6 +74,7 @@ pub(super) struct PdfViewport {
     scroll: ScrollHandle,
     page_focus: Option<FocusHandle>,
     page_edit: Option<PageEdit>,
+    page_number_motion: Option<PageNumberMotion>,
 }
 
 pub(super) struct RasterizedPage {
@@ -262,6 +263,7 @@ impl PdfViewport {
         self.release(window);
         self.measurement.set(None);
         self.page_edit = None;
+        self.page_number_motion = None;
         self.text_pages.clear();
         self.text_selection = None;
     }
