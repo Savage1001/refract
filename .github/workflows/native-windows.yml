@@ -309,7 +309,7 @@ jobs:
             echo 'The native workspace did not load the shared screenshot PDF' >&2
             exit 1
           fi
-          click 1221 69
+          click 1186 69 # Zoom in
           pdf_scrollbar='#d4d4d8'
           if [[ $theme == dark ]]; then pdf_scrollbar='#1e1e1e'; fi
           for attempt in {1..24}; do
@@ -338,7 +338,7 @@ jobs:
               exit 1
             fi
           done
-          click 1280 69
+          click 1252 69 # Fit width after zooming in
           click 1382 21
           click 1044 67
           comment_button='#1b4ed8'
