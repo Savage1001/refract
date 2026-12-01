@@ -203,7 +203,6 @@ impl Library {
         window: &Window,
         palette: Palette,
         pages_opacity: Option<f32>,
-        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let build = &selection.build;

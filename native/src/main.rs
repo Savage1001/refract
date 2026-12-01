@@ -2362,7 +2362,6 @@ impl Library {
                     window,
                     palette,
                     opacity.for_surface(Surface::PdfPages),
-                    window,
                     cx,
                 ))
             });
