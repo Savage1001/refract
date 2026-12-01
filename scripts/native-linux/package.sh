@@ -61,7 +61,7 @@ for library in libfontconfig1 libwayland-client0 libvulkan1; do
 done
 cat > "$payload/DEBIAN/control" <<CONTROL
 Package: refract
-Version: ${version//-/~}
+Version: ${version//-/"~"}
 Architecture: amd64
 Maintainer: $maintainer
 Section: editors
