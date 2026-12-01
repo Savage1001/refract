@@ -514,6 +514,7 @@ impl Library {
                 editor: None,
             });
         }
+        self.editor_find.reset_selection(cx);
         selection.file = Some(file.clone());
         if let Some(asset) = selection.asset_preview.take() {
             asset.release(window);
@@ -563,7 +564,7 @@ impl Library {
                         selection.file_search.pending_hit = None;
                         selection.focus_source_on_load = false;
                         tab.editor = None;
-                        library.editor_find.visible = false;
+                        library.editor_find.hide(cx);
                         cx.notify();
                         return;
                     }
@@ -599,7 +600,7 @@ impl Library {
                     }
                 }));
                 if tab.editor.as_ref().is_some_and(Result::is_err) {
-                    library.editor_find.visible = false;
+                    library.editor_find.hide(cx);
                 }
                 let has_source_destination = selection.pending_comment.is_some()
                     || selection.pending_source_jump.is_some()
@@ -685,7 +686,7 @@ impl Library {
                 self.open_file(path, window, cx);
             } else {
                 self.preview_task = None;
-                self.editor_find.visible = false;
+                self.editor_find.hide(cx);
                 self.commands.close();
                 self.outline.clear(window);
                 if let Some(asset) = selection.asset_preview.take() {
@@ -723,7 +724,7 @@ impl Library {
         self.divider_drag = None;
         self.entry_menu = None;
         self.preview_task = None;
-        self.editor_find.visible = false;
+        self.editor_find.hide(cx);
         self.commands.close();
         self.outline.clear(window);
         self.comments_task = None;

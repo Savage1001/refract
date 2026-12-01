@@ -4,7 +4,8 @@ use gpui::{
     KeyDownEvent, Pixels, Subscription, Window, actions, div, prelude::*, px, rgb,
 };
 use gpui_component::input::{
-    EditorState, Escape, Input, InputEvent, InputState, RopeExt, Search, SelectAll,
+    EditorState, Escape, Input, InputEvent, InputState, RangeDecoration, RangeDecorationCollection,
+    RangeDecorationStyle, RopeExt, Search, SelectAll,
 };
 use refract_native::editor_find::{FindDirection, FindQuery, FindResults};
 use std::ops::Range;
@@ -43,11 +44,28 @@ pub(super) struct EditorFind {
     anchor: usize,
     pattern: Option<FindQuery>,
     previous_selection: Option<Range<usize>>,
+    highlight: Option<RangeDecorationCollection>,
     status: String,
     _query_changed: Subscription,
 }
 
 impl EditorFind {
+    fn clear_highlight(&mut self, cx: &mut App) {
+        if let Some(highlight) = self.highlight.take() {
+            highlight.dispose(cx);
+        }
+    }
+
+    pub(super) fn reset_selection(&mut self, cx: &mut App) {
+        self.previous_selection = None;
+        self.clear_highlight(cx);
+    }
+
+    pub(super) fn hide(&mut self, cx: &mut App) {
+        self.visible = false;
+        self.reset_selection(cx);
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Library>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
         let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
@@ -66,6 +84,7 @@ impl EditorFind {
             anchor: 0,
             pattern: None,
             previous_selection: None,
+            highlight: None,
             status: String::new(),
             _query_changed: query_changed,
         }
@@ -108,7 +127,7 @@ impl Library {
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor_find.visible {
-            self.editor_find.visible = false;
+            self.editor_find.hide(cx);
             if let Some(editor) = self.active_editor() {
                 editor.update(cx, |editor, cx| editor.focus(window, cx));
             }
@@ -154,7 +173,7 @@ impl Library {
         self.editor_find.previous_selection = Some(selection.clone());
         let content = editor.read(cx).value();
         let results = self.find_in(content.as_ref(), FindDirection::Selection(selection));
-        self.update_find_status(&results, None, cx);
+        self.update_find_status(editor, &results, None, cx);
     }
 
     fn find_in(&self, content: &str, direction: FindDirection) -> FindResults {
@@ -204,15 +223,33 @@ impl Library {
                 cx,
             );
         }
-        self.update_find_status(&results, Some(edge), cx);
+        self.update_find_status(&editor, &results, Some(edge), cx);
     }
 
     fn update_find_status(
         &mut self,
+        editor: &Entity<EditorState>,
         results: &FindResults,
         edge: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(found) = &results.current {
+            let decorations = vec![
+                RangeDecoration::new(found.bytes.clone())
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(gpui::hsla(0.12, 0.95, 0.48, 0.35)),
+            ];
+            if let Some(highlight) = &self.editor_find.highlight {
+                highlight.set(decorations, cx);
+            } else {
+                self.editor_find.highlight = Some(editor.update(cx, |editor, cx| {
+                    editor.create_range_decorations_collection(decorations, cx)
+                }));
+            }
+        } else {
+            self.editor_find.clear_highlight(cx);
+        }
+
         let status = if let Some(found) = &results.current {
             format!("{} / {}", found.index, results.count)
         } else if results.count > 0 {
@@ -622,6 +659,10 @@ mod tests {
             let view = library.read(app);
             assert!(view.editor_find.visible);
             assert_eq!(view.editor_find.status, "1 / 2");
+            assert_eq!(
+                view.editor_find.highlight.as_ref().unwrap().get_ranges(app),
+                vec![0..6]
+            );
             assert!(
                 view.editor_find
                     .query
@@ -631,13 +672,21 @@ mod tests {
             );
         });
         cx.simulate_keystrokes("enter");
-        cx.update(|_, app| assert_eq!(library.read(app).editor_find.status, "2 / 2"));
+        cx.update(|_, app| {
+            let find = &library.read(app).editor_find;
+            assert_eq!(find.status, "2 / 2");
+            assert_eq!(
+                find.highlight.as_ref().unwrap().get_ranges(app),
+                vec![16..22]
+            );
+        });
         let wrap = cx.debug_bounds("wrap-search").unwrap();
         cx.simulate_click(wrap.center(), Modifiers::none());
         cx.simulate_keystrokes("f3");
         cx.update(|window, app| {
             let find = &library.read(app).editor_find;
             assert_eq!(find.status, "End of file");
+            assert!(find.highlight.is_none());
             let replacement = find.replacement.clone();
             replacement.update(app, |input, cx| {
                 input.set_value("$1", window, cx);
@@ -659,7 +708,15 @@ mod tests {
                     .is_focused(window)
             );
         });
+        cx.simulate_click(wrap.center(), Modifiers::none());
+        cx.simulate_keystrokes("f3");
+        let highlight = cx.update(|_, app| {
+            let highlight = library.read(app).editor_find.highlight.as_ref().unwrap();
+            assert_eq!(highlight.get_ranges(app), vec![0..6]);
+            highlight.clone()
+        });
         cx.simulate_keystrokes("escape");
+        cx.update(|_, app| assert!(highlight.get_ranges(app).is_empty()));
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-z"
         } else {
@@ -668,6 +725,7 @@ mod tests {
         cx.update(|_, app| {
             let view = library.read(app);
             assert!(!view.editor_find.visible);
+            assert!(view.editor_find.highlight.is_none());
             assert_eq!(
                 view.active_editor().unwrap().read(app).value().as_ref(),
                 "needle one\n🙂 needle two\n"
