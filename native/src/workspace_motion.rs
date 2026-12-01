@@ -19,6 +19,73 @@ pub(super) fn layout_progress(start: Instant, now: Instant) -> Option<f32> {
         .then(|| layout_ease(elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PaneSizes {
+    pub(super) left: f32,
+    pub(super) editor: f32,
+    pub(super) agent: f32,
+    pub(super) agent_top: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PaneSlide {
+    start: Instant,
+    from: PaneSizes,
+    to: PaneSizes,
+}
+
+impl PaneSlide {
+    fn sample(self, now: Instant) -> Option<PaneSizes> {
+        let progress = layout_progress(self.start, now)?;
+        let mix = |from, to| from + (to - from) * progress;
+        Some(PaneSizes {
+            left: mix(self.from.left, self.to.left),
+            editor: mix(self.from.editor, self.to.editor),
+            agent: mix(self.from.agent, self.to.agent),
+            agent_top: mix(self.from.agent_top, self.to.agent_top),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PaneTimeline {
+    previous: Option<(PaneVisibility, PaneSizes)>,
+    slide: Option<PaneSlide>,
+}
+
+impl PaneTimeline {
+    fn frame(
+        &mut self,
+        visible: PaneVisibility,
+        target: PaneSizes,
+        now: Instant,
+    ) -> Option<PaneSizes> {
+        if let Some((previous, sizes)) = self.previous.replace((visible, target)) {
+            if previous != visible {
+                let from = self
+                    .slide
+                    .and_then(|slide| slide.sample(now))
+                    .unwrap_or(sizes);
+                self.slide = (from != target).then_some(PaneSlide {
+                    start: now,
+                    from,
+                    to: target,
+                });
+            } else if sizes != target {
+                // Keep the current timeline when the sidebar or viewport changes.
+                if let Some(slide) = &mut self.slide {
+                    slide.to = target;
+                }
+            }
+        }
+        let frame = self.slide.and_then(|slide| slide.sample(now));
+        if frame.is_none() {
+            self.slide = None;
+        }
+        frame
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SidebarSlide {
     start: Instant,
@@ -217,6 +284,7 @@ impl Timeline {
 
 pub(super) struct WorkspaceMotion {
     timeline: Cell<Timeline>,
+    panes: Cell<PaneTimeline>,
     layout: Cell<Option<LayoutChange>>,
     tools_entry: Cell<bool>,
     last_tools_expanded: Cell<Option<bool>>,
@@ -231,6 +299,7 @@ impl WorkspaceMotion {
     pub(super) fn new(cx: &App) -> Self {
         Self {
             timeline: Cell::default(),
+            panes: Cell::default(),
             layout: Cell::default(),
             tools_entry: Cell::default(),
             last_tools_expanded: Cell::default(),
@@ -240,6 +309,27 @@ impl WorkspaceMotion {
             pdf_focus: cx.focus_handle(),
             chat_messages_focus: cx.focus_handle(),
         }
+    }
+
+    pub(super) fn pane_frame(
+        &self,
+        visible: PaneVisibility,
+        target: PaneSizes,
+        enabled: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Option<PaneSizes> {
+        if !enabled || cx.reduce_motion() || !window.is_visible() {
+            self.panes.set(PaneTimeline::default());
+            return None;
+        }
+        let mut timeline = self.panes.get();
+        let frame = timeline.frame(visible, target, cx.background_executor().now());
+        self.panes.set(timeline);
+        if frame.is_some() {
+            window.request_animation_frame();
+        }
+        frame
     }
 
     pub(super) fn request_layout(&self, focus_safe_surface: Option<Surface>) {
@@ -321,6 +411,61 @@ impl WorkspaceMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panes_reverse_and_retarget_from_the_current_geometry() {
+        let mut timeline = PaneTimeline::default();
+        let start = Instant::now();
+        let both = PaneVisibility::default();
+        let preview = PaneVisibility {
+            editor: false,
+            agent: false,
+            ..both
+        };
+        let agent = PaneVisibility {
+            editor: false,
+            preview: false,
+            ..both
+        };
+        let split = PaneSizes {
+            left: 500.,
+            editor: 400.,
+            agent: 300.,
+            agent_top: 0.,
+        };
+        let full_preview = PaneSizes {
+            left: 0.,
+            editor: 0.,
+            agent: 0.,
+            agent_top: 0.,
+        };
+        let full_agent = PaneSizes {
+            left: 1000.,
+            editor: 0.,
+            agent: 700.,
+            agent_top: 16.,
+        };
+
+        assert_eq!(timeline.frame(both, split, start), None);
+        assert_eq!(timeline.frame(preview, full_preview, start), Some(split));
+        let middle = start + LAYOUT_DURATION / 2;
+        let closing = timeline.frame(preview, full_preview, middle).unwrap();
+        assert!(closing.left > 0. && closing.left < split.left);
+        assert!(closing.editor > 0. && closing.editor < split.editor);
+        assert!(closing.agent > 0. && closing.agent < split.agent);
+        assert_eq!(timeline.frame(agent, full_agent, middle), Some(closing));
+
+        let reverse = middle + LAYOUT_DURATION / 2;
+        let resized_agent = PaneSizes {
+            left: 1100.,
+            ..full_agent
+        };
+        let opening = timeline.frame(agent, resized_agent, reverse).unwrap();
+        assert!(opening.left > closing.left && opening.left < resized_agent.left);
+        assert!(opening.agent > closing.agent && opening.agent < full_agent.agent);
+        assert_eq!(timeline.frame(both, split, reverse), Some(opening));
+        assert_eq!(timeline.frame(both, split, reverse + LAYOUT_DURATION), None);
+    }
 
     #[test]
     fn workspace_layout_takes_over_a_pdf_fade_at_its_current_opacity() {

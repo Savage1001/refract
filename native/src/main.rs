@@ -102,7 +102,7 @@ use sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarDisclosure, S
 use synctex_view::RunningSync;
 use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
-use workspace_motion::{LayoutFade, SidebarSlide, Surface, WorkspaceMotion};
+use workspace_motion::{LayoutFade, PaneSizes, SidebarSlide, Surface, WorkspaceMotion};
 use workspace_tools::{ToolsExpansion, WorkspaceTool};
 
 actions!(editor, [SaveSource]);
@@ -2365,6 +2365,46 @@ impl Library {
         let visible = self.displayed_panes(selection, width);
         let left = visible.editor || visible.agent;
         let split = left && (visible.preview || selection.tool.is_some());
+        let content_width = (width - sidebar_edge).max(0.);
+        let content_height =
+            (f32::from(window.viewport_size().height) - WORKSPACE_HEADER_HEIGHT).max(0.);
+        let margin = if width <= 800. { 10. } else { 16. };
+        let agent_height = if !visible.agent {
+            0.
+        } else if visible.editor {
+            (self.docked_agent_height(selection, window) + margin).min(content_height)
+        } else {
+            content_height
+        };
+        let target = PaneSizes {
+            left: if split {
+                editor_width
+            } else if left {
+                content_width
+            } else {
+                0.
+            },
+            editor: if visible.editor {
+                content_height - agent_height
+            } else {
+                0.
+            },
+            agent: agent_height,
+            agent_top: if visible.agent && !visible.editor {
+                margin
+            } else {
+                0.
+            },
+        };
+        let pane_slide = selection.workspace_motion.pane_frame(
+            visible,
+            target,
+            selection.tool.is_none(),
+            window,
+            cx,
+        );
+        let sizes = pane_slide.unwrap_or(target);
+        let preview_width = (content_width - sizes.left).max(0.);
         let opacity = selection
             .workspace_motion
             .frame(selection, visible, window, cx);
@@ -2378,31 +2418,64 @@ impl Library {
             .when_some(opacity.for_surface(Surface::Shell), |shell, opacity| {
                 shell.opacity(opacity)
             })
-            .when(left, |shell| {
+            .when(left || sizes.left > 0., |shell| {
                 shell.child(
                     div()
                         .flex()
                         .flex_col()
                         .min_w(px(0.))
                         .min_h(px(0.))
-                        .when(split, |pane| pane.w(px(editor_width)).flex_none())
-                        .when(!split, |pane| pane.flex_1())
-                        .when(visible.editor, |pane| {
-                            pane.child(self.source_pane(selection, width, palette, cx))
+                        .when(pane_slide.is_some(), |pane| {
+                            pane.w(px(sizes.left)).flex_none().overflow_hidden()
                         })
-                        .when(visible.agent, |pane| {
-                            pane.child(self.conversation_pane(
+                        .when(pane_slide.is_none() && split, |pane| {
+                            pane.w(px(editor_width)).flex_none()
+                        })
+                        .when(pane_slide.is_none() && !split, |pane| pane.flex_1())
+                        .when(visible.editor || sizes.editor > 0., |pane| {
+                            let editor = self.source_pane(selection, width, palette, cx);
+                            if pane_slide.is_some() {
+                                pane.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_h(px(0.))
+                                        .h(px(sizes.editor))
+                                        .overflow_hidden()
+                                        .child(editor),
+                                )
+                            } else {
+                                pane.child(editor)
+                            }
+                        })
+                        .when(visible.agent || sizes.agent > 0., |pane| {
+                            let conversation = self.conversation_pane(
                                 selection,
                                 visible.editor,
+                                pane_slide.is_some(),
                                 window,
                                 palette,
                                 opacity.for_surface(Surface::ChatMessages),
                                 cx,
-                            ))
+                            );
+                            if pane_slide.is_some() {
+                                pane.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_h(px(0.))
+                                        .h(px(sizes.agent))
+                                        .pt(px(sizes.agent_top))
+                                        .overflow_hidden()
+                                        .child(conversation),
+                                )
+                            } else {
+                                pane.child(conversation)
+                            }
                         }),
                 )
             })
-            .when(split, |shell| {
+            .when(split && pane_slide.is_none(), |shell| {
                 shell.child(self.workspace_divider(Divider::Editor, editor_width, palette, cx))
             })
             .when_some(selection.tool, |shell, tool| {
@@ -2414,21 +2487,31 @@ impl Library {
                     cx,
                 ))
             })
-            .when(visible.preview, |shell| {
-                let pane_width = if split {
-                    width - sidebar_edge - editor_width
-                } else {
-                    width - sidebar_edge
-                };
-                shell.child(self.compile_pane(
-                    selection,
-                    pane_width,
-                    window,
-                    palette,
-                    opacity.for_surface(Surface::PdfPages),
-                    cx,
-                ))
-            });
+            .when(
+                visible.preview || (pane_slide.is_some() && preview_width > 0.),
+                |shell| {
+                    let preview = self.compile_pane(
+                        selection,
+                        preview_width,
+                        window,
+                        palette,
+                        opacity.for_surface(Surface::PdfPages),
+                        cx,
+                    );
+                    if pane_slide.is_some() {
+                        shell.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .w(px(preview_width))
+                                .overflow_hidden()
+                                .child(preview),
+                        )
+                    } else {
+                        shell.child(preview)
+                    }
+                },
+            );
         let home = div()
             .id("home")
             .debug_selector(|| "workspace-home".into())
