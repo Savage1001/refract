@@ -315,6 +315,7 @@ impl Library {
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(border))
+            .bg(rgb(palette.surface))
             .when(input_focused, |form| {
                 form.shadow(vec![BoxShadow {
                     inset: false,
