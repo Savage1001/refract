@@ -1267,7 +1267,7 @@ impl Library {
                         .into_any_element()
                 };
                 div()
-                    .id(message.clone())
+                    .id(toast.message.clone())
                     .absolute()
                     .bottom(bottom)
                     .w_full()
