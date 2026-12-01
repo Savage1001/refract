@@ -233,7 +233,10 @@ mod tests {
 
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.save_queue.push_back("main.tex".into());
+                view.save_queue.push_back(crate::SourceSave {
+                    file: "main.tex".into(),
+                    explicit: false,
+                });
                 view.start_file_transfer(Transfer::Zip, window, cx);
                 view.save_queue.clear();
                 assert_eq!(view.toasts.len(), 2);

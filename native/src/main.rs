@@ -113,6 +113,11 @@ struct Toast {
     _expiry: Task<()>,
 }
 
+struct SourceSave {
+    file: String,
+    explicit: bool,
+}
+
 struct Library {
     projects_dir: PathBuf,
     projects: Option<io::Result<Vec<Project>>>,
@@ -153,7 +158,7 @@ struct Library {
     comment_drafts: HashMap<String, CommentDrafts>,
     save_task: Option<Task<()>>,
     toasts: Vec<Toast>,
-    save_queue: VecDeque<String>,
+    save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
     pdf_task: Option<Task<()>>,
     sync_task: Option<RunningSync>,
@@ -629,7 +634,7 @@ impl Library {
                     cx.notify();
                 }
                 if matches!(event, InputEvent::Change) {
-                    library.queue_save(&file, window, cx);
+                    library.queue_save(&file, false, window, cx);
                     library.sync_find_selection(&editor, true, window, cx);
                     library.refresh_outline(&editor, window, cx);
                 }
@@ -970,11 +975,11 @@ impl Library {
             .as_ref()
             .and_then(|selection| selection.file.clone())
         {
-            self.queue_save(&file, window, cx);
+            self.queue_save(&file, true, window, cx);
         }
     }
 
-    fn queue_save(&mut self, file: &str, window: &Window, cx: &mut Context<Self>) {
+    fn queue_save(&mut self, file: &str, explicit: bool, window: &Window, cx: &mut Context<Self>) {
         if let Some(selection) = &mut self.selection
             && selection.tabs.iter().any(|tab| {
                 tab.path == file
@@ -990,8 +995,17 @@ impl Library {
             selection.build.invalidate();
         }
         // Queue the path so later edits can share one write of the latest document.
-        if !self.save_queue.iter().any(|queued| queued == file) {
-            self.save_queue.push_back(file.to_owned());
+        if let Some(queued) = self
+            .save_queue
+            .iter_mut()
+            .find(|queued| queued.file == file)
+        {
+            queued.explicit |= explicit;
+        } else {
+            self.save_queue.push_back(SourceSave {
+                file: file.to_owned(),
+                explicit,
+            });
         }
         self.start_next_save(window, cx);
     }
@@ -1006,12 +1020,12 @@ impl Library {
         {
             return;
         }
-        let Some(selection) = &mut self.selection else {
-            self.save_queue.clear();
-            return;
-        };
-        let (file, expected, edited) = loop {
-            let Some(file) = self.save_queue.pop_front() else {
+        let (project, file, explicit, expected, edited) = loop {
+            let Some(selection) = &mut self.selection else {
+                self.save_queue.clear();
+                return;
+            };
+            let Some(SourceSave { file, explicit }) = self.save_queue.pop_front() else {
                 return;
             };
             let Some(document) = selection
@@ -1024,12 +1038,20 @@ impl Library {
             };
             let edited = document.state.read(cx).value();
             if document.saved == edited.as_ref() {
+                if explicit && document.save_error.is_none() {
+                    self.show_toast("File saved", false, window, cx);
+                }
                 continue;
             }
             document.save_error = None;
-            break (file, document.saved.clone(), edited.to_string());
+            break (
+                selection.project.clone(),
+                file,
+                explicit,
+                document.saved.clone(),
+                edited.to_string(),
+            );
         };
-        let project = selection.project.clone();
         let path = self.projects_dir.clone();
         let saved_file = file.clone();
         let save = cx.background_executor().spawn(async move {
@@ -1041,7 +1063,7 @@ impl Library {
             let _ = library.update_in(cx, |library, window, cx| {
                 library.save_task = None;
                 if result.is_err() {
-                    library.save_queue.retain(|queued| queued != &file);
+                    library.save_queue.retain(|queued| queued.file != file);
                 }
                 if let Some(selection) = &mut library.selection {
                     if let Some(document) = selection
@@ -1063,7 +1085,9 @@ impl Library {
                     }
                 }
                 if saved {
-                    library.show_toast("File saved", false, window, cx);
+                    if explicit {
+                        library.show_toast("File saved", false, window, cx);
+                    }
                     library.schedule_snapshot(window, cx);
                 }
                 library.start_next_save(window, cx);
@@ -3715,14 +3739,12 @@ mod tests {
             fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
             "An abstract\nA draft\n"
         );
-        cx.update(|_, app| {
-            assert!(
-                library
-                    .read(app)
-                    .toasts
-                    .iter()
-                    .any(|toast| toast.message == "File saved")
-            )
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                assert!(library.toasts.is_empty());
+                library.save_active_file(window, cx);
+                assert_eq!(library.toasts[0].message, "File saved");
+            });
         });
         cx.executor().advance_clock(Duration::from_secs(3));
         cx.run_until_parked();
