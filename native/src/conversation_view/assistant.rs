@@ -1,5 +1,5 @@
 use super::{
-    ConversationPane, Library, Palette, chat_button, chat_button_base,
+    ConversationPane, Library, Palette, chat_button_base,
     models::{CHECKING_MODELS, ModelSelection},
 };
 use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
@@ -684,18 +684,26 @@ impl Library {
                 && model_issue.is_none()
                 && self.project_writes_idle();
             actions.child(
-                chat_button("send", palette, cx, move |library, window, cx| {
+                chat_button_base("send", palette, cx, move |library, window, cx| {
                     if enabled {
                         library.send_assistant_turn(window, cx);
                     }
                 })
                 .aria_label("Send")
-                .size(px(36.))
+                .bg(rgb(if enabled {
+                    palette.accent
+                } else {
+                    palette.input_border
+                }))
+                .when(enabled, |button| {
+                    button.hover(move |style| style.bg(rgb(palette.accent_hover)))
+                })
+                .size(px(30.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .tab_stop(enabled)
-                .when(!enabled, |button| button.cursor_default().opacity(0.5))
+                .when(!enabled, |button| button.cursor_default())
                 .tooltip(move |window, cx| {
                     Tooltip::new(model_issue.unwrap_or("Send")).build(window, cx)
                 })
@@ -703,7 +711,11 @@ impl Library {
                     svg()
                         .path("refract/send.svg")
                         .size(px(16.))
-                        .text_color(rgb(palette.muted)),
+                        .text_color(if enabled {
+                            gpui::white()
+                        } else {
+                            rgb(palette.muted).into()
+                        }),
                 ),
             )
         }
