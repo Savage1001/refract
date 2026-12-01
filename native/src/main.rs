@@ -235,7 +235,10 @@ struct Selection {
     comments: Option<io::Result<Vec<Comment>>>,
     comment_error: Option<String>,
     pending_comment: Option<Comment>,
-    pending_source_jump: Option<refract_native::tex::synctex::SourcePosition>,
+    pending_source_jump: Option<(
+        refract_native::tex::synctex::SourcePosition,
+        Option<refract_native::pdf_raster::text::TextHit>,
+    )>,
     comment_status: Option<&'static str>,
     build: WorkspaceBuild,
 }
@@ -610,11 +613,11 @@ impl Library {
                     selection.comment_status =
                         Self::jump_to_comment(&editor.state, &comment, window, cx);
                 }
-                if let Some(target) = selection.pending_source_jump.take()
+                if let Some((target, word)) = selection.pending_source_jump.take()
                     && target.file == file
                     && let Some(Ok(editor)) = tab.editor.as_ref()
                 {
-                    Self::select_source_line(&editor.state, target.line, window, cx);
+                    Self::select_source_line(&editor.state, target.line, word.as_ref(), window, cx);
                 }
                 if let Some(hit) = selection.file_search.pending_hit.take()
                     && hit.file == file

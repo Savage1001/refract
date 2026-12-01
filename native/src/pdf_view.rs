@@ -751,6 +751,14 @@ fn render_page_slot(
                                     x: x.clamp(0., 1.) * point_width,
                                     y: y.clamp(0., 1.) * point_height,
                                 },
+                                library.selection.as_ref().and_then(|selection| {
+                                    selection
+                                        .build
+                                        .preview
+                                        .text_pages
+                                        .get(&index)?
+                                        .word_at(x as f32, y as f32)
+                                }),
                                 window,
                                 cx,
                             );
@@ -782,7 +790,7 @@ fn render_page_slot(
                                     x: point_width / 2.,
                                     y: point_height / 2.,
                                 });
-                            library.reverse_pdf_at(position, window, cx);
+                            library.reverse_pdf_at(position, None, window, cx);
                             cx.stop_propagation();
                         }
                     }),
