@@ -714,15 +714,7 @@ impl Library {
         }
     }
 
-    pub(super) fn conversation_pane(
-        &self,
-        selection: &Selection,
-        editor_shown: bool,
-        window: &Window,
-        palette: Palette,
-        messages_opacity: Option<f32>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn docked_agent_height(&self, selection: &Selection, window: &Window) -> f32 {
         let pane = &selection.conversation;
         let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let has_messages = pending.is_some()
@@ -735,10 +727,28 @@ impl Library {
                 })
             });
         let viewport = window.viewport_size();
+        self.workspace_layout.chat_height(
+            f32::from(viewport.width),
+            f32::from(viewport.height),
+            has_messages,
+        )
+    }
+
+    pub(super) fn conversation_pane(
+        &self,
+        selection: &Selection,
+        editor_shown: bool,
+        animated: bool,
+        window: &Window,
+        palette: Palette,
+        messages_opacity: Option<f32>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let pane = &selection.conversation;
+        let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
+        let viewport = window.viewport_size();
         let (width, viewport_height) = (f32::from(viewport.width), f32::from(viewport.height));
-        let height = self
-            .workspace_layout
-            .chat_height(width, viewport_height, has_messages);
+        let height = self.docked_agent_height(selection, window);
         let short = viewport_height <= 720.;
         let margin = if width <= 800. { 10. } else { 16. };
         let padding = if width <= 800. { 10. } else { 12. };
@@ -939,8 +949,11 @@ impl Library {
                 blur_radius: px(16.),
                 spread_radius: px(0.),
             }])
-            .when(editor_shown, |panel| panel.h(px(height)).flex_none())
-            .when(!editor_shown, |pane| {
+            .when(editor_shown && !animated, |panel| {
+                panel.h(px(height)).flex_none()
+            })
+            .when(animated, |panel| panel.flex_1().min_h(px(0.)))
+            .when(!editor_shown && !animated, |pane| {
                 pane.flex_1().min_h(px(0.)).mt(px(margin))
             })
             .child(header)
@@ -953,7 +966,7 @@ impl Library {
             .children(pane.composer.as_ref().map(|composer| {
                 self.conversation_composer(pane, composer, &previews, palette, window, cx)
             }))
-            .when(editor_shown, |panel| {
+            .when(editor_shown && !animated, |panel| {
                 panel.child(self.workspace_divider(Divider::Chat, height, palette, cx))
             })
     }
