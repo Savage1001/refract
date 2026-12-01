@@ -291,6 +291,7 @@ impl Library {
                     .right(gpui::relative(0.25))
                     .h(px(10.))
                     .cursor_row_resize()
+                    .group(id)
                     .child(
                         div()
                             .absolute()
@@ -299,13 +300,18 @@ impl Library {
                             .right(gpui::relative(0.4))
                             .h(px(2.))
                             .rounded(px(2.))
-                            .bg(rgb(palette.input_border)),
+                            .bg(rgb(palette.input_border))
+                            .group_hover(id, move |style| style.bg(rgb(palette.focus))),
                     )
             })
             .when(!horizontal, |handle| {
-                handle.w(px(6.)).h_full().mx(px(-3.)).cursor_col_resize()
+                handle
+                    .w(px(6.))
+                    .h_full()
+                    .mx(px(-3.))
+                    .cursor_col_resize()
+                    .hover(move |style| style.bg(rgb(palette.selection)))
             })
-            .hover(move |style| style.bg(rgb(palette.selection)))
             .focus(move |style| style.bg(rgb(palette.focus)))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
             .on_mouse_down(
