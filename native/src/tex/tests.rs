@@ -499,4 +499,22 @@ fn compiles_with_the_configured_toolchain() {
     .unwrap();
     assert_eq!(source.file, "sections/résumé.tex");
     assert_eq!(source.line, 1);
+
+    fs::write(
+        project.dir.join("sections/résumé.tex"),
+        r"\typeout{Previous page count: \PreviousTotalPages}
+Total pages: \PreviousTotalPages",
+    )
+    .unwrap();
+    let pages = compile_project(
+        &project.projects,
+        &project.project,
+        &toolchain,
+        &AtomicBool::new(false),
+        true,
+    )
+    .unwrap();
+    assert_eq!(pages.exit_code, Some(0), "{}", pages.log);
+    assert_eq!(pages.log.matches("This is pdfTeX").count(), 2);
+    assert!(pages.log.contains("Previous page count: 1"));
 }

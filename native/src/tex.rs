@@ -6,6 +6,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -13,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -918,6 +919,7 @@ fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str
     let aux = output.join("main.aux");
     let standard = ["main.aux", "main.log", "main.pdf", "main.xdv"].map(|name| output.join(name));
     let mut wrote_aux = false;
+    let mut sources = BTreeSet::new();
     for line in text.lines() {
         if let Some(input) = line.strip_prefix("INPUT ") {
             let path = recorder_path(dir, input);
@@ -927,6 +929,18 @@ fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str
                 && path != aux
             {
                 return false;
+            }
+            if path != aux
+                && !path.extension().is_some_and(|extension| {
+                    [
+                        "fmt", "tfm", "vf", "pfb", "otf", "ttf", "ttc", "pdf", "png", "jpg",
+                        "jpeg", "eps", "jbig2", "jb2",
+                    ]
+                    .iter()
+                    .any(|kind| extension.eq_ignore_ascii_case(kind))
+                })
+            {
+                sources.insert(path);
             }
         }
         if let Some(file) = line.strip_prefix("OUTPUT ") {
@@ -950,7 +964,29 @@ fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str
             }
         }
     }
-    wrote_aux
+    wrote_aux && !uses_previous_page_count(sources).unwrap_or(true)
+}
+
+fn uses_previous_page_count(sources: BTreeSet<PathBuf>) -> io::Result<bool> {
+    // LaTeX reads the previous page count from the aux file without warning
+    // when it is missing.
+    static PAGE_COUNT: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new("PreviousTotalPages|@abspage@last").unwrap());
+    let mut remaining = 4 * 1024 * 1024;
+    let mut contents = Vec::new();
+    for path in sources {
+        contents.clear();
+        build_file(&path.canonicalize()?)?
+            .take(remaining + 1)
+            .read_to_end(&mut contents)?;
+        remaining = remaining
+            .checked_sub(contents.len() as u64)
+            .ok_or_else(|| invalid("Too much source to check for previous page counts"))?;
+        if PAGE_COUNT.is_match(&contents) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn recorder_path(dir: &Path, name: &str) -> PathBuf {
