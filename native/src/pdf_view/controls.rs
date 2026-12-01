@@ -680,15 +680,16 @@ fn fit_button(
     active: bool,
     palette: Palette,
 ) -> impl IntoElement {
+    let color = rgb(if active { palette.text } else { palette.muted });
     button
         .w(px(FIT_SEGMENT_WIDTH))
         .h(px(FIT_SEGMENT_HEIGHT))
         .gap(px(4.))
         .text_size(px(11.))
         .aria_toggled(active.into())
-        .text_color(rgb(if active { palette.text } else { palette.muted }))
+        .text_color(color)
         .hover(move |style| style.text_color(rgb(palette.text)))
-        .child(svg().path(icon).size(px(14.)))
+        .child(svg().path(icon).size(px(14.)).text_color(color))
         .child(label)
 }
 
