@@ -1,5 +1,5 @@
 use super::{
-    ConversationPane, Library, Palette, chat_button,
+    ConversationPane, Library, Palette, chat_button, chat_button_base,
     models::{CHECKING_MODELS, ModelSelection},
 };
 use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
@@ -644,7 +644,7 @@ impl Library {
                 gpui_component::ThemeMode::Light => 0xfb2c36,
             };
             actions.child(
-                chat_button("stop-chat", palette, cx, |library, _, cx| {
+                chat_button_base("stop-chat", palette, cx, |library, _, cx| {
                     library.cancel_assistant_turn(cx)
                 })
                 .aria_label(if stopping { "Stopping…" } else { "Stop" })
