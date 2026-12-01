@@ -545,7 +545,6 @@ impl PdfViewport {
 
     pub(super) fn content(
         &self,
-        status: Option<&'static str>,
         palette: Palette,
         sync_ready: bool,
         selection: &Selection,
@@ -563,15 +562,6 @@ impl PdfViewport {
             .flex()
             .flex_col()
             .size_full()
-            .when_some(status, |pane, status| {
-                pane.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_color(rgb(palette.muted))
-                        .child(status),
-                )
-            })
             .children(
                 self.error
                     .clone()
