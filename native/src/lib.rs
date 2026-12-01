@@ -28,6 +28,18 @@ pub mod managed_codex;
 pub mod managed_tex;
 pub mod outline;
 pub mod pdf_raster;
+#[cfg(all(
+    test,
+    any(
+        feature = "pdf-links",
+        feature = "pdf-text",
+        all(
+            feature = "portable-pdf",
+            any(target_os = "linux", target_os = "macos")
+        )
+    )
+))]
+mod pdf_test_fixture;
 pub mod profile_path;
 pub mod project_catalog;
 mod project_entries;

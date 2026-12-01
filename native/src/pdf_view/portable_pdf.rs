@@ -5,20 +5,9 @@ use refract_native::{
     pdf_raster::{PageRequest, portable},
     tex::RetainedPdf,
 };
-use std::{io, sync::Arc};
+use std::io;
 
 pub(super) use portable::read_retained_page_sizes as read_page_sizes;
-
-pub(crate) fn render_asset_page(bytes: Arc<Vec<u8>>, index: u32) -> io::Result<RasterizedPage> {
-    raster_pdf_bytes(bytes, PageRequest::project_file(index))
-}
-
-pub(crate) fn raster_pdf_bytes(
-    bytes: Arc<Vec<u8>>,
-    request: PageRequest,
-) -> io::Result<RasterizedPage> {
-    build_frame(portable::render_bytes(bytes, request)?)
-}
 
 pub(super) fn raster_retained_pdf(
     document: &RetainedPdf,

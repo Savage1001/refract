@@ -4,7 +4,7 @@ use refract_native::{
     pdf_raster::{PageSize, page_layout},
     tex::RetainedPdf,
 };
-use std::{path::Path, sync::Arc, thread};
+use std::{path::Path, thread};
 use windows::{
     Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions},
     Graphics::Imaging::BitmapEncoder,
@@ -35,17 +35,6 @@ fn page_sizes(pdf: &PdfDocument) -> io::Result<Vec<PageSize>> {
             .collect()
     };
     read().map_err(io::Error::other)
-}
-
-pub(crate) fn render_asset_page(bytes: Arc<Vec<u8>>, index: u32) -> io::Result<RasterizedPage> {
-    raster_pdf_bytes(bytes, PageRequest::project_file(index))
-}
-
-pub(crate) fn raster_pdf_bytes(
-    bytes: Arc<Vec<u8>>,
-    request: PageRequest,
-) -> io::Result<RasterizedPage> {
-    raster_retained_pdf(&RetainedPdf::Bytes(bytes), request)
 }
 
 pub(super) fn raster_retained_pdf(
@@ -226,8 +215,9 @@ impl Drop for Apartment {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{raster_pdf_bytes, render_asset_page};
     use super::*;
-    use std::io::Write;
+    use std::sync::Arc;
 
     #[test]
     fn retries_an_oversized_winrt_bitmap_without_opening_a_window() {
@@ -261,31 +251,15 @@ mod tests {
 
     #[test]
     fn renders_and_fits_a_page_without_opening_a_window() {
-        let mut pdf = b"%PDF-1.4\n".to_vec();
         let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
-        let objects = [
+        let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 5 0 R >>".into(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << >> /Contents 5 0 R >>".into(),
             format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
         ];
-        let mut offsets = Vec::new();
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
-        }
-        let xref = pdf.len();
-        write!(pdf, "xref\n0 6\n0000000000 65535 f \n").unwrap();
-        for offset in offsets {
-            writeln!(pdf, "{offset:010} 00000 n ").unwrap();
-        }
-        writeln!(
-            pdf,
-            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
-        )
-        .unwrap();
-        let pdf = Arc::new(pdf);
+        let pdf = Arc::new(crate::pdf_test_fixture::document(&objects));
         let disk = tempfile::Builder::new()
             .suffix(".pdf")
             .tempfile()

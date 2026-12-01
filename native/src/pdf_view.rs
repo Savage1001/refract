@@ -857,15 +857,23 @@ mod windows_pdf;
 #[cfg(windows)]
 use windows_pdf::{raster_retained_pdf, read_page_sizes};
 
-#[cfg(windows)]
-pub(super) use windows_pdf::{raster_pdf_bytes, render_asset_page};
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use portable_pdf::{raster_pdf_bytes, render_asset_page};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use portable_pdf::{raster_retained_pdf, read_page_sizes};
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) fn render_asset_page(bytes: Arc<Vec<u8>>, index: u32) -> io::Result<RasterizedPage> {
+    raster_pdf_bytes(bytes, PageRequest::project_file(index))
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) fn raster_pdf_bytes(
+    bytes: Arc<Vec<u8>>,
+    request: PageRequest,
+) -> io::Result<RasterizedPage> {
+    raster_retained_pdf(&RetainedPdf::Bytes(bytes), request)
+}
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(super) fn render_asset_page(_: Arc<Vec<u8>>, _: u32) -> io::Result<RasterizedPage> {
@@ -909,11 +917,11 @@ mod tests {
         Project, create_project,
         tex::{BuildResult, disk_pdf_fixture},
     };
-    use std::{fs, io::Write, path::Path, sync::atomic::AtomicBool};
+    use std::{fs, path::Path, sync::atomic::AtomicBool};
 
     fn two_page_pdf() -> Vec<u8> {
         let text = "BT /F1 12 Tf 30 390 Td (Retained text) Tj ET\n";
-        let objects = [
+        let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R /Annots [7 0 R] >>".into(),
@@ -922,23 +930,7 @@ mod tests {
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
             "<< /Type /Annot /Subtype /Link /Rect [100 315 200 375] /Dest [4 0 R /Fit] >>".into(),
         ];
-        let mut bytes = b"%PDF-1.4\n".to_vec();
-        let mut offsets = Vec::new();
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(bytes.len());
-            writeln!(bytes, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
-        }
-        let xref = bytes.len();
-        writeln!(bytes, "xref\n0 8\n0000000000 65535 f ").unwrap();
-        for offset in offsets {
-            writeln!(bytes, "{offset:010} 00000 n ").unwrap();
-        }
-        writeln!(
-            bytes,
-            "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
-        )
-        .unwrap();
-        bytes
+        crate::pdf_test_fixture::document(&objects)
     }
 
     fn compile_then_fail(
