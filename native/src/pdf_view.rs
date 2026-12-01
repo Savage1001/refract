@@ -19,7 +19,7 @@ use std::{cell::Cell, collections::BTreeMap, io, ops::Range, rc::Rc, sync::Arc};
 mod controls;
 mod selection;
 pub(super) use controls::init;
-use controls::{PageEdit, PageNumberMotion};
+use controls::{FitIndicator, PageEdit, PageNumberMotion};
 use selection::TextSelection;
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
@@ -52,6 +52,7 @@ impl Zoom {
 pub(super) struct PdfViewport {
     page: u32,
     zoom: Zoom,
+    fit_indicator: Cell<Option<FitIndicator>>,
     sizes: Vec<PageSize>,
     links: Vec<Vec<PdfLink>>,
     text_pages: BTreeMap<u32, TextPage>,
