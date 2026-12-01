@@ -3017,6 +3017,19 @@ fn initialize_app(cx: &mut App) {
     )]);
 }
 
+fn quit_when_last_window_closes(cx: &mut App, instance: instance::Instance) {
+    let mut instance = Some(instance);
+    cx.on_window_closed(move |cx, _| {
+        if cx.windows().is_empty() {
+            // All guarded writes have finished. Release the profile before
+            // platform teardown so a new launch can open its own window.
+            drop(instance.take());
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos-parity")) {
@@ -3038,12 +3051,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initialize_app(cx);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         desktop_motion::watch(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        quit_when_last_window_closes(cx, instance);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let window = cx.open_window(
             WindowOptions {
@@ -3149,7 +3157,11 @@ mod tests {
         let saved = marker.clone();
         let (finish, wait) = async_channel::bounded::<()>(1);
 
-        cx.update(initialize_app);
+        let instance = instance::Instance::claim(profile.path()).unwrap().unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            quit_when_last_window_closes(app, instance);
+        });
         let mut library = None;
         let (_, view) = cx.add_window_view(|window, cx| {
             let app = cx.new(|cx| Library::new(projects, window, cx));
@@ -3181,6 +3193,7 @@ mod tests {
         finish.try_send(()).unwrap();
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(marker).unwrap(), "Saved");
+        assert!(instance::Instance::claim(profile.path()).unwrap().is_some());
         cx.update(|app| assert!(app.windows().is_empty()));
     }
 

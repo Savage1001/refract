@@ -13,8 +13,9 @@ const HANDOFF_TIMEOUT: Duration = Duration::from_secs(1);
 const HANDOFF_INTERVAL: Duration = Duration::from_millis(25);
 
 pub(super) struct Instance {
-    _watcher: RecommendedWatcher,
+    // Release the lock before the watcher is torn down.
     _lock: File,
+    _watcher: RecommendedWatcher,
     activations: Activations,
 }
 
