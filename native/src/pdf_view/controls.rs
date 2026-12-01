@@ -477,7 +477,7 @@ mod tests {
     use gpui::{Modifiers, TestAppContext};
     use gpui_component::Root;
     use refract_native::{Project, create_project, tex::BuildResult};
-    use std::{fs, io, io::Write, path::Path, sync::atomic::AtomicBool};
+    use std::{fs, io, path::Path, sync::atomic::AtomicBool};
 
     fn fixture_compile(
         projects: &Path,
@@ -486,10 +486,9 @@ mod tests {
         _: bool,
     ) -> io::Result<BuildResult> {
         let path = projects.join(&project.id).join(".refract-build/main.pdf");
-        let mut bytes = b"%PDF-1.4\n".to_vec();
         let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 900] /Resources << >> /Contents 6 0 R >>";
         let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
-        let objects = [
+        let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
             page.into(),
@@ -497,20 +496,7 @@ mod tests {
             page.into(),
             format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
         ];
-        let mut offsets = Vec::new();
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(bytes.len());
-            writeln!(bytes, "{} 0 obj\n{object}\nendobj", index + 1)?;
-        }
-        let xref = bytes.len();
-        write!(bytes, "xref\n0 7\n0000000000 65535 f \n")?;
-        for offset in offsets {
-            writeln!(bytes, "{offset:010} 00000 n ")?;
-        }
-        write!(
-            bytes,
-            "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-        )?;
+        let bytes = crate::pdf_test_fixture::document(&objects);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(&path, bytes)?;
         Ok(BuildResult {

@@ -57,6 +57,8 @@ mod instance;
 mod macos_capture;
 mod math_image;
 mod outline_view;
+#[cfg(all(test, any(windows, feature = "ui-tests")))]
+mod pdf_test_fixture;
 mod pdf_view;
 mod project_catalog_view;
 mod project_import_view;

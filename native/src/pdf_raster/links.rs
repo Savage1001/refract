@@ -4,16 +4,9 @@ use hayro_syntax::{
     object::{Array, Dict, Name, Object, Rect, String as PdfString},
     page::Page,
 };
-use std::{
-    fs::File,
-    io::{self, Read},
-    panic::AssertUnwindSafe,
-    path::Path,
-    sync::Arc,
-};
+use std::{io, panic::AssertUnwindSafe};
 use url::Url;
 
-const MAX_PDF_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_PAGE_LINKS: usize = 256;
 const MAX_DOCUMENT_LINKS: usize = 16_384;
 const MAX_DESTINATION_NODES: usize = 4096;
@@ -32,26 +25,6 @@ pub struct PdfLink {
 pub enum LinkTarget {
     Page(u32),
     External(String),
-}
-
-pub fn read_document_links(path: &Path) -> io::Result<Vec<Vec<PdfLink>>> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > MAX_PDF_BYTES {
-        return Err(invalid_pdf());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_PDF_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PDF_BYTES {
-        return Err(invalid_pdf());
-    }
-    document_links_from_bytes(Arc::new(bytes))
-}
-
-pub fn document_links_from_bytes(bytes: Arc<Vec<u8>>) -> io::Result<Vec<Vec<PdfLink>>> {
-    if bytes.len() as u64 > MAX_PDF_BYTES {
-        return Err(invalid_pdf());
-    }
-    document_links_from_data(bytes.into())
 }
 
 pub fn retained_document_links(document: &RetainedPdf) -> io::Result<Vec<Vec<PdfLink>>> {
@@ -277,11 +250,10 @@ fn search_destinations<'a>(
 mod tests {
     use super::*;
     use crate::tex::disk_pdf_fixture;
-    use std::io::Write;
+    use std::sync::Arc;
 
     #[test]
     fn parses_safe_pdf_links_and_maps_page_rectangles() {
-        let mut bytes = b"%PDF-1.4\n".to_vec();
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R /Names << /Dests << /Names [(chapter) [4 0 R /Fit]] >> >> >>",
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
@@ -291,23 +263,9 @@ mod tests {
             "<< /Type /Annot /Subtype /Link /Rect [20 70 40 90] /Dest (chapter) >>",
             "<< /Type /Annot /Subtype /Link /Rect [5 5 10 10] /A << /S /URI /URI (file:///tmp/private) >> >>",
         ];
-        let mut offsets = Vec::new();
-        for (index, object) in objects.into_iter().enumerate() {
-            offsets.push(bytes.len());
-            writeln!(bytes, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
-        }
-        let xref = bytes.len();
-        writeln!(bytes, "xref\n0 8\n0000000000 65535 f ").unwrap();
-        for offset in offsets {
-            writeln!(bytes, "{offset:010} 00000 n ").unwrap();
-        }
-        writeln!(
-            bytes,
-            "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
-        )
-        .unwrap();
+        let bytes = crate::pdf_test_fixture::document(&objects);
         let snapshot = disk_pdf_fixture(&bytes).unwrap();
-        let links = document_links_from_bytes(Arc::new(bytes)).unwrap();
+        let links = retained_document_links(&RetainedPdf::Bytes(Arc::new(bytes))).unwrap();
         assert_eq!(retained_document_links(&snapshot).unwrap(), links);
         assert_eq!(links.iter().map(Vec::len).collect::<Vec<_>>(), [2, 0]);
         assert_eq!(

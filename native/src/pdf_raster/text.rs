@@ -8,16 +8,8 @@ use hayro_interpret::{
     interpret_page,
     kurbo::{BezPath, Point, Rect, Vec2},
 };
-use std::{
-    fs::File,
-    io::{self, Read},
-    ops::Range,
-    panic::AssertUnwindSafe,
-    path::Path,
-    sync::Arc,
-};
+use std::{io, ops::Range, panic::AssertUnwindSafe};
 
-const FILE_LIMIT: u64 = 128 * 1024 * 1024;
 const GLYPH_LIMIT: usize = 30_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -97,26 +89,6 @@ impl TextPage {
 fn bounded_range(range: Range<usize>, limit: usize) -> Range<usize> {
     let end = range.end.min(limit);
     range.start.min(end)..end
-}
-
-pub fn read_page_text(path: &Path, index: u32) -> io::Result<TextPage> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > FILE_LIMIT {
-        return Err(invalid_pdf());
-    }
-    let mut bytes = Vec::new();
-    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > FILE_LIMIT {
-        return Err(invalid_pdf());
-    }
-    page_text_from_bytes(Arc::new(bytes), index)
-}
-
-pub fn page_text_from_bytes(bytes: Arc<Vec<u8>>, index: u32) -> io::Result<TextPage> {
-    if bytes.len() as u64 > FILE_LIMIT {
-        return Err(invalid_pdf());
-    }
-    page_text_from_data(bytes.into(), index)
 }
 
 pub fn retained_page_text(document: &RetainedPdf, index: u32) -> io::Result<TextPage> {
@@ -273,13 +245,13 @@ fn normalized(value: f64) -> f32 {
 mod tests {
     use super::*;
     use crate::tex::disk_pdf_fixture;
-    use std::io::Write;
+    use std::sync::Arc;
 
     #[test]
     fn extracts_text_and_geometry_from_a_compiled_page() {
         let resources = "<< /Font << /F1 5 0 R >> >>";
         let stream = "BT /F1 12 Tf 20 150 Td (Text selection) Tj 0 -20 Td (Second line) Tj ET\n";
-        let objects = [
+        let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
             format!(
@@ -288,25 +260,9 @@ mod tests {
             format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
         ];
-        let mut bytes = b"%PDF-1.4\n".to_vec();
-        let mut offsets = Vec::new();
-        for (index, object) in objects.into_iter().enumerate() {
-            offsets.push(bytes.len());
-            writeln!(bytes, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
-        }
-        let xref = bytes.len();
-        writeln!(bytes, "xref\n0 6\n0000000000 65535 f ").unwrap();
-        for offset in offsets {
-            writeln!(bytes, "{offset:010} 00000 n ").unwrap();
-        }
-        writeln!(
-            bytes,
-            "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
-        )
-        .unwrap();
-
+        let bytes = crate::pdf_test_fixture::document(&objects);
         let snapshot = disk_pdf_fixture(&bytes).unwrap();
-        let memory_page = page_text_from_bytes(Arc::new(bytes), 0).unwrap();
+        let memory_page = retained_page_text(&RetainedPdf::Bytes(Arc::new(bytes)), 0).unwrap();
         let disk_page = retained_page_text(&snapshot, 0).unwrap();
         for page in [memory_page, disk_page] {
             assert_eq!(page.text(0..page.len()), "Text selection\nSecond line");
