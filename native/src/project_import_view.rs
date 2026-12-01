@@ -55,6 +55,7 @@ impl Library {
 
     fn import_project_button(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
         let enabled = self.can_create_project();
+        let foreground = rgb(if enabled { palette.text } else { palette.muted });
         div()
             .id("import-zip")
             .role(gpui::Role::Button)
@@ -70,7 +71,7 @@ impl Library {
             .mr(px(9.))
             .gap(px(6.))
             .text_size(px(13.))
-            .text_color(rgb(palette.muted))
+            .text_color(foreground)
             .tooltip(|window, cx| {
                 gpui_component::tooltip::Tooltip::new("Import ZIP").build(window, cx)
             })
@@ -78,7 +79,7 @@ impl Library {
                 svg()
                     .path("refract/import.svg")
                     .size(px(18.))
-                    .text_color(rgb(palette.muted)),
+                    .text_color(foreground),
             )
             .child("Import ZIP")
             .when(!enabled, |button| button.opacity(0.5))
