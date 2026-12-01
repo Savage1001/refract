@@ -221,7 +221,7 @@ impl Library {
                     status,
                     palette,
                     build.pdf().is_some() && self.sync_task.is_none(),
-                    &selection.workspace_motion.pdf_focus,
+                    selection,
                     pages_opacity,
                     cx,
                 )
