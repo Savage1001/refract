@@ -11,7 +11,7 @@ use gpui_component::{
 
 use std::time::Instant;
 
-const PAGE_EDIT_WIDTH: f32 = 52.;
+const PAGE_EDIT_WIDTH: f32 = 40.;
 const PAGE_SEPARATOR_WIDTH: f32 = 8.;
 const PAGE_READOUT_GAP: f32 = 3.;
 
@@ -248,7 +248,6 @@ impl Library {
             + PAGE_SEPARATOR_WIDTH
             + 2. * PAGE_READOUT_GAP;
         let narrow = pane_width <= 650.;
-        let show_labels = pane_width > 575.;
         let group_margin = if narrow { 6. } else { 12. };
         let zoom = view.zoom.percentage();
         let label = if view.zoom == Zoom::FitWidth {
@@ -277,7 +276,6 @@ impl Library {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(2.))
                         .child(
                             pdf_button(
                                 "pdf-prev",
@@ -453,6 +451,11 @@ impl Library {
                         .aria_label("Go to compiled PDF page")
                         .appearance(false)
                         .px(px(2.))
+                        .pt(px(0.))
+                        // Align the single-line editor baseline with the page button.
+                        .pb(px(6.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
                         .text_center()
                         .tab_index(5)
                         .h_full()
@@ -474,6 +477,7 @@ impl Library {
         .border_color(rgb(palette.border))
         .text_center()
         .text_size(px(12.))
+        .line_height(px(16.))
         .child((view.page + 1).to_string())
         .when_some(view.page_focus.as_ref(), |button, focus| {
             button.track_focus(focus)
@@ -538,13 +542,6 @@ fn pdf_button(
                     }),
                 )
         })
-}
-
-fn pdf_label(label: &'static str, palette: Palette) -> impl IntoElement {
-    div()
-        .text_size(px(11.))
-        .text_color(rgb(palette.muted))
-        .child(label)
 }
 
 fn pdf_icon(path: &'static str, palette: Palette) -> impl IntoElement {
