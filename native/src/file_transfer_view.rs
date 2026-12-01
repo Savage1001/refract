@@ -30,6 +30,14 @@ impl Transfer {
         }
     }
 
+    fn success_message(&self) -> &'static str {
+        match self {
+            Self::File(_) => "File downloaded",
+            Self::Zip => "Project exported",
+            Self::Pdf(_) => "PDF downloaded",
+        }
+    }
+
     fn write(self, projects: &Path, project: &Project, destination: &Path) -> io::Result<()> {
         match self {
             Self::File(path) => download_project_file(projects, project, &path, destination),
@@ -117,13 +125,16 @@ impl Library {
         };
         let action = transfer.operation();
         if !ready || has_edits {
-            selection.file_action_error = Some(format!(
-                "Couldn’t {action}. Save pending changes and try again."
-            ));
+            self.show_toast(
+                format!("Couldn’t {action}. Save pending changes and try again."),
+                true,
+                window,
+                cx,
+            );
             cx.notify();
             return;
         }
-        selection.file_action_error = None;
+
         let project = selection.project.clone();
         let id = project.id.clone();
         let projects = self.projects_dir.clone();
@@ -135,6 +146,7 @@ impl Library {
                 .unwrap_or_default()
         };
         let destination = cx.prompt_for_new_path(&directory, Some(transfer.suggested_name()));
+        let success = transfer.success_message();
         let executor = cx.background_executor().clone();
         self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
             let result = match destination.await {
@@ -143,20 +155,31 @@ impl Library {
                         .spawn(async move {
                             transfer
                                 .write(&projects, &project, &path)
+                                .map(|()| Some(success))
                                 .map_err(|error| error.to_string())
                         })
                         .await
                 }
                 Ok(Err(error)) => Err(error.to_string()),
-                Ok(Ok(None)) | Err(_) => Ok(()),
+                Ok(Ok(None)) | Err(_) => Ok(None),
             };
             let _ = library.update_in(cx, |library, window, cx| {
                 library.entry_write_task = None;
-                if let Err(error) = result
-                    && let Some(selection) = &mut library.selection
-                    && selection.project.id == id
+                if library
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.project.id == id)
                 {
-                    selection.file_action_error = Some(format!("Couldn’t {action}. {error}"));
+                    match result {
+                        Ok(Some(message)) => library.show_toast(message, false, window, cx),
+                        Ok(None) => {}
+                        Err(error) => library.show_toast(
+                            format!("Couldn’t {action}. {error}"),
+                            true,
+                            window,
+                            cx,
+                        ),
+                    }
                 }
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
@@ -208,6 +231,33 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(fs::read(download).unwrap(), [0, 255]);
 
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.save_queue.push_back("main.tex".into());
+                view.start_file_transfer(Transfer::Zip, window, cx);
+                view.save_queue.clear();
+                assert_eq!(view.toasts.len(), 2);
+                assert_eq!(view.toasts[0].message, "File downloaded");
+                assert_eq!(
+                    view.toasts[1].message,
+                    "Couldn’t export project. Save pending changes and try again."
+                );
+                assert!(view.toasts[1].error);
+            });
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(2250));
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let view = library.read(app);
+            assert_eq!(view.toasts.len(), 1);
+            assert!(view.toasts[0].error);
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(4));
+        cx.run_until_parked();
+        cx.update(|_, app| assert!(library.read(app).toasts.is_empty()));
+
         let button = cx.debug_bounds("export-project").unwrap();
         cx.simulate_click(button.center(), Modifiers::none());
         cx.simulate_new_path_selection(|_| None);
@@ -215,7 +265,7 @@ mod tests {
         cx.update(|_, app| {
             let view = library.read(app);
             assert!(view.entry_write_task.is_none());
-            assert!(view.selection.as_ref().unwrap().file_action_error.is_none());
+            assert!(view.toasts.iter().all(|toast| !toast.error));
         });
         cx.simulate_keystrokes("enter");
         let zip = profile.path().join("paper.zip");
@@ -224,5 +274,6 @@ mod tests {
         let mut archive = ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
         assert!(archive.by_name("attachment.bin").is_ok());
         assert!(archive.by_name("main.tex").is_ok());
+        cx.update(|_, app| assert_eq!(library.read(app).toasts[0].message, "Project exported"));
     }
 }

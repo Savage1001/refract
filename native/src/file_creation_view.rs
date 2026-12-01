@@ -255,9 +255,6 @@ impl Library {
         if !self.project_writes_ready() {
             return false;
         }
-        if let Some(selection) = &mut self.selection {
-            selection.file_action_error = None;
-        }
         let id = project.id.clone();
         let projects = self.projects_dir.clone();
         let create = cx.background_executor().spawn(async move {
@@ -289,8 +286,12 @@ impl Library {
                             } else {
                                 "folder"
                             };
-                            selection.file_action_error =
-                                Some(format!("Couldn’t create {item}. {error}"));
+                            library.show_toast(
+                                format!("Couldn’t create {item}. {error}"),
+                                true,
+                                window,
+                                cx,
+                            );
                         }
                     }
                 }
@@ -354,7 +355,6 @@ impl Library {
                     if let Some(tree) = tree {
                         library.tree_task = None;
                         selection.set_tree(tree);
-                        selection.file_action_error = None;
                         selection.build.invalidate();
                     }
                     if let Some(error) = error {
@@ -363,7 +363,7 @@ impl Library {
                         } else {
                             "upload folder"
                         };
-                        selection.file_action_error = Some(format!("Couldn’t {action}. {error}"));
+                        library.show_toast(format!("Couldn’t {action}. {error}"), true, window, cx);
                     }
                 }
                 library.start_next_save(window, cx);

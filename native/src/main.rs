@@ -104,6 +104,15 @@ use workspace_tools::{ToolsExpansion, WorkspaceTool};
 
 actions!(editor, [SaveSource]);
 
+const TOAST_FADE: Duration = Duration::from_millis(250);
+
+struct Toast {
+    message: SharedString,
+    error: bool,
+    fade_at: std::time::Instant,
+    _expiry: Task<()>,
+}
+
 struct Library {
     projects_dir: PathBuf,
     projects: Option<io::Result<Vec<Project>>>,
@@ -121,7 +130,7 @@ struct Library {
     deleted_projects_focus: FocusHandle,
     deleted_projects_dialog: Option<Rc<RefCell<DeletedProjectsDialog>>>,
     project_rename_task: Option<Task<()>>,
-    project_action_error: Option<String>,
+
     project_name_focus: FocusHandle,
     keyboard_focus: bool,
     rename_draft: Option<RenameDraft>,
@@ -143,6 +152,7 @@ struct Library {
     comment_write_task: Option<Task<()>>,
     comment_drafts: HashMap<String, CommentDrafts>,
     save_task: Option<Task<()>>,
+    toasts: Vec<Toast>,
     save_queue: VecDeque<String>,
     build_task: Option<RunningBuild>,
     pdf_task: Option<Task<()>>,
@@ -174,7 +184,7 @@ struct Selection {
     project: Project,
     tree: Option<io::Result<Vec<ProjectEntry>>>,
     file_thumbnails: FileThumbnails,
-    file_action_error: Option<String>,
+
     expanded_folders: HashSet<String>,
     sidebar_disclosure: SidebarDisclosure,
     sidebar_fade: LayoutFade,
@@ -336,7 +346,7 @@ impl Library {
             deleted_projects_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             deleted_projects_dialog: None,
             project_rename_task: None,
-            project_action_error: None,
+
             project_name_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             keyboard_focus: false,
             rename_draft: None,
@@ -358,6 +368,7 @@ impl Library {
             comment_write_task: None,
             comment_drafts: HashMap::new(),
             save_task: None,
+            toasts: Vec::new(),
             save_queue: VecDeque::new(),
             build_task: None,
             pdf_task: None,
@@ -408,7 +419,7 @@ impl Library {
             project: project.clone(),
             tree: None,
             file_thumbnails: FileThumbnails::default(),
-            file_action_error: None,
+
             expanded_folders: HashSet::new(),
             sidebar_disclosure: SidebarDisclosure::default(),
             sidebar_fade: LayoutFade::new(cx, 0.8),
@@ -1026,7 +1037,7 @@ impl Library {
         });
         self.save_task = Some(cx.spawn_in(window, async move |library, cx| {
             let result = save.await;
-            let reload_comments = result.is_ok();
+            let saved = result.is_ok();
             let _ = library.update_in(cx, |library, window, cx| {
                 library.save_task = None;
                 if result.is_err() {
@@ -1044,14 +1055,15 @@ impl Library {
                             Err(error) => document.save_error = Some(error.to_string()),
                         }
                     }
-                    if reload_comments
+                    if saved
                         && selection.tool == Some(WorkspaceTool::Comments)
                         && library.save_queue.is_empty()
                     {
                         library.load_comments(cx);
                     }
                 }
-                if reload_comments {
+                if saved {
+                    library.show_toast("File saved", false, window, cx);
                     library.schedule_snapshot(window, cx);
                 }
                 library.start_next_save(window, cx);
@@ -1063,6 +1075,108 @@ impl Library {
             });
         }));
         cx.notify();
+    }
+
+    fn show_toast(
+        &mut self,
+        message: impl Into<SharedString>,
+        error: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = message.into();
+        let duration = Duration::from_secs(if error { 6 } else { 2 });
+        let executor = cx.background_executor();
+        let fade_at = executor.now() + duration;
+        let hold = executor.timer(duration);
+        let expiry = executor.timer(
+            duration
+                + if cx.reduce_motion() {
+                    Duration::ZERO
+                } else {
+                    TOAST_FADE
+                },
+        );
+        let expired_message = message.clone();
+        let task = cx.spawn_in(window, async move |library, cx| {
+            hold.await;
+            let _ = library.update_in(cx, |_, _, cx| cx.notify());
+            expiry.await;
+            let _ = library.update_in(cx, |library, _, cx| {
+                library
+                    .toasts
+                    .retain(|toast| toast.message != expired_message);
+                cx.notify();
+            });
+        });
+        let toast = Toast {
+            message,
+            error,
+            fade_at,
+            _expiry: task,
+        };
+        if let Some(existing) = self
+            .toasts
+            .iter_mut()
+            .find(|item| item.message == toast.message)
+        {
+            *existing = toast;
+        } else {
+            if self.toasts.len() == 3 {
+                self.toasts.remove(0);
+            }
+            self.toasts.push(toast);
+        }
+        cx.notify();
+    }
+
+    fn toast_layer(&self, window: &Window, palette: Palette, cx: &App) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        div()
+            .absolute()
+            .right(px(16.))
+            .bottom(px(16.))
+            .max_w(px(320.).min(window.viewport_size().width - px(32.)))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(8.))
+            .children(self.toasts.iter().map(|toast| {
+                let opacity = if now < toast.fade_at {
+                    1.
+                } else if cx.reduce_motion() {
+                    0.
+                } else {
+                    let elapsed = now.duration_since(toast.fade_at);
+                    if elapsed < TOAST_FADE {
+                        window.request_animation_frame();
+                    }
+                    (1. - elapsed.as_secs_f32() / TOAST_FADE.as_secs_f32()).max(0.)
+                };
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(palette.input_border))
+                    .bg(rgb(palette.surface))
+                    .shadow_md()
+                    .opacity(opacity)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(if toast.error {
+                                palette.error
+                            } else {
+                                palette.sidebar_muted
+                            }))
+                            .child(if toast.error { "!" } else { "\u{2713}" }),
+                    )
+                    .child(div().min_w_0().child(toast.message.clone()))
+            }))
     }
 
     fn schedule_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1471,6 +1585,7 @@ impl Render for Library {
                 library.save_active_file(window, cx)
             }))
             .size_full()
+            .relative()
             .flex()
             .bg(rgb(if self.selection.is_some() {
                 palette.canvas
@@ -1481,6 +1596,9 @@ impl Render for Library {
             .text_size(px(13.))
             .line_height(gpui::DefiniteLength::Fraction(1.5))
             .child(view)
+            .when(!self.toasts.is_empty(), |root| {
+                root.child(self.toast_layer(window, palette, cx))
+            })
             .children(self.entry_menu_layer(palette, cx))
             .children(self.model_menu_layer(window))
             .when(self.settings.dialog_open(), |root| {
@@ -1602,7 +1720,6 @@ impl Library {
                     )
                     .child(self.deleted_projects_button(palette, cx)),
             )
-            .children(self.project_action_error.clone())
             .child(match &self.projects {
                 Some(Ok(projects)) if !projects.is_empty() => {
                     let projects = self.catalog.visible_projects(projects, &query);
@@ -2293,7 +2410,7 @@ impl Library {
                                             .text_color(rgb(palette.muted))
                                             .child(tracked_label::tracked_label("PROJECT", 0.12)),
                                     )
-                                    .children(self.project_action_error.clone())
+
                                     .child(self.project_sidebar_tabs(selection, palette, cx))
                                     .child(div()
                                         .id("sidebar-content")
@@ -2331,7 +2448,7 @@ impl Library {
                                                     }
                                                 }),
                                             )
-                                            .children(selection.file_action_error.clone())
+
                                             .child(self.file_search_panel(selection, window, palette, cx))
                                             .child(self.file_tree(
                                                 selection,
@@ -3582,9 +3699,19 @@ mod tests {
             fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
             "An abstract\nA draft\n"
         );
+        cx.update(|_, app| {
+            assert!(
+                library
+                    .read(app)
+                    .toasts
+                    .iter()
+                    .any(|toast| toast.message == "File saved")
+            )
+        });
         cx.executor().advance_clock(Duration::from_secs(3));
         cx.run_until_parked();
         cx.update(|_, app| {
+            assert!(library.read(app).toasts.is_empty());
             let selection = library.read(app).selection.as_ref().unwrap();
             let versions = selection.versions.as_ref().unwrap().as_ref().unwrap();
             assert_eq!(versions.len(), 2);

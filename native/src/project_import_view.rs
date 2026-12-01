@@ -103,7 +103,7 @@ impl Library {
             return;
         }
         self.dismiss_project_menu(cx);
-        self.project_action_error = None;
+
         let sequence = self.project_open_sequence;
         let pick = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -138,10 +138,12 @@ impl Library {
                         library.import_inspected_archive(archive, sequence, window, cx);
                     }
                     Ok(_) => {}
-                    Err(error) => {
-                        library.project_action_error =
-                            Some(format!("Couldn’t import project. {error}"))
-                    }
+                    Err(error) => library.show_toast(
+                        format!("Couldn’t import project. {error}"),
+                        true,
+                        window,
+                        cx,
+                    ),
                 }
                 library.resume_navigation(window, cx);
                 cx.notify();
@@ -261,10 +263,12 @@ impl Library {
                         library.open_project(project, window, cx);
                     }
                     Ok(_) => {}
-                    Err(error) => {
-                        library.project_action_error =
-                            Some(format!("Couldn’t import project. {error}"))
-                    }
+                    Err(error) => library.show_toast(
+                        format!("Couldn’t import project. {error}"),
+                        true,
+                        window,
+                        cx,
+                    ),
                 }
                 library.resume_navigation(window, cx);
                 cx.notify();
