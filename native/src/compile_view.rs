@@ -1,7 +1,7 @@
 use super::pdf_view::PdfViewport;
 use super::{
     Library, Navigation, Palette, Selection, build_log_view::tree_has_file, monospace_font,
-    workspace_tools::tool_button,
+    workspace_motion::layout_progress, workspace_tools::tool_button,
 };
 use gpui::{
     ClickEvent, Context, FontWeight, KeyDownEvent, Task, TimedTransformation, Transformation,
@@ -15,13 +15,14 @@ use refract_native::tex::{TexToolchain, compile_project_with_preview};
 #[cfg(all(test, feature = "ui-tests"))]
 use refract_native::{Project, tex::retain_compiled_pdf};
 use std::{
+    cell::Cell,
     io,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(all(test, feature = "ui-tests"))]
@@ -32,7 +33,23 @@ pub(super) struct RunningBuild {
     _task: Task<()>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CompileBanner {
+    visible: bool,
+    slide: Option<(Instant, f32)>,
+}
+
+impl CompileBanner {
+    fn fraction(self, now: Instant) -> Option<f32> {
+        let (start, from) = self.slide?;
+        let progress = layout_progress(start, now)?;
+        let target = if self.visible { 1. } else { 0. };
+        Some(from + (target - from) * progress)
+    }
+}
+
 pub(super) struct WorkspaceBuild {
+    banner: Cell<CompileBanner>,
     pub(super) queued: bool,
     force_next: bool,
     outcome: Option<Result<BuildResult, String>>,
@@ -44,6 +61,7 @@ pub(super) struct WorkspaceBuild {
 impl WorkspaceBuild {
     pub(super) fn new() -> Self {
         Self {
+            banner: Cell::default(),
             queued: true,
             force_next: false,
             outcome: None,
@@ -210,16 +228,35 @@ impl Library {
         } else {
             "PDF preview"
         };
-        let body = if retained {
-            let status = if compiling || build.queued {
-                Some("Showing the last successful build while changes compile.")
-            } else {
-                None
+        let visible = retained && (compiling || build.queued);
+        let mut banner = build.banner.get();
+        let now = cx.background_executor().now();
+        if cx.reduce_motion() || !window.is_visible() || !retained {
+            banner = CompileBanner {
+                visible,
+                slide: None,
             };
+        } else if visible != banner.visible {
+            let from = banner
+                .fraction(now)
+                .unwrap_or(if banner.visible { 1. } else { 0. });
+            banner = CompileBanner {
+                visible,
+                slide: Some((now, from)),
+            };
+        }
+        let fraction = if let Some(fraction) = banner.fraction(now) {
+            window.request_animation_frame();
+            fraction
+        } else {
+            banner.slide = None;
+            if visible { 1. } else { 0. }
+        };
+        build.banner.set(banner);
+        let body = if retained {
             build
                 .preview
                 .content(
-                    status,
                     palette,
                     build.pdf().is_some() && self.sync_task.is_none(),
                     selection,
@@ -315,6 +352,30 @@ impl Library {
                         ),
                     ),
             )
+            .when(fraction > 0., |pane| {
+                const BANNER_HEIGHT: f32 = 32.;
+                const MESSAGE: &str = "Showing the last successful build while changes compile.";
+                let height = BANNER_HEIGHT * fraction;
+                pane.child(
+                    div()
+                        .id("compile-banner")
+                        .flex_none()
+                        .h(px(height))
+                        .overflow_hidden()
+                        .bg(rgb(palette.canvas))
+                        .tooltip(|window, cx| Tooltip::new(MESSAGE).build(window, cx))
+                        .child(
+                            div()
+                                .mt(px(height - BANNER_HEIGHT))
+                                .px_3()
+                                .py(px(6.))
+                                .line_height(px(20.))
+                                .truncate()
+                                .text_color(rgb(palette.muted))
+                                .child(MESSAGE),
+                        ),
+                )
+            })
             .children(build.sync_error.clone().map(|error| {
                 div()
                     .px_3()
