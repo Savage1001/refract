@@ -4,19 +4,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Resolve the configuration directory used by Electron and early native builds.
-/// Prefer the profile with projects and use Electron's spelling for ties.
+/// Resolve the configuration directory used by current and earlier releases.
+/// Prefer the profile with projects and use the lowercase spelling for ties.
 pub fn unix_profile_dir(config_dir: &Path) -> PathBuf {
-    let electron = config_dir.join("refract");
-    let preview = config_dir.join("Refract");
-    preferred_profile(&electron, &preview).to_path_buf()
+    let default = config_dir.join("refract");
+    let alternate = config_dir.join("Refract");
+    preferred_profile(&default, &alternate).to_path_buf()
 }
 
-fn preferred_profile<'a>(electron: &'a Path, preview: &'a Path) -> &'a Path {
-    if contents(preview) > contents(electron) {
-        preview
+fn preferred_profile<'a>(default: &'a Path, alternate: &'a Path) -> &'a Path {
+    if contents(alternate) > contents(default) {
+        alternate
     } else {
-        electron
+        default
     }
 }
 
@@ -73,7 +73,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uses_electrons_default_spelling_for_a_new_configuration() {
+    fn uses_lowercase_spelling_for_a_new_configuration() {
         let config = tempfile::tempdir().unwrap();
         assert_eq!(
             unix_profile_dir(config.path()),
@@ -84,35 +84,39 @@ mod tests {
     #[test]
     fn keeps_populated_projects_when_the_other_profile_contains_only_preferences() {
         let config = tempfile::tempdir().unwrap();
-        let electron = config.path().join("electron");
-        let preview = config.path().join("preview");
-        fs::create_dir_all(electron.join("Local Storage/leveldb")).unwrap();
-        fs::create_dir_all(preview.join("projects/.refract-project-trash")).unwrap();
-        assert_eq!(preferred_profile(&electron, &preview), preview);
+        let default = config.path().join("default");
+        let alternate = config.path().join("alternate");
+        fs::create_dir_all(default.join("Local Storage/leveldb")).unwrap();
+        fs::create_dir_all(alternate.join("projects/.refract-project-trash")).unwrap();
+        assert_eq!(preferred_profile(&default, &alternate), alternate);
 
-        fs::create_dir(electron.join("projects")).unwrap();
-        assert_eq!(preferred_profile(&electron, &preview), preview);
+        fs::create_dir(default.join("projects")).unwrap();
+        assert_eq!(preferred_profile(&default, &alternate), alternate);
     }
 
     #[test]
-    fn uses_electrons_profile_if_both_contain_projects() {
+    fn uses_the_lowercase_profile_if_both_contain_projects() {
         let config = tempfile::tempdir().unwrap();
-        let electron = config.path().join("electron");
-        let preview = config.path().join("preview");
-        fs::create_dir_all(electron.join("projects/fixture")).unwrap();
-        fs::create_dir_all(preview.join("projects/fixture")).unwrap();
-        assert_eq!(preferred_profile(&electron, &preview), electron);
-        assert!(preview.join("projects/fixture").is_dir());
+        let default = config.path().join("default");
+        let alternate = config.path().join("alternate");
+        fs::create_dir_all(default.join("projects/fixture")).unwrap();
+        fs::create_dir_all(alternate.join("projects/fixture")).unwrap();
+        assert_eq!(preferred_profile(&default, &alternate), default);
+        assert!(alternate.join("projects/fixture").is_dir());
     }
 
     #[test]
-    fn keeps_a_preview_profile_with_preferences_when_electrons_is_empty() {
+    fn keeps_a_alternate_profile_with_preferences_when_the_default_is_empty() {
         let config = tempfile::tempdir().unwrap();
-        let electron = config.path().join("electron");
-        let preview = config.path().join("preview");
-        fs::create_dir(&electron).unwrap();
-        fs::create_dir(&preview).unwrap();
-        fs::write(preview.join("update-settings.json"), "{\"track\":\"beta\"}").unwrap();
-        assert_eq!(preferred_profile(&electron, &preview), preview);
+        let default = config.path().join("default");
+        let alternate = config.path().join("alternate");
+        fs::create_dir(&default).unwrap();
+        fs::create_dir(&alternate).unwrap();
+        fs::write(
+            alternate.join("update-settings.json"),
+            "{\"track\":\"beta\"}",
+        )
+        .unwrap();
+        assert_eq!(preferred_profile(&default, &alternate), alternate);
     }
 }

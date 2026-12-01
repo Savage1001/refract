@@ -6,7 +6,7 @@ on:
       - .github/workflows/native-linux-packages.yml
       - scripts/native-linux/**
       - native/**
-      - package.json
+      - VERSION
       - resources/logo.png
       - resources/fonts/Inter-OFL.txt
       - LICENSE
@@ -40,9 +40,6 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
       - name: Install build and packaging tools
         run: |
           apt-get update
@@ -57,20 +54,20 @@ jobs:
         run: |
           args=()
           if [[ -n "$RELEASE_REF" ]]; then args+=(--release-assets); fi
-          node --experimental-transform-types scripts/native-linux/package.cts \
+          bash scripts/native-linux/package.sh \
             native/target/release/refract-native dist/native-linux "${args[@]}"
-      - name: Build canonical packages for the Electron upgrade test
+      - name: Build canonical packages for the upgrade test
         run: |
           fixture=$(mktemp -d)
-          cp LICENSE package.json "$fixture/"
+          cp LICENSE "$fixture/"
           ln -s "$PWD/resources" "$fixture/resources"
           mkdir "$fixture/native"
           ln -s "$PWD/native/licenses" "$fixture/native/licenses"
           # Use the next stable version after the pinned previous installer.
-          node -e 'const fs = require("node:fs"); const file = process.argv[1]; const manifest = JSON.parse(fs.readFileSync(file, "utf8")); manifest.version = "0.3.5"; fs.writeFileSync(file, JSON.stringify(manifest));' "$fixture/package.json"
+          printf '%s\n' '0.3.5' > "$fixture/VERSION"
           checkout=$PWD
           cd "$fixture"
-          node --experimental-transform-types "$checkout/scripts/native-linux/package.cts" \
+          bash "$checkout/scripts/native-linux/package.sh" \
             "$checkout/native/target/release/refract-native" "$checkout/dist/native-linux-upgrade" --release-assets
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -127,7 +124,7 @@ jobs:
         with:
           name: refract-native-linux-upgrade-fixtures
           path: ${{ runner.temp }}/refract-native-linux-upgrade
-      - name: Fetch the previous Electron installer
+      - name: Fetch the previous published installer
         env:
           PACKAGE_MANAGER: ${{ matrix.package-manager }}
         run: |

@@ -223,7 +223,7 @@ mod tests {
     const LEGACY_ID: &str = "cc208c11-54a0-466b-9e6c-9f71513e001b";
 
     #[test]
-    fn round_trips_root_files_and_folders_with_the_electron_record_format() {
+    fn round_trips_root_files_and_folders_with_the_existing_record_format() {
         let root = tempfile::tempdir().unwrap();
         let project = create_project(root.path(), "Paper").unwrap();
         let folder = root.path().join(&project.id);

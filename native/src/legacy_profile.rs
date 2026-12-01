@@ -1,4 +1,4 @@
-//! Imports Electron's file-origin application preferences from a closed profile.
+//! Imports legacy file-origin application preferences from a closed profile.
 
 use crate::{
     Project,
@@ -19,6 +19,7 @@ use std::{
     time::SystemTime,
 };
 
+// Keep the original on-disk marker so profiles already migrated stay migrated.
 const MARKER: &str = ".refract-native-electron-migration-v1";
 const FILE_ORIGIN: &[u8] = b"_file://\x00";
 const DRAFT_PREFIX: &str = "refract-chat-draft:";
@@ -32,9 +33,9 @@ type FileStamp = (u64, SystemTime);
 
 /// Import preferences once, preserving any files already written by the native app.
 ///
-/// Chromium's original database remains unopened by LevelDB. The snapshot and
+/// The original database remains unopened by LevelDB. The snapshot and
 /// recovery logs exist only in a bounded in-memory LevelDB environment.
-pub fn migrate_electron_profile(projects_dir: &Path) -> io::Result<()> {
+pub fn migrate_legacy_profile(projects_dir: &Path) -> io::Result<()> {
     let profile = projects_dir
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -433,14 +434,14 @@ fn save_if_absent(path: &Path, contents: &[u8]) -> io::Result<()> {
 fn invalid_database() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "Could not read the Electron preferences database.",
+        "Could not read the legacy preferences database.",
     )
 }
 
 fn profile_changed() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
-        "The Electron profile changed during migration.",
+        "The legacy profile changed during migration.",
     )
 }
 
@@ -550,7 +551,7 @@ mod tests {
         let project = create_project(&projects, "Fixture").unwrap();
         let source = write_fixture(profile.path(), &project);
         let before = database_files(&source).unwrap();
-        migrate_electron_profile(&projects).unwrap();
+        migrate_legacy_profile(&projects).unwrap();
         assert_preferences(profile.path(), &projects, &project);
         let after = database_files(&source).unwrap();
         assert_eq!(before, after);
@@ -579,7 +580,7 @@ mod tests {
         };
         save_conversation_draft(&projects, &project, &id, &draft).unwrap();
 
-        migrate_electron_profile(&projects).unwrap();
+        migrate_legacy_profile(&projects).unwrap();
         assert_eq!(
             LibraryPreferences::read(&library),
             LibraryPreferences::default()
@@ -592,39 +593,10 @@ mod tests {
         );
 
         fs::write(source.join("CURRENT"), b"invalid manifest\n").unwrap();
-        migrate_electron_profile(&projects).unwrap();
+        migrate_legacy_profile(&projects).unwrap();
         assert_eq!(
             fs::read(source.join("CURRENT")).unwrap(),
             b"invalid manifest\n"
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires the Electron fixture runner built by Windows CI"]
-    fn imports_local_storage_written_by_the_packaged_electron_version() {
-        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let fixture = repository.join("build/scripts/legacy-profile-fixture.cjs");
-        let electron = repository.join("node_modules/electron/dist/electron.exe");
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Fixture").unwrap();
-        let mut command = std::process::Command::new(&electron);
-        crate::tex::process::configure_process(&mut command);
-        let result = command
-            .args(["--disable-gpu", "--disable-renderer-backgrounding"])
-            .arg(fixture)
-            .env("REFRACT_TEST_LEGACY_PROFILE_DIR", profile.path())
-            .env("REFRACT_TEST_LEGACY_PROFILE_PROJECT", &project.id)
-            .env_remove("ELECTRON_RUN_AS_NODE")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "Electron local storage fixture failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        migrate_electron_profile(&projects).unwrap();
-        assert_preferences(profile.path(), &projects, &project);
     }
 }

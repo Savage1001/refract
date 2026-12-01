@@ -1,9 +1,7 @@
-node_modules/
 vendor/
 dist/
 
-build/
 .env
 .env.*
 !.env.example
-.installer-smoke-validation-*/
+__pycache__/

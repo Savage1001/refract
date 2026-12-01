@@ -592,7 +592,7 @@ fn open_code_models(catalog: Vec<OpenCodeCatalogModel>) -> Vec<Model> {
             .as_ref()
             .map_or_else(|| left.cmp(right), |collator| collator.compare(left, right))
     };
-    // Electron ranks the initial selection by descending version, then by label.
+    // Rank the initial selection by descending version, then by label.
     if let Some(model) = models.iter_mut().min_by(|left, right| {
         compare(model_version(right), model_version(left))
             .then_with(|| compare(&left.name, &right.name))
@@ -880,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_the_same_canonical_codex_ids_as_electron_preferences() {
+    fn uses_the_same_canonical_codex_ids_as_saved_preferences() {
         use refract_native::assistant_runtime::codex_catalog::CodexCatalogEffort;
 
         let record = |id: &str, canonical_id: &str| CodexCatalogModel {

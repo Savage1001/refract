@@ -32,9 +32,9 @@ Use **Import** in the project library to open a ZIP archive. Select a root docum
 
 Open Comments to search discussions, add a file comment or comment on selected source, write replies, and resolve or reopen threads. Selecting a reference opens the file and moves the caret to the quoted source when the anchor can be located.
 
-Versions lists existing and newly captured snapshots. Refract captures a snapshot when you open a project and after saved edits settle, using the same manifest and ZIP format as the Electron app. Compare with current shows file, folder, and root document changes. Open a changed file to see its previous and current lines side by side. Restore file replaces the active file. Restore project restores files, folders, and the root document. Both save the current project as a snapshot first. An interrupted project restore recovers the previous version on startup.
+Versions lists existing and newly captured snapshots. Refract captures a snapshot when you open a project and after saved edits settle, using the existing manifest and ZIP format. Compare with current shows file, folder, and root document changes. Open a changed file to see its previous and current lines side by side. Restore file replaces the active file. Restore project restores files, folders, and the root document. Both save the current project as a snapshot first. An interrupted project restore recovers the previous version on startup.
 
-When opening a project, the preview retries cleanup of temporary restore data recorded by Electron. It shows a notice if a stage still contains data that could not be verified or removed.
+When opening a project, the preview retries cleanup of temporary restore data recorded by earlier releases. It shows a notice if a stage still contains data that could not be verified or removed.
 
 From the repository root, use stable Rust and the platform’s GPUI build dependencies. On Windows, use the MSVC toolchain. On macOS, use an Apple Silicon Mac and the arm64 toolchain. Running the binary opens a desktop window.
 
@@ -43,7 +43,7 @@ cargo build --locked --manifest-path native/Cargo.toml
 cargo run --locked --manifest-path native/Cargo.toml
 ```
 
-Refract uses its existing configuration profile. On Windows, the default is `%APPDATA%\Refract`. On macOS and Linux, Refract uses the existing `refract` directory and also recognizes the `Refract` directory used by early native builds. If both contain projects, Refract opens the Electron profile by default. Set `REFRACT_DATA_DIR` to the folder containing `projects` to choose a profile explicitly.
+Refract uses its existing configuration profile. On Windows, the default is `%APPDATA%\Refract`. On macOS and Linux, Refract uses the existing `refract` directory and also recognizes the `Refract` directory used by early native builds. If both contain projects, Refract opens the lowercase profile by default. Set `REFRACT_DATA_DIR` to the folder containing `projects` to choose a profile explicitly.
 
 The workspace builds LaTeX from saved project files using the installed TeX toolchain. Use **Compile** to rebuild and **Download PDF** to save the result. Scroll through the compiled pages or use the page navigation and zoom controls. The preview renders the pages in view and releases their bitmaps as they scroll away. Use **Show in PDF** to jump from the current source line. Double-click a PDF page or focus it and press Enter to jump back to the source.
 
@@ -53,23 +53,19 @@ Use **Agent**, **Editor**, and **Preview** in the workspace header to switch pan
 
 Logs shows build errors and warnings and links file diagnostics to the reported source line. Open **Full build output** to filter the compiler messages or change line wrapping.
 
-Select **Chats** in the sidebar to open or rename conversations saved by Electron. Use **New chat** in the Conversation pane to create a conversation. Drag its top border or use **Expand chat** and **Show editor** to resize it. Draft text and attachments are saved per conversation in the native preview. Select the model name to search models, manage favorites, and change reasoning or the OpenCode variant.
+Select **Chats** in the sidebar to open or rename saved conversations. Use **New chat** in the Conversation pane to create a conversation. Drag its top border or use **Expand chat** and **Show editor** to resize it. Draft text and attachments are saved per conversation in Refract. Select the model name to search models, manage favorites, and change reasoning or the OpenCode variant.
 
-**Codex connection** in Settings lets you choose ChatGPT account mode or the separately installed Codex CLI. Account mode uses the managed runtime on Windows x64 and ARM64. The Windows CI job tests protected account storage with a disposable Electron profile and synthetic connection data.
+**Codex connection** in Settings lets you choose ChatGPT account mode or the separately installed Codex CLI. Account mode uses the managed runtime on Windows x64 and ARM64. Windows CI tests protected account storage with synthetic connection data.
 
 **Settings** reads and writes the existing Stable or Pre-release update track. Installed Windows x64 packages check for native Refract releases every ten minutes and verify the installer size and SHA-256 from GitHub before offering **Restart to update**.
 
-On first launch from an existing Refract profile, the native app imports the saved project view and sort order, workspace pane visibility, outline height, and chat drafts. It reads a bounded copy of Electron’s local storage and preserves preferences and drafts already saved by the native app.
+On first launch from an existing Refract profile, the native app imports the saved project view and sort order, workspace pane visibility, outline height, and chat drafts. It reads a bounded copy of the earlier profile’s local storage and preserves preferences and drafts already saved by the native app.
 
-The native package workflows build Windows x64, Apple Silicon macOS (arm64), Debian and Ubuntu, and Arch installers as pull request artifacts. Verification installs packages in disposable runners or containers. Windows and macOS packages bundle the dependency setup helper. Linux packages declare TeX and SyncTeX dependencies for the system package manager.
+The package workflows use the release version in `../VERSION`. They build Windows x64, Apple Silicon macOS (arm64), Debian and Ubuntu, and Arch installers as pull request artifacts. Verification installs packages in disposable runners or containers. Windows and macOS packages bundle the dependency setup helper. Linux packages declare TeX and SyncTeX dependencies for the system package manager.
 
-## Verification against Electron
+## Verification
 
-The current Electron app is the reference for appearance and behavior. The Native preview workflow runs the existing renderer's interaction tests and uploads fixture screenshots of the library, settings, and workspace in light and dark themes, including the compact workspace layout. Run `node build/scripts/capture-electron-parity.cjs <output-folder>` after `npm run build` to capture the same reference on a machine with Microsoft Edge.
-
-The Linux job captures the native library, Settings, and workspace in both themes in private Xvfb displays. Compare `refract-native-reference` with `refract-electron-reference-linux` from the same run to keep the operating system and its available fonts consistent. The reference artifacts include the computed font settings and bounds for key labels. Both runs capture the 1440 × 900 library and workspace views and the 900 × 650 compact workspace.
-
-Compare views at the same viewport, scale, and theme. Include app chrome, keyboard and pointer interaction, focus, accessibility, and responsive layouts. Verify project and file management, editing, PDF preview and SyncTeX in both directions, versions and comments, chats and settings, and installation and updates. Confirm that existing projects and settings open in place on Windows, macOS, and Linux.
+The desktop workflows exercise the library, Settings, and workspace in both themes. Linux uses private Xvfb displays, macOS captures offscreen views, and Windows verifies keyboard navigation and UI Automation on hosted runners.
 
 Run the project-library tests without building GPUI or opening a window.
 

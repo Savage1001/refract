@@ -30,7 +30,7 @@ pub(super) fn configure_source_scrollbar(state: &mut EditorState) {
     state.set_scrollbar_renderer(Some(Rc::new(|context, _, cx| {
         let viewport = context.viewport_bounds();
         // Extend the track into the editor's outer padding. The extra height
-        // on macOS accounts for Chromium's scrollbar track without end arrows.
+        // on macOS fits the scrollbar track without end arrows.
         let top = px(if cfg!(target_os = "macos") { 11. } else { 2. });
         let bottom = px(if cfg!(windows) { 4. } else { 2. });
         let extra = size(SOURCE_RIGHT_PADDING, top + bottom);

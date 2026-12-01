@@ -1,8 +1,8 @@
-Inter Variable is the unmodified TrueType file from Google Fonts commit `e1d6480102fed30739fead0faee463101f892c8f`. Its font version `4.001;git-66647c0bb` matches the bundled Electron web font. [Source](https://github.com/google/fonts/tree/e1d6480102fed30739fead0faee463101f892c8f/ofl/inter)
+Inter Variable is the unmodified TrueType file from Google Fonts commit `e1d6480102fed30739fead0faee463101f892c8f`. Its font version `4.001;git-66647c0bb` is retained in the bundled family. [Source](https://github.com/google/fonts/tree/e1d6480102fed30739fead0faee463101f892c8f/ofl/inter)
 
-Windows and Linux load `Refract-Inter.ttc`. It contains the exact weights used by the Electron stylesheet, with optical size fixed to the source font's default of 14, as in the bundled `wght` web font. GPUI 0.2.2 on Linux selects a static face by weight, so it needs separate faces to render those weights. The collection uses its own family name to avoid a collision with system-installed Inter. macOS uses its system UI font.
+Windows and Linux load `Refract-Inter.ttc`. It contains the weights used by the app, with optical size fixed to the source font’s default of 14. GPUI 0.2.2 on Linux selects a static face by weight, so it needs separate faces to render those weights. The collection uses its own family name to avoid a collision with system-installed Inter. macOS uses its system UI font.
 
-The Regular Italic and Bold Italic faces shear the corresponding upright outlines by one quarter, matching Chromium's synthetic italic for the upright-only Inter web font. The italic faces keep the upright advances. [Chromium's synthetic italic](https://chromium.googlesource.com/chromium/src/+/8075357d430a75b0f068431f7153bf5df64036aa/third_party/blink/renderer/platform/fonts/font_platform_data.cc)
+The Regular Italic and Bold Italic faces shear the corresponding upright outlines by one quarter. The italic faces keep the upright advances.
 
 To regenerate the collection, run this Python snippet from this directory with FontTools 4.66.1 installed.
 

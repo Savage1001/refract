@@ -5,7 +5,7 @@ on:
     paths:
       - native/**
       - scripts/native-macos/**
-      - package.json
+      - VERSION
       - resources/logo.png
       - resources/fonts/Inter-OFL.txt
       - LICENSE
@@ -33,19 +33,16 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
       - name: Build the app and the dependency installer
         working-directory: native
         run: |
           cargo +stable build --locked --release --bin refract-native
           cargo +stable build --locked --release --no-default-features --features installer --bin refract-install-dependencies
       - name: Stage and package Refract
-        run: node --disable-warning=ExperimentalWarning --experimental-transform-types scripts/native-macos/package.cts --release-assets
+        run: bash scripts/native-macos/package.sh --release-assets
       - name: Verify installation and replacement without launching the app
         run: |
-          version="$(node -p 'require("./package.json").version')"
+          version="$(cat VERSION)"
           stem="Refract-$version-mac-arm64"
           dmg="dist/$stem.dmg"
           mount="$RUNNER_TEMP/refract-dmg"
@@ -71,7 +68,7 @@ jobs:
           mkdir -p "$profile"
           marker="$profile/refract-native-ci-marker"
           printf 'Existing project data\n' > "$marker"
-          obsolete="$bundle/Contents/Frameworks/obsolete-electron-file"
+          obsolete="$bundle/Contents/Frameworks/obsolete-bundle-file"
           sudo -n mkdir "$bundle/Contents/Frameworks"
           sudo -n touch "$obsolete"
           sudo -n installer -verboseR -pkg "$pkg" -target /

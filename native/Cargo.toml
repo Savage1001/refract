@@ -67,6 +67,9 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 [build-dependencies]
 cc = { version = "1", optional = true }
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "=3.0.12"
+
 [target.'cfg(windows)'.dependencies]
 dunce = "=1.0.5"
 raw-window-handle = { version = "=0.6.2", optional = true }

@@ -272,7 +272,7 @@ impl Library {
                     error.kind()
                 );
             }
-            if let Err(error) = refract_native::legacy_profile::migrate_electron_profile(&path) {
+            if let Err(error) = refract_native::legacy_profile::migrate_legacy_profile(&path) {
                 eprintln!(
                     "Couldn’t import saved Refract preferences ({:?}).",
                     error.kind()
@@ -2315,7 +2315,7 @@ impl Library {
                     .size(px(28.))
                     .rounded(px(7.)),
             )
-            // Electron hides the label below 140 px of sidebar content width.
+            // Hide the label below 140 px of sidebar content width.
             .when(sidebar > 165., |home| {
                 home.child(tracked_label::tracked_label("Refract", -0.02))
             })
@@ -3221,7 +3221,7 @@ fn quit_when_last_window_closes(cx: &mut App, instance: instance::Instance) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos-parity")) {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos")) {
         return macos_capture::run();
     }
     let projects_dir = projects_dir().ok_or_else(|| {

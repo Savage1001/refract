@@ -206,7 +206,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn writes_electron_comments_and_replies_with_utf16_anchors() {
+    fn writes_legacy_compatible_comments_and_replies_with_utf16_anchors() {
         let root = tempfile::tempdir().unwrap();
         let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
         let folder = root.path().join(id);
