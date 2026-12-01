@@ -8,8 +8,84 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, SelectAll},
     tooltip::Tooltip,
 };
-
 use std::time::Instant;
+
+const FIT_SEGMENT_WIDTH: f32 = 61.;
+const FIT_SEGMENT_HEIGHT: f32 = 28.;
+
+#[derive(Clone, Copy)]
+struct IndicatorFrame {
+    position: f32,
+    opacity: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FitMode {
+    Width,
+    Page,
+    Custom,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FitIndicator {
+    from: IndicatorFrame,
+    to: IndicatorFrame,
+    mode: FitMode,
+    started: Option<Instant>,
+}
+
+impl FitIndicator {
+    fn frame(self, now: Instant) -> (IndicatorFrame, bool) {
+        let Some(progress) = self.started.and_then(|start| layout_progress(start, now)) else {
+            return (self.to, false);
+        };
+        (
+            IndicatorFrame {
+                position: self.from.position + (self.to.position - self.from.position) * progress,
+                opacity: self.from.opacity + (self.to.opacity - self.from.opacity) * progress,
+            },
+            true,
+        )
+    }
+
+    fn update(previous: Option<Self>, mode: FitMode, now: Instant, animate: bool) -> Self {
+        if let Some(previous) = previous
+            && previous.mode == mode
+            && animate
+        {
+            return previous;
+        }
+        let current = previous.map(|indicator| indicator.frame(now).0);
+        let to = IndicatorFrame {
+            position: match mode {
+                FitMode::Width => 0.,
+                FitMode::Page => 1.,
+                FitMode::Custom => current.map_or(0., |frame| frame.position),
+            },
+            opacity: if mode == FitMode::Custom { 0. } else { 1. },
+        };
+        let from = current.map(|frame| {
+            if frame.opacity == 0. {
+                IndicatorFrame {
+                    position: to.position,
+                    ..frame
+                }
+            } else {
+                frame
+            }
+        });
+        Self {
+            from: from.unwrap_or(to),
+            to,
+            mode,
+            started: from
+                .filter(|frame| {
+                    animate && (frame.position != to.position || frame.opacity != to.opacity)
+                })
+                .map(|_| now),
+        }
+    }
+}
 
 const PAGE_EDIT_WIDTH: f32 = 40.;
 const PAGE_SEPARATOR_WIDTH: f32 = 8.;
@@ -255,12 +331,25 @@ impl Library {
         } else {
             format!("{zoom}%")
         };
-        let zoom_readout_width = if view.zoom == Zoom::FitWidth {
-            22.
-        } else {
-            34.
-        };
+        let zoom_readout_width = 34.;
         let zoom_group_width = 28. * 2. + 6. * 2. + zoom_readout_width;
+        let fit_mode = match view.zoom {
+            Zoom::FitWidth => FitMode::Width,
+            Zoom::FitPage(_) => FitMode::Page,
+            Zoom::Percentage(_) => FitMode::Custom,
+        };
+        let now = cx.background_executor().now();
+        let indicator = FitIndicator::update(
+            view.fit_indicator.get(),
+            fit_mode,
+            now,
+            !cx.reduce_motion() && window.is_visible(),
+        );
+        view.fit_indicator.set(Some(indicator));
+        let (indicator, animating) = indicator.frame(now);
+        if animating {
+            window.request_animation_frame();
+        }
         Some(
             div()
                 .flex()
@@ -361,13 +450,32 @@ impl Library {
                 )
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(6.))
                         .ml(px(group_margin))
+                        .p(px(2.))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .rounded(px(8.))
+                        .when(indicator.opacity > 0., |group| {
+                            group.child(
+                                div()
+                                    .absolute()
+                                    .left(px(2. + FIT_SEGMENT_WIDTH * indicator.position))
+                                    .top(px(2.))
+                                    .w(px(FIT_SEGMENT_WIDTH))
+                                    .h(px(FIT_SEGMENT_HEIGHT))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(palette.input_border))
+                                    .bg(rgb(palette.selection))
+                                    .opacity(indicator.opacity),
+                            )
+                        })
                         .child(fit_button(
-                            pdf_button(
+                            pdf_button_base(
                                 "pdf-fit-width",
                                 "Fit PDF to width",
                                 true,
@@ -377,12 +485,13 @@ impl Library {
                                     library.change_pdf_zoom(Zoom::FitWidth, window, cx)
                                 },
                             ),
-                            "Fit width",
-                            view.zoom == Zoom::FitWidth,
+                            "Width",
+                            "refract/fit-width.svg",
+                            fit_mode == FitMode::Width,
                             palette,
                         ))
                         .child(fit_button(
-                            pdf_button(
+                            pdf_button_base(
                                 "pdf-fit-page",
                                 "Fit PDF page to view",
                                 true,
@@ -390,8 +499,9 @@ impl Library {
                                 cx,
                                 Self::fit_pdf_page,
                             ),
-                            "Fit page",
-                            matches!(view.zoom, Zoom::FitPage(_)),
+                            "Page",
+                            "refract/fit-page.svg",
+                            fit_mode == FitMode::Page,
                             palette,
                         )),
                 ),
@@ -494,6 +604,19 @@ fn pdf_button(
     cx: &Context<Library>,
     activate: fn(&mut Library, &mut Window, &mut Context<Library>),
 ) -> gpui::Stateful<gpui::Div> {
+    pdf_button_base(id, title, enabled, palette, cx, activate).when(enabled, |button| {
+        button.hover(move |style| style.bg(rgb(palette.selection)))
+    })
+}
+
+fn pdf_button_base(
+    id: &'static str,
+    title: &'static str,
+    enabled: bool,
+    palette: Palette,
+    cx: &Context<Library>,
+    activate: fn(&mut Library, &mut Window, &mut Context<Library>),
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .role(gpui::Role::Button)
@@ -514,7 +637,6 @@ fn pdf_button(
             button
                 .tab_index(5)
                 .cursor_pointer()
-                .hover(move |style| style.bg(rgb(palette.selection)))
                 .focus_visible(move |style| {
                     style.shadow(vec![
                         BoxShadow {
@@ -554,22 +676,58 @@ fn pdf_icon(path: &'static str, palette: Palette) -> impl IntoElement {
 fn fit_button(
     button: gpui::Stateful<gpui::Div>,
     label: &'static str,
+    icon: &'static str,
     active: bool,
     palette: Palette,
 ) -> impl IntoElement {
     button
-        .px(px(6.))
+        .w(px(FIT_SEGMENT_WIDTH))
+        .h(px(FIT_SEGMENT_HEIGHT))
+        .gap(px(4.))
         .text_size(px(11.))
-        .border_1()
         .aria_toggled(active.into())
-        .border_color(if active {
-            rgb(palette.input_border)
-        } else {
-            gpui::rgba(0)
-        })
         .text_color(rgb(if active { palette.text } else { palette.muted }))
-        .when(active, |button| button.bg(rgb(palette.selection)))
+        .hover(move |style| style.text_color(rgb(palette.text)))
+        .child(svg().path(icon).size(px(14.)))
         .child(label)
+}
+
+#[cfg(test)]
+#[test]
+fn fit_indicator_retargets_from_the_visible_frame() {
+    use crate::workspace_motion::LAYOUT_DURATION;
+
+    let start = Instant::now();
+    let width = FitIndicator::update(None, FitMode::Width, start, true);
+    let slide = FitIndicator::update(Some(width), FitMode::Page, start, true);
+    let mid_slide = start + LAYOUT_DURATION / 3;
+    let (visible, moving) = slide.frame(mid_slide);
+    assert!(moving && (0.0..1.0).contains(&visible.position) && visible.position > 0.);
+
+    let reverse = FitIndicator::update(Some(slide), FitMode::Width, mid_slide, true);
+    assert_eq!(reverse.frame(mid_slide).0.position, visible.position);
+    let mid_reverse = mid_slide + LAYOUT_DURATION / 3;
+    let (visible, _) = reverse.frame(mid_reverse);
+    let fade = FitIndicator::update(Some(reverse), FitMode::Custom, mid_reverse, true);
+    let mid_fade = mid_reverse + LAYOUT_DURATION / 3;
+    let (fading, moving) = fade.frame(mid_fade);
+    assert!(moving && fading.opacity > 0. && fading.opacity < 1.);
+    assert_eq!(fading.position, visible.position);
+
+    let resumed = FitIndicator::update(Some(fade), FitMode::Page, mid_fade, true);
+    let (frame, _) = resumed.frame(mid_fade);
+    assert_eq!(frame.position, fading.position);
+    assert_eq!(frame.opacity, fading.opacity);
+    let end = mid_fade + LAYOUT_DURATION;
+    let (frame, moving) = resumed.frame(end);
+    assert!(!moving);
+    assert_eq!((frame.position, frame.opacity), (1., 1.));
+    assert_eq!(fade.frame(end).0.opacity, 0.);
+
+    let reduced = FitIndicator::update(Some(resumed), FitMode::Width, mid_fade, false);
+    let (frame, moving) = reduced.frame(mid_fade);
+    assert!(!moving);
+    assert_eq!((frame.position, frame.opacity), (0., 1.));
 }
 
 #[cfg(all(test, feature = "ui-tests", windows))]
@@ -733,5 +891,23 @@ mod tests {
             assert!(preview.page_edit.is_none());
             assert_eq!(preview.zoom.percentage(), 200);
         });
+        cx.refresh().unwrap();
+        let zoom = cx.debug_bounds("pdf-zoom-in").unwrap();
+        let fit_page = cx.debug_bounds("pdf-fit-page").unwrap();
+        let fit_width = cx.debug_bounds("pdf-fit-width").unwrap();
+        assert_eq!(fit_page.size, fit_width.size);
+        assert_eq!(fit_page.origin.x, fit_width.origin.x + fit_width.size.width);
+        for (button, expected) in [
+            (fit_page, FitMode::Page),
+            (fit_width, FitMode::Width),
+            (zoom, FitMode::Custom),
+        ] {
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.refresh().unwrap();
+            cx.update(|_, app| {
+                let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+                assert!(preview.fit_indicator.get().unwrap().mode == expected);
+            });
+        }
     }
 }
