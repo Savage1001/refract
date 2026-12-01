@@ -3,6 +3,7 @@ use gpui::{
     Context, Entity, Focusable, KeyDownEvent, Pixels, Task, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::input::{EditorState, Position, SelectToEndOfLine};
+use refract_native::pdf_raster::text::TextHit;
 use refract_native::tex::{
     TexToolchain,
     synctex::{PdfPosition, SourcePosition, forward, reverse},
@@ -17,12 +18,12 @@ pub(super) struct RunningSync {
 
 enum SyncRequest {
     Forward { file: String, line: u32 },
-    Reverse(PdfPosition),
+    Reverse(PdfPosition, Option<TextHit>),
 }
 
 enum SyncResult {
     Pdf(PdfPosition),
-    Source(SourcePosition),
+    Source(SourcePosition, Option<TextHit>),
 }
 
 impl Library {
@@ -100,10 +101,11 @@ impl Library {
     pub(super) fn reverse_pdf_at(
         &mut self,
         position: PdfPosition,
+        word: Option<TextHit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_synctex(SyncRequest::Reverse(position), window, cx);
+        self.start_synctex(SyncRequest::Reverse(position, word), window, cx);
     }
 
     fn start_synctex(&mut self, request: SyncRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -119,7 +121,7 @@ impl Library {
         selection.build.sync_error = None;
         let expected_source = match &request {
             SyncRequest::Forward { file, .. } => Some(file.clone()),
-            SyncRequest::Reverse(_) => None,
+            SyncRequest::Reverse(..) => None,
         };
         let project = selection.project.clone();
         let sequence = self.project_open_sequence;
@@ -133,9 +135,9 @@ impl Library {
                     forward(&projects, &project, &tools, &file, line, &job_cancel)
                         .map(SyncResult::Pdf)
                 }
-                SyncRequest::Reverse(position) => {
+                SyncRequest::Reverse(position, word) => {
                     reverse(&projects, &project, &tools, position, &job_cancel)
-                        .map(SyncResult::Source)
+                        .map(|position| SyncResult::Source(position, word))
                 }
             }
         });
@@ -157,8 +159,8 @@ impl Library {
                             library.reveal_workspace_pane(Pane::Preview, window, cx);
                             library.request_pdf_frame(window, cx);
                         }
-                        Ok(SyncResult::Source(position)) => {
-                            library.jump_to_source_position(position, window, cx)
+                        Ok(SyncResult::Source(position, word)) => {
+                            library.jump_to_source(position, word, window, cx)
                         }
                         Err(error) if error.kind() != std::io::ErrorKind::Interrupted => {
                             let action = if expected_source.is_some() {
@@ -189,6 +191,16 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.jump_to_source(position, None, window, cx);
+    }
+
+    fn jump_to_source(
+        &mut self,
+        position: SourcePosition,
+        word: Option<TextHit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reveal_workspace_pane(Pane::Editor, window, cx);
         self.open_file(position.file.clone(), window, cx);
         let Some(selection) = &mut self.selection else {
@@ -200,28 +212,36 @@ impl Library {
             .find(|tab| tab.path == position.file)
             .and_then(|tab| tab.editor.as_ref())
         {
-            Self::select_source_line(&editor.state, position.line, window, cx);
+            Self::select_source_line(&editor.state, position.line, word.as_ref(), window, cx);
         } else {
-            selection.pending_source_jump = Some(position);
+            selection.pending_source_jump = Some((position, word));
         }
     }
 
     pub(super) fn select_source_line(
         editor: &Entity<EditorState>,
         line: u32,
+        word: Option<&TextHit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(line) = line.checked_sub(1) else {
             return;
         };
-        if editor
-            .read(cx)
-            .value()
-            .split('\n')
-            .nth(line as usize)
-            .is_none()
-        {
+        let text = editor.read(cx).value();
+        let mut lines = text.split('\n');
+        let mut offset = 0;
+        for previous in lines.by_ref().take(line as usize) {
+            offset += previous.len() + 1;
+        }
+        let Some(source) = lines.next() else {
+            return;
+        };
+        if let Some(range) = word.and_then(|word| word.source_range(source)) {
+            editor.update(cx, |editor, cx| {
+                editor.set_selected_range(offset + range.start..offset + range.end, cx);
+                editor.focus(window, cx);
+            });
             return;
         }
         let focus = editor.read(cx).focus_handle(cx);

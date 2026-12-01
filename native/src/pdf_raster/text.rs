@@ -8,7 +8,7 @@ use hayro_interpret::{
     interpret_page,
     kurbo::{BezPath, Point, Rect, Vec2},
 };
-use std::{io, ops::Range, panic::AssertUnwindSafe};
+use std::{io, ops::Range, panic::AssertUnwindSafe, sync::LazyLock};
 
 const GLYPH_LIMIT: usize = 30_000;
 
@@ -28,6 +28,51 @@ struct GlyphText {
     forward: bool,
 }
 
+static WORD: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[\p{L}\p{M}\p{N}]+").unwrap());
+
+static TEX_COMMENT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\\.|%").unwrap());
+
+pub struct TextHit {
+    words: Vec<String>,
+    clicked: usize,
+}
+
+impl TextHit {
+    pub fn source_range(&self, line: &str) -> Option<Range<usize>> {
+        let line = TEX_COMMENT
+            .find_iter(line)
+            .find(|token| token.as_str() == "%")
+            .map_or(line, |comment| &line[..comment.start()]);
+        let words: Vec<_> = WORD.find_iter(line).collect();
+        let mut best = None;
+        let mut best_score = 0;
+        for (index, word) in words.iter().enumerate() {
+            if word.as_str() != self.words[self.clicked] || line[..word.start()].ends_with('\\') {
+                continue;
+            }
+            let left = words[..index].iter().rev().map(|word| word.as_str());
+            let right = words[index + 1..].iter().map(|word| word.as_str());
+            let score = 1
+                + left
+                    .zip(self.words[..self.clicked].iter().rev())
+                    .take_while(|(source, pdf)| source == pdf)
+                    .count()
+                + right
+                    .zip(&self.words[self.clicked + 1..])
+                    .take_while(|(source, pdf)| source == pdf)
+                    .count();
+            if score > best_score {
+                best = Some(word.range());
+                best_score = score;
+            } else if score == best_score {
+                best = None;
+            }
+        }
+        best
+    }
+}
+
 #[derive(Default)]
 pub struct TextPage {
     glyphs: Vec<GlyphText>,
@@ -43,18 +88,7 @@ impl TextPage {
     }
 
     pub fn caret(&self, x: f32, y: f32, allow_outside: bool) -> Option<usize> {
-        let point = |glyph: &GlyphText| {
-            let bounds = glyph.bounds;
-            let dx = (bounds.left - x).max(x - bounds.right).max(0.);
-            let dy = (bounds.top - y).max(y - bounds.bottom).max(0.);
-            dx * dx + dy * dy
-        };
-        let (index, nearest) = self
-            .glyphs
-            .iter()
-            .enumerate()
-            .filter(|(_, glyph)| allow_outside || point(glyph) == 0.)
-            .min_by(|(_, left), (_, right)| point(left).total_cmp(&point(right)))?;
+        let (index, nearest) = self.glyph_at(x, y, allow_outside)?;
         let bounds = nearest.bounds;
         let past_midpoint = if nearest.vertical {
             y >= (bounds.top + bounds.bottom) / 2.
@@ -62,6 +96,53 @@ impl TextPage {
             x >= (bounds.left + bounds.right) / 2.
         };
         Some(index + usize::from(past_midpoint == nearest.forward))
+    }
+
+    pub fn word_at(&self, x: f32, y: f32) -> Option<TextHit> {
+        let (index, glyph) = self.glyph_at(x, y, false)?;
+        let start = (0..=index)
+            .rev()
+            .find(|&i| self.glyphs[i].separator == Some('\n'))
+            .unwrap_or(0);
+        let end = (index + 1..self.len())
+            .find(|&i| self.glyphs[i].separator == Some('\n'))
+            .unwrap_or(self.len());
+        let row = self.text(start..end);
+        let prefix = self.text(start..index);
+        let offset = prefix.len()
+            + usize::from(
+                glyph.separator == Some(' ')
+                    && !prefix.is_empty()
+                    && !prefix.ends_with(char::is_whitespace)
+                    && !glyph.text.starts_with(char::is_whitespace),
+            );
+        let words: Vec<_> = WORD.find_iter(&row).collect();
+        let clicked = words
+            .iter()
+            .position(|word| word.range().contains(&offset))?;
+        let first = clicked.saturating_sub(4);
+        let last = (clicked + 5).min(words.len());
+        Some(TextHit {
+            words: words[first..last]
+                .iter()
+                .map(|word| word.as_str().to_owned())
+                .collect(),
+            clicked: clicked - first,
+        })
+    }
+
+    fn glyph_at(&self, x: f32, y: f32, allow_outside: bool) -> Option<(usize, &GlyphText)> {
+        let point = |glyph: &GlyphText| {
+            let bounds = glyph.bounds;
+            let dx = (bounds.left - x).max(x - bounds.right).max(0.);
+            let dy = (bounds.top - y).max(y - bounds.bottom).max(0.);
+            dx * dx + dy * dy
+        };
+        self.glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, glyph)| allow_outside || point(glyph) == 0.)
+            .min_by(|(_, left), (_, right)| point(left).total_cmp(&point(right)))
     }
 
     pub fn bounds(&self, range: Range<usize>) -> impl Iterator<Item = TextBounds> + '_ {
@@ -272,6 +353,18 @@ mod tests {
             let y = (first.top + first.bottom) / 2.;
             assert_eq!(page.caret(first.left + 0.0001, y, false), Some(0));
             assert_eq!(page.caret(0.99, 0.99, false), None);
+            let hit = page.word_at(first.right - 0.0001, y).unwrap();
+            assert_eq!(
+                hit.source_range("Text elsewhere, then Text selection"),
+                Some(21..25)
+            );
+            assert_eq!(hit.source_range("Text selection, Text selection"), None);
+            assert_eq!(
+                hit.source_range(r"\emph{Text} % Text selection"),
+                Some(6..10)
+            );
+            assert_eq!(hit.source_range(r"\% Text selection"), Some(3..7));
+            assert!(page.word_at(0.99, 0.99).is_none());
         }
     }
 }
