@@ -197,7 +197,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn reads_electron_profiles_and_keeps_connection_preferences_separate() {
+    fn reads_existing_profiles_and_keeps_connection_preferences_separate() {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join("Refract");
         assert_eq!(

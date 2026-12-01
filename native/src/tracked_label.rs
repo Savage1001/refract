@@ -4,7 +4,7 @@ use gpui::{
 };
 use std::sync::{Arc, LazyLock};
 
-// Chromium leaves optional ligatures off when letter spacing is nonzero.
+// Disable optional ligatures when letter spacing is nonzero.
 static LETTER_SPACING_FEATURES: LazyLock<FontFeatures> = LazyLock::new(|| {
     FontFeatures(Arc::new(vec![
         ("liga".into(), 0),

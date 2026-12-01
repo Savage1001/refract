@@ -146,7 +146,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn reuses_complete_electron_runtime_layouts_and_rejects_invalid_markers() {
+    fn reuses_complete_existing_runtime_layouts_and_rejects_invalid_markers() {
         let profile = tempfile::tempdir().unwrap();
         let account = profile.path().join("codex-account");
         for asset in [X64, ARM64] {
@@ -157,7 +157,7 @@ mod tests {
                     && asset.sha256.len() == 64
             );
             let revision = runtime_directory(&account, asset);
-            let package = revision.join("setup-ElectronABC").join("package");
+            let package = revision.join("setup-ExistingABC").join("package");
             for tool in RUNTIME_FILES {
                 let path = package.join(tool);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -165,11 +165,11 @@ mod tests {
             }
             let executable = package.join(RUNTIME_FILES[0]);
             let marker = revision.join("active");
-            fs::write(&marker, "setup-ElectronABC").unwrap();
+            fs::write(&marker, "setup-ExistingABC").unwrap();
             assert_eq!(executable_in(&account, asset), Some(executable.clone()));
-            fs::write(&marker, "setup-ElectronABC/../setup-foreign").unwrap();
+            fs::write(&marker, "setup-ExistingABC/../setup-foreign").unwrap();
             assert!(executable_in(&account, asset).is_none());
-            fs::write(&marker, "setup-ElectronABC").unwrap();
+            fs::write(&marker, "setup-ExistingABC").unwrap();
             fs::remove_file(package.join("codex-path/rg.exe")).unwrap();
             assert!(executable_in(&account, asset).is_none());
         }

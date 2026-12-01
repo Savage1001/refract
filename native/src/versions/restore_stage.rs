@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn removes_a_verified_electron_cleanup_stage_and_its_record() {
+    fn removes_a_verified_legacy_cleanup_stage_and_its_record() {
         let fixture = retained_stage();
         assert_eq!(
             retry_retained_restore_stages(fixture.root.path(), &fixture.project).unwrap(),

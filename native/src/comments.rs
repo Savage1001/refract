@@ -405,7 +405,7 @@ fn encode_context(units: &[u16]) -> serde_json::Result<Box<RawValue>> {
     RawValue::from_string(text)
 }
 
-// Electron stores substring context in UTF-16. A context boundary can bisect a surrogate pair.
+// Stored substring context uses UTF-16. A context boundary can bisect a surrogate pair.
 fn decode_context<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u16>, D::Error> {
     let raw = Box::<RawValue>::deserialize(deserializer)?;
     let text = raw

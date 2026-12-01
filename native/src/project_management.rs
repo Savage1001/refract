@@ -340,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn creates_the_default_electron_project_in_a_new_profile() {
+    fn creates_the_default_project_in_a_new_profile() {
         let profile = tempfile::tempdir().unwrap();
         let root = profile.path().join("projects");
         let project = create_project(&root, "   ").unwrap();

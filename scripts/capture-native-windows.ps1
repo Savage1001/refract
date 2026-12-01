@@ -243,60 +243,35 @@ function Save-ClientCapture(
 }
 
 function Invoke-DesktopAction([IntPtr] $Window, [string] $Action, [string] $Report) {
-    $verify = Join-Path $workspace 'build/test/fixtures/native-library-accessibility.cjs'
-    $automation = & node $verify ($Window.ToInt64()) $Action
+    $verify = Join-Path $PSScriptRoot 'verify-windows-accessibility.ps1'
+    $automation = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $verify -Window ($Window.ToInt64()) -Action $Action
     if ($LASTEXITCODE -ne 0) { throw "Windows UI Automation could not verify the $Action action." }
     $automation | Set-Content -LiteralPath (Join-Path $OutputDirectory $Report) -Encoding utf8NoBOM
 }
 
-function Assert-CompactVisualParity([string] $Theme) {
-    foreach ($view in @('library', 'workspace')) {
-        $reference = Get-Content -LiteralPath (Join-Path $OutputDirectory "electron-$Theme-$view.json") -Raw | ConvertFrom-Json
-        $native = Get-Content -LiteralPath (Join-Path $OutputDirectory "native-$Theme-$view.json") -Raw | ConvertFrom-Json
-        if ($reference.dpi -ne $native.dpi -or $reference.width -ne $native.width -or $reference.height -ne $native.height) {
-            throw "The $Theme $view captures used different viewport sizes or DPI."
-        }
-        if ($view -eq 'library') {
-            $widthDelta = [Math]::Abs($native.ink.heading.width - $reference.ink.heading.width) * 96 / $reference.dpi
-            if ($widthDelta -gt 3) { throw "The $Theme library heading width differs by $widthDelta CSS pixels." }
-        } else {
-            $scrollbarDelta = [Math]::Abs($native.ink.scrollbarPixels - $reference.ink.scrollbarPixels)
-            if ($reference.ink.scrollbarPixels -eq 0 -or $scrollbarDelta -gt $reference.ink.scrollbarPixels * 0.1) {
-                throw "The $Theme editor scrollbar differs from Electron: $($native.ink.scrollbarPixels) native pixels and $($reference.ink.scrollbarPixels) reference pixels."
-            }
-        }
-    }
-}
-
-function Save-DesktopCaptures([string] $Runtime, [string] $Executable, [string] $FixtureProfile, [string] $Theme) {
+function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [string] $Theme) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.WorkingDirectory = $workspace
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.Environment['REFRACT_DATA_DIR'] = $FixtureProfile
     $start.Environment['REFRACT_TEX_BIN'] = $FixtureProfile
-    if ($Runtime -eq 'electron') {
-        $start.ArgumentList.Add('--force-renderer-accessibility')
-        $start.ArgumentList.Add($workspace)
-        $start.Environment.Remove('REFRACT_TEST_HIDDEN') | Out-Null
-        $start.Environment.Remove('ELECTRON_RUN_AS_NODE') | Out-Null
-    }
     $app = [Diagnostics.Process]::Start($start)
     try {
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while ($deadline.Elapsed.TotalSeconds -lt 30) {
             $app.Refresh()
-            if ($app.HasExited) { throw "$Runtime Refract exited with code $($app.ExitCode) before showing its library." }
+            if ($app.HasExited) { throw "Refract exited with code $($app.ExitCode) before showing its library." }
             $window = $app.MainWindowHandle
             if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'Refract' -and [RefractCaptureWindow]::IsWindowVisible($window)) { break }
             Start-Sleep -Milliseconds 200
         }
-        if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne 'Refract') { throw "$Runtime did not show a Refract window on the hosted desktop." }
+        if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne 'Refract') { throw "Refract did not show a window on the hosted desktop." }
         $scale = [RefractCaptureWindow]::GetDpiForWindow($window) / 96.0
         if ($scale -le 0) { throw 'Could not determine the Refract display DPI.' }
         $client = Set-ClientSize $window ([int] (900 * $scale)) ([int] (650 * $scale))
         $dark = $Theme -eq 'dark'
-        $name = "$Runtime-$Theme"
+        $name = "native-$Theme"
         Save-ClientCapture $app $window $client $scale "$name-library" $dark ${function:Measure-Library}
 
         Invoke-DesktopAction $window settings "$name-settings-automation.json"
@@ -309,7 +284,7 @@ function Save-DesktopCaptures([string] $Runtime, [string] $Executable, [string] 
 
         Invoke-DesktopAction $window workspace "$name-workspace-automation.json"
         Save-ClientCapture $app $window $client $scale "$name-workspace" $dark ${function:Measure-Workspace}
-        if ($Runtime -eq 'native' -and $Theme -eq 'light') {
+        if ($Theme -eq 'light') {
             Invoke-DesktopAction $window create 'native-library-accessibility.json'
         }
     } finally {
@@ -333,23 +308,19 @@ $oldDpi = [RefractCaptureWindow]::SetThreadDpiAwarenessContext([IntPtr] -4)
 try {
     foreach ($theme in @('light', 'dark')) {
         New-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -Value ([int] ($theme -eq 'light')) -PropertyType DWord -Force | Out-Null
-        foreach ($runtime in @('electron', 'native')) {
-            $fixtureProfile = Join-Path $scratch "$runtime-$theme"
-            for ($index = 0; $index -lt $names.Count; $index++) {
-                $id = '2b98e215-1a9f-4f24-972b-{0:D12}' -f $index
-                $project = Join-Path $fixtureProfile "projects/$id"
-                New-Item -ItemType Directory -Path $project | Out-Null
-                @{ id = $id; name = $names[$index]; created = '2026-01-01T12:00:00.000Z'; rootFile = 'main.tex' } |
-                    ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $project '.refract.json') -Encoding utf8NoBOM
-                Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.tex') -Destination (Join-Path $project 'main.tex')
-                $sections = Join-Path $project 'sections'
-                New-Item -ItemType Directory -Path $sections | Out-Null
-                Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.svg') -Destination (Join-Path $sections 'diagram.svg')
-            }
-            $relativeExe = if ($runtime -eq 'native') { 'native/target/debug/refract-native.exe' } else { 'node_modules/electron/dist/electron.exe' }
-            Save-DesktopCaptures $runtime (Join-Path $workspace $relativeExe) $fixtureProfile $theme
+        $fixtureProfile = Join-Path $scratch $theme
+        for ($index = 0; $index -lt $names.Count; $index++) {
+            $id = '2b98e215-1a9f-4f24-972b-{0:D12}' -f $index
+            $project = Join-Path $fixtureProfile "projects/$id"
+            New-Item -ItemType Directory -Path $project | Out-Null
+            @{ id = $id; name = $names[$index]; created = '2026-01-01T12:00:00.000Z'; rootFile = 'main.tex' } |
+                ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $project '.refract.json') -Encoding utf8NoBOM
+            Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.tex') -Destination (Join-Path $project 'main.tex')
+            $sections = Join-Path $project 'sections'
+            New-Item -ItemType Directory -Path $sections | Out-Null
+            Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.svg') -Destination (Join-Path $sections 'diagram.svg')
         }
-        Assert-CompactVisualParity $theme
+        Save-DesktopCaptures (Join-Path $workspace 'native/target/debug/refract-native.exe') $fixtureProfile $theme
     }
 } finally {
     if ($null -eq $original) { Remove-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -ErrorAction SilentlyContinue }

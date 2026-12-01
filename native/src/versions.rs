@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn captures_electron_compatible_versions_and_deduplicates_unchanged_projects() {
+    fn captures_compatible_versions_and_deduplicates_unchanged_projects() {
         let root = tempfile::tempdir().unwrap();
         let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
         let folder = root.path().join(id);
@@ -775,7 +775,7 @@ mod tests {
 
         let first = snapshot_project(root.path(), &project).unwrap();
         assert_eq!(first.sequence, 1);
-        // Generated using the Electron snapshot hash input and Node's SHA-256.
+        // Reference digest for the existing snapshot format.
         assert_eq!(
             first.digest,
             "8d3519008ef42836fdac6b1ed720a87ace69a2423370292f38a556962db6846e"

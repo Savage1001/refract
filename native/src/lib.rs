@@ -339,7 +339,7 @@ fn project_directory(projects_dir: &Path, project: &Project) -> io::Result<PathB
 }
 
 fn is_project_id(id: &str) -> bool {
-    // Match the directory names the TypeScript project store accepts.
+    // Accept existing project IDs, including uppercase hexadecimal digits.
     id.len() == 36
         && id
             .bytes()

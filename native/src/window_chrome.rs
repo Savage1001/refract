@@ -25,7 +25,7 @@ use windows::{
     },
 };
 
-// The dimensions of the existing Electron Window Controls Overlay on Windows.
+// The dimensions of the custom window controls on Windows.
 const BUTTON_WIDTH: Pixels = px(45.);
 const BUTTON_GAP: Pixels = px(1.);
 const CONTROLS_WIDTH: Pixels = px(137.);
@@ -311,7 +311,7 @@ impl CaptionButton {
                 window.paint_quad(outline(front));
             }
             Self::Close => {
-                // Electron's close diagonals are rasterized without antialiasing.
+                // Rasterize the close diagonals without antialiasing.
                 // Fill each device-pixel row within half the diagonal stroke width.
                 let to_logical = |pixels: i32| px(pixels as f32 / scale);
                 let side = f32::from(extent * scale).round() as i32;

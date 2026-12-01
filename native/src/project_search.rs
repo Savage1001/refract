@@ -122,7 +122,7 @@ impl Search<'_> {
                 break;
             }
             let line = line.strip_suffix('\r').unwrap_or(line);
-            // Electron's search decoder strips the BOM. Keep it in offsets because the editor
+            // Skip the BOM during search. Keep it in offsets because the editor
             // opens the same source with the BOM preserved.
             let start =
                 usize::from(index == 0 && line.starts_with('\u{feff}')) * '\u{feff}'.len_utf8();

@@ -45,7 +45,7 @@ pub fn sections(source: &str) -> Vec<Section<'_>> {
         }
     }
     // Closed outer titles consume their nested commands. A malformed outer title
-    // still lets a later closed heading appear, as in the Electron outline.
+    // still lets a later closed heading appear.
     headings.sort_unstable();
     let mut previous_end = 0;
     headings

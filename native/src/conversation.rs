@@ -322,7 +322,7 @@ mod tests {
     use crate::create_project;
 
     #[test]
-    fn uses_electron_conversation_files_without_altering_provider_or_messages() {
+    fn reads_existing_conversation_files_without_altering_provider_or_messages() {
         let root = tempfile::tempdir().unwrap();
         let project = create_project(root.path(), "Paper").unwrap();
         let default = ConversationId::default();

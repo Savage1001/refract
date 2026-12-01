@@ -54,10 +54,7 @@ impl UpdateTrack {
 }
 
 pub fn installed_version() -> Version {
-    let package: serde_json::Value =
-        serde_json::from_str(include_str!("../../package.json")).expect("valid package manifest");
-    Version::parse(package["version"].as_str().expect("app version"))
-        .expect("app version follows semver")
+    Version::parse(include_str!("../../VERSION").trim()).expect("app version follows semver")
 }
 
 #[derive(Deserialize)]
@@ -153,8 +150,8 @@ impl Release {
         let canonical = format!("Refract-Setup-{version}.exe");
         self.verified_installer(&canonical)
             .filter(|(_, digest)| {
-                // The checksum emitted by package.cts distinguishes a native
-                // installer from an Electron release with the same asset name.
+                // The checksum identifies native installers that share the historical
+                // release asset name.
                 let marker = format!("Refract-Native-Setup-{version}.{digest}.sha256");
                 let contents = format!("{digest}  {canonical}\n");
                 self.unique_asset(&marker).is_some_and(|asset| {
@@ -283,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_the_electron_update_track_format_and_stable_default() {
+    fn preserves_the_existing_update_track_format_and_stable_default() {
         let profile = tempfile::tempdir().unwrap();
         let settings = profile.path().join(SETTINGS);
         assert_eq!(UpdateTrack::load(profile.path()), UpdateTrack::Stable);

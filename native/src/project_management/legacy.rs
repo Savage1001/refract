@@ -21,8 +21,8 @@ const IMPORT_KEY: &str = "legacyMigrationKey";
 const LEGACY_DATA_LIMIT: usize = 128 * 1024 * 1024;
 const PROGRESS_LIMIT: usize = 1024 * 1024;
 
-/// Resume the prototype project import recorded by Electron. Leave its source
-/// intact, and write the Electron markers so opening the old app after the
+/// Resume the prototype project import from an earlier release. Leave its source
+/// intact, and write its markers so opening the old app after the
 /// native import does not create additional copies.
 pub fn migrate_legacy_projects(projects_dir: &Path) -> io::Result<()> {
     let profile = projects_dir
@@ -206,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn resumes_electron_progress_without_duplicating_existing_projects() {
+    fn resumes_legacy_progress_without_duplicating_existing_projects() {
         let home = tempfile::tempdir().unwrap();
         let projects = home.path().join("projects");
         let saved = create_project(&projects, "Paper").unwrap();
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_an_electron_completion_marker_even_if_original_data_is_damaged() {
+    fn accepts_a_legacy_completion_marker_even_if_original_data_is_damaged() {
         let home = tempfile::tempdir().unwrap();
         let projects = home.path().join("projects");
         fs::write(home.path().join(SOURCE_FILE), "interrupted JSON").unwrap();
