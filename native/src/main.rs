@@ -1136,11 +1136,10 @@ impl Library {
             .absolute()
             .right(px(16.))
             .bottom(px(16.))
-            .max_w(px(320.).min(window.viewport_size().width - px(32.)))
+            .w(px(310.).min(window.viewport_size().width - px(32.)))
             .flex()
             .flex_col()
-            .items_end()
-            .gap(px(8.))
+            .gap(px(6.))
             .children(self.toasts.iter().map(|toast| {
                 let opacity = if now < toast.fade_at {
                     1.
@@ -1153,13 +1152,23 @@ impl Library {
                     }
                     (1. - elapsed.as_secs_f32() / TOAST_FADE.as_secs_f32()).max(0.)
                 };
+                let status = rgb(if toast.error {
+                    palette.error
+                } else if Theme::global(cx).mode == ThemeMode::Dark {
+                    0x40b98e
+                } else {
+                    0x18744f
+                });
                 div()
+                    .relative()
+                    .w_full()
+                    .overflow_hidden()
                     .flex()
                     .items_start()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded_lg()
+                    .gap(px(9.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
                     .border_1()
                     .border_color(rgb(palette.input_border))
                     .bg(rgb(palette.surface))
@@ -1167,12 +1176,19 @@ impl Library {
                     .opacity(opacity)
                     .child(
                         div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(3.))
+                            .bg(status),
+                    )
+                    .child(
+                        div()
                             .flex_shrink_0()
-                            .text_color(rgb(if toast.error {
-                                palette.error
-                            } else {
-                                palette.sidebar_muted
-                            }))
+                            .w(px(10.))
+                            .text_center()
+                            .text_color(status)
                             .child(if toast.error { "!" } else { "\u{2713}" }),
                     )
                     .child(div().min_w_0().child(toast.message.clone()))
