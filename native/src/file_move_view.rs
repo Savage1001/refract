@@ -109,7 +109,9 @@ impl Library {
                     .tab_index(if is_folder { 2 } else { 1 })
                     .when_some(actions_focus, |button, focus| button.track_focus(focus))
                     .absolute()
-                    .top(px(2.))
+                    .top_0()
+                    .bottom_0()
+                    .my_auto()
                     .right(px(2.))
                     .size(px(26.))
                     .flex()
@@ -688,6 +690,15 @@ mod tests {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });
         cx.run_until_parked();
+
+        for (row_selector, actions_selector) in [
+            ("tree/main.tex", "file-actions/main.tex"),
+            ("tree/sections", "file-actions/sections"),
+        ] {
+            let row = cx.debug_bounds(row_selector).unwrap();
+            let actions = cx.debug_bounds(actions_selector).unwrap();
+            assert!((actions.center().y - row.center().y).abs() <= px(0.5));
+        }
 
         let folder_row = cx.debug_bounds("tree/sections").unwrap();
         cx.simulate_click(folder_row.center(), Modifiers::none());
