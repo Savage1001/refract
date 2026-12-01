@@ -257,7 +257,7 @@ impl Library {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(move |style| style.border_color(rgb(palette.input_border)))
+                    .hover(move |style| style.border_color(rgb(palette.muted)))
                     .focus(move |style| style.bg(rgb(palette.selection)))
                     .child(
                         svg()
@@ -585,7 +585,7 @@ mod tests {
         let has_outline = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, app| {
                 let bounds = button.scale(window.scale_factor());
-                let color: gpui::Hsla = rgb(Palette::for_theme(app).input_border).into();
+                let color: gpui::Hsla = rgb(Palette::for_theme(app).muted).into();
                 window.painted_quads().iter().any(|quad| {
                     quad.bounds.size == bounds.size
                         && quad.bounds.contains(&bounds.center())
