@@ -7,7 +7,8 @@ use gpui::{
     size, svg,
 };
 use gpui_component::{
-    Root, Theme, ThemeMode,
+    Root, Sizable, Theme, ThemeMode,
+    button::{Button, ButtonVariants},
     input::{EditorState, Input, InputEvent, InputState},
     scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode},
 };
@@ -1154,7 +1155,12 @@ impl Library {
         cx.notify();
     }
 
-    fn toast_layer(&self, window: &Window, palette: Palette, cx: &App) -> impl IntoElement {
+    fn toast_layer(
+        &self,
+        window: &Window,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let now = cx.background_executor().now();
         div()
             .absolute()
@@ -1183,7 +1189,9 @@ impl Library {
                 } else {
                     0x18744f
                 });
+                let message = toast.message.clone();
                 div()
+                    .id(message.clone())
                     .relative()
                     .w_full()
                     .overflow_hidden()
@@ -1215,7 +1223,31 @@ impl Library {
                             .text_color(status)
                             .child(if toast.error { "!" } else { "\u{2713}" }),
                     )
-                    .child(div().min_w_0().child(toast.message.clone()))
+                    .child(div().flex_1().min_w_0().child(toast.message.clone()))
+                    .child(
+                        div()
+                            .id("toast-dismiss-target")
+                            .debug_selector(|| format!("dismiss-toast/{}", toast.message))
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("dismiss-toast")
+                                    .ghost()
+                                    .with_size(gpui_component::Size::Size(px(20.)))
+                                    .size(px(20.))
+                                    .px(px(0.))
+                                    .accessibility_label("Dismiss notification")
+                                    .child(
+                                        svg()
+                                            .path("refract/close.svg")
+                                            .size(px(12.))
+                                            .text_color(rgb(palette.sidebar_muted)),
+                                    )
+                                    .on_click(cx.listener(move |library, _, _, cx| {
+                                        library.toasts.retain(|toast| toast.message != message);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
             }))
     }
 

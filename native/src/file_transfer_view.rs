@@ -248,6 +248,20 @@ mod tests {
                 assert!(view.toasts[1].error);
             });
         });
+        cx.refresh().unwrap();
+        let dismiss = cx
+            .debug_bounds(
+                "dismiss-toast/Couldn’t export project. Save pending changes and try again.",
+            )
+            .unwrap();
+        cx.simulate_click(dismiss.center(), Modifiers::none());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                assert_eq!(view.toasts.len(), 1);
+                assert_eq!(view.toasts[0].message, "File downloaded");
+                view.show_toast("Export blocked", true, window, cx);
+            });
+        });
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(2250));
         cx.run_until_parked();
