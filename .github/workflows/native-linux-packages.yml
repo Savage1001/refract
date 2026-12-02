@@ -1,6 +1,13 @@
 name: Native Linux packages
 
 on:
+  # Seed reusable caches where GitHub makes them available to pull requests.
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/Cargo.lock
+      - .github/workflows/native-linux-packages.yml
   pull_request:
     paths:
       - .github/workflows/native-linux-packages.yml
@@ -25,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: native-linux-packages-${{ github.ref }}
+  group: native-linux-packages-${{ inputs.release-ref && 'release' || github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -45,6 +52,13 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends dpkg-dev imagemagick libarchive-tools pkg-config \
             libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Restore Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          shared-key: debian-bookworm-release
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build on the Debian 12 library baseline
         run: cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
       - name: Package the native executable for apt and pacman

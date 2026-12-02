@@ -1,6 +1,13 @@
 name: Native Windows package
 
 on:
+  # Seed reusable caches where GitHub makes them available to pull requests.
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/Cargo.lock
+      - .github/workflows/native-windows-package.yml
   pull_request:
     paths:
       - native/**
@@ -10,6 +17,7 @@ on:
       - VERSION
       - LICENSE
       - .github/workflows/native-windows-package.yml
+  workflow_dispatch:
   workflow_call:
     inputs:
       release-ref:
@@ -20,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: native-windows-package-${{ github.ref }}
+  group: native-windows-package-${{ inputs.release-ref && 'release' || github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,6 +40,13 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
+      - name: Restore Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          shared-key: windows-release
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Find NSIS
         shell: pwsh
         run: |
@@ -47,20 +62,21 @@ jobs:
           cargo +stable build --locked --release --manifest-path native/Cargo.toml --bin refract-native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable build --locked --release --manifest-path native/Cargo.toml --no-default-features --features installer --bin refract-install-dependencies
-      - name: Package the x64 application
-        if: inputs.release-ref == ''
-        run: |
-          ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows
       - name: Package Windows update assets
         run: |
           ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows-release-assets -ReleaseAssets
       - name: Verify silent install, upgrade, and uninstall
         run: python scripts/native-windows/verify.py native/target/installer/windows-release-assets
+      - name: Stage the verified installer under the PR artifact filename
+        if: inputs.release-ref == ''
+        run: |
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          Copy-Item -LiteralPath "native/target/installer/windows-release-assets/Refract-Setup-$version.exe" -Destination "native/target/installer/windows-release-assets/Refract-Native-Setup-$version.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.release-ref == ''
         with:
           name: refract-native-windows-x64
-          path: native/target/installer/windows/Refract-Native-Setup-*.exe
+          path: native/target/installer/windows-release-assets/Refract-Native-Setup-*.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
