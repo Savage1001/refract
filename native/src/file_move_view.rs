@@ -6,7 +6,6 @@ use gpui::{
 };
 use gpui_component::{
     WindowExt,
-    dialog::DialogButtonProps,
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
@@ -393,15 +392,16 @@ impl Library {
         });
         let library = cx.weak_entity();
         let focus = field.clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        let confirm_focus = cx.focus_handle();
+        window.open_dialog(cx, move |dialog, _, _| {
             let submit = library.clone();
             let close = library.clone();
             let cancel = busy.clone();
             dialog
                 .title(crate::dialog_title(title))
-                .confirm()
+                .close_button(false)
                 .keyboard(!busy.get())
-                .button_props(DialogButtonProps::default().ok_text(action))
+                .footer(crate::dialog_form_footer(&confirm_focus, action))
                 .child(
                     div()
                         .flex()

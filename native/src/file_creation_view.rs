@@ -6,7 +6,6 @@ use gpui::{
 use gpui_component::{
     Selectable, WindowExt,
     button::{Button, ButtonVariants},
-    dialog::DialogButtonProps,
     input::{Input, InputEvent, InputState},
     select::{Select, SelectItem, SelectState},
     tooltip::Tooltip,
@@ -187,7 +186,8 @@ impl Library {
         let library = cx.weak_entity();
         let field = name.clone();
         let kind = Rc::new(Cell::new(ProjectEntryKind::File));
-        window.open_alert_dialog(cx, move |dialog, _, app| {
+        let confirm_focus = cx.focus_handle();
+        window.open_dialog(cx, move |dialog, _, app| {
             let submit = library.clone();
             let close = library.clone();
             let palette = Palette::for_theme(app);
@@ -229,8 +229,8 @@ impl Library {
             });
             dialog
                 .title(crate::dialog_title("Add to project"))
-                .confirm()
-                .button_props(DialogButtonProps::default().ok_text(create_label))
+                .close_button(false)
+                .footer(crate::dialog_form_footer(&confirm_focus, create_label))
                 .child(
                     div()
                         .flex()
@@ -564,5 +564,25 @@ mod tests {
             assert!(selection.expanded_folders.contains("sections"));
             assert_eq!(selection.tabs.len(), 2);
         });
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_create_entry_dialog("", window, cx)
+            });
+        });
+        cx.simulate_input("discarded.tex");
+        let outside = gpui::point(px(8.), px(80.));
+        cx.update(|window, app| {
+            assert!(window.has_active_dialog(app));
+            let draft = library.read(app).entry_draft.as_ref().unwrap();
+            assert_eq!(draft.name.read(app).value().as_str(), "discarded.tex");
+            window.draw(app).clear(app);
+        });
+        cx.simulate_click(outside, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            assert!(library.read(app).entry_draft.is_none());
+        });
+        assert!(!folder.join("discarded.tex").exists());
     }
 }

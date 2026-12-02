@@ -134,7 +134,6 @@ impl Library {
             dialog
                 .title(crate::dialog_title("Deleted projects"))
                 .close_button(false)
-                .overlay_closable(false)
                 .child(deleted_projects_contents(
                     &state,
                     library.clone(),

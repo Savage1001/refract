@@ -33,7 +33,6 @@ pub(super) fn open(
             .bg(rgb(palette.surface))
             .border_color(rgb(palette.input_border))
             .close_button(false)
-            .overlay_closable(false)
             .on_ok(move |_, window, app| {
                 let _ = keyboard_answer.try_send(keyboard_confirm.is_focused(window));
                 window.close_dialog(app);

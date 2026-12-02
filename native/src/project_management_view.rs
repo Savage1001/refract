@@ -5,7 +5,6 @@ use gpui::{
 };
 use gpui_component::{
     WindowExt,
-    dialog::DialogButtonProps,
     input::{Input, InputState},
     tooltip::Tooltip,
 };
@@ -471,13 +470,14 @@ impl Library {
         });
         let library = cx.weak_entity();
         let field = input.clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        let confirm_focus = cx.focus_handle();
+        window.open_dialog(cx, move |dialog, _, _| {
             let submit = library.clone();
             let close = library.clone();
             dialog
                 .title(crate::dialog_title("Rename project"))
-                .confirm()
-                .button_props(DialogButtonProps::default().ok_text("Rename"))
+                .close_button(false)
+                .footer(crate::dialog_form_footer(&confirm_focus, "Rename"))
                 .child("Project name")
                 .child(Input::new(&field))
                 .when(invalid.get(), |dialog| {

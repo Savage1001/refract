@@ -3305,6 +3305,26 @@ fn monospace_font() -> &'static str {
     }
 }
 
+fn dialog_form_footer(
+    focus: &FocusHandle,
+    action: impl Into<SharedString>,
+) -> impl gpui::IntoElement {
+    use gpui_component::dialog::{Confirm, DialogClose, DialogFooter};
+
+    let focus = focus.clone();
+    DialogFooter::new()
+        .child(div().child(DialogClose::new().trigger(|button| button.label("Cancel"))))
+        .child(
+            Button::new("confirm")
+                .primary()
+                .label(action)
+                .track_focus(&focus)
+                .on_click(move |_, window, cx| {
+                    focus.dispatch_action(&Confirm { secondary: false }, window, cx);
+                }),
+        )
+}
+
 fn dialog_title(text: impl Into<SharedString>) -> impl gpui::IntoElement {
     div()
         .text_size(px(18.))

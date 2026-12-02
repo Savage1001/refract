@@ -268,7 +268,6 @@ impl Library {
             dialog
                 .title(crate::dialog_title("Deleted files"))
                 .close_button(false)
-                .overlay_closable(false)
                 .keyboard(!content.borrow().busy)
                 .child(deleted_files_contents(
                     &content,
