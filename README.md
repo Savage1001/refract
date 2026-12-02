@@ -4,7 +4,7 @@
 
 # Refract
 
-Refract is a desktop workspace for local LaTeX writing, inspired by OpenAI Prism. Projects, editing, compilation, and displayed chat history are local. On Windows, connect a ChatGPT account or use a separately installed Codex or OpenCode CLI.
+Refract is a desktop workspace for local LaTeX writing, inspired by OpenAI Prism. Projects, editing, compilation, and displayed chat history are local. Connect a ChatGPT account or use a separately installed Codex or OpenCode CLI.
 
 ## Local execution
 

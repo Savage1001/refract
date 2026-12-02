@@ -9,12 +9,12 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     select::{SelectEvent, SelectItem, SelectState},
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use refract_native::codex_account::CodexAccount;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use refract_native::managed_codex::UNSUPPORTED_PLATFORM;
 use refract_native::{codex_connection::CodexMode, managed_codex::RuntimeProgress};
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use std::path::PathBuf;
 use std::{
     io,
@@ -93,7 +93,7 @@ pub(super) enum AccountAction {
 
 enum AccountEvent {
     Status(&'static str, Option<u8>),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     OpenBrowser(String),
 }
 
@@ -110,15 +110,15 @@ impl Drop for AccountWork {
 
 #[derive(Clone)]
 struct AccountProfile {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     path: PathBuf,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     service: Arc<CodexAccount>,
 }
 
 impl AccountProfile {
     fn status(&self) -> io::Result<AccountDisplay> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             let status = self.service.status()?;
             Ok(AccountDisplay {
@@ -130,7 +130,7 @@ impl AccountProfile {
                 remembered: status.remembered,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         Ok(AccountDisplay::empty(CodexMode::load(&self.path)))
     }
 
@@ -153,9 +153,9 @@ impl AccountProfile {
         };
         match action {
             AccountAction::Select(mode) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 self.service.select(mode, cancelled, progress)?;
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 {
                     mode.save(&self.path)?;
                     if mode == CodexMode::Account {
@@ -167,9 +167,9 @@ impl AccountProfile {
                 }
             }
             AccountAction::Download => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 self.service.install(cancelled, progress)?;
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     UNSUPPORTED_PLATFORM,
@@ -179,7 +179,7 @@ impl AccountProfile {
                 new_registration,
                 install_first,
             } => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 {
                     if install_first {
                         self.service.install(cancelled, progress)?;
@@ -198,7 +198,7 @@ impl AccountProfile {
                         cancelled,
                     )?;
                 }
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 {
                     let _ = (new_registration, install_first);
                     return Err(io::Error::new(
@@ -209,7 +209,7 @@ impl AccountProfile {
             }
             AccountAction::SignOut =>
             {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 if !self.service.sign_out(cancelled)? {
                     return Ok(Some(
                         "Signed out on this device. You can also disconnect Refract in ChatGPT Settings.",
@@ -217,7 +217,7 @@ impl AccountProfile {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = (cancelled, progress);
         Ok(None)
     }
@@ -262,9 +262,9 @@ impl AccountControls {
         });
         Self {
             profile: AccountProfile {
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 path: profile.to_path_buf(),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 service: Arc::new(CodexAccount::new(profile.to_path_buf())),
             },
             selector,
@@ -278,7 +278,7 @@ impl AccountControls {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn service(&self) -> Arc<CodexAccount> {
         self.profile.service.clone()
     }
@@ -562,7 +562,7 @@ impl Library {
                                         library.settings.account.message = Some(message.into());
                                         library.settings.account.percent = percent;
                                     }
-                                    #[cfg(windows)]
+                                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                                     AccountEvent::OpenBrowser(url) => {
                                         if library.settings.account.work.as_ref().is_some_and(
                                             |work| !work.cancel.load(Ordering::Acquire),

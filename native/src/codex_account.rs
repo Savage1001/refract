@@ -16,6 +16,7 @@ use std::{
 use zeroize::Zeroize;
 
 pub mod oauth;
+#[cfg_attr(unix, path = "codex_account/unix_storage.rs")]
 mod storage;
 
 #[derive(Clone, Deserialize, Serialize)]

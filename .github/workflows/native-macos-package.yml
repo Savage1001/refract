@@ -48,6 +48,13 @@ jobs:
           shared-key: macos-arm64-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Verify ChatGPT account setup
+        if: github.event_name == 'pull_request'
+        working-directory: native
+        run: |
+          cargo test --locked --no-default-features --features codex-account --lib codex_account::
+          cargo test --locked --no-default-features --features codex-account --lib managed_codex::
+          cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
       - name: Build the app and the dependency installer
         working-directory: native
         run: |

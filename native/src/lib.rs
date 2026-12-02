@@ -10,7 +10,10 @@ pub mod assistant_preferences;
 pub mod assistant_protocol;
 pub mod assistant_runtime;
 pub mod assistant_tools;
-#[cfg(all(windows, feature = "codex-account"))]
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "codex-account"
+))]
 pub mod codex_account;
 pub mod codex_connection;
 pub mod comments;

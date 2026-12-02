@@ -329,16 +329,16 @@ impl Library {
         let path = self.projects_dir.clone();
         selection.conversation.error = None;
         let needs_providers = !selection.conversation.providers_loaded;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let account = self.settings.account.service();
         let load = cx.background_executor().spawn(async move {
             let history = load_conversation(&path, &project, &id);
             let draft = load_conversation_draft(&path, &project, &id);
             let providers = needs_providers.then(|| {
                 let profile = path.parent().unwrap_or(&path);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 let providers = installed_providers(profile, account);
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 let providers = installed_providers(profile);
                 providers
             });
@@ -1209,9 +1209,9 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, app| {
             library.update(app, |view, _| {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 let codex = InstalledProvider::CodexAccount(view.settings.account.service());
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 let codex = InstalledProvider::CodexAccount;
                 let pane = &mut view.selection.as_mut().unwrap().conversation;
                 pane.providers = vec![codex];

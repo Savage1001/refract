@@ -71,6 +71,7 @@ impl CodexRequest {
         cwd: &str,
         session_id: Option<&str>,
         options: &CodexThreadOptions<'_>,
+        account_connection: bool,
     ) -> Self {
         let mut config = Map::from_iter([
             ("allow_login_shell".into(), json!(false)),
@@ -106,10 +107,13 @@ impl CodexRequest {
         let mut params = json!({
             "cwd": cwd,
             "approvalPolicy": "never",
-            "sandbox": "workspace-write",
             "model": options.model,
             "config": config,
         });
+        // Managed Unix connections select their permissions in the app-server command.
+        if !(cfg!(unix) && account_connection) {
+            params["sandbox"] = json!("workspace-write");
+        }
         if let Some(instructions) = options.developer_instructions {
             params["developerInstructions"] = json!(instructions);
         }
@@ -120,6 +124,38 @@ impl CodexRequest {
         } else {
             Self::new(id, "thread/start", params)
         }
+    }
+
+    #[cfg(all(test, unix, feature = "codex-account"))]
+    pub fn initialize_with_permission_profiles(id: u64) -> Self {
+        let mut request = Self::initialize(id, true);
+        request.params["capabilities"] = json!({"experimentalApi": true});
+        request
+    }
+
+    #[cfg(all(test, unix, feature = "codex-account"))]
+    pub fn inject_fixture_history(id: u64, thread_id: &str) -> Self {
+        Self::new(
+            id,
+            "thread/inject_items",
+            json!({
+                "threadId": thread_id,
+                "items": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Sandbox test fixture"}],
+                }],
+            }),
+        )
+    }
+
+    #[cfg(all(test, unix, feature = "codex-account"))]
+    pub fn command_exec(id: u64, command: &[&str]) -> Self {
+        Self::new(
+            id,
+            "command/exec",
+            json!({"command": command, "timeoutMs": 10000}),
+        )
     }
 
     pub fn start_turn(
@@ -194,6 +230,10 @@ impl CodexServerRequest {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexResult {
+    #[cfg(all(test, unix, feature = "codex-account"))]
+    pub exit_code: Option<i32>,
+    #[cfg(all(test, unix, feature = "codex-account"))]
+    pub active_permission_profile: Option<Value>,
     pub thread: Option<CodexThread>,
     pub turn: Option<CodexTurn>,
     pub status: Option<String>,
@@ -622,6 +662,7 @@ mod tests {
                 fast_mode: Some(false),
                 ..Default::default()
             },
+            false,
         );
         let mut bytes = Vec::new();
         request.write_to(&mut bytes).unwrap();

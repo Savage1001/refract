@@ -55,7 +55,7 @@ Logs shows build errors and warnings and links file diagnostics to the reported 
 
 Select **Chats** in the sidebar to open or rename saved conversations. Use **New chat** in the Conversation pane to create a conversation. Drag its top border or use **Expand chat** and **Show editor** to resize it. Draft text and attachments are saved per conversation in Refract. Select the model name to search models, manage favorites, and change reasoning or the OpenCode variant.
 
-**Codex connection** in Settings lets you choose ChatGPT account mode or the separately installed Codex CLI. Account mode uses the managed runtime on Windows x64 and ARM64. Windows CI tests protected account storage with synthetic connection data.
+**Codex connection** in Settings lets you choose ChatGPT account mode or the separately installed Codex CLI. Account mode downloads a checksum-verified managed runtime on Windows, Linux, and macOS (x64 and ARM64). Windows protects credentials with DPAPI. Linux and macOS store credentials in a private profile directory with owner-only permissions.
 
 **Settings** reads and writes the existing Stable or Pre-release update track. Installed Windows x64 and Apple Silicon macOS builds check for native Refract releases every ten minutes and verify the installer size and SHA-256 from GitHub. Windows offers **Restart to update**. macOS offers **Install update** and opens macOS Installer.
 
