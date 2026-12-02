@@ -18,7 +18,7 @@ pub fn download_project_file(
     let folder = checked_project_directory(projects_dir, project)?;
     let source = source.replace('\\', "/");
     let mut file = open_project_file(&folder, &source)?;
-    write_transfer(destination, |output| {
+    write_transfer(destination, true, |output| {
         io::copy(&mut file, output).map(|_| ())
     })
 }
@@ -30,7 +30,7 @@ pub fn export_project_zip(
 ) -> io::Result<()> {
     let folder = checked_project_directory(projects_dir, project)?;
     let entries = read_project_entries(&folder, "")?;
-    write_transfer(destination, |output| {
+    write_transfer(destination, true, |output| {
         let mut zip = ZipWriter::new(output);
         zip_entries(&folder, &entries, &mut zip)?;
         zip.finish().map_err(io::Error::other)?;
@@ -75,12 +75,19 @@ fn zip_entries(
 
 pub(crate) fn write_transfer(
     destination: &Path,
+    allow_replace: bool,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     if destination.file_name().is_none() {
         return Err(invalid_destination());
     }
     let existing = match destination.symlink_metadata() {
+        Ok(_) if !allow_replace => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "The destination already exists. Choose another name or select the existing file.",
+            ));
+        }
         Ok(info) => {
             if !info.is_file() || is_link(&info) {
                 return Err(invalid_destination());

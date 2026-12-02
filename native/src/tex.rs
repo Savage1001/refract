@@ -140,7 +140,14 @@ pub fn save_compiled_pdf(source: &Path, destination: &Path) -> io::Result<()> {
     if pdf.read_exact(&mut header).is_err() || &header != b"%PDF-" {
         return Err(invalid("Invalid PDF data"));
     }
-    write_transfer(destination, |file| {
+    // The picker can only confirm replacement for the path it returned.
+    let add_extension = destination.extension().is_none() && destination.file_name().is_some();
+    let destination = if add_extension {
+        std::borrow::Cow::Owned(destination.with_extension("pdf"))
+    } else {
+        std::borrow::Cow::Borrowed(destination)
+    };
+    write_transfer(&destination, !add_extension, |file| {
         file.write_all(&header)?;
         io::copy(&mut pdf, file)?;
         Ok(())

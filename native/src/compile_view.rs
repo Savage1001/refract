@@ -633,9 +633,14 @@ mod tests {
         });
         let download = cx.debug_bounds("download-pdf").unwrap();
         cx.simulate_click(download.center(), Modifiers::none());
-        let output = profile.path().join("saved.pdf");
+        let output = profile.path().join("saved");
         cx.simulate_new_path_selection(|_| Some(output.clone()));
         cx.run_until_parked();
-        assert!(fs::read_to_string(output).unwrap().contains("New draft"));
+        assert!(!output.exists());
+        assert!(
+            fs::read_to_string(output.with_extension("pdf"))
+                .unwrap()
+                .contains("New draft")
+        );
     }
 }
