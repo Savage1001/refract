@@ -243,8 +243,14 @@ impl Library {
         if let Some(selection) = &self.selection {
             selection.sidebar_disclosure.settle();
         }
+        if outline.rows.is_empty() {
+            cx.notify();
+            return;
+        }
+        let content_height = outline.scroll.bounds().size.height + outline.scroll.max_offset().y;
         let maximum = (visible_height + outline.file_scroll.bounds().size.height
             - MIN_FILE_TREE_HEIGHT)
+            .min(content_height)
             .max(MIN_OUTLINE_HEIGHT);
         outline.height = Some(target.clamp(MIN_OUTLINE_HEIGHT, maximum));
         cx.notify();
@@ -375,14 +381,19 @@ impl Library {
                         list.track_focus(&outline.rows_focus).overflow_y_scroll()
                     })
                     .when(!expanded, |list| list.overflow_hidden())
-                    .when_some(
-                        motion.map(|frame| frame.extent).or(outline.height),
-                        |list, height| list.h(height),
-                    )
+                    .when_some(motion.map(|frame| frame.extent), |list, height| {
+                        list.h(height)
+                    })
+                    .when(motion.is_none(), |list| {
+                        list.when_some(outline.height, |list, height| list.max_h(height))
+                    })
                     .when(selection.file.is_some(), |list| {
                         list.children(outline.rows.iter().enumerate().map(|(index, row)| {
                             outline_row(row, index, mode, palette, expanded, cx)
                         }))
+                        .when(!outline.rows.is_empty(), |list| {
+                            list.child(div().h(px(8.)).flex_none())
+                        })
                     });
                 if let Some(motion) = motion {
                     panel.child(
@@ -477,6 +488,7 @@ fn outline_row(
         .id(("outline-row", index))
         .debug_selector(|| format!("outline-row-{index}"))
         .w_full()
+        .flex_none()
         .rounded(px(6.))
         .border_1()
         .border_color(gpui::transparent_black())
@@ -646,6 +658,22 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("outline-row-2").is_some());
+        let divider = cx.debug_bounds("outline-resize").unwrap().center();
+        let initial = cx.debug_bounds("outline-list").unwrap().size.height;
+        let above = point(divider.x, divider.y - px(100.));
+        cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(divider.x, divider.y - px(20.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(above, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("outline-list").unwrap().size.height,
+            initial
+        );
     }
 
     #[gpui::test]
