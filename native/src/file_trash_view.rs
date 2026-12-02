@@ -91,7 +91,7 @@ impl Library {
         let Some(selection) = &self.selection else {
             return;
         };
-        if !self.project_writes_idle() || window.has_active_dialog(cx) {
+        if !self.entry_writes_idle() || window.has_active_dialog(cx) {
             return;
         }
         let project_id = selection.project.id.clone();
@@ -123,7 +123,7 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ready = self.project_writes_idle();
+        let ready = self.entry_writes_idle();
         let Some(selection) = self
             .selection
             .as_mut()
@@ -151,7 +151,9 @@ impl Library {
 
         let project = selection.project.clone();
         let dir = self.projects_dir.clone();
+        let build_finished = self.prepare_entry_write();
         let operation = cx.background_executor().spawn(async move {
+            build_finished.await;
             let result = trash_project_entry(&dir, &project, &path, kind)
                 .map(|record| (record, project_tree(&dir, &project)));
             (project.id, result)
@@ -280,6 +282,12 @@ impl Library {
                         window.focus(&library.deleted_files_focus, cx);
                         cx.notify();
                     });
+                    let owner = close.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = owner.update(app, |library, cx| {
+                            library.resume_navigation(window, cx);
+                        });
+                    });
                 })
         });
         window.focus(&state.borrow().close_focus, cx);
@@ -324,7 +332,7 @@ impl Library {
         if dialog.busy {
             return;
         }
-        if !self.project_writes_ready() {
+        if !self.entry_writes_ready() {
             dialog.error = Some("Wait for the current project operation to finish.".into());
             cx.notify();
             return;
@@ -339,7 +347,9 @@ impl Library {
         drop(dialog);
         let project = selection.project.clone();
         let dir = self.projects_dir.clone();
+        let build_finished = self.prepare_entry_write();
         let operation = cx.background_executor().spawn(async move {
+            build_finished.await;
             let result = restore_deleted_entry(&dir, &project, &id).map(|entry| RestoredEntry {
                 entry,
                 tree: project_tree(&dir, &project),

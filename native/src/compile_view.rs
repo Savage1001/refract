@@ -30,6 +30,7 @@ pub(super) type Compiler = fn(&Path, &Project, &AtomicBool, bool) -> io::Result<
 
 pub(super) struct RunningBuild {
     cancel: Arc<AtomicBool>,
+    finished: async_channel::Receiver<()>,
     _task: Task<()>,
 }
 
@@ -138,11 +139,13 @@ impl Library {
             });
             result.map_err(|error| error.to_string())
         });
+        let (finished_sender, finished) = async_channel::bounded(1);
         let task = cx.spawn_in(window, async move |library, cx| {
             let (result, preview) = match compile.await {
                 Ok((build, preview)) => (Ok(build), preview),
                 Err(error) => (Err(error), None),
             };
+            finished_sender.close();
             let _ = library.update_in(cx, |library, window, cx| {
                 library.build_task = None;
                 if let Some(selection) = &mut library.selection
@@ -167,9 +170,47 @@ impl Library {
         });
         self.build_task = Some(RunningBuild {
             cancel,
+            finished,
             _task: task,
         });
         cx.notify();
+    }
+
+    pub(super) fn interrupt_build_for_write(&mut self) {
+        if let Some(build) = &self.build_task {
+            build.cancel.store(true, Ordering::Relaxed);
+            if let Some(selection) = &mut self.selection {
+                selection.build.queued = true;
+            }
+        }
+    }
+
+    // TeX reads from the live project. Wait for it to release its files
+    // before changing paths, and keep the next build queued until the write finishes.
+    pub(super) fn prepare_entry_write(&mut self) -> impl Future<Output = ()> + use<> {
+        self.interrupt_build_for_write();
+        let finished = self.build_task.as_ref().map(|build| build.finished.clone());
+        async move {
+            if let Some(finished) = finished {
+                let _ = finished.recv().await;
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn hold_test_build(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> (Arc<AtomicBool>, async_channel::Sender<()>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (release, finished) = async_channel::bounded(1);
+        self.selection.as_mut().unwrap().build.queued = false;
+        self.build_task = Some(RunningBuild {
+            cancel: cancel.clone(),
+            finished,
+            _task: cx.background_executor().spawn(async {}),
+        });
+        (cancel, release)
     }
 
     pub(super) fn stop_build(&mut self) {

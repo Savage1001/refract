@@ -359,7 +359,7 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selection.is_none() || !self.project_writes_idle() || window.has_active_dialog(cx) {
+        if self.selection.is_none() || !self.entry_writes_idle() || window.has_active_dialog(cx) {
             return;
         }
         let (initial, title, label, action) = match kind {
@@ -417,10 +417,16 @@ impl Library {
                         .unwrap_or(true)
                 })
                 .on_cancel(move |_, _, _| !cancel.get())
-                .on_close(move |_, _, app| {
+                .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| {
                         library.move_draft = None;
                         cx.notify();
+                    });
+                    let owner = close.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = owner.update(app, |library, cx| {
+                            library.resume_navigation(window, cx);
+                        });
                     });
                 })
         });
@@ -482,7 +488,7 @@ impl Library {
         if destination == draft.source {
             return true;
         }
-        if !self.project_writes_ready() {
+        if !self.entry_writes_ready() {
             return fail(
                 "Wait for the current project operation to finish.".into(),
                 cx,
@@ -514,7 +520,9 @@ impl Library {
         let submitted_focus = window.focused(cx);
         let dir = self.projects_dir.clone();
         let move_entry = entry.clone();
+        let build_finished = self.prepare_entry_write();
         let operation = cx.background_executor().spawn(async move {
+            build_finished.await;
             let project = move_project_entry(&dir, &project, &move_entry)?;
             Ok::<_, io::Error>(MovedEntry {
                 tree: project_tree(&dir, &project),
