@@ -1,7 +1,8 @@
 use super::{Library, Palette};
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, Role, TestSupportExt as _,
-    Window, canvas, deferred, div, outline, prelude::*, px, rgb, svg,
+    Anchor, AnchoredPositionMode, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    Keystroke, Role, TestSupportExt as _, Window, anchored, canvas, deferred, div, outline, point,
+    prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -9,7 +10,8 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use refract_native::{
-    Project, create_project, duplicate_project, list_projects, rename_project, trash_project,
+    Project, create_project, duplicate_project, list_projects, project_catalog::matches_query,
+    rename_project, trash_project,
 };
 use std::{cell::Cell, io, rc::Rc};
 
@@ -339,62 +341,70 @@ impl Library {
                     })),
             )
             .when(open, |actions| {
+                let button_size = px(PROJECT_ACTIONS_SIZE);
                 actions.child(deferred(
-                    div()
-                        .id("project-actions-menu")
-                        .absolute()
-                        .top(px(PROJECT_ACTIONS_SIZE))
-                        .right_0()
-                        .min_w(px(140.))
-                        .occlude()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(palette.border))
-                        .bg(rgb(palette.surface))
-                        .shadow_sm()
-                        .children(self.move_project_folder_button(project, palette, cx))
-                        .child(project_menu_item(
-                            "Rename",
-                            "refract/pencil.svg",
-                            palette,
-                            self.can_create_project() && self.can_rename_project(),
-                            cx,
-                            move |library, window, cx| {
-                                let id = &rename_project.id;
-                                if library.can_create_project()
-                                    && library.project_menu.as_deref() == Some(id.as_str())
-                                    && let Some(focus) = library.project_focus.get(id)
-                                {
-                                    library.open_rename_dialog(
-                                        rename_project.clone(),
-                                        focus.actions.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            },
-                        ))
-                        .children(
-                            [ProjectAction::Duplicate, ProjectAction::Delete]
-                                .into_iter()
-                                .map(|action| {
-                                    let project = project.clone();
-                                    project_menu_item(
-                                        action.label(),
-                                        action.icon(),
-                                        palette,
-                                        self.can_create_project(),
-                                        cx,
-                                        move |library, window, cx| {
-                                            library.confirm_project_action(
-                                                project.clone(),
-                                                action,
+                    anchored()
+                        .position_mode(AnchoredPositionMode::Local)
+                        .anchor(Anchor::TopRight)
+                        .attach(
+                            Bounds::new(point(px(0.), px(0.)), size(button_size, button_size)),
+                            Anchor::BottomRight,
+                        )
+                        .child(
+                            div()
+                                .id("project-actions-menu")
+                                .debug_selector(|| "project-actions-menu".into())
+                                .min_w(px(140.))
+                                .occlude()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(palette.border))
+                                .bg(rgb(palette.surface))
+                                .shadow_sm()
+                                .children(self.move_project_folder_button(project, palette, cx))
+                                .child(project_menu_item(
+                                    "Rename",
+                                    "refract/pencil.svg",
+                                    palette,
+                                    self.can_create_project() && self.can_rename_project(),
+                                    cx,
+                                    move |library, window, cx| {
+                                        let id = &rename_project.id;
+                                        if library.can_create_project()
+                                            && library.project_menu.as_deref() == Some(id.as_str())
+                                            && let Some(focus) = library.project_focus.get(id)
+                                        {
+                                            library.open_rename_dialog(
+                                                rename_project.clone(),
+                                                focus.actions.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        },
-                                    )
-                                }),
+                                        }
+                                    },
+                                ))
+                                .children(
+                                    [ProjectAction::Duplicate, ProjectAction::Delete]
+                                        .into_iter()
+                                        .map(|action| {
+                                            let project = project.clone();
+                                            project_menu_item(
+                                                action.label(),
+                                                action.icon(),
+                                                palette,
+                                                self.can_create_project(),
+                                                cx,
+                                                move |library, window, cx| {
+                                                    library.confirm_project_action(
+                                                        project.clone(),
+                                                        action,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                        }),
+                                ),
                         ),
                 ))
             })
@@ -619,6 +629,18 @@ impl Library {
                 library.project_rename_task = None;
                 match result {
                     Ok((project, projects)) => {
+                        let query = library.project_query.read(cx).value().to_lowercase();
+                        if library.selection.is_none()
+                            && !matches_query(&project, &query)
+                            && library
+                                .project_focus
+                                .get(&project.id)
+                                .is_some_and(|focus| focus.actions.is_focused(window))
+                        {
+                            library
+                                .project_query
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        }
                         if let Some(selection) = &mut library.selection
                             && selection.project.id == project.id
                         {
@@ -683,6 +705,29 @@ mod tests {
         cx.update(|window, app| window.simulate_mouse_move(row, app));
         cx.refresh().unwrap();
         assert!(!has_outline(cx));
+    }
+
+    #[gpui::test]
+    fn opens_the_project_menu_above_the_button_at_the_bottom_edge(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("project-actions-toggle").unwrap();
+        cx.simulate_resize(size(px(1024.), button.bottom() + px(8.)));
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("project-actions-toggle").unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        let menu = cx.debug_bounds("project-actions-menu").unwrap();
+        assert_eq!(menu.bottom(), button.top());
+        assert_eq!(menu.right(), button.right());
     }
 
     #[gpui::test]
@@ -862,6 +907,29 @@ mod tests {
             records
                 .iter()
                 .any(|p| p.id == other.id && p.name == "Other project")
+        );
+
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.project_query.update(cx, |input, cx| {
+                    input.set_value("Spectral", window, cx);
+                });
+            });
+        });
+        cx.simulate_keystrokes("enter tab enter");
+        cx.simulate_input("Mechanics");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let query = library.read(app).project_query.read(app);
+            assert_eq!(query.value().as_ref(), "Spectral");
+            assert!(query.focus_handle(app).is_focused(window));
+        });
+        assert!(
+            list_projects(&projects)
+                .unwrap()
+                .iter()
+                .any(|p| p.id == original.id && p.name == "Mechanics")
         );
     }
 
