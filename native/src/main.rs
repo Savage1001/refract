@@ -139,6 +139,8 @@ struct SourceSave {
 const PROJECT_VIEW_WIDTH: f32 = 42.;
 const PROJECT_VIEW_HEIGHT: f32 = 30.;
 const PROJECT_VIEW_GAP: f32 = 2.;
+const PROJECT_DATE_WIDTH: f32 = 140.;
+const PROJECT_ACTIONS_GAP: f32 = 16.;
 
 struct Library {
     projects_dir: PathBuf,
@@ -1934,9 +1936,21 @@ impl Library {
                                                     "NAME", 0.07,
                                                 )),
                                             )
-                                            .child(div().w(px(210.)).child(
-                                                tracked_label::tracked_label("CREATED", 0.07),
-                                            )),
+                                            .when(!narrow, |header| {
+                                                header.child(
+                                                    div()
+                                                        .debug_selector(|| {
+                                                            "project-created-header".into()
+                                                        })
+                                                        .w(px(PROJECT_DATE_WIDTH))
+                                                        .flex_none()
+                                                        .mr(px(PROJECT_ACTIONS_GAP
+                                                            + project_management_view::PROJECT_ACTIONS_SIZE))
+                                                        .child(tracked_label::tracked_label(
+                                                            "CREATED", 0.07,
+                                                        )),
+                                                )
+                                            }),
                                     )
                                 })
                                 .child(
@@ -2321,12 +2335,13 @@ impl Library {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(16.))
+                    .gap(px(PROJECT_ACTIONS_GAP))
                     .when(grid, |footer| footer.w_full().justify_between())
                     .when(show_date, |footer| {
                         footer.child(
                             div()
-                                .when(!grid, |date| date.w(px(140.)).flex_none())
+                                .debug_selector(|| format!("project-created-{}", project.id))
+                                .when(!grid, |date| date.w(px(PROJECT_DATE_WIDTH)).flex_none())
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(rgb(palette.muted))
@@ -3652,6 +3667,66 @@ mod tests {
         let bounds = cx.debug_bounds(selector).expect(selector);
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn project_dates_align_with_the_created_header_in_list_view(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let top_level = "b3b9ffb5-13c0-4d22-b427-545203476841";
+        let nested = "b3b9ffb5-13c0-4d22-b427-545203476842";
+        for (id, name) in [(top_level, "Top level"), (nested, "Nested")] {
+            let project = projects.join(id);
+            fs::create_dir_all(&project).unwrap();
+            fs::write(
+                project.join(".refract.json"),
+                serde_json::json!({"id": id, "name": name, "created": "2026-01-01T00:00:00Z"})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.catalog
+                    .folders
+                    .names
+                    .insert("papers".into(), "Papers".into());
+                view.catalog
+                    .folders
+                    .members
+                    .insert(nested.into(), "papers".into());
+                view.catalog.expanded_folders.insert("papers".into());
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+
+        let header = cx.debug_bounds("project-created-header").unwrap();
+        let date_selectors = [
+            "project-created-b3b9ffb5-13c0-4d22-b427-545203476841",
+            "project-created-b3b9ffb5-13c0-4d22-b427-545203476842",
+        ];
+        for selector in date_selectors {
+            let date = cx.debug_bounds(selector).unwrap();
+            assert_eq!(header.origin.x, date.origin.x, "{selector}");
+        }
+
+        cx.simulate_resize(size(px(800.), px(900.)));
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("project-created-header").is_none());
+        for selector in date_selectors {
+            assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+        }
     }
 
     #[gpui::test]
