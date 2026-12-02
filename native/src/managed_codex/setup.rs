@@ -1,11 +1,9 @@
 use super::{
-    RUNTIME_FILES, ReleaseAsset, RuntimeProgress, VERSION, complete, directory, executable_in,
-    runtime_directory,
+    ReleaseAsset, RuntimeProgress, VERSION, complete, directory, executable_in, runtime_directory,
 };
 use crate::{project_management::is_link, tex::process::configure_process};
 use sha2::{Digest, Sha256};
 use std::{
-    env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -63,14 +61,14 @@ pub(super) fn install(
     let stage = tempfile::Builder::new()
         .prefix("setup-")
         .tempdir_in(&revision)?;
-    let archive = stage.path().join("runtime.tar.zst");
+    let archive = stage.path().join(format!("runtime.{}", asset.extension));
     progress(RuntimeProgress::Downloading(0));
     download(asset, &archive, cancel, &mut progress)?;
     progress(RuntimeProgress::Installing);
     let package = stage.path().join("package");
     fs::create_dir(&package)?;
     extract(&archive, &package, cancel)?;
-    if !complete(&package) {
+    if !complete(&package, asset) {
         return Err(io::Error::other("The Codex runtime package is incomplete."));
     }
     fs::remove_file(&archive)?;
@@ -86,7 +84,7 @@ pub(super) fn install(
     marker
         .persist(revision.join("active"))
         .map_err(|error| error.error)?;
-    let executable = stage.keep().join("package").join(RUNTIME_FILES[0]);
+    let executable = stage.keep().join("package").join(asset.files[0]);
     Ok(executable)
 }
 
@@ -110,8 +108,8 @@ fn download(
         .build()
         .map_err(io::Error::other)?;
     let url = format!(
-        "https://github.com/openai/codex/releases/download/rust-v{VERSION}/codex-app-server-package-{}-pc-windows-msvc.tar.zst",
-        asset.target
+        "https://github.com/openai/codex/releases/download/rust-v{VERSION}/codex-app-server-package-{}.{}",
+        asset.target, asset.extension
     );
     let mut response = client
         .get(url)
@@ -155,13 +153,19 @@ fn download(
 
 fn extract(archive: &Path, package: &Path, cancel: &AtomicBool) -> io::Result<()> {
     check_cancelled(cancel)?;
-    let root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| io::Error::other("Couldn’t locate Windows tar.exe"))?;
-    let mut command = Command::new(root.join("System32/tar.exe"));
+    #[cfg(windows)]
+    let mut command = {
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| io::Error::other("Could not locate Windows tar.exe"))?;
+        Command::new(root.join("System32/tar.exe"))
+    };
+    #[cfg(unix)]
+    let mut command = Command::new("/usr/bin/tar");
     configure_process(&mut command);
     let mut child = command
+        .env_remove("TAR_OPTIONS")
         .args(["--no-same-owner", "-xf"])
         .arg(dunce::simplified(archive))
         .arg("-C")

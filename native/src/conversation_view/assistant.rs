@@ -36,9 +36,9 @@ use std::{
 #[derive(Clone)]
 pub(super) enum InstalledProvider {
     Codex(CodexCli),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     CodexAccount(Arc<refract_native::codex_account::CodexAccount>),
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     CodexAccount,
     OpenCode(OpenCodeCli),
 }
@@ -50,7 +50,7 @@ pub(super) enum PreparedProvider<'a> {
 
 pub(super) enum CodexBackend<'a> {
     Cli(&'a CodexCli),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Account(refract_native::codex_account::CodexConnection),
 }
 
@@ -58,7 +58,7 @@ impl CodexBackend<'_> {
     pub(super) fn key(&self) -> Option<&str> {
         match self {
             Self::Cli(_) => None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Account(connection) => Some(connection.account_key()),
         }
     }
@@ -66,7 +66,7 @@ impl CodexBackend<'_> {
     pub(super) fn command(&self, cwd: &Path) -> io::Result<Command> {
         match self {
             Self::Cli(cli) => Ok(cli.app_server_command(cwd)),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Account(connection) => connection.app_server_command(cwd),
         }
     }
@@ -76,9 +76,9 @@ impl InstalledProvider {
     pub(super) fn kind(&self) -> Provider {
         match self {
             Self::Codex(_) => Provider::Codex,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::CodexAccount(_) => Provider::Codex,
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => Provider::Codex,
             Self::OpenCode(_) => Provider::OpenCode,
         }
@@ -87,9 +87,9 @@ impl InstalledProvider {
     pub(super) fn mode(&self) -> AssistantConnection {
         match self {
             Self::Codex(_) => AssistantConnection::CodexCli,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::CodexAccount(_) => AssistantConnection::CodexAccount,
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => AssistantConnection::CodexAccount,
             Self::OpenCode(_) => AssistantConnection::OpenCode,
         }
@@ -97,27 +97,27 @@ impl InstalledProvider {
 
     pub(super) fn available_for_new_chat(&self) -> bool {
         match self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::CodexAccount(account) => account
                 .status()
                 .is_ok_and(|status| status.installed && status.signed_in),
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => false,
             Self::Codex(_) | Self::OpenCode(_) => true,
         }
     }
 
     pub(super) fn prepare(&self, cancel: &AtomicBool) -> io::Result<PreparedProvider<'_>> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = cancel;
         match self {
             Self::Codex(cli) => Ok(PreparedProvider::Codex(CodexBackend::Cli(cli))),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::CodexAccount(account) => account
                 .connection(cancel)
                 .map(CodexBackend::Account)
                 .map(PreparedProvider::Codex),
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 refract_native::managed_codex::UNSUPPORTED_PLATFORM,
@@ -129,14 +129,16 @@ impl InstalledProvider {
 
 pub(super) fn installed_providers(
     profile: &Path,
-    #[cfg(windows)] account: Arc<refract_native::codex_account::CodexAccount>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))] account: Arc<
+        refract_native::codex_account::CodexAccount,
+    >,
 ) -> Vec<InstalledProvider> {
     let mut providers = Vec::new();
     match CodexMode::load(profile) {
         CodexMode::Account => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             providers.push(InstalledProvider::CodexAccount(account));
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             providers.push(InstalledProvider::CodexAccount);
         }
         CodexMode::Cli => {

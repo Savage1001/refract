@@ -324,6 +324,7 @@ fn run_connection(
         cwd,
         request.session_id,
         &request.options,
+        request.account_connection,
     ))?;
     let thread = connection
         .reply(THREAD_REQUEST, "thread", cancel)?
@@ -529,6 +530,72 @@ mod tests {
             events.send(Incoming::Message(message)).unwrap();
         }
         (Connection { incoming, outgoing }, requests)
+    }
+
+    #[cfg(all(unix, feature = "codex-account"))]
+    #[test]
+    #[ignore = "downloads the pinned runtime and exercises the native sandbox"]
+    fn managed_codex_sandbox_denies_account_credentials() {
+        use crate::{
+            codex_connection::{AccountWorkspace, PRIVATE_ACCOUNT_DIRECTORY},
+            managed_codex,
+        };
+        use std::fs;
+
+        let profile = tempfile::tempdir().unwrap();
+        let account = profile.path().join("codex-account");
+        let cancel = AtomicBool::new(false);
+        let executable = managed_codex::install(&account, &cancel, |_| {}).unwrap();
+        assert_eq!(
+            managed_codex::executable(&account),
+            Some(executable.clone())
+        );
+        let reused =
+            managed_codex::install(&account, &cancel, |_| panic!("already installed")).unwrap();
+        assert_eq!(reused, executable);
+
+        let workspace = profile.path().join("project");
+        fs::create_dir(&workspace).unwrap();
+        let private = account.join(PRIVATE_ACCOUNT_DIRECTORY);
+        fs::create_dir(&private).unwrap();
+        let protected = private.join("probe");
+        fs::write(&protected, b"synthetic credential").unwrap();
+        let backend = AccountWorkspace::prepare(profile.path(), "fixture-client").unwrap();
+        let command = backend
+            .app_server_command(&executable, &workspace, "synthetic-authorization")
+            .unwrap();
+        with_connection(command, &cancel, |connection, cwd| {
+            connection.request(CodexRequest::initialize_with_permission_profiles(1))?;
+            connection.reply(1, "initialize", &cancel)?;
+            connection.request(CodexRequest::initialized())?;
+            connection.request(CodexRequest::thread(2, cwd, None, &Default::default(), true))?;
+            let thread = connection.reply(2, "thread/start", &cancel)?;
+            assert_eq!(thread.active_permission_profile.unwrap()["id"], "refract_account");
+            let thread_id = thread.thread.unwrap().id;
+            connection.request(CodexRequest::thread(
+                3, cwd, Some(&thread_id), &Default::default(), true,
+            ))?;
+            let resumed = connection.reply(3, "thread/resume", &cancel)?;
+            assert_eq!(resumed.active_permission_profile.unwrap()["id"], "refract_account");
+            assert_eq!(resumed.thread.unwrap().id, thread_id);
+            connection.request(CodexRequest::command_exec(
+                4,
+                &[
+                    "/bin/sh",
+                    "-c",
+                    "touch workspace-probe && test -r workspace-probe && ! test -r \"$1\" && test -z \"$REFRACT_CHATGPT_ACCESS_TOKEN\" && ! test -w \"$2\" && ! touch \"$3\"",
+                    "probe",
+                    protected.to_str().unwrap(),
+                    executable.to_str().unwrap(),
+                    account.join("runtime").join("write-probe").to_str().unwrap(),
+                ],
+            ))?;
+            let result = connection.reply(4, "command/exec", &cancel)?;
+            assert_eq!(result.exit_code, Some(0));
+            assert!(workspace.join("workspace-probe").is_file());
+            Ok(())
+        })
+        .unwrap();
     }
 
     fn request() -> CodexTurnRequest<'static> {

@@ -44,6 +44,9 @@ impl CodexMode {
     }
 }
 
+#[cfg(unix)]
+pub(crate) const PRIVATE_ACCOUNT_DIRECTORY: &str = "private";
+
 pub struct AccountWorkspace {
     account_key: String,
     home: PathBuf,
@@ -137,6 +140,42 @@ impl AccountWorkspace {
             "-c",
             &format!("projects.{project}.trust_level=\"untrusted\""),
         ]);
+        #[cfg(unix)]
+        {
+            let account = self.home.join("../..").canonicalize()?;
+            if cwd.canonicalize()?.starts_with(&account) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "The project directory overlaps ChatGPT account data.",
+                ));
+            }
+            let private = account.join(PRIVATE_ACCOUNT_DIRECTORY);
+            let path_key = |path: &Path| {
+                let path = path.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid ChatGPT profile directory",
+                    )
+                })?;
+                serde_json::to_string(path).map_err(io::Error::other)
+            };
+            let account = path_key(&account)?;
+            let private = path_key(&private)?;
+            command.args([
+                "-c",
+                "default_permissions=\"refract_account\"",
+                "-c",
+                &format!(
+                    concat!(
+                        "permissions.refract_account.filesystem={{ ",
+                        "\":root\" = \"read\", \":workspace_roots\" = \"write\", ",
+                        "\":tmpdir\" = \"write\", \":slash_tmp\" = \"write\", ",
+                        "{} = \"read\", {} = \"deny\" }}"
+                    ),
+                    account, private
+                ),
+            ]);
+        }
         Ok(command)
     }
 }
@@ -191,6 +230,7 @@ mod tests {
         let runtime = profile.path().join("runtime");
         let executable = runtime.join("bin/codex-app-server.exe");
         let cwd = profile.path().join("my project");
+        fs::create_dir(&cwd).unwrap();
         let command = workspace
             .app_server_command(&executable, &cwd, "synthetic-authorization")
             .unwrap();
