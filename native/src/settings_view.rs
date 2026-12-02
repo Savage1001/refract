@@ -552,8 +552,6 @@ impl Library {
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.input_border))
                 .close_button(false)
-                .overlay(false)
-                .overlay_closable(false)
                 .content(move |content, window, _| {
                     content.gap_0().child(scroll.contents(
                         &contents.borrow(),
