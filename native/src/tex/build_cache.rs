@@ -1,4 +1,7 @@
-use super::{BuildResult, BuildSettings, build_file, check_preview_cancel, invalid, recorder_path};
+use super::{
+    BuildResult, BuildSettings, ReferenceFiles, build_file, check_preview_cancel, invalid,
+    recorded_pass, recorder_path, uses_previous_page_count,
+};
 use crate::{ProjectEntry, read_project_entries, source_path};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -32,8 +35,10 @@ type Dependencies = BTreeMap<PathBuf, (PathBuf, FileStamp)>;
 
 pub(super) struct CachedBuild {
     key: BuildKey,
-    result: BuildResult,
+    result: Option<BuildResult>,
     dependencies: Dependencies,
+    // A fresh PDF may start from verified cross-references even after the PDF cache expires.
+    aux: Option<ReferenceFiles>,
     created: Instant,
 }
 
@@ -45,7 +50,9 @@ pub(super) fn take(dir: &Path) -> Option<CachedBuild> {
 
 pub(super) fn remember(dir: &Path, build: CachedBuild) {
     if let Ok(mut cache) = CACHE.lock() {
-        cache.retain(|(path, entry)| path != dir && entry.created.elapsed() < LIFETIME);
+        cache.retain(|(path, entry)| {
+            path != dir && (entry.aux.is_some() || entry.created.elapsed() < LIFETIME)
+        });
         if cache.len() == MAX_ENTRIES {
             cache.pop_front();
         }
@@ -54,6 +61,23 @@ pub(super) fn remember(dir: &Path, build: CachedBuild) {
 }
 
 impl CachedBuild {
+    pub(super) fn reusable_aux(&self, output: &Path, key: &BuildKey) -> Option<ReferenceFiles> {
+        let aux = self.aux?;
+        if self.key.settings != key.settings
+            || self.key.environment != key.environment
+            || self.key.executable != key.executable
+        {
+            return None;
+        }
+        let (path, stamp) = self.dependencies.get(&key.executable)?;
+        if key.executable.canonicalize().ok()?.as_path() != path
+            || &file_stamp(&build_file(path).ok()?).ok()? != stamp
+        {
+            return None;
+        }
+        ReferenceFiles::read(output, aux.lists).filter(|current| *current == aux)
+    }
+
     pub(super) fn try_reuse(
         &self,
         dir: &Path,
@@ -61,6 +85,7 @@ impl CachedBuild {
         key: &BuildKey,
         cancel: &AtomicBool,
     ) -> Option<BuildResult> {
+        let cached = self.result.as_ref()?;
         if self.created.elapsed() >= LIFETIME || &self.key != key {
             return None;
         }
@@ -72,7 +97,7 @@ impl CachedBuild {
         {
             return None;
         }
-        let mut result = self.result.clone();
+        let mut result = cached.clone();
         result.cached = true;
         Some(result)
     }
@@ -90,19 +115,34 @@ pub(super) fn record(
     if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
         return;
     }
-    if let Ok(dependencies) = dependencies(dir, output, &key.executable, cancel)
-        && build_key(dir, settings, &key.executable, cancel).as_ref() == Some(&key)
-    {
-        remember(
-            dir,
-            CachedBuild {
-                key,
-                result: build.clone(),
-                dependencies,
-                created: Instant::now(),
-            },
-        );
+    let Ok(dependencies) = dependencies(dir, output, &key.executable, cancel) else {
+        return;
+    };
+    let Some(mut current) = build_key(dir, settings, &key.executable, cancel) else {
+        return;
+    };
+    // The PDF lifetime can expire during a build. Reference reuse always typesets again.
+    let cache_pdf = current.minute == key.minute;
+    current.minute = key.minute;
+    if current != key {
+        return;
     }
+    let aux = recorded_pass(dir, output, settings.engine)
+        .filter(|pass| pass.read_aux && !uses_previous_page_count(&pass.sources).unwrap_or(true))
+        .and_then(|pass| ReferenceFiles::read(output, pass.lists));
+    if !cache_pdf && aux.is_none() {
+        return;
+    }
+    remember(
+        dir,
+        CachedBuild {
+            key,
+            result: cache_pdf.then(|| build.clone()),
+            dependencies,
+            aux,
+            created: Instant::now(),
+        },
+    );
 }
 
 fn minute() -> i64 {

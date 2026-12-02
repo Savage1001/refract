@@ -39,6 +39,8 @@ const SYNC_FILES: [&str; 4] = [
 const BUILD_LOG_LIMIT: usize = 250_000;
 const THUMBNAIL_PDF_LIMIT: u64 = 64 * 1024 * 1024;
 const IN_MEMORY_PDF_LIMIT: u64 = 128 * 1024 * 1024;
+const FRESH_OUTPUTS: [&str; 5] = ["main.pdf", "main.log", "main.bbl", "main.bcf", "main.fls"];
+const CONTENT_LISTS: [&str; 3] = ["main.toc", "main.lof", "main.lot"];
 
 const DRAFT_WRAPPER: &str = r"\PassOptionsToPackage{draft}{graphics}
 \PassOptionsToPackage{draft}{graphicx}
@@ -409,27 +411,25 @@ fn build(
     let previous = build_cache::take(dir);
     let executable = toolchain.executable(settings.engine.name());
     let key = build_cache::build_key(dir, settings, &executable, cancel);
-    if !force
-        && let Some(previous) = previous
-        && let Some(key) = key.as_ref()
-        && let Some(result) = previous.try_reuse(dir, &output, key, cancel)
-    {
-        if let Some(path) = result.pdf.as_deref() {
-            capture(path);
+    let aux = if let (Some(previous), Some(key)) = (previous, key.as_ref()) {
+        if !force && let Some(result) = previous.try_reuse(dir, &output, key, cancel) {
+            if let Some(path) = result.pdf.as_deref() {
+                capture(path);
+            }
+            build_cache::remember(dir, previous);
+            return Ok(result);
         }
-        build_cache::remember(dir, previous);
-        return Ok(result);
-    }
+        previous.reusable_aux(&output, key)
+    } else {
+        None
+    };
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
-    remove_outputs(
-        &output,
-        SYNC_FILES.into_iter().chain([
-            "main.pdf", "main.log", "main.aux", "main.bbl", "main.bcf", "main.fls",
-        ]),
-    )?;
-    let result = execute_build(dir, &output, &root, settings, toolchain, cancel, runner);
+    clear_build_outputs(&output, aux.is_some())?;
+    let result = execute_build(
+        dir, &output, &root, settings, toolchain, cancel, aux, runner,
+    );
     if let Some(path) = result.as_ref().ok().and_then(|build| build.pdf.as_deref()) {
         capture(path);
         if let (Some(key), Ok(build)) = (key, result.as_ref()) {
@@ -448,6 +448,7 @@ fn execute_build(
     settings: &BuildSettings,
     toolchain: &TexToolchain,
     cancel: &AtomicBool,
+    previous_aux: Option<ReferenceFiles>,
     runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
 ) -> io::Result<BuildResult> {
     let input = if settings.draft_mode {
@@ -486,7 +487,23 @@ fn execute_build(
             cached: false,
         },
     };
-    if !build.latex(dir, settings.engine)? {
+    let first_pass_ok = build.latex(dir, settings.engine)?;
+    let warm = previous_aux.and_then(|previous| {
+        if !first_pass_ok {
+            return None;
+        }
+        let pass = recorded_pass(dir, output, settings.engine)?;
+        (!uses_previous_page_count(&pass.sources).unwrap_or(true)).then_some((previous, pass))
+    });
+    if previous_aux.is_some() && warm.is_none() && !cancel.load(Ordering::Relaxed) {
+        // A warm pass can fail on old aux commands, stop regenerating aux, or use the
+        // old page count to choose a layout that would not occur in a clean build.
+        clear_build_outputs(output, false)?;
+        build.result.log.clear();
+        if !build.latex(dir, settings.engine)? {
+            return Ok(build.result);
+        }
+    } else if !first_pass_ok {
         return Ok(build.result);
     }
     let aux = inspect_aux(&output.join("main.aux"))?;
@@ -511,8 +528,8 @@ fn execute_build(
     }
     let bibliography = bcf || aux.bibliography;
     let second_pass = bibliography
-        || !aux.single_pass_candidate
-        || !first_pass_complete(dir, output, settings.engine, &build.result.log);
+        || !(aux.single_pass_candidate || warm.is_some())
+        || !first_pass_complete(dir, output, settings.engine, &build.result.log, warm);
     if (second_pass && !build.latex(dir, settings.engine)?)
         || (bibliography && !build.latex(dir, settings.engine)?)
     {
@@ -790,6 +807,14 @@ fn write_draft_wrapper(output: &Path, root: &Path) -> io::Result<()> {
     fs::write(folder.join("draft.tex"), DRAFT_WRAPPER)
 }
 
+fn clear_build_outputs(output: &Path, keep_aux: bool) -> io::Result<()> {
+    remove_outputs(output, SYNC_FILES.into_iter().chain(FRESH_OUTPUTS))?;
+    if !keep_aux {
+        remove_outputs(output, ["main.aux"])?;
+    }
+    Ok(())
+}
+
 fn remove_outputs<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
     for name in names {
         match fs::remove_file(dir.join(name)) {
@@ -905,13 +930,68 @@ fn contents_record(line: &str) -> bool {
     nesting == 0
 }
 
-fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+struct ReferenceFiles {
+    lists: [bool; CONTENT_LISTS.len()],
+    digest: blake3::Hash,
+}
+
+impl ReferenceFiles {
+    fn read(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> Option<Self> {
+        let mut remaining = 4 * 1024 * 1024;
+        let mut hasher = blake3::Hasher::new();
+        let mut bytes = Vec::new();
+        let names = std::iter::once("main.aux").chain(
+            CONTENT_LISTS
+                .into_iter()
+                .zip(lists)
+                .filter_map(|(name, present)| present.then_some(name)),
+        );
+        for name in names {
+            bytes.clear();
+            let count = build_file(&output.join(name))
+                .ok()?
+                .take(remaining + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            remaining = remaining.checked_sub(count as u64)?;
+            hasher.update(blake3::hash(&bytes).as_bytes());
+        }
+        Some(Self {
+            lists,
+            digest: hasher.finalize(),
+        })
+    }
+}
+
+fn first_pass_complete(
+    dir: &Path,
+    output: &Path,
+    engine: LatexEngine,
+    log: &str,
+    warm: Option<(ReferenceFiles, RecordedPass)>,
+) -> bool {
     if needs_rerun(log) {
         return false;
     }
-    let Ok(file) = build_file(&output.join("main.fls")) else {
+    if let Some((previous, pass)) = warm {
+        return pass.read_aux && ReferenceFiles::read(output, pass.lists) == Some(previous);
+    }
+    let Some(pass) = recorded_pass(dir, output, engine) else {
         return false;
     };
+    !pass.lists.into_iter().any(|present| present)
+        && !uses_previous_page_count(&pass.sources).unwrap_or(true)
+}
+
+struct RecordedPass {
+    read_aux: bool,
+    lists: [bool; CONTENT_LISTS.len()],
+    sources: BTreeSet<PathBuf>,
+}
+
+fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<RecordedPass> {
+    let file = build_file(&output.join("main.fls")).ok()?;
     const RECORDER_LIMIT: u64 = 8 * 1024 * 1024;
     let mut text = String::new();
     if file
@@ -920,22 +1000,28 @@ fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str
         .is_err()
         || text.len() as u64 > RECORDER_LIMIT
     {
-        return false;
+        return None;
     }
     let output = tool_path(output);
     let aux = output.join("main.aux");
     let standard = ["main.aux", "main.log", "main.pdf", "main.xdv"].map(|name| output.join(name));
+    let list_paths = CONTENT_LISTS.map(|name| output.join(name));
     let mut wrote_aux = false;
+    let mut read_aux = false;
+    let mut lists = [false; CONTENT_LISTS.len()];
     let mut sources = BTreeSet::new();
     for line in text.lines() {
         if let Some(input) = line.strip_prefix("INPUT ") {
             let path = recorder_path(dir, input);
+            if path == aux && !wrote_aux {
+                read_aux = true;
+            }
             if path
                 .file_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case("main.aux"))
                 && path != aux
             {
-                return false;
+                return None;
             }
             if path != aux
                 && !path.extension().is_some_and(|extension| {
@@ -958,6 +1044,10 @@ fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str
             if standard.contains(&path) {
                 continue;
             }
+            if let Some(index) = list_paths.iter().position(|list| *list == path) {
+                lists[index] = true;
+                continue;
+            }
             let discarded_font_probe = engine == LatexEngine::LuaLatex
                 && path
                     .file_name()
@@ -967,19 +1057,24 @@ fn first_pass_complete(dir: &Path, output: &Path, engine: LatexEngine, log: &str
                     .symlink_metadata()
                     .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
             if !discarded_font_probe {
-                return false;
+                return None;
             }
         }
     }
-    wrote_aux && !uses_previous_page_count(sources).unwrap_or(true)
+    wrote_aux.then_some(RecordedPass {
+        read_aux,
+        lists,
+        sources,
+    })
 }
 
-fn uses_previous_page_count(sources: BTreeSet<PathBuf>) -> io::Result<bool> {
+fn uses_previous_page_count(sources: &BTreeSet<PathBuf>) -> io::Result<bool> {
     // LaTeX reads the previous page count from the aux file without warning
     // when it is missing.
     static PAGE_COUNT: LazyLock<regex::bytes::Regex> =
         LazyLock::new(|| regex::bytes::Regex::new("PreviousTotalPages|@abspage@last").unwrap());
-    let mut remaining = 4 * 1024 * 1024;
+    // LuaLaTeX can record several MiB of Unicode data and font-loading code.
+    let mut remaining = 8 * 1024 * 1024;
     let mut contents = Vec::new();
     for path in sources {
         contents.clear();
