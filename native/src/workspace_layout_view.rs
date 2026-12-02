@@ -60,7 +60,6 @@ impl Library {
         let width = f32::from(window.viewport_size().width);
         let displayed = self.displayed_panes(selection, width);
         let previous = self.workspace_layout.panes;
-        selection.workspace_motion.request_layout(None);
         self.close_workspace_tools(cx);
         self.workspace_layout.toggle(pane, width, displayed);
         self.save_panes(previous);
