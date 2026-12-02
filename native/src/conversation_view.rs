@@ -731,7 +731,6 @@ impl Library {
                             div()
                                 .truncate()
                                 .text_color(rgb(palette.text))
-                                .text_size(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(row.summary.title.clone()),
                         ),
