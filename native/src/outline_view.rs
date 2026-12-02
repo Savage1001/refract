@@ -51,7 +51,6 @@ pub(super) struct OutlinePane {
 struct OutlineMeasurement {
     geometry: SidebarGeometry,
     height: Pixels,
-    content_height: Pixels,
 }
 
 struct OutlineRequest {
@@ -244,14 +243,11 @@ impl Library {
         if let Some(selection) = &self.selection {
             selection.sidebar_disclosure.settle();
         }
-        let content_height = outline
-            .measurement
-            .get()
-            .map_or(px(0.), |measurement| measurement.content_height);
-        if content_height <= px(0.) {
+        if outline.rows.is_empty() {
             cx.notify();
             return;
         }
+        let content_height = outline.scroll.bounds().size.height + outline.scroll.max_offset().y;
         let maximum = (visible_height + outline.file_scroll.bounds().size.height
             - MIN_FILE_TREE_HEIGHT)
             .min(content_height)
@@ -365,14 +361,10 @@ impl Library {
                 let measurement = outline.measurement.clone();
                 let list = div()
                     .when(motion.is_none(), |list| {
-                        list.on_children_prepainted(move |children, _, _| {
+                        list.on_children_prepainted(move |_, _, _| {
                             measurement.set(Some(OutlineMeasurement {
                                 geometry,
                                 height: scroll.bounds().size.height,
-                                content_height: children
-                                    .first()
-                                    .zip(children.last())
-                                    .map_or(px(0.), |(first, last)| last.bottom() - first.top()),
                             }));
                         })
                     })
