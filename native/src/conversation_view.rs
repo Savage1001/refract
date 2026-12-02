@@ -863,7 +863,6 @@ impl Library {
             .min_h(px(0.))
             .px_1()
             .pt(px(2.))
-            .pb(px(10.))
             .overflow_y_scroll()
             .track_scroll(&pane.scroll);
         let history = match &pane.history {
@@ -962,7 +961,11 @@ impl Library {
                     .clone()
                     .map(|error| div().text_color(rgb(palette.warning)).child(error)),
             )
-            .child(history.child(pane.assistant_status(palette)))
+            .child(
+                history
+                    .child(pane.assistant_status(palette))
+                    .child(div().h(px(16.)).flex_none()),
+            )
             .children(pane.composer.as_ref().map(|composer| {
                 self.conversation_composer(pane, composer, &previews, palette, window, cx)
             }))
@@ -1281,6 +1284,10 @@ mod tests {
             assert_eq!(chat.history.as_ref().unwrap().messages.len(), 4);
             let viewport = chat.scroll.bounds();
             let prompt = chat.scroll.bounds_for_item(2).unwrap();
+            let last_message = chat.scroll.bounds_for_item(3).unwrap();
+            assert!(
+                viewport.bottom() - (last_message.bottom() - chat.scroll.max_offset().y) >= px(16.)
+            );
             assert_eq!(
                 prompt.top() + chat.scroll.offset().y - viewport.top(),
                 px(12.)
