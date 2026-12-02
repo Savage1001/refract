@@ -337,6 +337,7 @@ impl Library {
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
+                    .text_size(px(12.))
                     .px(px(if pane_width <= 651. { 8. } else { 16. }))
                     .py(px(12.))
                     .bg(rgb(palette.canvas))
@@ -367,7 +368,7 @@ impl Library {
                             )
                             .child(compile_label),
                     )
-                    .child(
+                    .children(
                         self.pdf_controls(
                             &build.preview,
                             pane_width - 1.,
