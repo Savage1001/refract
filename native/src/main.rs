@@ -2189,7 +2189,7 @@ impl Library {
             .justify_center()
             .text_size(px(12.))
             .text_color(rgb(palette.muted))
-            .focus(move |style| style.border_color(rgb(palette.muted)))
+            .focus_visible(move |style| style.border_color(rgb(palette.muted)))
             .hover(move |style| style.text_color(rgb(palette.text)))
             .when(self.catalog.is_grid() == grid, |button| {
                 button.text_color(rgb(palette.text))
