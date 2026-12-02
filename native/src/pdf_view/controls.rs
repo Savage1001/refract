@@ -314,19 +314,10 @@ impl Library {
         palette: Palette,
         cx: &Context<Self>,
         download: impl IntoElement,
-    ) -> impl IntoElement {
-        let controls = div()
-            .ml_auto()
-            .max_w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap(px(6.))
-            .text_size(px(12.));
+    ) -> Vec<gpui::Div> {
         let count = view.layout.pages.len() as u32;
         if count == 0 {
-            return controls.child(download);
+            return vec![div().ml_auto().child(download)];
         }
         let compact_page_width = page_number_width(count as usize);
         let page_readout_width = PAGE_EDIT_WIDTH.max(compact_page_width)
@@ -360,160 +351,157 @@ impl Library {
         if animating {
             window.request_animation_frame();
         }
-        controls
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .child(
-                        pdf_button(
-                            "pdf-prev",
-                            "Previous compiled PDF page",
-                            view.page > 0,
-                            palette,
-                            cx,
-                            |library, window, cx| library.change_pdf_page(-1, window, cx),
-                        )
-                        .child(pdf_icon("refract/chevron-left.svg", palette)),
+        vec![
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .ml(px(group_margin))
+                .child(
+                    pdf_button(
+                        "pdf-prev",
+                        "Previous compiled PDF page",
+                        view.page > 0,
+                        palette,
+                        cx,
+                        |library, window, cx| library.change_pdf_page(-1, window, cx),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(page_readout_width))
-                            .gap(px(PAGE_READOUT_GAP))
-                            .child(self.pdf_page_number(view, window, palette, cx))
-                            .child(
+                    .child(pdf_icon("refract/chevron-left.svg", palette)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(page_readout_width))
+                        .gap(px(PAGE_READOUT_GAP))
+                        .child(self.pdf_page_number(view, window, palette, cx))
+                        .child(
+                            div()
+                                .w(px(PAGE_SEPARATOR_WIDTH))
+                                .text_center()
+                                .text_color(rgb(palette.muted))
+                                .child("/"),
+                        )
+                        .child(
+                            div()
+                                .w(px(compact_page_width))
+                                .text_center()
+                                .child(count.to_string()),
+                        ),
+                )
+                .child(
+                    pdf_button(
+                        "pdf-next",
+                        "Next compiled PDF page",
+                        view.page < count - 1,
+                        palette,
+                        cx,
+                        |library, window, cx| library.change_pdf_page(1, window, cx),
+                    )
+                    .child(pdf_icon("refract/chevron-right.svg", palette)),
+                ),
+            div()
+                .flex()
+                .flex_none()
+                .w(px(zoom_group_width))
+                .items_center()
+                .gap(px(6.))
+                .ml(px(group_margin))
+                .child(
+                    pdf_button(
+                        "pdf-zoom-out",
+                        "Zoom out compiled PDF",
+                        zoom > 25,
+                        palette,
+                        cx,
+                        |library, window, cx| library.step_pdf_zoom(-25, window, cx),
+                    )
+                    .child(pdf_icon("refract/minus.svg", palette)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(zoom_readout_width))
+                        .text_center()
+                        .child(label),
+                )
+                .child(
+                    pdf_button(
+                        "pdf-zoom-in",
+                        "Zoom in compiled PDF",
+                        zoom < 250,
+                        palette,
+                        cx,
+                        |library, window, cx| library.step_pdf_zoom(25, window, cx),
+                    )
+                    .child(pdf_icon("refract/plus.svg", palette)),
+                ),
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .ml_auto()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .ml(px(group_margin))
+                        .p(px(2.))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .rounded(px(8.))
+                        .when(indicator.opacity > 0., |group| {
+                            group.child(
                                 div()
-                                    .w(px(PAGE_SEPARATOR_WIDTH))
-                                    .text_center()
-                                    .text_color(rgb(palette.muted))
-                                    .child("/"),
+                                    .absolute()
+                                    .left(px(2. + FIT_SEGMENT_WIDTH * indicator.position))
+                                    .top(px(2.))
+                                    .w(px(FIT_SEGMENT_WIDTH))
+                                    .h(px(FIT_SEGMENT_HEIGHT))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(palette.input_border))
+                                    .bg(rgb(palette.selection))
+                                    .opacity(indicator.opacity),
                             )
-                            .child(
-                                div()
-                                    .w(px(compact_page_width))
-                                    .text_center()
-                                    .child(count.to_string()),
+                        })
+                        .child(fit_button(
+                            pdf_button_base(
+                                "pdf-fit-width",
+                                "Fit PDF to width",
+                                true,
+                                palette,
+                                cx,
+                                |library, window, cx| {
+                                    library.change_pdf_zoom(Zoom::FitWidth, window, cx)
+                                },
                             ),
-                    )
-                    .child(
-                        pdf_button(
-                            "pdf-next",
-                            "Next compiled PDF page",
-                            view.page < count - 1,
+                            "Width",
+                            "refract/fit-width.svg",
+                            fit_mode == FitMode::Width,
                             palette,
-                            cx,
-                            |library, window, cx| library.change_pdf_page(1, window, cx),
-                        )
-                        .child(pdf_icon("refract/chevron-right.svg", palette)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .w(px(zoom_group_width))
-                    .items_center()
-                    .gap(px(6.))
-                    .ml(px(group_margin))
-                    .child(
-                        pdf_button(
-                            "pdf-zoom-out",
-                            "Zoom out compiled PDF",
-                            zoom > 25,
-                            palette,
-                            cx,
-                            |library, window, cx| library.step_pdf_zoom(-25, window, cx),
-                        )
-                        .child(pdf_icon("refract/minus.svg", palette)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(zoom_readout_width))
-                            .text_center()
-                            .child(label),
-                    )
-                    .child(
-                        pdf_button(
-                            "pdf-zoom-in",
-                            "Zoom in compiled PDF",
-                            zoom < 250,
-                            palette,
-                            cx,
-                            |library, window, cx| library.step_pdf_zoom(25, window, cx),
-                        )
-                        .child(pdf_icon("refract/plus.svg", palette)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .ml(px(group_margin))
-                            .p(px(2.))
-                            .border_1()
-                            .border_color(rgb(palette.border))
-                            .rounded(px(8.))
-                            .when(indicator.opacity > 0., |group| {
-                                group.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(2. + FIT_SEGMENT_WIDTH * indicator.position))
-                                        .top(px(2.))
-                                        .w(px(FIT_SEGMENT_WIDTH))
-                                        .h(px(FIT_SEGMENT_HEIGHT))
-                                        .rounded(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(palette.input_border))
-                                        .bg(rgb(palette.selection))
-                                        .opacity(indicator.opacity),
-                                )
-                            })
-                            .child(fit_button(
-                                pdf_button_base(
-                                    "pdf-fit-width",
-                                    "Fit PDF to width",
-                                    true,
-                                    palette,
-                                    cx,
-                                    |library, window, cx| {
-                                        library.change_pdf_zoom(Zoom::FitWidth, window, cx)
-                                    },
-                                ),
-                                "Width",
-                                "refract/fit-width.svg",
-                                fit_mode == FitMode::Width,
+                        ))
+                        .child(fit_button(
+                            pdf_button_base(
+                                "pdf-fit-page",
+                                "Fit PDF page to view",
+                                true,
                                 palette,
-                            ))
-                            .child(fit_button(
-                                pdf_button_base(
-                                    "pdf-fit-page",
-                                    "Fit PDF page to view",
-                                    true,
-                                    palette,
-                                    cx,
-                                    Self::fit_pdf_page,
-                                ),
-                                "Page",
-                                "refract/fit-page.svg",
-                                fit_mode == FitMode::Page,
-                                palette,
-                            )),
-                    )
-                    .child(download),
-            )
+                                cx,
+                                Self::fit_pdf_page,
+                            ),
+                            "Page",
+                            "refract/fit-page.svg",
+                            fit_mode == FitMode::Page,
+                            palette,
+                        )),
+                )
+                .child(download),
+        ]
     }
 
     fn pdf_page_number(
@@ -798,12 +786,25 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
         cx.refresh().unwrap();
+        let compile = cx.debug_bounds("compile").unwrap();
+        let previous = cx.debug_bounds("pdf-prev").unwrap();
         let zoom = cx.debug_bounds("pdf-zoom-in").unwrap();
         let fit = cx.debug_bounds("pdf-fit-width").unwrap();
-        let same_row = zoom.origin.y < fit.origin.y + fit.size.height
-            && fit.origin.y < zoom.origin.y + zoom.size.height;
-        assert!(!same_row || zoom.origin.x + zoom.size.width <= fit.origin.x);
+        let fit_page = cx.debug_bounds("pdf-fit-page").unwrap();
+        let download = cx.debug_bounds("download-pdf").unwrap();
+        assert_eq!(compile.center().y, previous.center().y);
+        let page_gap = previous.origin.x - (compile.origin.x + compile.size.width);
+        assert!(page_gap == px(12.) || page_gap == px(18.), "{page_gap:?}");
+        assert_eq!(previous.center().y, zoom.center().y);
+        assert_eq!(zoom.center().y, fit.center().y);
+        assert!(zoom.origin.x + zoom.size.width <= fit.origin.x);
+        assert_eq!(fit_page.center().y, download.center().y);
+        assert_eq!(
+            download.origin.x - (fit_page.origin.x + fit_page.size.width),
+            px(9.)
+        );
         cx.update(|_, app| {
             let build = &library.read(app).selection.as_ref().unwrap().build;
             assert_eq!(
