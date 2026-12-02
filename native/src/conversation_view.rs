@@ -1023,7 +1023,7 @@ impl Library {
                 self.conversation_composer(pane, composer, &previews, palette, window, cx)
             }))
             .when(editor_shown && !animated, |panel| {
-                panel.child(self.workspace_divider(Divider::Chat, height, palette, cx))
+                panel.child(self.workspace_divider(Divider::Chat, height, palette, window, cx))
             })
     }
 }

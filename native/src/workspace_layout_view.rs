@@ -266,6 +266,7 @@ impl Library {
         divider: Divider,
         length: f32,
         palette: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let (id, label) = match divider {
@@ -274,6 +275,12 @@ impl Library {
             Divider::Chat => ("chat-resize", "Resize chat"),
         };
         let horizontal = divider == Divider::Chat;
+        let chat_highlighted = horizontal
+            && (self.chat_resize_focus.is_focused(window)
+                || self
+                    .divider_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.divider == divider));
         div()
             .id(id)
             .debug_selector(|| id.to_owned())
@@ -284,22 +291,28 @@ impl Library {
             .flex_none()
             .when(horizontal, |handle| {
                 handle
+                    .track_focus(&self.chat_resize_focus)
                     .absolute()
                     .top(px(-5.))
                     .left(gpui::relative(0.25))
                     .right(gpui::relative(0.25))
-                    .h(px(10.))
+                    .h(px(18.))
                     .cursor_row_resize()
                     .group(id)
                     .child(
                         div()
                             .absolute()
-                            .top(px(4.))
-                            .left(gpui::relative(0.4))
-                            .right(gpui::relative(0.4))
+                            .top(px(8.))
+                            .left(gpui::relative(0.5))
+                            .ml(px(-23.))
+                            .w(px(46.))
                             .h(px(2.))
                             .rounded(px(2.))
-                            .bg(rgb(palette.input_border))
+                            .bg(rgb(if chat_highlighted {
+                                palette.focus
+                            } else {
+                                palette.input_border
+                            }))
                             .group_hover(id, move |style| style.bg(rgb(palette.focus))),
                     )
             })
@@ -310,12 +323,12 @@ impl Library {
                     .mx(px(-3.))
                     .cursor_col_resize()
                     .hover(move |style| style.bg(rgb(palette.selection)))
+                    .focus(move |style| style.bg(rgb(palette.focus)))
             })
-            .focus(move |style| style.bg(rgb(palette.focus)))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |view, event: &MouseDownEvent, _, _| {
+                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
                     view.divider_drag = Some(DividerDrag {
                         divider,
                         origin: if horizontal {
@@ -325,6 +338,9 @@ impl Library {
                         },
                         length,
                     });
+                    if horizontal {
+                        cx.notify();
+                    }
                 }),
             )
             .on_drag(DividerGhost, |_, _, _, cx| cx.new(|_| DividerGhost))
@@ -348,11 +364,27 @@ impl Library {
             ))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| view.divider_drag = None),
+                cx.listener(|view, _, _, cx| {
+                    if view
+                        .divider_drag
+                        .take()
+                        .is_some_and(|drag| drag.divider == Divider::Chat)
+                    {
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| view.divider_drag = None),
+                cx.listener(|view, _, _, cx| {
+                    if view
+                        .divider_drag
+                        .take()
+                        .is_some_and(|drag| drag.divider == Divider::Chat)
+                    {
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 let delta = match (horizontal, event.keystroke.key.as_str()) {
