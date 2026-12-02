@@ -1,4 +1,4 @@
-use super::{Library, Palette};
+use super::{Library, Palette, project_folders_view::ProjectFolders};
 use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb};
 use gpui_component::{
     Icon, Sizable, Size,
@@ -43,6 +43,8 @@ impl SelectItem for SortChoice {
 
 pub(super) struct ProjectCatalogView {
     preferences: LibraryPreferences,
+    pub(super) folders: ProjectFolders,
+    pub(super) expanded_folders: std::collections::HashSet<String>,
     path: PathBuf,
     sort: Entity<SelectState<Vec<SortChoice>>>,
     edits: HashMap<String, SystemTime>,
@@ -97,6 +99,8 @@ impl ProjectCatalogView {
             .or_else(|_| Collator::try_new(Default::default(), Default::default()))
             .ok();
         Self {
+            folders: ProjectFolders::read(projects_dir),
+            expanded_folders: Default::default(),
             preferences,
             path,
             sort,

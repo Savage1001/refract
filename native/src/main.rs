@@ -61,6 +61,7 @@ mod outline_view;
 mod pdf_test_fixture;
 mod pdf_view;
 mod project_catalog_view;
+mod project_folders_view;
 mod project_import_view;
 mod project_info_view;
 mod project_management_view;
@@ -1889,18 +1890,23 @@ impl Library {
                     .child(self.deleted_projects_button(palette, cx)),
             )
             .child(match &self.projects {
-                Some(Ok(projects)) if !projects.is_empty() => {
+                Some(Ok(projects))
+                    if !projects.is_empty() || !self.catalog.folders.names.is_empty() =>
+                {
                     let projects = self.catalog.visible_projects(projects, &query);
+                    let folders =
+                        self.project_folder_rows(&projects, &query, !narrow, columns, palette, cx);
+                    let empty = projects.is_empty() && folders.is_empty();
                     let count = if projects.len() == 1 {
                         "1 project".to_owned()
                     } else {
                         format!("{} projects", projects.len())
                     };
                     div()
-                        .when(projects.is_empty(), |content| {
+                        .when(empty, |content| {
                             content.child(self.no_project_matches(palette, cx))
                         })
-                        .when(!projects.is_empty(), |content| {
+                        .when(!empty, |content| {
                             content
                                 .child(
                                     div()
@@ -1944,9 +1950,22 @@ impl Library {
                                         .when(self.catalog.is_grid(), |list| {
                                             list.grid().grid_cols(columns).gap(px(16.)).pt(px(16.))
                                         })
-                                        .children(projects.into_iter().map(|project| {
-                                            self.project_row(project, !narrow, palette, cx)
-                                        })),
+                                        .children(folders)
+                                        .children(
+                                            projects
+                                                .into_iter()
+                                                .filter(|project| {
+                                                    !query.is_empty()
+                                                        || !self
+                                                            .catalog
+                                                            .folders
+                                                            .members
+                                                            .contains_key(&project.id)
+                                                })
+                                                .map(|project| {
+                                                    self.project_row(project, !narrow, palette, cx)
+                                                }),
+                                        ),
                                 )
                         })
                 }
@@ -2229,6 +2248,10 @@ impl Library {
 
         div()
             .id(SharedString::from(project.id.clone()))
+            .on_drag(
+                project_folders_view::ProjectDrag(project.id.clone(), project.name.clone()),
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            )
             .test_support()
             .role(gpui::Role::Button)
             .aria_label(format!("Open {}", project.name))

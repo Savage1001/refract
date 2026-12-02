@@ -37,16 +37,20 @@ impl LibraryPreferences {
     }
 
     pub fn save(self, path: &Path) -> io::Result<()> {
-        let root = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(root)?;
-        let mut stage = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut stage, &self)?;
-        stage.flush()?;
-        stage.persist(path).map(|_| ()).map_err(|error| error.error)
+        save_catalog(path, &self)
     }
+}
+
+pub fn save_catalog(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let root = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(root)?;
+    let mut stage = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(&mut stage, value)?;
+    stage.flush()?;
+    stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 
 pub fn matches_query(project: &Project, query: &str) -> bool {
