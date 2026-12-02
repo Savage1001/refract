@@ -13,6 +13,8 @@ use refract_native::{
 };
 use std::{cell::Cell, io, rc::Rc};
 
+pub(super) const PROJECT_ACTIONS_SIZE: f32 = 32.;
+
 pub(super) struct RenameDraft {
     input: Entity<InputState>,
     invalid: Rc<Cell<bool>>,
@@ -252,7 +254,7 @@ impl Library {
                     .debug_selector(|| "project-actions-toggle".into())
                     .track_focus(&self.project_focus[&project.id].actions)
                     .rounded(px(5.))
-                    .size(px(32.))
+                    .size(px(PROJECT_ACTIONS_SIZE))
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .flex()
@@ -283,7 +285,7 @@ impl Library {
                     div()
                         .id("project-actions-menu")
                         .absolute()
-                        .top(px(32.))
+                        .top(px(PROJECT_ACTIONS_SIZE))
                         .right_0()
                         .min_w(px(140.))
                         .occlude()
