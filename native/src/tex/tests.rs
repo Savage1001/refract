@@ -188,6 +188,70 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
 }
 
 #[test]
+fn uses_one_pass_only_when_warm_references_stay_stable() {
+    let fixture = Fixture::new();
+    let root = fixture.dir.join("main.tex");
+    let aux = fixture.output.join("main.aux");
+    let toc = fixture.output.join("main.toc");
+    fs::create_dir_all(fixture.toolchain.bin()).unwrap();
+    fs::write(fixture.toolchain.executable("pdflatex"), "engine").unwrap();
+    let compile = |edit, records: &str, contents: &str, first_reads_aux, rejected, expected| {
+        fs::write(&root, format!("Edit {edit}")).unwrap();
+        let mut passes = 0;
+        let result = fixture
+            .build(&AtomicBool::new(false), |_, _| {
+                passes += 1;
+                let reads_aux = aux.exists();
+                if passes == 1 {
+                    assert_eq!(reads_aux, first_reads_aux);
+                    if rejected {
+                        return Ok(ProcessOutput {
+                            code: Some(1),
+                            log: "Unknown command from old aux".into(),
+                        });
+                    }
+                }
+                if rejected && passes == 2 {
+                    assert!(!reads_aux);
+                }
+                fs::write(
+                    &aux,
+                    format!("\\relax\n{records}\\gdef \\@abspage@last{{1}}\n"),
+                )?;
+                fs::write(&toc, contents)?;
+                let input = if reads_aux {
+                    "INPUT .refract-build/main.aux\n"
+                } else {
+                    ""
+                };
+                fs::write(
+                    fixture.output.join("main.fls"),
+                    format!(
+                        "INPUT main.tex\n{input}OUTPUT .refract-build/main.aux\nOUTPUT .refract-build/main.toc\n"
+                    ),
+                )?;
+                fs::write(fixture.output.join("main.synctex.gz"), "Sync data")?;
+                fs::write(fixture.output.join("main.log"), "Build log")?;
+                fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
+                Ok(success("rendered"))
+            })
+            .unwrap();
+        assert_eq!(passes, expected);
+        assert!(!result.cached);
+        assert!(result.pdf.is_some());
+        assert!(!result.log.contains("Unknown command"));
+    };
+    let label = "\\newlabel{section}{{1}{1}}\n";
+    compile(0, label, "Introduction", false, false, 2);
+    compile(1, label, "Introduction", true, false, 1);
+    compile(2, label, "Renamed", true, false, 2);
+    compile(3, "", "Renamed", true, false, 2);
+    compile(4, "", "Renamed", true, true, 3);
+    fs::write(&aux, "Unverified auxiliary data").unwrap();
+    compile(5, "", "Renamed", false, false, 2);
+}
+
+#[test]
 fn preview_rejects_invalid_and_linked_build_artifacts_and_honors_cancellation() {
     let fixture = Fixture::new();
     fs::create_dir(&fixture.output).unwrap();
@@ -517,4 +581,67 @@ Total pages: \PreviousTotalPages",
     assert_eq!(pages.exit_code, Some(0), "{}", pages.log);
     assert_eq!(pages.log.matches("This is pdfTeX").count(), 2);
     assert!(pages.log.contains("Previous page count: 1"));
+
+    let section = project.dir.join("sections/résumé.tex");
+    fs::write(
+        &section,
+        r"\section{Cross-references}\label{results} See Section~\ref{results}.",
+    )
+    .unwrap();
+    let compile = || {
+        let result = compile_project(
+            &project.projects,
+            &project.project,
+            &toolchain,
+            &AtomicBool::new(false),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, Some(0), "{}", result.log);
+        assert!(!result.cached);
+        assert!(result.pdf.is_some());
+        result
+    };
+    assert_eq!(compile().log.matches("This is pdfTeX").count(), 2);
+    let pdf = project.output.join("main.pdf");
+    let original = fs::read(&pdf).unwrap();
+    fs::write(
+        &section,
+        r"\section{Cross-references}\label{results} Edited text about Section~\ref{results}.",
+    )
+    .unwrap();
+    let edited = compile();
+    assert_eq!(edited.log.matches("This is pdfTeX").count(), 1);
+    assert!(!edited.log.contains("undefined references"));
+    assert_ne!(fs::read(&pdf).unwrap(), original);
+
+    fs::write(&section, r"See Section~\ref{results}.").unwrap();
+    let removed = compile();
+    assert_eq!(removed.log.matches("This is pdfTeX").count(), 2);
+    assert!(removed.log.contains("undefined references"));
+
+    fs::write(&section, r"\label{restored}A reference.").unwrap();
+    compile();
+    let root = project.dir.join("main.tex");
+    let source = fs::read_to_string(&root).unwrap();
+    fs::write(
+        &root,
+        source.replace(r"\begin{document}", "\\nofiles\n\\begin{document}"),
+    )
+    .unwrap();
+    fs::write(&section, r"See Section~\ref{restored}.").unwrap();
+    assert!(compile().log.contains("undefined references"));
+
+    fs::write(&root, source).unwrap();
+    fs::write(&section, r"\label{first}First page.\newpage Second page.").unwrap();
+    assert!(compile().log.contains("(2 pages,"));
+    fs::write(
+        &section,
+        r"\label{first}First page.\ifnum\PreviousTotalPages>1\relax\newpage\fi Rest of document.",
+    )
+    .unwrap();
+    let conditional = compile();
+    assert_eq!(conditional.log.matches("This is pdfTeX").count(), 2);
+    assert!(!conditional.log.contains("(2 pages,"));
+    assert!(conditional.log.contains("(1 page,"));
 }
