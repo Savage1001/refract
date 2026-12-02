@@ -303,6 +303,7 @@ fn run_turn(
                     prompt,
                     images,
                     options: CodexThreadOptions {
+                        title_only: false,
                         model: Some(work.model_selection.model.as_str()),
                         reasoning_effort: work.model_selection.effort.as_deref(),
                         fast_mode: work.model_selection.fast_mode,
@@ -324,6 +325,7 @@ fn run_turn(
             match run_opencode(
                 cli,
                 OpenCodeTurnRequest {
+                    title_only: false,
                     cwd: &context.workspace,
                     session_id,
                     prompt,
@@ -583,6 +585,7 @@ impl Library {
                 return;
             }
         };
+        let mut title_needed = false;
         match result.history {
             Ok(history) => {
                 let reply = history.messages.len().checked_sub(1).filter(|&last| {
@@ -596,6 +599,7 @@ impl Library {
                 });
                 if matches!(history.messages.last(), Some(Message::Assistant { .. })) {
                     pane.announcement = Some("Assistant response ready.");
+                    title_needed = history.title.as_deref().is_none_or(str::is_empty);
                 }
                 pane.show_history(history);
                 if !cx.reduce_motion() {
@@ -608,6 +612,7 @@ impl Library {
         if let Some(error) = result.checkpoint_error {
             pane.error = Some(format!("Couldn’t save the assistant session. {error}"));
         }
+        let title_id = title_needed.then(|| pane.active.clone());
         let refresh_chats = pane.sidebar_open;
         selection.set_tree(result.tree);
         selection.versions = Some(result.versions);
@@ -622,6 +627,9 @@ impl Library {
         }
         if refresh_chats {
             self.refresh_conversation_list(cx);
+        }
+        if let Some(id) = title_id {
+            self.generate_chat_title(id, true, window, cx);
         }
     }
 

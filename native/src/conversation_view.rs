@@ -22,6 +22,7 @@ mod composer;
 mod markdown;
 mod models;
 mod thumbnails;
+pub(super) mod titles;
 use assistant::{InstalledProvider, RunningTurn, installed_providers};
 use composer::Composer;
 pub(super) use composer::init;
@@ -35,6 +36,7 @@ pub(super) struct ConversationPane {
     rows: Option<io::Result<Vec<ConversationRow>>>,
     load_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
+    title_jobs: HashMap<ConversationId, titles::TitleJob>,
     image_task: Option<Task<()>>,
     thumbnails: ConversationThumbnails,
     scroll: ScrollHandle,
@@ -70,7 +72,15 @@ struct NameDraft {
 
 enum Change {
     Create,
-    Rename { id: ConversationId, title: String },
+    Rename {
+        id: ConversationId,
+        title: String,
+    },
+    Generated {
+        id: ConversationId,
+        title: titles::GeneratedTitle,
+        automatic: bool,
+    },
 }
 
 impl ConversationPane {
@@ -436,11 +446,30 @@ impl Library {
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         let sequence = self.project_open_sequence;
+        let renamed = match &change {
+            Change::Rename { id, title } => {
+                pane.title_jobs.remove(id);
+                Some((id.clone(), title.trim().to_string()))
+            }
+            Change::Generated { id, title, .. } => Some((id.clone(), title.title.clone())),
+            Change::Create => None,
+        };
+        let automatic = matches!(
+            change,
+            Change::Generated {
+                automatic: true,
+                ..
+            }
+        );
+        let regenerating = matches!(change, Change::Generated { .. });
         let operation = cx.background_executor().spawn(async move {
             match change {
                 Change::Create => create_conversation(&path, &project).map(Some),
                 Change::Rename { id, title } => {
-                    rename_conversation(&path, &project, &id, &title).map(|()| None)
+                    rename_conversation(&path, &project, &id, &title).map(|()| Some(id))
+                }
+                Change::Generated { id, title, .. } => {
+                    titles::save(&path, &project, &id, &title).map(|saved| saved.then_some(id))
                 }
             }
         });
@@ -456,7 +485,14 @@ impl Library {
                 {
                     match result {
                         Ok(id) => {
-                            if let Some(id) = id {
+                            if let Some((target, title)) = renamed {
+                                if id.is_some()
+                                    && selection.conversation.active == target
+                                    && let Some(history) = &mut selection.conversation.history
+                                {
+                                    history.title = Some(title);
+                                }
+                            } else if let Some(id) = id {
                                 selection.conversation.display(
                                     id,
                                     Conversation::default(),
@@ -473,11 +509,18 @@ impl Library {
                                 library.prepare_model_picker(window, cx);
                             }
                         }
-                        Err(error) => {
-                            let verb = if creating { "create" } else { "rename" };
+                        Err(error) if !automatic => {
+                            let verb = if creating {
+                                "create"
+                            } else if regenerating {
+                                "regenerate the title for"
+                            } else {
+                                "rename"
+                            };
                             selection.conversation.error =
                                 Some(format!("Couldn’t {verb} chat. {error}"));
                         }
+                        Err(_) => {}
                     }
                 }
                 library.start_next_save(window, cx);
@@ -662,7 +705,7 @@ impl Library {
                         .child(Input::new(&draft.input));
                 }
                 let open = id.clone();
-                let rename = id.clone();
+                let generating = pane.title_jobs.contains_key(id);
                 let active = pane.active == *id;
                 let (initials, provider) = match row.summary.provider {
                     Some(Provider::Codex) => ("CX", "Codex"),
@@ -722,7 +765,11 @@ impl Library {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(initials),
                                 )
-                                .child(div().flex_1().truncate().child(provider))
+                                .child(div().flex_1().truncate().child(if generating {
+                                    "Generating title…"
+                                } else {
+                                    provider
+                                }))
                                 .children(row.summary.modified.map(|modified| {
                                     div().flex_none().child(chat_timestamp(modified, now))
                                 })),
@@ -735,35 +782,78 @@ impl Library {
                                 .child(row.summary.title.clone()),
                         ),
                     )
-                    .child(
-                        chat_button("rename-chat", palette, cx, move |library, window, cx| {
-                            library.edit_conversation_name(rename.clone(), window, cx);
-                        })
-                        .aria_label(format!("Rename {}", row.summary.title))
-                        .debug_selector({
-                            let id = id.clone();
-                            move || {
-                                if active {
-                                    "rename-active-chat".into()
-                                } else {
-                                    format!("rename-chat/{}", id.as_str())
-                                }
-                            }
-                        })
-                        .absolute()
-                        .top(px(9.))
-                        .right(px(8.))
-                        .track_focus(&row.rename_focus)
-                        .size(px(26.))
-                        .text_size(px(16.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tooltip(|window, cx| Tooltip::new("Rename chat").build(window, cx))
-                        .child("✎"),
-                    )
+                    .child(self.chat_actions(row, active, generating, cx))
             })),
         }
+    }
+
+    fn chat_actions(
+        &self,
+        row: &ConversationRow,
+        active: bool,
+        generating: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_component::{
+            Icon, Sizable,
+            button::{Button, ButtonVariants},
+            menu::{DropdownMenu, PopupMenuItem},
+        };
+        let id = row.summary.id.clone();
+        let library = cx.weak_entity();
+        div()
+            .id("chat-actions-wrapper")
+            .debug_selector(move || {
+                if active {
+                    "active-chat-actions".into()
+                } else {
+                    "chat-actions".into()
+                }
+            })
+            .absolute()
+            .top(px(9.))
+            .right(px(8.))
+            .child(
+                Button::new("chat-actions")
+                    .track_focus(&row.rename_focus)
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path("refract/ellipsis.svg"))
+                    .accessibility_label(format!("Actions for {}", row.summary.title))
+                    .tooltip("Chat actions")
+                    .on_click(|_, _, app| app.stop_propagation())
+                    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                        let rename = id.clone();
+                        let regenerate = id.clone();
+                        let rename_library = library.clone();
+                        let regenerate_library = library.clone();
+                        menu.item(
+                            PopupMenuItem::new("Rename").on_click(move |_, window, app| {
+                                let _ = rename_library.update(app, |library, cx| {
+                                    library.edit_conversation_name(rename.clone(), window, cx);
+                                });
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(if generating {
+                                "Regenerating title…"
+                            } else {
+                                "Regenerate title"
+                            })
+                            .disabled(generating)
+                            .on_click(move |_, window, app| {
+                                let _ = regenerate_library.update(app, |library, cx| {
+                                    library.generate_chat_title(
+                                        regenerate.clone(),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        )
+                    }),
+            )
     }
 
     pub(super) fn docked_agent_height(&self, selection: &Selection, window: &Window) -> f32 {
@@ -1327,7 +1417,7 @@ mod tests {
         cx.refresh().unwrap();
         assert_eq!(cx.update(sidebar_opacity), Some(before_reversal));
         assert!(cx.debug_bounds("tree/main.tex").is_some());
-        assert!(cx.debug_bounds("rename-active-chat").is_none());
+        assert!(cx.debug_bounds("active-chat-actions").is_none());
         cx.executor().advance_clock(LAYOUT_DURATION / 2);
         cx.simulate_click(files_tab, Modifiers::none());
         cx.executor().advance_clock(LAYOUT_DURATION / 2);
@@ -1420,8 +1510,10 @@ mod tests {
             assert_ne!(chat.active, ConversationId::default());
             chat.active.clone()
         });
-        let rename = cx.debug_bounds("rename-active-chat").unwrap().center();
+        let rename = cx.debug_bounds("active-chat-actions").unwrap().center();
         cx.simulate_click(rename, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("down enter");
         cx.refresh().unwrap();
         cx.simulate_input("Literature review");
         cx.simulate_keystrokes("enter");

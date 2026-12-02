@@ -19,6 +19,7 @@ pub struct CodexRequest {
 
 #[derive(Default)]
 pub struct CodexThreadOptions<'a> {
+    pub title_only: bool,
     pub model: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
     pub fast_mode: Option<bool>,
@@ -112,7 +113,14 @@ impl CodexRequest {
         });
         // Managed Unix connections select their permissions in the app-server command.
         if !(cfg!(unix) && account_connection) {
-            params["sandbox"] = json!("workspace-write");
+            params["sandbox"] = json!(if options.title_only {
+                "read-only"
+            } else {
+                "workspace-write"
+            });
+        }
+        if options.title_only {
+            params["ephemeral"] = json!(true);
         }
         if let Some(instructions) = options.developer_instructions {
             params["developerInstructions"] = json!(instructions);
@@ -657,6 +665,7 @@ mod tests {
             r"C:\Project files",
             Some("thread-7"),
             &CodexThreadOptions {
+                title_only: false,
                 model: Some("gpt-example"),
                 reasoning_effort: Some("high"),
                 fast_mode: Some(false),
