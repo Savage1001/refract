@@ -1,4 +1,7 @@
-use super::{Library, Palette, project_folders_view::ProjectFolders};
+use super::{
+    Library, Palette,
+    project_folders_view::{ProjectFolderSlide, ProjectFolders},
+};
 use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb};
 use gpui_component::{
     Icon, Sizable, Size,
@@ -11,6 +14,7 @@ use refract_native::{
     project_catalog::{LibraryPreferences, ProjectSort, latest_edits, visible_projects},
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
@@ -45,6 +49,7 @@ pub(super) struct ProjectCatalogView {
     preferences: LibraryPreferences,
     pub(super) folders: ProjectFolders,
     pub(super) expanded_folders: std::collections::HashSet<String>,
+    pub(super) folder_slide: RefCell<Option<ProjectFolderSlide>>,
     path: PathBuf,
     sort: Entity<SelectState<Vec<SortChoice>>>,
     edits: HashMap<String, SystemTime>,
@@ -101,6 +106,7 @@ impl ProjectCatalogView {
         Self {
             folders: ProjectFolders::read(projects_dir),
             expanded_folders: Default::default(),
+            folder_slide: Default::default(),
             preferences,
             path,
             sort,

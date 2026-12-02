@@ -336,8 +336,11 @@ impl Library {
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
         cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() && view.settle_sidebar_disclosure() {
-                cx.notify();
+            if !window.is_window_active() {
+                let folder_slide = view.catalog.folder_slide.get_mut().take().is_some();
+                if view.settle_sidebar_disclosure() || folder_slide {
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -443,6 +446,7 @@ impl Library {
         self.catalog.cancel_edit_scan();
         self.project_list_fade.stop();
         self.project_view_slide.set(None);
+        self.catalog.folder_slide.get_mut().take();
         self.thumbnails.cancel();
         self.project_menu = None;
         self.entry_menu = None;
@@ -1835,6 +1839,29 @@ impl Library {
             .test_support()
             .overflow_y_scroll()
             .track_scroll(scroll)
+            .capture_any_mouse_down(cx.listener(|library, event: &gpui::MouseDownEvent, _, _| {
+                if event.button == gpui::MouseButton::Left
+                    && let Some(slide) = library.catalog.folder_slide.get_mut()
+                {
+                    slide.hold();
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|library, event: &gpui::MouseUpEvent, _, cx| {
+                if event.button == gpui::MouseButton::Left {
+                    library.resume_project_folder_slide(cx);
+                }
+            }))
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|library, _, _, cx| library.resume_project_folder_slide(cx)),
+            )
+            .capture_key_down(cx.listener(|library, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "tab"
+                    && library.catalog.folder_slide.get_mut().take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
             .text_size(px(13.))
             .on_click(cx.listener(|library, _, _, cx| library.dismiss_project_menu(cx)));
         let content = div()
@@ -1897,7 +1924,7 @@ impl Library {
                 {
                     let projects = self.catalog.visible_projects(projects, &query);
                     let folders =
-                        self.project_folder_rows(&projects, &query, !narrow, columns, palette, cx);
+                        self.project_folder_rows(&projects, &query, !narrow, columns, palette, window, cx);
                     let empty = projects.is_empty() && folders.is_empty();
                     let count = if projects.len() == 1 {
                         "1 project".to_owned()
@@ -1977,7 +2004,7 @@ impl Library {
                                                             .contains_key(&project.id)
                                                 })
                                                 .map(|project| {
-                                                    self.project_row(project, !narrow, palette, cx)
+                                                    self.project_row(project, !narrow, None, palette, cx)
                                                 }),
                                         ),
                                 )
@@ -2180,6 +2207,18 @@ impl Library {
             )
     }
 
+    fn resume_project_folder_slide(&mut self, cx: &mut Context<Self>) {
+        if self
+            .catalog
+            .folder_slide
+            .get_mut()
+            .as_mut()
+            .is_some_and(|slide| slide.resume(cx))
+        {
+            cx.notify();
+        }
+    }
+
     fn project_view_slide_position(&self, window: &Window, cx: &App) -> Option<f32> {
         let (start, from, destination) = self.project_view_slide.get()?;
         if !cx.reduce_motion()
@@ -2197,6 +2236,7 @@ impl Library {
 
     fn change_library_view(&mut self, grid: bool, window: &Window, cx: &mut Context<Self>) {
         if self.catalog.is_grid() != grid {
+            self.catalog.folder_slide.get_mut().take();
             let slide = if !cx.reduce_motion() && window.is_visible() {
                 Some((
                     cx.background_executor().now(),
@@ -2217,14 +2257,12 @@ impl Library {
         &self,
         project: &Project,
         show_date: bool,
+        folder_expanded: Option<bool>,
         palette: Palette,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let keyboard_project = project.clone();
-        let click_project = project.clone();
-        let accessible_project = project.clone();
-        let accessible_library = cx.weak_entity();
+    ) -> AnyElement {
         let grid = self.catalog.is_grid();
+        let interactive = folder_expanded.unwrap_or(true);
         let date = project
             .created
             .as_deref()
@@ -2260,30 +2298,19 @@ impl Library {
                     .into_any_element()
             });
 
-        div()
+        let row = div()
             .id(SharedString::from(project.id.clone()))
-            .on_drag(
-                project_folders_view::ProjectDrag(project.id.clone(), project.name.clone()),
-                |drag, _, _, cx| cx.new(|_| drag.clone()),
-            )
-            .test_support()
-            .role(gpui::Role::Button)
-            .aria_label(format!("Open {}", project.name))
-            .track_focus(&self.project_focus[&project.id].open)
-            .cursor_pointer()
             .flex()
             .rounded_lg()
             .border_b_1()
             .border_color(rgb(palette.border))
-            .when(self.keyboard_focus, |row| {
-                row.focus(move |style| style.border_color(rgb(palette.focus)))
-            })
-            .hover(move |style| style.bg(rgb(palette.selection)))
             .when(!grid, |row| {
                 row.min_h(px(85.))
                     .items_center()
                     .gap(px(16.))
                     .px(px(14.))
+                    // Account for the folder panel's right border in the Created column.
+                    .when(folder_expanded.is_some(), |row| row.pr(px(13.)))
                     .py(px(12.))
             })
             .when(grid, |row| {
@@ -2348,27 +2375,54 @@ impl Library {
                                 .children(date),
                         )
                     })
-                    .child(self.project_actions(project, palette, cx)),
-            )
-            .on_click(
-                cx.listener(move |library, event: &gpui::ClickEvent, window, cx| {
-                    library.keyboard_focus = event.is_keyboard();
-                    library.open_project(click_project.clone(), window, cx);
-                }),
-            )
-            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, app| {
-                let _ = accessible_library.update(app, |library, cx| {
-                    library.keyboard_focus = true;
-                    library.open_project(accessible_project.clone(), window, cx);
-                });
-            })
-            .on_key_down(
-                cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                        library.open_project(keyboard_project.clone(), window, cx);
-                    }
-                }),
-            )
+                    .when(interactive, |footer| {
+                        footer.child(self.project_actions(project, palette, cx))
+                    })
+                    .when(!interactive, |footer| {
+                        footer.child(Self::project_actions_icon(palette))
+                    }),
+            );
+        if !interactive {
+            return row.into_any_element();
+        }
+
+        let keyboard_project = project.clone();
+        let click_project = project.clone();
+        let accessible_project = project.clone();
+        let accessible_library = cx.weak_entity();
+        row.on_drag(
+            project_folders_view::ProjectDrag(project.id.clone(), project.name.clone()),
+            |drag, _, _, cx| cx.new(|_| drag.clone()),
+        )
+        .test_support()
+        .role(gpui::Role::Button)
+        .aria_label(format!("Open {}", project.name))
+        .track_focus(&self.project_focus[&project.id].open)
+        .cursor_pointer()
+        .when(self.keyboard_focus, |row| {
+            row.focus(move |style| style.border_color(rgb(palette.focus)))
+        })
+        .hover(move |style| style.bg(rgb(palette.selection)))
+        .on_click(
+            cx.listener(move |library, event: &gpui::ClickEvent, window, cx| {
+                library.keyboard_focus = event.is_keyboard();
+                library.open_project(click_project.clone(), window, cx);
+            }),
+        )
+        .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, app| {
+            let _ = accessible_library.update(app, |library, cx| {
+                library.keyboard_focus = true;
+                library.open_project(accessible_project.clone(), window, cx);
+            });
+        })
+        .on_key_down(
+            cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    library.open_project(keyboard_project.clone(), window, cx);
+                }
+            }),
+        )
+        .into_any_element()
     }
 
     fn workspace(

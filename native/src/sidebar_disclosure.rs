@@ -61,6 +61,10 @@ pub(super) fn disclosure_chevron(expanded: bool, frame: Option<&DisclosureFrame>
         .map_or(f32::from(u8::from(expanded)), |frame| {
             (frame.height / frame.extent).clamp(0., 1.)
         });
+    rotating_chevron(openness)
+}
+
+pub(super) fn rotating_chevron(openness: f32) -> Svg {
     svg().path("refract/chevron-right.svg").with_transformation(
         Transformation::default().with_rotation(radians(openness * std::f32::consts::FRAC_PI_2)),
     )
