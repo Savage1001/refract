@@ -572,14 +572,16 @@ mod tests {
             let thread = connection.reply(2, "thread/start", &cancel)?;
             assert_eq!(thread.active_permission_profile.unwrap()["id"], "refract_account");
             let thread_id = thread.thread.unwrap().id;
+            connection.request(CodexRequest::inject_fixture_history(3, &thread_id))?;
+            connection.reply(3, "thread/inject_items", &cancel)?;
             connection.request(CodexRequest::thread(
-                3, cwd, Some(&thread_id), &Default::default(), true,
+                4, cwd, Some(&thread_id), &Default::default(), true,
             ))?;
-            let resumed = connection.reply(3, "thread/resume", &cancel)?;
+            let resumed = connection.reply(4, "thread/resume", &cancel)?;
             assert_eq!(resumed.active_permission_profile.unwrap()["id"], "refract_account");
             assert_eq!(resumed.thread.unwrap().id, thread_id);
             connection.request(CodexRequest::command_exec(
-                4,
+                5,
                 &[
                     "/bin/sh",
                     "-c",
@@ -590,7 +592,7 @@ mod tests {
                     account.join("runtime").join("write-probe").to_str().unwrap(),
                 ],
             ))?;
-            let result = connection.reply(4, "command/exec", &cancel)?;
+            let result = connection.reply(5, "command/exec", &cancel)?;
             assert_eq!(result.exit_code, Some(0));
             assert!(workspace.join("workspace-probe").is_file());
             Ok(())

@@ -134,6 +134,22 @@ impl CodexRequest {
     }
 
     #[cfg(all(test, unix, feature = "codex-account"))]
+    pub fn inject_fixture_history(id: u64, thread_id: &str) -> Self {
+        Self::new(
+            id,
+            "thread/inject_items",
+            json!({
+                "threadId": thread_id,
+                "items": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Sandbox test fixture"}],
+                }],
+            }),
+        )
+    }
+
+    #[cfg(all(test, unix, feature = "codex-account"))]
     pub fn command_exec(id: u64, command: &[&str]) -> Self {
         Self::new(
             id,
