@@ -3,45 +3,14 @@ name: Windows desktop captures
 on:
   pull_request:
     paths:
-      - native/**
       - .github/workflows/native-windows-visual.yml
-      - scripts/capture-native-windows.ps1
-      - scripts/verify-windows-accessibility.ps1
-      - test/fixtures/parity-comments.json
-      - test/fixtures/parity-conversation.json
-      - test/fixtures/parity-document.*
-      - resources/**
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: windows-visual-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   desktop-captures:
-    runs-on: windows-2025
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build the GPUI app
-        working-directory: native
-        run: cargo +stable build --locked --bin refract-native
-      - name: Capture desktop visuals and verify Windows UI Automation
-        shell: pwsh
-        timeout-minutes: 5
-        run: ./scripts/capture-native-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/refract-window-captures/desktop"
-      - name: Upload desktop captures
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: refract-windows-desktop-captures
-          path: ${{ runner.temp }}/refract-window-captures
-          if-no-files-found: error
+    uses: ./.github/workflows/native-windows.yml
+    with:
+      captures-only: true

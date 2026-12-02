@@ -1,6 +1,13 @@
 name: Native macOS package
 
 on:
+  # Seed reusable caches where GitHub makes them available to pull requests.
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/Cargo.lock
+      - .github/workflows/native-macos-package.yml
   pull_request:
     paths:
       - native/**
@@ -10,6 +17,7 @@ on:
       - resources/fonts/Inter-OFL.txt
       - LICENSE
       - .github/workflows/native-macos-package.yml
+  workflow_dispatch:
   workflow_call:
     inputs:
       release-ref:
@@ -20,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: native-macos-package-${{ github.ref }}
+  group: native-macos-package-${{ inputs.release-ref && 'release' || github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,6 +41,13 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
+      - name: Restore Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          shared-key: macos-arm64-release
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the app and the dependency installer
         working-directory: native
         run: |

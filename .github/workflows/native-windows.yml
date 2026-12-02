@@ -1,27 +1,43 @@
 name: Native desktop
 
 on:
+  # Seed reusable caches where GitHub makes them available to pull requests.
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/Cargo.lock
+      - .github/workflows/native-windows.yml
   pull_request:
     paths:
       - native/**
       - VERSION
       - resources/**
       - .github/workflows/native-windows.yml
+      - scripts/capture-native-windows.ps1
+      - scripts/verify-windows-accessibility.ps1
       - test/fixtures/native-picker-providers.py
       - test/fixtures/parity-comments.json
       - test/fixtures/parity-conversation.json
       - test/fixtures/parity-document.*
 
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      captures-only:
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
 concurrency:
-  group: native-windows-${{ github.ref }}
+  group: native-desktop-${{ github.event_name }}-${{ inputs.captures-only && 'captures' || 'full' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     defaults:
       run:
@@ -30,16 +46,46 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Check out source
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Restore Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          shared-key: windows-desktop
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Check formatting
+        if: ${{ !inputs.captures-only }}
         run: cargo +stable fmt --all -- --check
       - name: Test project library
+        if: ${{ !inputs.captures-only }}
         run: cargo +stable test --locked --no-default-features --features latex-syntax,legacy-profile
       - name: Test the assistant tool server over loopback
+        if: ${{ !inputs.captures-only }}
         run: cargo +stable test --locked --no-default-features --lib assistant_tools::server::tests::serves_an_authenticated_turn_and_releases_its_listener -- --ignored
+      - name: Build GPUI app
+        id: desktop-build
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: cargo +stable build --locked
+      - name: Capture desktop visuals and verify Windows UI Automation
+        id: desktop-capture
+        if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
+        working-directory: .
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/capture-native-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/refract-window-captures/desktop"
+      - name: Upload desktop captures
+        if: ${{ !cancelled() && steps.desktop-capture.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: refract-windows-desktop-captures
+          path: ${{ runner.temp }}/refract-window-captures
+          if-no-files-found: error
       - name: Install managed TeX and verify automatic discovery
+        if: ${{ !cancelled() && !inputs.captures-only }}
         run: |
           cargo +stable test --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -55,11 +101,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path -LiteralPath $marker)) { throw 'Expected to reuse the complete TeX setup' }
           cargo +stable test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
-      - name: Build GPUI app
-        run: cargo +stable build --locked
       - name: Test GPUI keyboard interaction
+        if: ${{ !cancelled() && !inputs.captures-only }}
         run: cargo +stable test --locked --bin refract-native --features ui-tests
   unix:
+    if: ${{ !inputs.captures-only }}
     name: native (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -77,6 +123,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Restore Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          shared-key: unix-desktop-${{ matrix.os }}
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Test project library and PDF rendering
         run: cargo +stable test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
       - name: Install Linux build dependencies
@@ -108,6 +161,7 @@ jobs:
           chmod +x "$fixture/tex/pdflatex"
           printf 'REFRACT_CAPTURE_PDF=%s\nREFRACT_TEX_BIN=%s\n' "$fixture/document.pdf" "$fixture/tex" >> "$GITHUB_ENV"
       - name: Check the native application
+        if: runner.os == 'macOS'
         run: cargo +stable check --locked --bin refract-native
       - name: Check the macOS dependency installer
         if: runner.os == 'macOS'
