@@ -87,7 +87,11 @@ pub(super) fn provider_label(provider: Provider) -> &'static str {
     }
 }
 
-fn provider_logo(provider: Provider, size: f32, palette: Palette) -> gpui::Div {
+pub(in crate::conversation_view) fn provider_logo(
+    provider: Provider,
+    size: f32,
+    palette: Palette,
+) -> gpui::Div {
     type Icon = LazyLock<Option<Arc<RenderImage>>>;
     fn asset(bytes: &[u8]) -> Option<Arc<RenderImage>> {
         crate::asset_image::render_svg_icon(bytes, 128.).ok()
