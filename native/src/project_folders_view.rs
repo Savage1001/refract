@@ -1,5 +1,6 @@
 use super::{
-    Library, Palette, sidebar_disclosure::rotating_chevron, workspace_motion::layout_progress,
+    Library, Palette, project_management_view::project_menu_item,
+    sidebar_disclosure::rotating_chevron, workspace_motion::layout_progress,
 };
 use gpui::{
     Anchor, AnyElement, App, Context, FontWeight, Hsla, Pixels, SharedString, TestSupportExt as _,
@@ -240,13 +241,17 @@ impl Library {
     ) -> Option<impl IntoElement> {
         let id = project.id.clone();
         (!self.catalog.folders.names.is_empty()).then(|| {
-            button("Move to folder", palette)
-                .child("Move to folder")
-                .on_click(cx.listener(move |library, _, window, cx| {
-                    cx.stop_propagation();
+            project_menu_item(
+                "Move to folder",
+                "refract/folder.svg",
+                palette,
+                true,
+                cx,
+                move |library, window, cx| {
                     library.dismiss_project_menu(cx);
                     library.choose_project_folder(&id, window, cx);
-                }))
+                },
+            )
         })
     }
 

@@ -1,7 +1,8 @@
 use super::{Library, Palette};
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, Role, TestSupportExt as _,
-    Window, canvas, deferred, div, outline, prelude::*, px, rgb, svg,
+    Anchor, AnchoredPositionMode, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    Keystroke, Role, TestSupportExt as _, Window, anchored, canvas, deferred, div, outline, point,
+    prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -9,13 +10,15 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use refract_native::{
-    Project, create_project, duplicate_project, list_projects, rename_project, trash_project,
+    Project, create_project, duplicate_project, list_projects, project_catalog::matches_query,
+    rename_project, trash_project,
 };
 use std::{cell::Cell, io, rc::Rc};
 
 pub(super) const PROJECT_ACTIONS_SIZE: f32 = 32.;
 
 pub(super) struct RenameDraft {
+    project: Project,
     input: Entity<InputState>,
     invalid: Rc<Cell<bool>>,
 }
@@ -38,6 +41,59 @@ impl ProjectAction {
             Self::Delete => "Delete",
         }
     }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Duplicate => "refract/copy.svg",
+            Self::Delete => "refract/trash.svg",
+        }
+    }
+}
+
+pub(super) fn project_menu_item(
+    label: &'static str,
+    icon: &'static str,
+    palette: Palette,
+    enabled: bool,
+    cx: &Context<Library>,
+    activate: impl Fn(&mut Library, &mut Window, &mut Context<Library>) + Clone + 'static,
+) -> impl IntoElement {
+    let click = activate.clone();
+    div()
+        .id(label)
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(2)
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .gap_2()
+        .whitespace_nowrap()
+        .when(enabled, |button| button.cursor_pointer())
+        .hover(move |style| style.bg(rgb(palette.selection)))
+        .focus(move |style| style.bg(rgb(palette.selection)))
+        .child(
+            svg()
+                .path(icon)
+                .size(px(16.))
+                .flex_none()
+                .text_color(rgb(palette.text)),
+        )
+        .child(label)
+        .on_click(cx.listener(move |library, _, window, cx| {
+            cx.stop_propagation();
+            click(library, window, cx);
+        }))
+        .on_key_down(
+            cx.listener(move |library, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    cx.stop_propagation();
+                    activate(library, window, cx);
+                }
+            }),
+        )
 }
 
 impl Library {
@@ -77,8 +133,7 @@ impl Library {
     }
 
     fn can_rename_project(&self) -> bool {
-        self.selection.is_some()
-            && self.project_rename_task.is_none()
+        self.project_rename_task.is_none()
             && self.project_library_task.is_none()
             && self.restore_task.is_none()
     }
@@ -246,8 +301,29 @@ impl Library {
         let id = project.id.clone();
         let click_id = id.clone();
         let key_id = id.clone();
+        let rename_project = project.clone();
         let open = self.project_menu.as_deref() == Some(id.as_str());
         div()
+            .when(open, |actions| {
+                let library = cx.weak_entity();
+                let project_id = id.clone();
+                actions.on_children_prepainted(move |bounds, window, app| {
+                    if bounds
+                        .first()
+                        .is_some_and(|button| !window.content_mask().bounds.intersects(button))
+                    {
+                        let library = library.clone();
+                        let project_id = project_id.clone();
+                        window.defer(app, move |_, app| {
+                            let _ = library.update(app, |library, cx| {
+                                if library.project_menu.as_deref() == Some(project_id.as_str()) {
+                                    library.dismiss_project_menu(cx);
+                                }
+                            });
+                        });
+                    }
+                })
+            })
             .id("project-actions")
             .relative()
             .flex_none()
@@ -285,65 +361,73 @@ impl Library {
                     })),
             )
             .when(open, |actions| {
-                actions.child(deferred(
-                    div()
-                        .id("project-actions-menu")
-                        .absolute()
-                        .top(px(PROJECT_ACTIONS_SIZE))
-                        .right_0()
-                        .min_w(px(140.))
-                        .occlude()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(palette.border))
-                        .bg(rgb(palette.surface))
-                        .shadow_sm()
-                        .children(self.move_project_folder_button(project, palette, cx))
-                        .children(
-                            [ProjectAction::Duplicate, ProjectAction::Delete]
-                                .into_iter()
-                                .map(|action| {
-                                    let click_project = project.clone();
-                                    let key_project = project.clone();
-                                    div()
-                                        .id(action.label())
-                                        .tab_index(2)
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_md()
-                                        .when(self.can_create_project(), |button| {
-                                            button.cursor_pointer()
-                                        })
-                                        .hover(move |style| style.bg(rgb(palette.selection)))
-                                        .focus(move |style| style.bg(rgb(palette.selection)))
-                                        .child(action.label())
-                                        .on_click(cx.listener(move |library, _, window, cx| {
-                                            cx.stop_propagation();
-                                            library.confirm_project_action(
-                                                click_project.clone(),
-                                                action,
+                let button_size = px(PROJECT_ACTIONS_SIZE);
+                let menu = deferred(
+                    anchored()
+                        .position_mode(AnchoredPositionMode::Local)
+                        .anchor(Anchor::TopRight)
+                        .attach(
+                            Bounds::new(point(px(0.), px(0.)), size(button_size, button_size)),
+                            Anchor::BottomRight,
+                        )
+                        .child(
+                            div()
+                                .id("project-actions-menu")
+                                .debug_selector(|| "project-actions-menu".into())
+                                .min_w(px(140.))
+                                .occlude()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(palette.border))
+                                .bg(rgb(palette.surface))
+                                .shadow_sm()
+                                .children(self.move_project_folder_button(project, palette, cx))
+                                .child(project_menu_item(
+                                    "Rename",
+                                    "refract/pencil.svg",
+                                    palette,
+                                    self.can_create_project() && self.can_rename_project(),
+                                    cx,
+                                    move |library, window, cx| {
+                                        let id = &rename_project.id;
+                                        if library.can_create_project()
+                                            && library.project_menu.as_deref() == Some(id.as_str())
+                                            && let Some(focus) = library.project_focus.get(id)
+                                        {
+                                            library.open_rename_dialog(
+                                                rename_project.clone(),
+                                                focus.actions.clone(),
                                                 window,
                                                 cx,
                                             );
-                                        }))
-                                        .on_key_down(cx.listener(
-                                            move |library, event: &KeyDownEvent, window, cx| {
-                                                if event.keystroke.key == "enter"
-                                                    || event.keystroke.key == "space"
-                                                {
-                                                    cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                                .children(
+                                    [ProjectAction::Duplicate, ProjectAction::Delete]
+                                        .into_iter()
+                                        .map(|action| {
+                                            let project = project.clone();
+                                            project_menu_item(
+                                                action.label(),
+                                                action.icon(),
+                                                palette,
+                                                self.can_create_project(),
+                                                cx,
+                                                move |library, window, cx| {
                                                     library.confirm_project_action(
-                                                        key_project.clone(),
+                                                        project.clone(),
                                                         action,
                                                         window,
                                                         cx,
                                                     );
-                                                }
-                                            },
-                                        ))
-                                }),
+                                                },
+                                            )
+                                        }),
+                                ),
                         ),
-                ))
+                );
+                actions.child(div().absolute().top_0().left_0().child(menu))
             })
     }
 
@@ -447,31 +531,45 @@ impl Library {
                             .inset_0(),
                         )
                     })
-                    .on_click(
-                        cx.listener(|library, _, window, cx| {
-                            library.open_rename_dialog(window, cx)
-                        }),
-                    )
+                    .on_click(cx.listener(|library, _, window, cx| {
+                        library.rename_current_project(window, cx)
+                    }))
                     .on_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                            library.open_rename_dialog(window, cx);
+                            library.rename_current_project(window, cx);
                         }
                     }))
             })
     }
 
-    fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rename_current_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selection) = &self.selection {
+            self.open_rename_dialog(
+                selection.project.clone(),
+                self.project_name_focus.clone(),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn open_rename_dialog(
+        &mut self,
+        project: Project,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.rename_draft.is_some() || !self.can_rename_project() || window.has_active_dialog(cx)
         {
             return;
         }
-        let Some(selection) = &self.selection else {
-            return;
-        };
-        let name = selection.project.name.clone();
+        self.dismiss_project_menu(cx);
+        let name = project.name.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let invalid = Rc::new(Cell::new(false));
         self.rename_draft = Some(RenameDraft {
+            project,
             input: input.clone(),
             invalid: invalid.clone(),
         });
@@ -481,6 +579,7 @@ impl Library {
         window.open_dialog(cx, move |dialog, _, _| {
             let submit = library.clone();
             let close = library.clone();
+            let return_focus = return_focus.clone();
             dialog
                 .title(crate::dialog_title("Rename project"))
                 .close_button(false)
@@ -498,7 +597,7 @@ impl Library {
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| {
                         library.rename_draft = None;
-                        let focus = library.project_name_focus.clone();
+                        let focus = return_focus.clone();
                         window.defer(cx, move |window, app| {
                             if !window.has_active_dialog(app) {
                                 window.focus(&focus, app);
@@ -527,7 +626,7 @@ impl Library {
         if !self.can_rename_project() {
             return false;
         }
-        let (Some(draft), Some(selection)) = (&self.rename_draft, &self.selection) else {
+        let Some(draft) = &self.rename_draft else {
             return true;
         };
         let value = draft.input.read(cx).value();
@@ -538,7 +637,7 @@ impl Library {
             return false;
         }
         let name = name.to_owned();
-        let project = selection.project.clone();
+        let project = draft.project.clone();
 
         let path = self.projects_dir.clone();
         let rename = cx.background_executor().spawn(async move {
@@ -551,6 +650,18 @@ impl Library {
                 library.project_rename_task = None;
                 match result {
                     Ok((project, projects)) => {
+                        let query = library.project_query.read(cx).value().to_lowercase();
+                        if library.selection.is_none()
+                            && !matches_query(&project, &query)
+                            && library
+                                .project_focus
+                                .get(&project.id)
+                                .is_some_and(|focus| focus.actions.is_focused(window))
+                        {
+                            library
+                                .project_query
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        }
                         if let Some(selection) = &mut library.selection
                             && selection.project.id == project.id
                         {
@@ -578,7 +689,7 @@ impl Library {
 mod tests {
     use super::*;
     use crate::initialize_app;
-    use gpui::TestAppContext;
+    use gpui::{Focusable, TestAppContext};
     use gpui_component::Root;
 
     #[gpui::test]
@@ -618,6 +729,71 @@ mod tests {
     }
 
     #[gpui::test]
+    fn opens_the_project_menu_above_the_button_at_the_bottom_edge(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("project-actions-toggle").unwrap();
+        cx.simulate_resize(size(px(1024.), button.bottom() + px(8.)));
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("project-actions-toggle").unwrap();
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        let menu = cx.debug_bounds("project-actions-menu").unwrap();
+        // GPUI snaps the menu and its trigger to physical pixels separately.
+        assert!(f32::from(menu.bottom() - button.top()).abs() <= 1.);
+        assert!(f32::from(menu.right() - button.right()).abs() <= 1.);
+        cx.simulate_click(
+            point(menu.center().x, menu.top() + px(12.)),
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+    }
+
+    #[gpui::test]
+    fn dismisses_the_project_menu_when_its_button_scrolls_out_of_view(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        for index in 0..20 {
+            create_project(&projects, &format!("Paper {index}")).unwrap();
+        }
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                let records = view.projects.as_ref().unwrap().as_ref().unwrap();
+                let id = view.catalog.visible_projects(records, "")[0].id.clone();
+                view.toggle_project_menu(&id, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("project-actions-menu").is_some());
+        cx.update(|window, app| {
+            let scroll = &library.read(app).project_scroll;
+            assert!(scroll.max_offset().y > px(0.));
+            scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+            window.refresh();
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| assert!(library.read(app).project_menu.is_none()));
+    }
+
+    #[gpui::test]
     fn moves_a_project_to_deleted_projects_and_restores_it_by_keyboard(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
@@ -637,7 +813,7 @@ mod tests {
                 .clone();
             window.focus(&focus, app);
         });
-        cx.simulate_keystrokes("enter tab tab enter");
+        cx.simulate_keystrokes("enter tab tab tab enter");
         crate::prompt_view::answer(cx, true);
         cx.run_until_parked();
         assert!(list_projects(&projects).unwrap().is_empty());
@@ -697,7 +873,7 @@ mod tests {
             assert_eq!(view.project_menu.as_deref(), Some(original.id.as_str()));
             assert!(view.selection.is_none());
         });
-        cx.simulate_keystrokes("tab enter");
+        cx.simulate_keystrokes("tab tab enter");
         crate::prompt_view::answer(cx, false);
         cx.run_until_parked();
         assert_eq!(list_projects(&projects).unwrap().len(), 2);
@@ -709,7 +885,7 @@ mod tests {
         });
 
         cx.update(|_, app| library.update(app, |view, cx| view.set_library_grid(true, cx)));
-        cx.simulate_keystrokes("enter tab enter");
+        cx.simulate_keystrokes("enter tab tab enter");
         crate::prompt_view::answer(cx, true);
         cx.run_until_parked();
         cx.update(|window, app| {
@@ -726,6 +902,97 @@ mod tests {
             projects
                 .iter()
                 .any(|project| project.name == "Paper" && project.id == original.id)
+        );
+    }
+
+    #[gpui::test]
+    fn renames_the_project_from_its_library_menu(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let original = create_project(&projects, "Paper").unwrap();
+        let other = create_project(&projects, "Other project").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let focus = library.read(app).project_focus[&original.id]
+                .actions
+                .clone();
+            window.focus(&focus, app);
+        });
+
+        cx.simulate_keystrokes("enter tab enter");
+        cx.update(|window, app| {
+            assert!(window.has_active_dialog(app));
+            let view = library.read(app);
+            assert!(view.project_menu.is_none());
+            assert!(view.selection.is_none());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            assert!(
+                library.read(app).project_focus[&original.id]
+                    .actions
+                    .is_focused(window)
+            );
+        });
+
+        cx.simulate_keystrokes("enter tab enter");
+        cx.simulate_input("  Spectral methods  ");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            let view = library.read(app);
+            assert!(view.selection.is_none());
+            assert!(view.project_focus[&original.id].actions.is_focused(window));
+            let records = view.projects.as_ref().unwrap().as_ref().unwrap();
+            assert!(
+                records
+                    .iter()
+                    .any(|p| p.id == original.id && p.name == "Spectral methods")
+            );
+        });
+        let records = list_projects(&projects).unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|p| p.id == original.id && p.name == "Spectral methods")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|p| p.id == other.id && p.name == "Other project")
+        );
+
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.project_query.update(cx, |input, cx| {
+                    input.set_value("Spectral", window, cx);
+                });
+            });
+        });
+        cx.simulate_keystrokes("enter tab enter");
+        cx.simulate_input("Mechanics");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let query = library.read(app).project_query.read(app);
+            assert_eq!(query.value().as_ref(), "Spectral");
+            assert!(query.focus_handle(app).is_focused(window));
+        });
+        assert!(
+            list_projects(&projects)
+                .unwrap()
+                .iter()
+                .any(|p| p.id == original.id && p.name == "Mechanics")
         );
     }
 
