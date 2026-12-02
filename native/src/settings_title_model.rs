@@ -63,8 +63,11 @@ impl Controls {
         cx: &mut Context<Library>,
     ) -> Self {
         let settings = TitleSettings::load(&profile);
-        let model = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true));
-        let effort = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let model = cx.new(|cx| {
+            SelectState::new(Vec::<Choice<ModelKey>>::new(), None, window, cx).searchable(true)
+        });
+        let effort =
+            cx.new(|cx| SelectState::new(Vec::<Choice<Option<String>>>::new(), None, window, cx));
         let model_events = cx.subscribe_in(&model, window, |library, _, event, window, cx| {
             if let SelectEvent::Confirm(Some(key)) = event {
                 library.change_title_model(key, window, cx);
