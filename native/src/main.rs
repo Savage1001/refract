@@ -204,6 +204,7 @@ struct Library {
     sidebar_collapse_focus: FocusHandle,
     sidebar_body_focus: FocusHandle,
     sidebar_resize_focus: FocusHandle,
+    chat_resize_focus: FocusHandle,
     last_tool: WorkspaceTool,
 }
 
@@ -424,6 +425,7 @@ impl Library {
             sidebar_collapse_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             sidebar_body_focus: cx.focus_handle(),
             sidebar_resize_focus: cx.focus_handle().tab_stop(true).tab_index(4),
+            chat_resize_focus: cx.focus_handle().tab_stop(true).tab_index(4),
             last_tool: WorkspaceTool::Logs,
         }
     }
@@ -2488,7 +2490,13 @@ impl Library {
                 )
             })
             .when(split && pane_slide.is_none(), |shell| {
-                shell.child(self.workspace_divider(Divider::Editor, editor_width, palette, cx))
+                shell.child(self.workspace_divider(
+                    Divider::Editor,
+                    editor_width,
+                    palette,
+                    window,
+                    cx,
+                ))
             })
             .when_some(selection.tool, |shell, tool| {
                 shell.child(self.workspace_tools_pane(
@@ -2781,7 +2789,7 @@ impl Library {
                             }),
                     )
                     .when(!collapsed, |body| {
-                        body.child(self.workspace_divider(Divider::Sidebar, sidebar, palette, cx))
+                        body.child(self.workspace_divider(Divider::Sidebar, sidebar, palette, window, cx))
                     })
                     .child(shell),
             )
