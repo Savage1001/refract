@@ -163,13 +163,15 @@ fn extract(archive: &Path, package: &Path, cancel: &AtomicBool) -> io::Result<()
     };
     #[cfg(unix)]
     let mut command = Command::new("/usr/bin/tar");
+    #[cfg(windows)]
+    let (archive, package) = (dunce::simplified(archive), dunce::simplified(package));
     configure_process(&mut command);
     let mut child = command
         .env_remove("TAR_OPTIONS")
         .args(["--no-same-owner", "-xf"])
-        .arg(dunce::simplified(archive))
+        .arg(archive)
         .arg("-C")
-        .arg(dunce::simplified(package))
+        .arg(package)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
