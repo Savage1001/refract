@@ -326,29 +326,28 @@ impl Library {
                             )
                             .child(compile_label),
                     )
-                    .children(self.pdf_controls(
-                        &build.preview,
-                        pane_width - 1.,
-                        window,
-                        palette,
-                        cx,
-                    ))
                     .child(
-                        preview_button(
-                            "download-pdf",
-                            build.pdf().is_some() && self.entry_write_task.is_none(),
+                        self.pdf_controls(
+                            &build.preview,
+                            pane_width - 1.,
+                            window,
                             palette,
                             cx,
-                            Self::download_built_pdf,
-                        )
-                        .ml_auto()
-                        .w(px(30.))
-                        .tooltip(|window, cx| Tooltip::new("Download PDF").build(window, cx))
-                        .child(
-                            svg()
-                                .path("refract/download.svg")
-                                .size(px(18.))
-                                .text_color(rgb(palette.muted)),
+                            preview_button(
+                                "download-pdf",
+                                build.pdf().is_some() && self.entry_write_task.is_none(),
+                                palette,
+                                cx,
+                                Self::download_built_pdf,
+                            )
+                            .w(px(30.))
+                            .tooltip(|window, cx| Tooltip::new("Download PDF").build(window, cx))
+                            .child(
+                                svg()
+                                    .path("refract/download.svg")
+                                    .size(px(18.))
+                                    .text_color(rgb(palette.muted)),
+                            ),
                         ),
                     ),
             )
