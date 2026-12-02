@@ -1,8 +1,8 @@
 use super::{AttachmentPreviews, ConversationPane, Library, Palette, Provider, chat_button};
 use gpui::{
-    App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
-    ImageFormat, KeyBinding, PathPromptOptions, SharedString, Subscription, Task,
-    TestSupportExt as _, Window, div, point, prelude::*, px, rgb, svg,
+    App, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable, ImageFormat,
+    KeyBinding, PathPromptOptions, SharedString, Subscription, Task, TestSupportExt as _, Window,
+    div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Sizable, Size,
@@ -294,7 +294,7 @@ impl Library {
         let input_focused = composer.input.read(cx).focus_handle(cx).is_focused(window);
         let focus_within =
             composer.focus_scope.contains_focused(window, cx) || pane.model_menu.is_some();
-        let border = if focus_within {
+        let border = if focus_within && !input_focused {
             palette.accent
         } else {
             palette.form_border
@@ -316,15 +316,6 @@ impl Library {
             .border_1()
             .border_color(rgb(border))
             .bg(rgb(palette.surface))
-            .when(input_focused, |form| {
-                form.shadow(vec![BoxShadow {
-                    inset: false,
-                    color: rgb(palette.accent).into(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(2.),
-                }])
-            })
             .when(!composer.attachments.is_empty(), |form| {
                 form.child(
                     div().flex().flex_wrap().gap_2().children(composer.attachments.iter().map(
