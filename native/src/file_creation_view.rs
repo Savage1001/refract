@@ -147,7 +147,7 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.project_writes_idle() || window.has_active_dialog(cx) {
+        if !self.entry_writes_idle() || window.has_active_dialog(cx) {
             return;
         }
         let Some(selection) = &self.selection else {
@@ -274,10 +274,16 @@ impl Library {
                         })
                         .unwrap_or(true)
                 })
-                .on_close(move |_, _, app| {
+                .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| {
                         library.entry_draft = None;
                         cx.notify();
+                    });
+                    let owner = close.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = owner.update(app, |library, cx| {
+                            library.resume_navigation(window, cx);
+                        });
                     });
                 })
         });
@@ -310,12 +316,14 @@ impl Library {
             format!("{destination}/{name}")
         };
         let project = selection.project.clone();
-        if !self.project_writes_ready() {
+        if !self.entry_writes_ready() {
             return false;
         }
         let id = project.id.clone();
         let projects = self.projects_dir.clone();
+        let build_finished = self.prepare_entry_write();
         let create = cx.background_executor().spawn(async move {
+            build_finished.await;
             let result = create_project_entry(&projects, &project, &path, kind);
             (result, project_tree(&projects, &project))
         });
@@ -369,7 +377,7 @@ impl Library {
         let (Some(draft), Some(selection)) = (&self.entry_draft, &self.selection) else {
             return;
         };
-        if !self.project_writes_ready() {
+        if !self.entry_writes_ready() {
             *draft.error.borrow_mut() =
                 Some("Wait for the current project operation to finish.".into());
             cx.notify();
@@ -392,6 +400,12 @@ impl Library {
         self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
             let (error, tree) = match pick.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    let Ok(build_finished) =
+                        library.update(cx, |library, _| library.prepare_entry_write())
+                    else {
+                        return;
+                    };
+                    build_finished.await;
                     executor
                         .spawn(async move {
                             let error = upload
@@ -490,6 +504,8 @@ mod tests {
             library.update(app, |view, cx| view.open_project(project, window, cx))
         });
         cx.run_until_parked();
+        let (cancel, release) =
+            cx.update(|_, app| library.update(app, |view, cx| view.hold_test_build(cx)));
         // From the project name, Tab reaches Files, Chats, then Add.
         cx.simulate_keystrokes("tab tab tab enter");
         cx.update(|window, app| assert!(window.has_active_dialog(app)));
@@ -520,6 +536,16 @@ mod tests {
         cx.simulate_keystrokes("tab");
         cx.simulate_input("sections");
         cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!folder.join("sections").exists());
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                assert!(view.selection.as_ref().unwrap().build.queued);
+                view.build_task = None;
+                release.close();
+            });
+        });
         cx.run_until_parked();
         assert!(folder.join("sections").is_dir());
         cx.update(|window, app| {

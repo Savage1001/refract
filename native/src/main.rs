@@ -826,7 +826,11 @@ impl Library {
     }
 
     fn project_writes_idle(&self) -> bool {
-        self.project_writes_ready()
+        self.build_task.is_none() && self.entry_writes_idle()
+    }
+
+    fn entry_writes_idle(&self) -> bool {
+        self.entry_writes_ready()
             && self.rename_draft.is_none()
             && self.entry_draft.is_none()
             && self.move_draft.is_none()
@@ -835,8 +839,11 @@ impl Library {
     }
 
     fn project_writes_ready(&self) -> bool {
+        self.build_task.is_none() && self.entry_writes_ready()
+    }
+
+    fn entry_writes_ready(&self) -> bool {
         self.restore_task.is_none()
-            && self.build_task.is_none()
             && self.sync_task.is_none()
             && self.comment_write_task.is_none()
             && self.project_rename_task.is_none()
@@ -1021,6 +1028,7 @@ impl Library {
             })
         {
             selection.build.invalidate();
+            self.interrupt_build_for_write();
         }
         // Queue the path so later edits can share one write of the latest document.
         if let Some(queued) = self
