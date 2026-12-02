@@ -681,6 +681,7 @@ impl Library {
         let pane = &selection.conversation;
         let list = div()
             .id("chat-list")
+            .pt(px(8.))
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
@@ -688,102 +689,91 @@ impl Library {
         match &pane.rows {
             None => list.child("Loading chats…"),
             Some(Err(error)) => list.child(format!("Couldn’t list chats. {error}")),
-            Some(Ok(rows)) => list.children(rows.iter().map(|row| {
-                let id = &row.summary.id;
-                let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
-                let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
-                if let Some(draft) = pane.draft.as_ref().filter(|draft| &draft.id == id) {
-                    return row_div
-                        .capture_key_down(cx.listener(
-                            |library, event: &KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "escape" {
-                                    cx.stop_propagation();
-                                    library.finish_conversation_name(false, true, window, cx);
-                                }
-                            },
-                        ))
-                        .child(Input::new(&draft.input));
-                }
-                let open = id.clone();
-                let generating = pane.title_jobs.contains_key(id);
-                let active = pane.active == *id;
-                let (initials, provider) = match row.summary.provider {
-                    Some(Provider::Codex) => ("CX", "Codex"),
-                    Some(Provider::OpenCode) => ("OC", "OpenCode"),
-                    None => ("CH", "Chat"),
-                };
-                row_div
-                    .relative()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        palette.input_border
-                    } else {
-                        palette.border
-                    }))
-                    .bg(rgb(if active {
-                        palette.selection
-                    } else {
-                        palette.surface
-                    }))
-                    .child(
-                        chat_button("open-chat", palette, cx, move |library, window, cx| {
-                            if library.entry_write_task.is_none() {
-                                library.load_project_conversation(open.clone(), window, cx);
-                            }
-                        })
-                        .aria_label(row.summary.title.clone())
-                        .debug_selector({
-                            let id = id.clone();
-                            move || format!("open-chat/{}", id.as_str())
-                        })
-                        .flex_1()
-                        .min_w(px(0.))
+            Some(Ok(rows)) => {
+                list.children(rows.iter().map(|row| {
+                    let id = &row.summary.id;
+                    let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
+                    let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
+                    if let Some(draft) = pane.draft.as_ref().filter(|draft| &draft.id == id) {
+                        return row_div
+                            .capture_key_down(cx.listener(
+                                |library, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        library.finish_conversation_name(false, true, window, cx);
+                                    }
+                                },
+                            ))
+                            .child(Input::new(&draft.input));
+                    }
+                    let open = id.clone();
+                    let generating = pane.title_jobs.contains_key(id);
+                    let active = pane.active == *id;
+                    let header =
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .pr(px(26.))
+                            .child(div().size(px(24.)).flex_none().children(
+                                row.summary.provider.map(|provider| {
+                                    model_menu::provider_logo(provider, 24., palette)
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .when(generating, |status| status.child("Generating title…")),
+                            )
+                            .children(row.summary.modified.map(|modified| {
+                                div().flex_none().child(chat_timestamp(modified, now))
+                            }));
+                    row_div
+                        .relative()
                         .rounded(px(12.))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
+                        .border_1()
+                        .border_color(rgb(if active {
+                            palette.input_border
+                        } else {
+                            palette.border
+                        }))
+                        .bg(rgb(if active {
+                            palette.selection
+                        } else {
+                            palette.surface
+                        }))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .pr(px(26.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(24.))
-                                        .flex_none()
-                                        .rounded_md()
-                                        .bg(rgba(0x83a83035))
-                                        .text_color(rgb(palette.text))
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(initials),
-                                )
-                                .child(div().flex_1().truncate().child(if generating {
-                                    "Generating title…"
-                                } else {
-                                    provider
-                                }))
-                                .children(row.summary.modified.map(|modified| {
-                                    div().flex_none().child(chat_timestamp(modified, now))
-                                })),
+                            chat_button("open-chat", palette, cx, move |library, window, cx| {
+                                if library.entry_write_task.is_none() {
+                                    library.load_project_conversation(open.clone(), window, cx);
+                                }
+                            })
+                            .aria_label(row.summary.title.clone())
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("open-chat/{}", id.as_str())
+                            })
+                            .flex_1()
+                            .min_w(px(0.))
+                            .rounded(px(12.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(header)
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(rgb(palette.text))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(row.summary.title.clone()),
+                            ),
                         )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(rgb(palette.text))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(row.summary.title.clone()),
-                        ),
-                    )
-                    .child(self.chat_actions(row, active, generating, cx))
-            })),
+                        .child(self.chat_actions(row, active, generating, cx))
+                }))
+            }
         }
     }
 
