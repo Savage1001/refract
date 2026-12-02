@@ -641,13 +641,14 @@ impl Library {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
+        let now = chrono::Local::now();
         match &pane.rows {
             None => list.child("Loading chats…"),
             Some(Err(error)) => list.child(format!("Couldn’t list chats. {error}")),
             Some(Ok(rows)) => list.children(rows.iter().map(|row| {
                 let id = &row.summary.id;
                 let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
-                let row_div = div().id(row_id).flex().items_center();
+                let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
                 if let Some(draft) = pane.draft.as_ref().filter(|draft| &draft.id == id) {
                     return row_div
                         .capture_key_down(cx.listener(
@@ -662,7 +663,26 @@ impl Library {
                 }
                 let open = id.clone();
                 let rename = id.clone();
+                let active = pane.active == *id;
+                let (initials, provider) = match row.summary.provider {
+                    Some(Provider::Codex) => ("CX", "Codex"),
+                    Some(Provider::OpenCode) => ("OC", "OpenCode"),
+                    None => ("CH", "Chat"),
+                };
                 row_div
+                    .relative()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        palette.input_border
+                    } else {
+                        palette.border
+                    }))
+                    .bg(rgb(if active {
+                        palette.selection
+                    } else {
+                        palette.surface
+                    }))
                     .child(
                         chat_button("open-chat", palette, cx, move |library, window, cx| {
                             if library.entry_write_task.is_none() {
@@ -676,14 +696,45 @@ impl Library {
                         })
                         .flex_1()
                         .min_w(px(0.))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .when(pane.active == *id, |button| {
-                            button
-                                .bg(rgb(palette.selection))
+                        .rounded(px(12.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .pr(px(26.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(24.))
+                                        .flex_none()
+                                        .rounded_md()
+                                        .bg(rgba(0x83a83035))
+                                        .text_color(rgb(palette.text))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(initials),
+                                )
+                                .child(div().flex_1().truncate().child(provider))
+                                .children(row.summary.modified.map(|modified| {
+                                    div().flex_none().child(chat_timestamp(modified, now))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .truncate()
                                 .text_color(rgb(palette.text))
-                        })
-                        .child(div().truncate().child(row.summary.title.clone())),
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(row.summary.title.clone()),
+                        ),
                     )
                     .child(
                         chat_button("rename-chat", palette, cx, move |library, window, cx| {
@@ -691,7 +742,6 @@ impl Library {
                         })
                         .aria_label(format!("Rename {}", row.summary.title))
                         .debug_selector({
-                            let active = pane.active == *id;
                             let id = id.clone();
                             move || {
                                 if active {
@@ -701,6 +751,9 @@ impl Library {
                                 }
                             }
                         })
+                        .absolute()
+                        .top(px(9.))
+                        .right(px(8.))
                         .track_focus(&row.rename_focus)
                         .size(px(26.))
                         .text_size(px(16.))
@@ -969,6 +1022,20 @@ impl Library {
             .when(editor_shown && !animated, |panel| {
                 panel.child(self.workspace_divider(Divider::Chat, height, palette, cx))
             })
+    }
+}
+
+fn chat_timestamp(modified: std::time::SystemTime, now: chrono::DateTime<chrono::Local>) -> String {
+    let modified = chrono::DateTime::<chrono::Local>::from(modified);
+    let elapsed = now.signed_duration_since(modified);
+    match elapsed.num_minutes() {
+        ..=0 => "Now".into(),
+        minutes if minutes < 60 => format!("{minutes} min ago"),
+        _ if modified.date_naive() == now.date_naive() => {
+            format!("{} hr ago", elapsed.num_hours())
+        }
+        _ if now.date_naive().pred_opt() == Some(modified.date_naive()) => "Yesterday".into(),
+        _ => modified.format("%b %-d, %Y").to_string(),
     }
 }
 

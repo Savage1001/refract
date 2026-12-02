@@ -57,6 +57,8 @@ impl ConversationId {
 pub struct ConversationSummary {
     pub id: ConversationId,
     pub title: String,
+    pub provider: Option<Provider>,
+    pub modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -96,7 +98,7 @@ pub struct Attachment {
 }
 
 impl Conversation {
-    fn summary(&self, id: ConversationId) -> ConversationSummary {
+    fn summary(&self, id: ConversationId, root: &Path) -> ConversationSummary {
         let title = self
             .title
             .as_deref()
@@ -125,7 +127,19 @@ impl Conversation {
                 }
                 "New chat".into()
             });
-        ConversationSummary { id, title }
+        let modified = conversation_file(root, &id, false)
+            .ok()
+            .and_then(|path| path.symlink_metadata().ok())
+            .and_then(|metadata| metadata.modified().ok());
+        ConversationSummary {
+            id,
+            title,
+            provider: self
+                .provider
+                .as_deref()
+                .and_then(|value| Provider::parse(value).ok()),
+            modified,
+        }
     }
 }
 
@@ -144,7 +158,7 @@ pub fn list_conversations(
 ) -> io::Result<Vec<ConversationSummary>> {
     let root = checked_project_directory(projects_dir, project)?;
     let default = ConversationId::default();
-    let mut conversations = vec![load(&root, &default)?.summary(default)];
+    let mut conversations = vec![load(&root, &default)?.summary(default, &root)];
     let dir = match private_directory(&root, CHATS_DIRECTORY, false) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(conversations),
@@ -164,7 +178,7 @@ pub fn list_conversations(
     }
     named.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     for id in named {
-        conversations.push(load(&root, &id)?.summary(id));
+        conversations.push(load(&root, &id)?.summary(id, &root));
     }
     Ok(conversations)
 }
