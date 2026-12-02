@@ -577,7 +577,7 @@ mod tests {
 
     #[cfg(feature = "ui-tests")]
     #[gpui::test]
-    fn workspace_layout_commits_before_the_fade_and_settles_for_keyboard_input(
+    fn switching_preview_keeps_workspace_opaque_and_preserves_editor_focus(
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::{Library, Root, initialize_app};
@@ -607,7 +607,7 @@ mod tests {
             let view = library.read(app);
             assert!(!view.pdf_is_visible(window));
             let motion = &view.selection.as_ref().unwrap().workspace_motion;
-            assert_eq!(motion.timeline.get().0.unwrap().surface, Surface::Shell);
+            assert!(motion.timeline.get().0.is_none());
             let shell_focus = motion.shell_focus.clone();
             let focus = view.active_editor().unwrap().read(app).focus_handle(app);
             window.focus(&focus, app);
