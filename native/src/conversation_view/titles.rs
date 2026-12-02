@@ -6,7 +6,7 @@ use super::{
 use gpui::{App, Context, Entity, Task, Window};
 use refract_native::{
     Project,
-    assistant_preferences::load_assistant_preferences,
+    assistant_preferences::{AssistantConnection, load_assistant_preferences},
     assistant_protocol::CodexThreadOptions,
     assistant_runtime::{
         CodexTurnRequest,
@@ -58,54 +58,28 @@ impl TitleSettings {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct TitleModelOption {
-    pub(crate) provider: String,
-    pub(crate) model: String,
-    pub(crate) name: String,
-    pub(crate) efforts: Vec<String>,
-    pub(crate) default_effort: Option<String>,
-}
-
 pub(crate) fn discover(
     workspace: &Path,
     profile: &Path,
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))] account: std::sync::Arc<
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))] account: Arc<
         refract_native::codex_account::CodexAccount,
     >,
     cancel: &AtomicBool,
-) -> Vec<TitleModelOption> {
+) -> Vec<(Provider, AssistantConnection, Vec<super::models::Model>)> {
     use super::{installed_providers, models::load_models};
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let providers = installed_providers(profile, account);
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let providers = installed_providers(profile);
-    let mut options = Vec::new();
-    for backend in providers {
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
-        let Ok(models) = load_models(&backend, workspace, cancel) else {
-            continue;
-        };
-        let provider = backend.kind();
-        let name = match provider {
-            Provider::Codex => "Codex",
-            Provider::OpenCode => "OpenCode",
-        };
-        options.extend(models.into_iter().map(|model| TitleModelOption {
-            provider: provider.as_str().into(),
-            model: model.id,
-            name: format!("{name} ? {}", model.name),
-            efforts: model.efforts,
-            default_effort: model.default_effort,
-        }));
-    }
-    options
-}
-
-pub(crate) fn effort_label(effort: &str) -> String {
-    super::models::title_case(effort)
+    providers
+        .into_iter()
+        .take_while(|_| !cancel.load(Ordering::Acquire))
+        .filter_map(|backend| {
+            load_models(&backend, workspace, cancel)
+                .ok()
+                .map(|models| (backend.kind(), backend.mode(), models))
+        })
+        .collect()
 }
 
 pub(super) fn selection(

@@ -20,7 +20,7 @@ use std::{cell::Cell, collections::HashMap, io, rc::Rc, time::Instant};
 mod assistant;
 mod composer;
 mod markdown;
-mod models;
+pub(crate) mod models;
 mod thumbnails;
 pub(super) mod titles;
 use assistant::{InstalledProvider, RunningTurn, installed_providers};
