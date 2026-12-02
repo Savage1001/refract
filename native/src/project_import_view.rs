@@ -47,6 +47,7 @@ impl Library {
             .flex_none()
             .items_center()
             .gap(px(6.))
+            .child(self.new_project_folder_button(palette, cx))
             .child(self.settings_button(palette, cx))
             .child(self.import_project_button(palette, cx))
             .child(self.create_project_button("new-project", "New project", palette, cx))

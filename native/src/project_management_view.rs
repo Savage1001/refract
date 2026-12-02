@@ -292,6 +292,7 @@ impl Library {
                         .border_color(rgb(palette.border))
                         .bg(rgb(palette.surface))
                         .shadow_sm()
+                        .children(self.move_project_folder_button(project, palette, cx))
                         .children(
                             [ProjectAction::Duplicate, ProjectAction::Delete]
                                 .into_iter()
