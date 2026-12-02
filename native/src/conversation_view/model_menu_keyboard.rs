@@ -35,7 +35,7 @@ pub(super) struct ResultFocus {
 #[derive(Clone)]
 pub(super) struct EffortFocus {
     pub provider: Provider,
-    pub value: String,
+    pub value: Option<String>,
     pub focus: FocusHandle,
 }
 
@@ -228,7 +228,7 @@ impl ModelMenu {
         {
             let target = self.keyboard.efforts[next].clone();
             window.focus(&target.focus, cx);
-            self.choose_effort(target.provider, &target.value, cx);
+            self.choose_effort(target.provider, target.value.as_deref(), cx);
             return true;
         }
         if activate
@@ -288,7 +288,7 @@ impl ModelMenu {
         }
         if let Some(index) = index {
             let row = (*choices[index]).clone();
-            if key == "right" && row.choice.is_focused(window) {
+            if !self.title && key == "right" && row.choice.is_focused(window) {
                 self.focus_result(&row, true, window, cx);
                 return true;
             }

@@ -1,5 +1,5 @@
 #[path = "settings_title_model.rs"]
-mod title_model;
+pub(crate) mod title_model;
 
 use super::{Library, Navigation, Palette, deleted_projects_view::recovery_button};
 use crate::account_settings_view::{AccountControls, AccountSection};
@@ -59,8 +59,8 @@ impl SelectItem for TrackChoice {
 }
 
 pub(super) struct SettingsView {
-    profile: PathBuf,
-    title_controls: Option<title_model::Controls>,
+    pub(crate) profile: PathBuf,
+    pub(crate) title_controls: Option<title_model::Controls>,
     pub(super) account: AccountControls,
     track: UpdateTrack,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
@@ -328,7 +328,7 @@ impl SettingsDialog {
             .children(
                 self.titles
                     .clone()
-                    .map(|fields| fields.contents(palette, width)),
+                    .map(|fields| fields.contents(library.clone(), palette, width)),
             )
             .child(
                 div()
@@ -580,14 +580,23 @@ impl Library {
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.input_border))
                 .close_button(false)
-                .content(move |content, window, _| {
-                    content.gap_0().child(scroll.contents(
-                        &contents.borrow(),
-                        body_owner.clone(),
-                        width,
-                        palette,
-                        window,
-                    ))
+                .content(move |content, window, app| {
+                    let menu = body_owner
+                        .read_with(app, |library, _| {
+                            library.settings.title_controls.as_ref()?.menu.clone()
+                        })
+                        .ok()
+                        .flatten();
+                    content
+                        .gap_0()
+                        .child(scroll.contents(
+                            &contents.borrow(),
+                            body_owner.clone(),
+                            width,
+                            palette,
+                            window,
+                        ))
+                        .children(menu)
                 })
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| library.settings_closed(window, cx));
@@ -816,7 +825,14 @@ mod tests {
             assert!(settings.account.focus_handle(app).is_focused(window));
             assert!(settings.updater.is_none());
         });
-        assert!(cx.debug_bounds("settings-chat-title-model").is_some());
+        let title_model = cx.debug_bounds("settings-chat-title-model").unwrap();
+        cx.simulate_click(title_model.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("model-menu").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("model-menu").is_none());
+        assert!(cx.debug_bounds("settings-dialog").is_some());
         let track = cx.debug_bounds("settings-update-track").unwrap();
         let dialog = cx.debug_bounds("settings-dialog").unwrap();
         assert_eq!(track.size.width, dialog.size.width);

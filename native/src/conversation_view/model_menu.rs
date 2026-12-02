@@ -35,7 +35,8 @@ enum Scope {
     Provider(Provider),
 }
 
-pub(in crate::conversation_view) struct ModelMenu {
+pub(crate) struct ModelMenu {
+    title: bool,
     owner: WeakEntity<Library>,
     focus: FocusHandle,
     query: Entity<InputState>,
@@ -215,10 +216,15 @@ impl ModelMenu {
         let focus_out = window.on_focus_out(&focus, cx, move |_, window, app| {
             let _ = exit.update(app, |library, cx| {
                 let on_trigger = library
-                    .selection
+                    .settings
+                    .title_controls
                     .as_ref()
-                    .and_then(|selection| selection.conversation.model_trigger.as_ref())
-                    .is_some_and(|trigger| trigger.is_focused(window));
+                    .is_some_and(|controls| controls.focus().is_focused(window))
+                    || library
+                        .selection
+                        .as_ref()
+                        .and_then(|selection| selection.conversation.model_trigger.as_ref())
+                        .is_some_and(|trigger| trigger.is_focused(window));
                 if !on_trigger {
                     library.close_model_menu(false, window, cx);
                 }
@@ -244,6 +250,7 @@ impl ModelMenu {
             }
         });
         Self {
+            title: false,
             owner,
             focus,
             query,
@@ -653,7 +660,9 @@ impl ModelMenu {
                 "Check your provider setup to add models.",
                 colors,
             )
-            .child(retry_button("check-models", "Check for models")),
+            .when(!self.title, |notice| {
+                notice.child(retry_button("check-models", "Check for models"))
+            }),
             _ => return None,
         };
         Some(notice.into_any_element())
@@ -673,6 +682,38 @@ impl ModelMenu {
     }
 
     fn choose_key(&mut self, key: &ModelKey, cx: &mut Context<Self>) {
+        if self.title {
+            let _ = self.owner.update(cx, |library, cx| {
+                let Some(controls) = &library.settings.title_controls else {
+                    return;
+                };
+                if controls.selected.as_ref().is_some_and(|selected| {
+                    selected.provider == key.0.as_str() && selected.model == key.1
+                }) {
+                    return;
+                }
+                let Some(model) = controls
+                    .sources
+                    .iter()
+                    .find(|(provider, _)| *provider == key.0)
+                    .and_then(|(_, picker)| picker.read(cx).catalog())
+                    .and_then(|catalog| catalog.models().iter().find(|model| model.id == key.1))
+                else {
+                    return;
+                };
+                library.save_title_settings(
+                    Some(crate::conversation_view::titles::TitleSettings {
+                        provider: key.0.as_str().into(),
+                        model: key.1.clone(),
+                        effort: model.default_effort.clone(),
+                    }),
+                    cx,
+                );
+            });
+            self.keyboard.current = Some(key.clone());
+            cx.notify();
+            return;
+        }
         let Some(picker) = self.editable_picker(key.0, cx) else {
             return;
         };
@@ -692,8 +733,27 @@ impl ModelMenu {
         cx.notify();
     }
 
-    fn choose_effort(&self, provider: Provider, value: &str, cx: &mut Context<Self>) {
-        if let Some(picker) = self.editable_picker(provider, cx) {
+    fn choose_effort(&self, provider: Provider, value: Option<&str>, cx: &mut Context<Self>) {
+        if self.title {
+            let _ = self.owner.update(cx, |library, cx| {
+                let Some(mut selected) = library
+                    .settings
+                    .title_controls
+                    .as_ref()
+                    .and_then(|controls| controls.selected.clone())
+                    .filter(|selected| selected.provider == provider.as_str())
+                else {
+                    return;
+                };
+                selected.effort = value.map(str::to_owned);
+                library.save_title_settings(Some(selected), cx);
+            });
+            cx.notify();
+            return;
+        }
+        if let Some(value) = value
+            && let Some(picker) = self.editable_picker(provider, cx)
+        {
             picker.update(cx, |picker, cx| picker.choose_effort(value, cx));
         }
     }
@@ -839,41 +899,45 @@ impl ModelMenu {
                         )
                     }),
             )
-            .child(
-                div()
-                    .id("toggle-favorite")
-                    .role(gpui::Role::Button)
-                    .aria_label(star_label.clone())
-                    .aria_description(provider_label(key.0))
-                    .aria_toggled(favorite.into())
-                    .tab_index(2)
-                    .tab_stop(tab_stop || !available)
-                    .track_focus(&handles.star)
-                    .w(px(25.))
-                    .h(px(28.))
-                    .flex_none()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(15.))
-                    .line_height(px(15.))
-                    .text_color(rgb(if favorite { colors.base.warning } else { muted }))
-                    .when(!favorite && !active && !tab_stop, |star| {
-                        star.opacity(0.)
-                            .group_hover("model-result", |style| style.opacity(1.))
-                    })
-                    .hover(move |style| style.bg(rgb(selection)))
-                    .focus(move |style| style.opacity(1.).border_1().border_color(rgb(ring)))
-                    .tooltip(move |window, cx| Tooltip::new(star_label.clone()).build(window, cx))
-                    .child(if favorite { "\u{2605}" } else { "\u{2606}" })
-                    .on_click(cx.listener(move |menu, event: &ClickEvent, _, cx| {
-                        if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
-                            menu.set_favorite(&favorite_click, !favorite, cx);
-                        }
-                    })),
-            )
+            .when(!self.title, |row| {
+                row.child(
+                    div()
+                        .id("toggle-favorite")
+                        .role(gpui::Role::Button)
+                        .aria_label(star_label.clone())
+                        .aria_description(provider_label(key.0))
+                        .aria_toggled(favorite.into())
+                        .tab_index(2)
+                        .tab_stop(tab_stop || !available)
+                        .track_focus(&handles.star)
+                        .w(px(25.))
+                        .h(px(28.))
+                        .flex_none()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(15.))
+                        .line_height(px(15.))
+                        .text_color(rgb(if favorite { colors.base.warning } else { muted }))
+                        .when(!favorite && !active && !tab_stop, |star| {
+                            star.opacity(0.)
+                                .group_hover("model-result", |style| style.opacity(1.))
+                        })
+                        .hover(move |style| style.bg(rgb(selection)))
+                        .focus(move |style| style.opacity(1.).border_1().border_color(rgb(ring)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(star_label.clone()).build(window, cx)
+                        })
+                        .child(if favorite { "\u{2605}" } else { "\u{2606}" })
+                        .on_click(cx.listener(move |menu, event: &ClickEvent, _, cx| {
+                            if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
+                                menu.set_favorite(&favorite_click, !favorite, cx);
+                            }
+                        })),
+                )
+            })
             .children(shortcut.map(|number| {
                 div()
                     .flex_none()
@@ -937,12 +1001,16 @@ impl ModelMenu {
             .reasoning_effort
             .as_ref()
             .filter(|item| model.efforts.contains(item))
-            .or_else(|| model.efforts.first());
+            .or_else(|| (!self.title).then(|| model.efforts.first()).flatten());
         let enabled = picker.loading.is_none();
         let focus_details = (self.details && self.focus.is_focused(window))
             || previous.iter().any(|item| {
                 item.focus.is_focused(window)
-                    && (item.provider != provider || !model.efforts.contains(&item.value))
+                    && (item.provider != provider
+                        || item
+                            .value
+                            .as_ref()
+                            .is_some_and(|value| !model.efforts.contains(value)))
             });
         let identity = model.disambiguator.as_ref().or(model.source.as_ref());
         pane = pane.child(
@@ -982,7 +1050,7 @@ impl ModelMenu {
                     .child(identity.clone()),
             );
         }
-        if model.efforts.is_empty() {
+        if !self.title && model.efforts.is_empty() {
             return pane.child(
                 div()
                     .mt(px(6.))
@@ -997,16 +1065,22 @@ impl ModelMenu {
         }
         pane = pane.child(div().h(px(7.)).flex_none());
         let mut focus_target = None;
-        for effort in &model.efforts {
-            let value = effort.clone();
-            let selected = catalog.preferences.reasoning_effort.as_ref() == Some(effort);
-            let default = model.default_effort.as_ref() == Some(effort);
+        let efforts = self
+            .title
+            .then_some(None)
+            .into_iter()
+            .chain(model.efforts.iter().map(Some));
+        for effort in efforts {
+            let value = effort.cloned();
+            let label = effort.map_or_else(|| "Model default".into(), |effort| title_case(effort));
+            let selected = catalog.preferences.reasoning_effort.as_ref() == effort;
+            let default = effort.is_some() && model.default_effort.as_ref() == effort;
             let focus = previous
                 .iter()
-                .find(|previous| previous.provider == provider && previous.value == *effort)
+                .find(|previous| previous.provider == provider && previous.value.as_ref() == effort)
                 .map_or_else(|| cx.focus_handle(), |previous| previous.focus.clone());
             if enabled {
-                if focus_details && chosen == Some(effort) {
+                if focus_details && chosen == effort {
                     focus_target = Some(focus.clone());
                 }
                 self.keyboard.efforts.push(EffortFocus {
@@ -1017,9 +1091,12 @@ impl ModelMenu {
             }
             pane = pane.child(
                 div()
-                    .id(SharedString::from(format!("effort/{effort}")))
+                    .id(SharedString::from(format!(
+                        "effort/{}",
+                        effort.map_or("", String::as_str)
+                    )))
                     .role(gpui::Role::RadioButton)
-                    .aria_label(title_case(effort))
+                    .aria_label(label.clone())
                     .aria_toggled(selected.into())
                     .when(default, |button| button.aria_description("Default"))
                     .when(!enabled, |button| button.aria_description("Unavailable"))
@@ -1034,14 +1111,14 @@ impl ModelMenu {
                     .when(enabled, |button| {
                         button
                             .tab_index(3)
-                            .tab_stop(chosen == Some(effort))
+                            .tab_stop(chosen == effort)
                             .track_focus(&focus)
                             .cursor_pointer()
                             .hover(move |style| style.bg(rgb(selection)))
                             .focus(move |style| style.border_1().border_color(rgb(ring)))
                             .on_click(cx.listener(move |menu, event: &ClickEvent, _, cx| {
                                 if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
-                                    menu.choose_effort(provider, &value, cx);
+                                    menu.choose_effort(provider, value.as_deref(), cx);
                                 }
                             }))
                     })
@@ -1049,7 +1126,7 @@ impl ModelMenu {
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight(520.))
-                            .child(title_case(effort)),
+                            .child(label),
                     )
                     .when(default, |button| {
                         button.child(
@@ -1180,6 +1257,14 @@ impl Render for ModelMenu {
         let Some((anchor, active, handoff, sources)) = self
             .owner
             .read_with(cx, |library, _| {
+                if self.title {
+                    let controls = library.settings.title_controls.as_ref()?;
+                    let active = controls
+                        .selected
+                        .as_ref()
+                        .and_then(|selected| Provider::parse(&selected.provider).ok());
+                    return Some((controls.anchor()?, active, None, controls.sources.clone()));
+                }
                 let pane = &library.selection.as_ref()?.conversation;
                 Some((
                     pane.model_anchor.get()?,
@@ -1246,59 +1331,60 @@ impl Render for ModelMenu {
             self.keyboard.efforts.clear();
             None
         };
-        let footer =
-            div()
-                .h(px(44.))
-                .flex_none()
-                .pl(px(11.))
-                .pr(px(8.))
-                .flex()
-                .gap(px(6.))
-                .items_center()
-                .border_t_1()
-                .border_color(rgb(colors.divider))
-                .child(
-                    div().flex_1().min_w(px(0.)).flex().children(
-                        active_source.and_then(|source| speed_control(source, &colors, cx)),
-                    ),
-                )
-                .when(compact, |footer| {
-                    footer.child(
-                        Button::new("toggle-model-details")
-                            .ghost()
-                            .small()
-                            .label(if self.details { "Models" } else { "Settings" })
-                            .on_click(cx.listener(|menu, _, window, cx| {
-                                menu.details = !menu.details;
-                                if menu.details {
-                                    window.focus(&menu.focus, cx);
-                                } else {
-                                    menu.query.update(cx, |input, cx| input.focus(window, cx));
-                                }
-                                cx.notify();
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("close-model-menu")
+        let footer = div()
+            .h(px(44.))
+            .flex_none()
+            .pl(px(11.))
+            .pr(px(8.))
+            .flex()
+            .gap(px(6.))
+            .items_center()
+            .border_t_1()
+            .border_color(rgb(colors.divider))
+            .child(
+                div().flex_1().min_w(px(0.)).flex().children(
+                    active_source
+                        .filter(|_| !self.title)
+                        .and_then(|source| speed_control(source, &colors, cx)),
+                ),
+            )
+            .when(compact, |footer| {
+                footer.child(
+                    Button::new("toggle-model-details")
                         .ghost()
-                        .with_size(gpui_component::Size::Size(px(27.)))
-                        .size(px(27.))
-                        .px(px(0.))
-                        .tooltip("Close model picker")
-                        .accessibility_label("Close model picker")
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .text_color(rgb(colors.muted))
-                                .child("×"),
-                        )
-                        .on_click(move |_, window, app| {
-                            let _ = close.update(app, |library, cx| {
-                                library.close_model_menu(true, window, cx)
-                            });
-                        }),
-                );
+                        .small()
+                        .label(if self.details { "Models" } else { "Settings" })
+                        .on_click(cx.listener(|menu, _, window, cx| {
+                            menu.details = !menu.details;
+                            if menu.details {
+                                window.focus(&menu.focus, cx);
+                            } else {
+                                menu.query.update(cx, |input, cx| input.focus(window, cx));
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                Button::new("close-model-menu")
+                    .ghost()
+                    .with_size(gpui_component::Size::Size(px(27.)))
+                    .size(px(27.))
+                    .px(px(0.))
+                    .tooltip("Close model picker")
+                    .accessibility_label("Close model picker")
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .text_color(rgb(colors.muted))
+                            .child("×"),
+                    )
+                    .on_click(move |_, window, app| {
+                        let _ = close.update(app, |library, cx| {
+                            library.close_model_menu(true, window, cx)
+                        });
+                    }),
+            );
         let panel = div()
             .id("model-menu")
             .role(gpui::Role::Dialog)
@@ -1412,6 +1498,30 @@ impl Render for ModelMenu {
 }
 
 impl Library {
+    pub(crate) fn open_title_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(controls) = &mut self.settings.title_controls else {
+            return;
+        };
+        if controls.menu.is_some() {
+            self.close_model_menu(true, window, cx);
+            return;
+        }
+        let active = controls
+            .selected
+            .as_ref()
+            .and_then(|selected| Provider::parse(&selected.provider).ok());
+        let owner = cx.weak_entity();
+        let menu = cx.new(|cx| {
+            let mut menu = ModelMenu::new(owner, active, Scope::All, false, window, cx);
+            menu.title = true;
+            menu
+        });
+        let query = menu.read(cx).query.clone();
+        controls.menu = Some(menu);
+        query.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
     fn toggle_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self
             .selection
@@ -1455,6 +1565,15 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(controls) = &mut self.settings.title_controls
+            && controls.menu.take().is_some()
+        {
+            if restore_focus {
+                window.focus(controls.focus(), cx);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(selection) = &mut self.selection
             && selection.conversation.model_menu.take().is_some()
         {

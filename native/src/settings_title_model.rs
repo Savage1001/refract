@@ -1,48 +1,37 @@
 use super::{Library, Palette};
-use crate::conversation_view::titles::{self, TitleModelOption, TitleSettings};
+use crate::conversation_view::{
+    models::{ModelMenu, ModelPicker},
+    titles::{self, TitleSettings},
+};
 use gpui::{
-    Context, Entity, FontWeight, Pixels, SharedString, Subscription, Task, Window, div, prelude::*,
-    px, rgb,
+    Bounds, Context, Entity, FocusHandle, FontWeight, Pixels, Task, WeakEntity, Window, canvas,
+    div, prelude::*, px, rgb,
 };
-use gpui_component::select::{SelectEvent, SelectItem, SelectState};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use gpui_component::button::{Button, ButtonVariants};
+use refract_native::conversation::Provider;
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-
-#[derive(Clone)]
-pub(super) struct Choice<T> {
-    label: String,
-    value: T,
-}
-
-impl<T: Clone + PartialEq + 'static> SelectItem for Choice<T> {
-    type Value = T;
-
-    fn title(&self) -> SharedString {
-        self.label.clone().into()
-    }
-
-    fn value(&self) -> &T {
-        &self.value
-    }
-}
-
-type ModelKey = Option<(String, String)>;
 
 #[derive(Clone)]
 pub(super) struct Fields {
-    model: Entity<SelectState<Vec<Choice<ModelKey>>>>,
-    effort: Entity<SelectState<Vec<Choice<Option<String>>>>>,
+    anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    focus: FocusHandle,
+    label: String,
     message: Option<String>,
-    effort_available: bool,
+    configured: bool,
 }
 
-pub(super) struct Controls {
+pub(crate) struct Controls {
     pub(super) fields: Fields,
-    options: Vec<TitleModelOption>,
-    settings: Option<TitleSettings>,
-    _subscriptions: [Subscription; 2],
+    pub(crate) menu: Option<Entity<ModelMenu>>,
+    pub(crate) sources: Vec<(Provider, Entity<ModelPicker>)>,
+    pub(crate) selected: Option<TitleSettings>,
     _load: Task<()>,
     cancel: Arc<AtomicBool>,
 }
@@ -62,30 +51,7 @@ impl Controls {
         window: &mut Window,
         cx: &mut Context<Library>,
     ) -> Self {
-        let settings = TitleSettings::load(&profile);
-        let model = cx.new(|cx| {
-            SelectState::new(Vec::<Choice<ModelKey>>::new(), None, window, cx).searchable(true)
-        });
-        let effort =
-            cx.new(|cx| SelectState::new(Vec::<Choice<Option<String>>>::new(), None, window, cx));
-        let model_events = cx.subscribe_in(&model, window, |library, _, event, window, cx| {
-            if let SelectEvent::Confirm(Some(key)) = event {
-                library.change_title_model(key, window, cx);
-            }
-        });
-        let effort_events = cx.subscribe_in(&effort, window, |library, _, event, window, cx| {
-            if let SelectEvent::Confirm(Some(effort)) = event {
-                if let Some(mut settings) = library
-                    .settings
-                    .title_controls
-                    .as_ref()
-                    .and_then(|controls| controls.settings.clone())
-                {
-                    settings.effort = effort.clone();
-                    library.save_title_settings(Some(settings), window, cx);
-                }
-            }
-        });
+        let selected = TitleSettings::load(&profile);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let worker = cx.background_executor().spawn(async move {
@@ -99,129 +65,155 @@ impl Controls {
             ))
         });
         let load = cx.spawn_in(window, async move |library, cx| {
-            let result = worker.await;
-            let _ = library.update_in(cx, |library, window, cx| {
+            let result = worker.await.unwrap_or_default();
+            let _ = library.update_in(cx, |library, _, cx| {
                 let Some(controls) = &mut library.settings.title_controls else {
                     return;
                 };
-                controls.options = result.unwrap_or_default();
+                let profile = &library.settings.profile;
+                controls.sources = result
+                    .into_iter()
+                    .map(|(provider, mode, models)| {
+                        let picker = ModelPicker::title_catalog(
+                            provider,
+                            mode,
+                            models,
+                            profile,
+                            controls.selected.as_ref(),
+                            cx,
+                        );
+                        (provider, picker)
+                    })
+                    .collect();
                 controls.fields.message = controls
-                    .options
+                    .sources
                     .is_empty()
                     .then(|| "No connected models were found.".into());
-                controls.update_models(window, cx);
-                controls.update_efforts(window, cx);
+                controls.refresh_label(cx);
+                if let Some(menu) = &controls.menu {
+                    menu.update(cx, |_, cx| cx.notify());
+                }
                 library.settings.refresh_dialog();
                 cx.notify();
             });
         });
         let mut controls = Self {
             fields: Fields {
-                model,
-                effort,
+                anchor: Rc::default(),
+                focus: cx.focus_handle(),
+                label: String::new(),
                 message: Some("Checking model availability…".into()),
-                effort_available: false,
+                configured: false,
             },
-            options: Vec::new(),
-            settings,
-            _subscriptions: [model_events, effort_events],
+            menu: None,
+            sources: Vec::new(),
+            selected,
             _load: load,
             cancel,
         };
-        controls.update_models(window, cx);
+        controls.refresh_label(cx);
         controls
     }
 
-    fn update_models(&self, window: &mut Window, cx: &mut Context<Library>) {
-        let mut choices = vec![Choice {
-            label: "Use chat model".into(),
-            value: None,
-        }];
-        choices.extend(self.options.iter().map(|option| Choice {
-            label: option.name.clone(),
-            value: Some((option.provider.clone(), option.model.clone())),
-        }));
-        let current = self
-            .settings
-            .as_ref()
-            .map(|settings| (settings.provider.clone(), settings.model.clone()));
-        if let Some((provider, model)) = &current
-            && !choices.iter().any(|choice| choice.value == current)
-        {
-            choices.push(Choice {
-                label: format!("{provider} · {model}"),
-                value: current.clone(),
-            });
-        }
-        self.fields.model.update(cx, |state, cx| {
-            state.set_items(choices, window, cx);
-            state.set_selected_value(&current, window, cx);
-        });
+    pub(crate) fn anchor(&self) -> Option<Bounds<Pixels>> {
+        self.fields.anchor.get()
     }
 
-    fn update_efforts(&mut self, window: &mut Window, cx: &mut Context<Library>) {
-        let mut choices = vec![Choice {
-            label: "Model default".into(),
-            value: None,
-        }];
-        let current = self.settings.as_ref().and_then(|settings| {
-            if let Some(option) = self.options.iter().find(|option| {
-                option.provider == settings.provider && option.model == settings.model
-            }) {
-                choices.extend(option.efforts.iter().map(|effort| Choice {
-                    label: titles::effort_label(effort),
-                    value: Some(effort.clone()),
-                }));
-            }
-            settings.effort.clone()
-        });
-        if let Some(effort) = &current
-            && !choices.iter().any(|choice| choice.value == current)
-        {
-            choices.push(Choice {
-                label: titles::effort_label(effort),
-                value: current.clone(),
-            });
-        }
-        self.fields.effort_available = choices.len() > 1;
-        self.fields.effort.update(cx, |state, cx| {
-            state.set_items(choices, window, cx);
-            state.set_selected_value(&current, window, cx);
-        });
+    pub(crate) fn focus(&self) -> &FocusHandle {
+        &self.fields.focus
+    }
+
+    fn refresh_label(&mut self, cx: &gpui::App) {
+        self.fields.configured = self.selected.is_some();
+        self.fields.label = self.selected.as_ref().map_or_else(
+            || "Use chat model".into(),
+            |selected| {
+                self.sources
+                    .iter()
+                    .find(|(provider, _)| provider.as_str() == selected.provider)
+                    .and_then(|(_, picker)| picker.read(cx).title_label())
+                    .unwrap_or_else(|| selected.model.clone())
+            },
+        );
     }
 }
 
 impl Fields {
-    pub(super) fn contents(self, palette: Palette, width: Pixels) -> impl IntoElement {
-        let label = |text: &'static str| {
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(text)
-        };
+    pub(super) fn contents(
+        self,
+        owner: WeakEntity<Library>,
+        palette: Palette,
+        width: Pixels,
+    ) -> impl IntoElement {
+        let anchor = self.anchor;
+        let position_owner = owner.clone();
+        let reset = owner.clone();
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(label("Chat title model"))
-            .child(super::settings_select(
-                "settings-chat-title-model",
-                "Chat title model",
-                &self.model,
-                palette,
-                width,
-                false,
-            ))
-            .when(self.effort_available, |view| {
-                view.child(label("Title reasoning effort"))
-                    .child(super::settings_select(
-                        "settings-chat-title-effort",
-                        "Title reasoning effort",
-                        &self.effort,
-                        palette,
-                        width,
-                        false,
-                    ))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Chat title model"),
+            )
+            .child(
+                div()
+                    .id("settings-chat-title-model-anchor")
+                    .debug_selector(|| "settings-chat-title-model".into())
+                    .relative()
+                    .child(
+                        canvas(
+                            move |bounds, window, app| {
+                                if anchor.replace(Some(bounds)) != Some(bounds) {
+                                    let owner = position_owner.clone();
+                                    window.defer(app, move |_, app| {
+                                        if let Ok(Some(menu)) =
+                                            owner.read_with(app, |library, _| {
+                                                library
+                                                    .settings
+                                                    .title_controls
+                                                    .as_ref()?
+                                                    .menu
+                                                    .clone()
+                                            })
+                                        {
+                                            app.notify(menu.entity_id());
+                                        }
+                                    });
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        Button::new("settings-chat-title-model")
+                            .track_focus(&self.focus)
+                            .outline()
+                            .w(width)
+                            .label(self.label)
+                            .accessibility_label("Choose chat title model")
+                            .on_click(move |_, window, app| {
+                                let _ = owner.update(app, |library, cx| {
+                                    library.open_title_model_menu(window, cx)
+                                });
+                            }),
+                    ),
+            )
+            .when(self.configured, |view| {
+                view.child(
+                    Button::new("reset-title-model")
+                        .ghost()
+                        .self_start()
+                        .label("Use chat model")
+                        .on_click(move |_, _, app| {
+                            let _ = reset
+                                .update(app, |library, cx| library.save_title_settings(None, cx));
+                        }),
+                )
             })
             .when_some(self.message, |view, message| {
                 view.child(
@@ -235,64 +227,34 @@ impl Fields {
 }
 
 impl Library {
-    fn change_title_model(&mut self, key: &ModelKey, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(controls) = &self.settings.title_controls else {
-            return;
-        };
-        if let Some((provider, model)) = key {
-            if controls
-                .settings
-                .as_ref()
-                .is_some_and(|settings| &settings.provider == provider && &settings.model == model)
-            {
-                return;
-            }
-            let Some(option) = controls
-                .options
-                .iter()
-                .find(|option| &option.provider == provider && &option.model == model)
-            else {
-                return;
-            };
-            self.save_title_settings(
-                Some(TitleSettings {
-                    provider: provider.clone(),
-                    model: model.clone(),
-                    effort: option.default_effort.clone(),
-                }),
-                window,
-                cx,
-            );
-        } else {
-            self.save_title_settings(None, window, cx);
-        }
-    }
-
-    fn save_title_settings(
+    pub(crate) fn save_title_settings(
         &mut self,
-        settings: Option<TitleSettings>,
-        window: &mut Window,
+        selected: Option<TitleSettings>,
         cx: &mut Context<Self>,
     ) {
         let Some(controls) = &mut self.settings.title_controls else {
             return;
         };
         let profile = &self.settings.profile;
-        let result = match &settings {
+        let result = match &selected {
             Some(settings) => settings.save(profile),
             None => TitleSettings::reset(profile),
         };
         match result {
             Ok(()) => {
-                controls.settings = settings;
+                controls.selected = selected;
                 controls.fields.message = None;
+                for (_, picker) in &controls.sources {
+                    picker.update(cx, |picker, _| {
+                        picker.set_title_selection(controls.selected.as_ref())
+                    });
+                }
+                controls.refresh_label(cx);
             }
             Err(error) => {
                 controls.fields.message = Some(format!("Couldn’t save the title model. {error}"))
             }
         }
-        controls.update_models(window, cx);
-        controls.update_efforts(window, cx);
         self.settings.refresh_dialog();
         cx.notify();
     }

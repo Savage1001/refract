@@ -33,11 +33,12 @@ use std::{
 
 #[path = "model_menu.rs"]
 mod menu;
-pub(super) use menu::{ModelMenu, provider_logo};
+pub(crate) use menu::ModelMenu;
+pub(super) use menu::provider_logo;
 
 pub(super) const CHECKING_MODELS: &str = "Checking model availability…";
 
-pub(super) struct Model {
+pub(crate) struct Model {
     pub(super) id: String,
     pub(super) name: String,
     source: Option<String>,
@@ -221,7 +222,7 @@ impl Drop for ModelLoad {
     }
 }
 
-pub(super) struct ModelPicker {
+pub(crate) struct ModelPicker {
     provider: Option<InstalledProvider>,
     kind: Provider,
     mode: AssistantConnection,
@@ -253,6 +254,48 @@ impl ModelPicker {
             loading: None,
             save_error: None,
         }
+    }
+
+    pub(crate) fn title_catalog(
+        provider: Provider,
+        mode: AssistantConnection,
+        models: Vec<Model>,
+        profile: &Path,
+        selected: Option<&super::titles::TitleSettings>,
+        cx: &mut Context<Library>,
+    ) -> gpui::Entity<Self> {
+        let mut picker = Self::new(
+            None,
+            provider,
+            mode,
+            PathBuf::new(),
+            profile.to_owned(),
+            cx.weak_entity(),
+        );
+        picker.catalog = Some(Ok(Catalog {
+            options: Ok(models),
+            preferences: load_assistant_preferences(profile, mode).unwrap_or_default(),
+        }));
+        picker.set_title_selection(selected);
+        cx.new(|_| picker)
+    }
+
+    pub(crate) fn set_title_selection(&mut self, selected: Option<&super::titles::TitleSettings>) {
+        if let Some(Ok(catalog)) = &mut self.catalog {
+            let selected = selected.filter(|selection| selection.provider == self.kind.as_str());
+            catalog.preferences.model = selected.map(|selection| selection.model.clone());
+            catalog.preferences.reasoning_effort =
+                selected.and_then(|selection| selection.effort.clone());
+        }
+    }
+
+    pub(crate) fn title_label(&self) -> Option<String> {
+        let model = self.catalog()?.selected()?;
+        Some(format!(
+            "{} ? {}",
+            menu::provider_label(self.kind),
+            model.name
+        ))
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
