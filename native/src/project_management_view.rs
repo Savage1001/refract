@@ -1,7 +1,7 @@
 use super::{Library, Palette};
 use gpui::{
     Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Keystroke, Role, TestSupportExt as _,
-    Window, canvas, div, outline, prelude::*, px, rgb, svg,
+    Window, canvas, deferred, div, outline, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -280,7 +280,7 @@ impl Library {
                     })),
             )
             .when(open, |actions| {
-                actions.child(
+                actions.child(deferred(
                     div()
                         .id("project-actions-menu")
                         .absolute()
@@ -337,7 +337,7 @@ impl Library {
                                         ))
                                 }),
                         ),
-                )
+                ))
             })
     }
 
