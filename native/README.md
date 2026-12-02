@@ -57,11 +57,11 @@ Select **Chats** in the sidebar to open or rename saved conversations. Use **New
 
 **Codex connection** in Settings lets you choose ChatGPT account mode or the separately installed Codex CLI. Account mode uses the managed runtime on Windows x64 and ARM64. Windows CI tests protected account storage with synthetic connection data.
 
-**Settings** reads and writes the existing Stable or Pre-release update track. Installed Windows x64 packages check for native Refract releases every ten minutes and verify the installer size and SHA-256 from GitHub before offering **Restart to update**.
+**Settings** reads and writes the existing Stable or Pre-release update track. Installed Windows x64 and Apple Silicon macOS builds check for native Refract releases every ten minutes and verify the installer size and SHA-256 from GitHub. Windows offers **Restart to update**. macOS offers **Install update** and opens macOS Installer.
 
 On first launch from an existing Refract profile, the native app imports the saved project view and sort order, workspace pane visibility, outline height, and chat drafts. It reads a bounded copy of the earlier profile’s local storage and preserves preferences and drafts already saved by the native app.
 
-The package workflows use the release version in `../VERSION`. They build Windows x64, Apple Silicon macOS (arm64), Debian and Ubuntu, and Arch installers as pull request artifacts. Verification installs packages in disposable runners or containers. Windows and macOS packages bundle the dependency setup helper. Linux packages declare TeX and SyncTeX dependencies for the system package manager.
+The package workflows use the release version in `../VERSION`. They build Windows x64, Apple Silicon macOS (arm64), Debian and Ubuntu, and Arch installers as pull request artifacts. Verification installs packages in disposable runners or containers. Publish the verified `Refract-native-<version>-mac-arm64.pkg` alongside the macOS disk image on GitHub Releases so installed macOS clients can download it. Windows and macOS packages bundle the dependency setup helper. Linux packages declare TeX and SyncTeX dependencies for the system package manager.
 
 ## Verification
 

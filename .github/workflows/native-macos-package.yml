@@ -76,6 +76,9 @@ jobs:
           test "$(cat "$marker")" = 'Existing project data'
           test "$(stat -f '%i' "$tex/synctex")" = "$inode"
           codesign --verify --deep --strict "$bundle"
+      - name: Test native updater selection and installer handoff
+        working-directory: native
+        run: cargo +stable test --locked --no-default-features --features windows-updater --lib updates
       - name: Exercise automatic TeX discovery and SyncTeX
         working-directory: native
         run: cargo +stable test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
@@ -88,5 +91,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.release-ref && 'macos-arm64-installer' || 'refract-native-macos-arm64-dmg' }}
-          path: dist/Refract-*-mac-arm64.dmg
+          path: |
+            dist/Refract-*-mac-arm64.dmg
+            ${{ inputs.release-ref && 'dist/native-macos/Refract-native-*-mac-arm64.pkg' || '' }}
           if-no-files-found: error

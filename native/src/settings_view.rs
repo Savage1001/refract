@@ -13,7 +13,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use refract_native::updates::{
-    CHECK_INTERVAL, PreparedUpdate, UpdateTrack, WindowsUpdater, installed_version,
+    CHECK_INTERVAL, DesktopUpdater, PreparedUpdate, UpdateTrack, installed_version,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -25,8 +25,14 @@ use std::{
     },
 };
 
-const DISABLED: &str = "Automatic updates are available in the installed Windows app.";
-const TRACK_DESCRIPTION: &str = "Stable receives stable releases. Pre-release receives the newest pre-release or stable version. Updates are checked every 10 minutes and download automatically. Install them when you choose Restart to update.";
+const DISABLED: &str =
+    "Automatic updates are available in the installed Windows and Apple Silicon macOS apps.";
+const INSTALL_UPDATE: &str = if cfg!(target_os = "macos") {
+    "Install update"
+} else {
+    "Restart to update"
+};
+const TRACK_DESCRIPTION: &str = "Stable receives stable releases. Pre-release receives the newest pre-release or stable version. Updates are checked every 10 minutes and download automatically.";
 const DIALOG_PADDING: Pixels = px(28.);
 const SCROLLBAR_GUTTER: Pixels = px(10.);
 
@@ -63,7 +69,7 @@ pub(super) struct SettingsView {
     message: String,
     error: Option<String>,
     downloading: Option<u8>,
-    updater: Option<WindowsUpdater>,
+    updater: Option<DesktopUpdater>,
     prepared: Option<PreparedUpdate>,
     work: Option<UpdateWork>,
     save: Option<Task<()>>,
@@ -224,7 +230,7 @@ impl SettingsView {
                 library.change_update_track(*track, window, cx);
             }
         });
-        let updater = WindowsUpdater::installed(&profile);
+        let updater = DesktopUpdater::installed(&profile);
         let account = AccountControls::new(&profile, window, cx);
         let message = if updater.is_some() {
             "Updates are checked every 10 minutes."
@@ -380,7 +386,7 @@ impl SettingsDialog {
                     .when(self.restart_visible, |actions| {
                         actions.child(settings_action(
                             "restart-update",
-                            "Restart to update",
+                            INSTALL_UPDATE,
                             &self.restart_focus,
                             palette,
                             true,
@@ -689,7 +695,7 @@ impl Library {
                         Ok(Some(update)) => {
                             let version = update.candidate().version().to_string();
                             settings.prepared = Some(update);
-                            format!("{version} is ready. Click Restart to update to install it.")
+                            format!("{version} is ready. Click {INSTALL_UPDATE} to install it.")
                         }
                         Ok(None) => "You are up to date. Checking every 10 minutes.".into(),
                         Err(error) => format!("{error}. Updates will retry in 10 minutes."),
