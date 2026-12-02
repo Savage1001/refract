@@ -1855,13 +1855,6 @@ impl Library {
                 gpui::MouseButton::Left,
                 cx.listener(|library, _, _, cx| library.resume_project_folder_slide(cx)),
             )
-            .capture_key_down(cx.listener(|library, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "tab"
-                    && library.catalog.folder_slide.get_mut().take().is_some()
-                {
-                    cx.notify();
-                }
-            }))
             .text_size(px(13.))
             .on_click(cx.listener(|library, _, _, cx| library.dismiss_project_menu(cx)));
         let content = div()
