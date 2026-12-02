@@ -1,7 +1,7 @@
 use super::{Library, Palette};
 use gpui::{
-    Context, Entity, KeyDownEvent, PathPromptOptions, SharedString, Window, div, prelude::*, px,
-    rgb, svg,
+    Context, Entity, KeyDownEvent, PathPromptOptions, SharedString, TestSupportExt as _, Window,
+    div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -58,6 +58,7 @@ impl Library {
         let foreground = rgb(if enabled { palette.text } else { palette.muted });
         div()
             .id("import-zip")
+            .test_support()
             .role(gpui::Role::Button)
             .aria_label("Import ZIP")
             .track_focus(&self.import_focus)
@@ -66,12 +67,7 @@ impl Library {
             .flex_none()
             .items_center()
             .justify_center()
-            .h(px(36.))
-            .w(px(106.))
-            .mr(px(9.))
-            .gap(px(6.))
-            .text_size(px(13.))
-            .text_color(foreground)
+            .size(px(36.))
             .tooltip(|window, cx| {
                 gpui_component::tooltip::Tooltip::new("Import ZIP").build(window, cx)
             })
@@ -81,7 +77,6 @@ impl Library {
                     .size(px(18.))
                     .text_color(foreground),
             )
-            .child("Import ZIP")
             .when(!enabled, |button| button.opacity(0.5))
             .when(enabled, |button| {
                 button
