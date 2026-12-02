@@ -25,8 +25,8 @@ use refract_native::{Project, ProjectEntry, list_projects, project_tree, save_so
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    env, io,
-    path::PathBuf,
+    env, fs, io,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -1536,6 +1536,12 @@ impl Library {
                     None,
                 );
                 return;
+            }
+        }
+        if navigation.exits() {
+            let profile = self.projects_dir.parent().unwrap_or(&self.projects_dir);
+            if let Err(error) = save_window_maximized(profile, window.is_maximized()) {
+                eprintln!("Couldn't save the Refract window state: {error}");
             }
         }
         match navigation {
@@ -3450,6 +3456,30 @@ fn quit_when_last_window_closes(cx: &mut App, instance: instance::Instance) {
     .detach();
 }
 
+fn window_maximized_path(profile: &Path) -> PathBuf {
+    profile.join("window-maximized")
+}
+
+fn save_window_maximized(profile: &Path, maximized: bool) -> io::Result<()> {
+    let path = window_maximized_path(profile);
+    if maximized {
+        fs::File::create(path)?;
+    } else if let Err(error) = fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn initial_window_bounds(profile: &Path, bounds: Bounds<Pixels>) -> WindowBounds {
+    if window_maximized_path(profile).is_file() {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos")) {
@@ -3473,9 +3503,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         desktop_motion::watch(cx);
         quit_when_last_window_closes(cx, instance);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        let profile = projects_dir.parent().unwrap_or(&projects_dir);
         let window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(initial_window_bounds(profile, bounds)),
                 #[cfg(windows)]
                 titlebar: Some(window_chrome::titlebar_options()),
                 #[cfg(target_os = "linux")]
@@ -3534,7 +3565,26 @@ mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use gpui_component::WindowExt as _;
-    use std::fs;
+
+    #[test]
+    fn restores_the_window_state_saved_at_exit() {
+        let profile = tempfile::tempdir().unwrap();
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+        assert!(matches!(
+            initial_window_bounds(profile.path(), bounds),
+            WindowBounds::Windowed(_)
+        ));
+        save_window_maximized(profile.path(), true).unwrap();
+        assert!(matches!(
+            initial_window_bounds(profile.path(), bounds),
+            WindowBounds::Maximized(_)
+        ));
+        save_window_maximized(profile.path(), false).unwrap();
+        assert!(matches!(
+            initial_window_bounds(profile.path(), bounds),
+            WindowBounds::Windowed(_)
+        ));
+    }
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {
         cx.refresh().unwrap();
