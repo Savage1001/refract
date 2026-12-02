@@ -367,10 +367,20 @@ impl Library {
         let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
         let mut active = self.catalog.folder_slide.borrow_mut();
         let slide = active.as_mut().and_then(|slide| {
+            // Tab is handled by GPUI's root action before raw key listeners run.
+            let keyboard_focus_in_body = slide.expanded
+                && window.last_input_was_keyboard()
+                && projects.iter().any(|project| {
+                    self.catalog.folders.members.get(&project.id) == Some(&slide.folder)
+                        && self.project_focus[&project.id]
+                            .open
+                            .contains_focused(window, cx)
+                });
             if query.is_empty()
                 && self.catalog.folders.names.contains_key(&slide.folder)
                 && !cx.reduce_motion()
                 && window.is_visible()
+                && !keyboard_focus_in_body
             {
                 slide.frame_time = cx.background_executor().now();
                 let openness = slide.openness(slide.frame_time)?;
@@ -646,7 +656,7 @@ mod tests {
             &ProjectFolders::path(&projects),
             &ProjectFolders {
                 names: BTreeMap::from([("papers".into(), "Papers".into())]),
-                members: BTreeMap::from([(member.id, "papers".into())]),
+                members: BTreeMap::from([(member.id.clone(), "papers".into())]),
             },
         )
         .unwrap();
@@ -707,6 +717,31 @@ mod tests {
             cx.refresh().unwrap();
             assert!(cx.debug_bounds(body).is_none());
             assert_eq!(following_top(cx), closed_top);
+
+            cx.update(|_, app| app.set_reduce_motion(false));
+            cx.simulate_click(toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert_eq!(cx.debug_bounds(body).unwrap().size.height, px(0.));
+            cx.update(|window, app| {
+                let focus = library.read(app).project_focus[&following.id].open.clone();
+                window.focus(&focus, app);
+            });
+            cx.refresh().unwrap();
+            cx.simulate_keystrokes("shift-tab");
+            cx.refresh().unwrap();
+            cx.update(|window, app| {
+                assert!(
+                    library.read(app).project_focus[&member.id]
+                        .open
+                        .contains_focused(window, app)
+                );
+            });
+            assert_eq!(following_top(cx), open_top);
+
+            cx.update(|_, app| app.set_reduce_motion(true));
+            cx.simulate_click(toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert!(cx.debug_bounds(body).is_none());
         }
 
         cx.update(|_, app| app.set_reduce_motion(false));
