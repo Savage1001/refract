@@ -304,6 +304,26 @@ impl Library {
         let rename_project = project.clone();
         let open = self.project_menu.as_deref() == Some(id.as_str());
         div()
+            .when(open, |actions| {
+                let library = cx.weak_entity();
+                let project_id = id.clone();
+                actions.on_children_prepainted(move |bounds, window, app| {
+                    if bounds
+                        .first()
+                        .is_some_and(|button| !window.content_mask().bounds.intersects(button))
+                    {
+                        let library = library.clone();
+                        let project_id = project_id.clone();
+                        window.defer(app, move |_, app| {
+                            let _ = library.update(app, |library, cx| {
+                                if library.project_menu.as_deref() == Some(project_id.as_str()) {
+                                    library.dismiss_project_menu(cx);
+                                }
+                            });
+                        });
+                    }
+                })
+            })
             .id("project-actions")
             .relative()
             .flex_none()
@@ -342,7 +362,7 @@ impl Library {
             )
             .when(open, |actions| {
                 let button_size = px(PROJECT_ACTIONS_SIZE);
-                actions.child(deferred(
+                let menu = deferred(
                     anchored()
                         .position_mode(AnchoredPositionMode::Local)
                         .anchor(Anchor::TopRight)
@@ -406,7 +426,8 @@ impl Library {
                                         }),
                                 ),
                         ),
-                ))
+                );
+                actions.child(div().absolute().top_0().left_0().child(menu))
             })
     }
 
@@ -668,7 +689,7 @@ impl Library {
 mod tests {
     use super::*;
     use crate::initialize_app;
-    use gpui::TestAppContext;
+    use gpui::{Focusable, TestAppContext};
     use gpui_component::Root;
 
     #[gpui::test]
@@ -726,8 +747,50 @@ mod tests {
         cx.simulate_click(button.center(), gpui::Modifiers::none());
         cx.refresh().unwrap();
         let menu = cx.debug_bounds("project-actions-menu").unwrap();
-        assert_eq!(menu.bottom(), button.top());
-        assert_eq!(menu.right(), button.right());
+        // GPUI snaps the menu and its trigger to physical pixels separately.
+        assert!(f32::from(menu.bottom() - button.top()).abs() <= 1.);
+        assert!(f32::from(menu.right() - button.right()).abs() <= 1.);
+        cx.simulate_click(
+            point(menu.center().x, menu.top() + px(12.)),
+            gpui::Modifiers::none(),
+        );
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+    }
+
+    #[gpui::test]
+    fn dismisses_the_project_menu_when_its_button_scrolls_out_of_view(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        for index in 0..20 {
+            create_project(&projects, &format!("Paper {index}")).unwrap();
+        }
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                let records = view.projects.as_ref().unwrap().as_ref().unwrap();
+                let id = view.catalog.visible_projects(records, "")[0].id.clone();
+                view.toggle_project_menu(&id, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("project-actions-menu").is_some());
+        cx.update(|window, app| {
+            let scroll = &library.read(app).project_scroll;
+            assert!(scroll.max_offset().y > px(0.));
+            scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+            window.refresh();
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| assert!(library.read(app).project_menu.is_none()));
     }
 
     #[gpui::test]
