@@ -1,3 +1,6 @@
+#[path = "settings_title_model.rs"]
+mod title_model;
+
 use super::{Library, Navigation, Palette, deleted_projects_view::recovery_button};
 use crate::account_settings_view::{AccountControls, AccountSection};
 use gpui::{
@@ -57,6 +60,7 @@ impl SelectItem for TrackChoice {
 
 pub(super) struct SettingsView {
     profile: PathBuf,
+    title_controls: Option<title_model::Controls>,
     pub(super) account: AccountControls,
     track: UpdateTrack,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
@@ -78,6 +82,7 @@ pub(super) struct SettingsView {
 
 struct SettingsDialog {
     account: AccountSection,
+    titles: Option<title_model::Fields>,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
     close_focus: FocusHandle,
     check_focus: FocusHandle,
@@ -239,6 +244,7 @@ impl SettingsView {
         };
         Self {
             profile,
+            title_controls: None,
             account,
             track,
             track_select: selector,
@@ -263,6 +269,10 @@ impl SettingsView {
         let busy = self.save.is_some() || self.work.is_some();
         SettingsDialog {
             account: self.account.section(),
+            titles: self
+                .title_controls
+                .as_ref()
+                .map(|controls| controls.fields.clone()),
             track_select: self.track_select.clone(),
             close_focus: self.close_focus.clone(),
             check_focus: self.check_focus.clone(),
@@ -315,6 +325,11 @@ impl SettingsDialog {
             .gap(px(8.))
             .debug_selector(|| "settings-dialog".into())
             .child(self.account.contents(library.clone(), palette, width))
+            .children(
+                self.titles
+                    .clone()
+                    .map(|fields| fields.contents(palette, width)),
+            )
             .child(
                 div()
                     .text_size(px(12.))
@@ -531,6 +546,13 @@ impl Library {
         }
         self.dismiss_project_menu(cx);
         self.refresh_account_settings(window, cx);
+        self.settings.title_controls = Some(title_model::Controls::open(
+            self.settings.profile.clone(),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            self.settings.account.service(),
+            window,
+            cx,
+        ));
         let owner = cx.weak_entity();
         let contents = Rc::new(RefCell::new(self.settings.dialog_contents()));
         self.settings.dialog = Some(contents.clone());
@@ -576,6 +598,7 @@ impl Library {
 
     fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.dialog = None;
+        self.settings.title_controls = None;
         window.focus(&self.settings.open_focus, cx);
         cx.notify();
     }
@@ -793,6 +816,7 @@ mod tests {
             assert!(settings.account.focus_handle(app).is_focused(window));
             assert!(settings.updater.is_none());
         });
+        assert!(cx.debug_bounds("settings-chat-title-model").is_some());
         let track = cx.debug_bounds("settings-update-track").unwrap();
         let dialog = cx.debug_bounds("settings-dialog").unwrap();
         assert_eq!(track.size.width, dialog.size.width);
@@ -806,7 +830,7 @@ mod tests {
         let actions = cx.debug_bounds("settings-actions").unwrap();
         cx.simulate_event(ScrollEvent {
             position: compact.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-250.))),
             ..ScrollEvent::default()
         });
         cx.refresh().unwrap();

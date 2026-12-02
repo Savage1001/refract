@@ -35,6 +35,7 @@ const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 const CONFIG_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 
 pub struct OpenCodeTurnRequest<'a> {
+    pub title_only: bool,
     pub cwd: &'a Path,
     pub session_id: Option<&'a str>,
     pub prompt: &'a str,
@@ -118,7 +119,9 @@ fn run(
             standalone,
         )
         .map_err(|error| error.to_string())?;
-    if let Some(tools) = &request.tools {
+    if request.title_only {
+        command.env(CONFIG_ENV, r#"{"permission":{"*":"deny"},"mcp":{}}"#);
+    } else if let Some(tools) = &request.tools {
         let inherited = match env::var(CONFIG_ENV) {
             Ok(value) => value,
             Err(env::VarError::NotPresent) => String::new(),

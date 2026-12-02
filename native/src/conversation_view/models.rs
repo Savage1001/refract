@@ -37,15 +37,15 @@ pub(super) use menu::ModelMenu;
 
 pub(super) const CHECKING_MODELS: &str = "Checking model availability…";
 
-struct Model {
-    id: String,
-    name: String,
+pub(super) struct Model {
+    pub(super) id: String,
+    pub(super) name: String,
     source: Option<String>,
     disambiguator: Option<String>,
     legacy_ids: Vec<String>,
     description: String,
-    efforts: Vec<String>,
-    default_effort: Option<String>,
+    pub(super) efforts: Vec<String>,
+    pub(super) default_effort: Option<String>,
     is_default: bool,
 }
 
@@ -76,7 +76,7 @@ struct Catalog {
     preferences: AssistantPreferences,
 }
 
-enum DiscoveryError {
+pub(super) enum DiscoveryError {
     Connection(String),
     Catalog(String),
 }
@@ -488,7 +488,7 @@ impl ModelPicker {
     }
 }
 
-fn load_models(
+pub(super) fn load_models(
     provider: &InstalledProvider,
     project: &Path,
     cancel: &AtomicBool,
@@ -718,7 +718,7 @@ impl Library {
     }
 }
 
-fn title_case(value: &str) -> String {
+pub(super) fn title_case(value: &str) -> String {
     if value == "xhigh" {
         return "Extra high".into();
     }

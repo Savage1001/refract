@@ -53,7 +53,7 @@ Use **Agent**, **Editor**, and **Preview** in the workspace header to switch pan
 
 Logs shows build errors and warnings and links file diagnostics to the reported source line. Open **Full build output** to filter the compiler messages or change line wrapping.
 
-Select **Chats** in the sidebar to open or rename saved conversations. Use **New chat** in the Conversation pane to create a conversation. Drag its top border or use **Expand chat** and **Show editor** to resize it. Draft text and attachments are saved per conversation in Refract. Select the model name to search models, manage favorites, and change reasoning or the OpenCode variant.
+Select **Chats** in the sidebar to open saved conversations. The three-dot menu offers **Rename** and **Regenerate title**. Refract generates a title after the first turn. In homepage **Settings**, use **Chat title model** to choose the model and reasoning effort for titles. Use **New chat** in the Conversation pane to create a conversation. Drag its top border or use **Expand chat** and **Show editor** to resize it. Draft text and attachments are saved per conversation in Refract. Select the model name to search models, manage favorites, and change reasoning or the OpenCode variant.
 
 **Codex connection** in Settings lets you choose ChatGPT account mode or the separately installed Codex CLI. Account mode downloads a checksum-verified managed runtime on Windows, Linux, and macOS (x64 and ARM64). Windows protects credentials with DPAPI. Linux and macOS store credentials in a private profile directory with owner-only permissions.
 
