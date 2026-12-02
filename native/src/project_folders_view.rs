@@ -1,8 +1,13 @@
 use super::{Library, Palette};
-use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px, rgb, svg};
+use gpui::{
+    Anchor, AnyElement, Context, FontWeight, Hsla, SharedString, TestSupportExt as _, Window, div,
+    prelude::*, px, rgb, svg,
+};
 use gpui_component::{
-    WindowExt,
+    Icon, Sizable, WindowExt,
+    button::{Button, ButtonVariants},
     input::{Input, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
     select::{Select, SelectItem, SelectState},
 };
 use refract_native::{Project, project_catalog::save_catalog};
@@ -293,24 +298,32 @@ impl Library {
             .filter(|(_, name)| name.to_lowercase().contains(query))
             .collect();
         folders.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        let grid = self.catalog.is_grid();
+        let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
         folders
             .into_iter()
             .map(|(id, name)| {
                 let expanded = query.is_empty() && self.catalog.expanded_folders.contains(id);
                 let toggle = id.clone();
-                let rename = id.clone();
-                let remove = id.clone();
                 let drop_folder = id.clone();
                 div()
                     .id(SharedString::from(format!("project-folder-{id}")))
-                    .when(self.catalog.is_grid(), |row| row.col_span_full())
-                    .border_b_1()
-                    .border_color(rgb(palette.border))
+                    .test_support()
+                    .when(grid, |row| row.col_span_full())
+                    .when(!grid, |row| row.my(px(8.)))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(rgb(palette.canvas))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .rounded_t_lg()
+                            .when(!expanded, |bar| bar.rounded_b_lg())
+                            .when(expanded, |bar| bar.border_b_1().border_color(border))
+                            .bg(rgb(palette.surface))
+                            .p(px(4.))
                             .child(
                                 button("Open folder", palette)
                                     .debug_selector(|| "project-folder-toggle".into())
@@ -327,8 +340,13 @@ impl Library {
                                             );
                                         },
                                     ))
-                                    .aria_label(format!("Open {name}"))
+                                    .aria_label(if expanded {
+                                        format!("Collapse {name}")
+                                    } else {
+                                        format!("Expand {name}")
+                                    })
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -340,15 +358,22 @@ impl Library {
                                                 "refract/chevron-right.svg"
                                             })
                                             .size(px(14.))
+                                            .flex_none()
                                             .text_color(rgb(palette.muted)),
                                     )
                                     .child(
                                         svg()
                                             .path("refract/folder.svg")
                                             .size(px(18.))
-                                            .text_color(rgb(palette.text)),
+                                            .flex_none()
+                                            .text_color(rgb(palette.focus)),
                                     )
-                                    .child(name.clone())
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name.clone()),
+                                    )
                                     .on_click(cx.listener(move |library, _, window, cx| {
                                         if !library.project_query.read(cx).value().is_empty() {
                                             library.project_query.update(cx, |input, cx| {
@@ -362,23 +387,17 @@ impl Library {
                                         cx.notify();
                                     })),
                             )
-                            .child(button("Rename folder", palette).child("Rename").on_click(
-                                cx.listener(move |library, _, window, cx| {
-                                    library.edit_project_folder(Some(rename.clone()), window, cx);
-                                }),
-                            ))
-                            .child(button("Remove folder", palette).child("Remove").on_click(
-                                cx.listener(move |library, _, window, cx| {
-                                    library.remove_project_folder(&remove, window, cx);
-                                }),
-                            )),
+                            .child(self.project_folder_actions(id, name, cx)),
                     )
                     .when(expanded, |folder| {
                         folder.child(
                             div()
-                                .pl_3()
-                                .when(self.catalog.is_grid(), |grid| {
-                                    grid.grid().grid_cols(columns).gap(px(16.))
+                                .pl(px(16.))
+                                .border_l_2()
+                                .rounded_bl_lg()
+                                .border_color(Hsla::from(rgb(palette.focus)).opacity(0.55))
+                                .when(grid, |body| {
+                                    body.grid().grid_cols(columns).gap(px(16.)).pr_3().py_3()
                                 })
                                 .children(
                                     projects
@@ -396,6 +415,61 @@ impl Library {
                     .into_any_element()
             })
             .collect()
+    }
+
+    fn project_folder_actions(&self, id: &str, name: &str, cx: &Context<Self>) -> impl IntoElement {
+        let folder = id.to_owned();
+        let library = cx.weak_entity();
+        let open_library = library.clone();
+        div()
+            .id("folder-actions")
+            .debug_selector(|| "project-folder-actions".into())
+            .flex_none()
+            .child(
+                Button::new("folder-actions-toggle")
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path("refract/ellipsis.svg"))
+                    .accessibility_label(format!("Actions for {name}"))
+                    .tooltip("Folder actions")
+                    // Advertise Click to AccessKit. Its synthetic mouse press
+                    // opens the popover through the usual trigger handler.
+                    .on_click(|_, _, app| app.stop_propagation())
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let rename = folder.clone();
+                        let remove = folder.clone();
+                        let rename_library = library.clone();
+                        let remove_library = library.clone();
+                        menu.min_w(px(148.))
+                            .item(
+                                PopupMenuItem::new("Rename folder")
+                                    .icon(Icon::empty().path("refract/pencil.svg"))
+                                    .on_click(move |_, window, app| {
+                                        let _ = rename_library.update(app, |library, cx| {
+                                            library.edit_project_folder(
+                                                Some(rename.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Remove folder")
+                                    .icon(Icon::empty().path("refract/trash.svg"))
+                                    .on_click(move |_, window, app| {
+                                        let _ = remove_library.update(app, |library, cx| {
+                                            library.remove_project_folder(&remove, window, cx);
+                                        });
+                                    }),
+                            )
+                    })
+                    .on_open_change(move |open, _, app| {
+                        if *open {
+                            let _ = open_library.update(app, Library::dismiss_project_menu);
+                        }
+                    }),
+            )
     }
 
     fn remove_project_folder(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -431,7 +505,7 @@ impl Library {
 mod tests {
     use super::*;
     use crate::initialize_app;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, test::TestWindowExt as _};
     use gpui_component::Root;
     use refract_native::{create_project, list_projects};
 
@@ -466,7 +540,29 @@ mod tests {
                 }
             });
         });
-        cx.refresh().unwrap();
+        for grid in [true, false] {
+            cx.update(|_, app| library.update(app, |view, cx| view.set_library_grid(grid, cx)));
+            cx.refresh().unwrap();
+            let toggle = cx.debug_bounds("project-folder-toggle").unwrap();
+            let actions = cx.debug_bounds("project-folder-actions").unwrap();
+            assert!(actions.left() >= toggle.right());
+            assert!(toggle.contains(&gpui::point(toggle.center().x, actions.center().y)));
+            cx.update(|window, app| {
+                let panel = window.find("project-folder-papers").bounds();
+                for project in [&first, &second] {
+                    let child = window.find(project.id.clone()).bounds();
+                    assert!(child.left() >= panel.left() + px(16.));
+                    assert!(child.top() >= toggle.bottom());
+                    assert!(child.right() <= panel.right());
+                    assert!(child.bottom() <= panel.bottom());
+                }
+                let rail = Hsla::from(rgb(Palette::for_theme(app).focus)).opacity(0.55);
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.border_color == rail
+                        && quad.border_widths.left == px(2.).scale(window.scale_factor())
+                }));
+            });
+        }
         let toggle = cx.debug_bounds("project-folder-toggle").unwrap();
         cx.simulate_click(toggle.center(), gpui::Modifiers::none());
         cx.refresh().unwrap();
@@ -476,12 +572,34 @@ mod tests {
         assert_eq!(stored.members[&first.id], "papers");
         assert_eq!(stored.members[&second.id], "papers");
 
+        let actions = cx.debug_bounds("project-folder-actions").unwrap();
+        cx.simulate_click(actions.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(window.has_active_dialog(app));
+            assert!(library.read(app).catalog.expanded_folders.is_empty());
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_input("Research");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(ProjectFolders::read(&projects).names["papers"], "Research");
+
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 assert!(view.move_project_to_folder(&first.id, None, window, cx));
-                view.remove_project_folder("papers", window, cx);
             });
         });
+        cx.refresh().unwrap();
+        let actions = cx.debug_bounds("project-folder-actions").unwrap();
+        cx.simulate_click(actions.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("down down enter");
         cx.refresh().unwrap();
         cx.update(|window, app| {
             window.dispatch_action(
