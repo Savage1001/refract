@@ -3784,7 +3784,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn library_exposes_search_and_project_creation_to_accesskit(cx: &mut TestAppContext) {
+    fn library_exposes_search_and_project_actions_to_accesskit(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         cx.update(initialize_app);
@@ -3806,6 +3806,17 @@ mod tests {
             };
             assert_eq!(node("Search projects").role(), Some(gpui::Role::TextInput));
             assert_eq!(node("New project").role(), Some(gpui::Role::Button));
+            assert_eq!(node("Import ZIP").role(), Some(gpui::Role::Button));
+
+            let settings = node("Settings").bounds();
+            let import = node("Import ZIP").bounds();
+            let create = node("New project").bounds();
+            assert_eq!(import.size, settings.size);
+            assert_eq!(import.center().y, settings.center().y);
+            assert_eq!(
+                import.origin.x - (settings.origin.x + settings.size.width),
+                create.origin.x - (import.origin.x + import.size.width),
+            );
         });
     }
 
