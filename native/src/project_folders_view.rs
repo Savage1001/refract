@@ -447,7 +447,7 @@ impl Library {
                                             .path("refract/folder.svg")
                                             .size(px(18.))
                                             .flex_none()
-                                            .text_color(rgb(palette.focus)),
+                                            .text_color(rgb(palette.muted)),
                                     )
                                     .child(
                                         div()
@@ -499,9 +499,6 @@ impl Library {
                                 .child(
                                     div()
                                         .pl(px(16.))
-                                        .border_l_2()
-                                        .rounded_bl_lg()
-                                        .border_color(Hsla::from(rgb(palette.focus)).opacity(0.55))
                                         .when(grid, |body| {
                                             body.grid()
                                                 .grid_cols(columns)
@@ -799,7 +796,7 @@ mod tests {
                     assert!(child.bottom() <= panel.bottom());
                 }
                 let rail = Hsla::from(rgb(Palette::for_theme(app).focus)).opacity(0.55);
-                assert!(window.painted_quads().iter().any(|quad| {
+                assert!(!window.painted_quads().iter().any(|quad| {
                     quad.border_color == rail
                         && quad.border_widths.left == px(2.).scale(window.scale_factor())
                 }));
