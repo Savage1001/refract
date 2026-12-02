@@ -2222,7 +2222,9 @@ impl Library {
             .rounded_lg()
             .border_b_1()
             .border_color(rgb(palette.border))
-            .focus(move |style| style.border_color(rgb(palette.focus)))
+            .when(self.keyboard_focus, |row| {
+                row.focus(move |style| style.border_color(rgb(palette.focus)))
+            })
             .hover(move |style| style.bg(rgb(palette.selection)))
             .when(!grid, |row| {
                 row.min_h(px(85.))
