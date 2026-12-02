@@ -16,6 +16,7 @@ use std::{cell::Cell, io, rc::Rc};
 pub(super) const PROJECT_ACTIONS_SIZE: f32 = 32.;
 
 pub(super) struct RenameDraft {
+    project: Project,
     input: Entity<InputState>,
     invalid: Rc<Cell<bool>>,
 }
@@ -38,6 +39,59 @@ impl ProjectAction {
             Self::Delete => "Delete",
         }
     }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Duplicate => "refract/copy.svg",
+            Self::Delete => "refract/trash.svg",
+        }
+    }
+}
+
+pub(super) fn project_menu_item(
+    label: &'static str,
+    icon: &'static str,
+    palette: Palette,
+    enabled: bool,
+    cx: &Context<Library>,
+    activate: impl Fn(&mut Library, &mut Window, &mut Context<Library>) + Clone + 'static,
+) -> impl IntoElement {
+    let click = activate.clone();
+    div()
+        .id(label)
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(2)
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .gap_2()
+        .whitespace_nowrap()
+        .when(enabled, |button| button.cursor_pointer())
+        .hover(move |style| style.bg(rgb(palette.selection)))
+        .focus(move |style| style.bg(rgb(palette.selection)))
+        .child(
+            svg()
+                .path(icon)
+                .size(px(16.))
+                .flex_none()
+                .text_color(rgb(palette.text)),
+        )
+        .child(label)
+        .on_click(cx.listener(move |library, _, window, cx| {
+            cx.stop_propagation();
+            click(library, window, cx);
+        }))
+        .on_key_down(
+            cx.listener(move |library, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    cx.stop_propagation();
+                    activate(library, window, cx);
+                }
+            }),
+        )
 }
 
 impl Library {
@@ -77,8 +131,7 @@ impl Library {
     }
 
     fn can_rename_project(&self) -> bool {
-        self.selection.is_some()
-            && self.project_rename_task.is_none()
+        self.project_rename_task.is_none()
             && self.project_library_task.is_none()
             && self.restore_task.is_none()
     }
@@ -246,6 +299,7 @@ impl Library {
         let id = project.id.clone();
         let click_id = id.clone();
         let key_id = id.clone();
+        let rename_project = project.clone();
         let open = self.project_menu.as_deref() == Some(id.as_str());
         div()
             .id("project-actions")
@@ -299,48 +353,47 @@ impl Library {
                         .bg(rgb(palette.surface))
                         .shadow_sm()
                         .children(self.move_project_folder_button(project, palette, cx))
+                        .child(project_menu_item(
+                            "Rename",
+                            "refract/pencil.svg",
+                            palette,
+                            self.can_create_project() && self.can_rename_project(),
+                            cx,
+                            move |library, window, cx| {
+                                let id = &rename_project.id;
+                                if library.can_create_project()
+                                    && library.project_menu.as_deref() == Some(id.as_str())
+                                    && let Some(focus) = library.project_focus.get(id)
+                                {
+                                    library.open_rename_dialog(
+                                        rename_project.clone(),
+                                        focus.actions.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        ))
                         .children(
                             [ProjectAction::Duplicate, ProjectAction::Delete]
                                 .into_iter()
                                 .map(|action| {
-                                    let click_project = project.clone();
-                                    let key_project = project.clone();
-                                    div()
-                                        .id(action.label())
-                                        .tab_index(2)
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_md()
-                                        .when(self.can_create_project(), |button| {
-                                            button.cursor_pointer()
-                                        })
-                                        .hover(move |style| style.bg(rgb(palette.selection)))
-                                        .focus(move |style| style.bg(rgb(palette.selection)))
-                                        .child(action.label())
-                                        .on_click(cx.listener(move |library, _, window, cx| {
-                                            cx.stop_propagation();
+                                    let project = project.clone();
+                                    project_menu_item(
+                                        action.label(),
+                                        action.icon(),
+                                        palette,
+                                        self.can_create_project(),
+                                        cx,
+                                        move |library, window, cx| {
                                             library.confirm_project_action(
-                                                click_project.clone(),
+                                                project.clone(),
                                                 action,
                                                 window,
                                                 cx,
                                             );
-                                        }))
-                                        .on_key_down(cx.listener(
-                                            move |library, event: &KeyDownEvent, window, cx| {
-                                                if event.keystroke.key == "enter"
-                                                    || event.keystroke.key == "space"
-                                                {
-                                                    cx.stop_propagation();
-                                                    library.confirm_project_action(
-                                                        key_project.clone(),
-                                                        action,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
+                                        },
+                                    )
                                 }),
                         ),
                 ))
@@ -447,31 +500,45 @@ impl Library {
                             .inset_0(),
                         )
                     })
-                    .on_click(
-                        cx.listener(|library, _, window, cx| {
-                            library.open_rename_dialog(window, cx)
-                        }),
-                    )
+                    .on_click(cx.listener(|library, _, window, cx| {
+                        library.rename_current_project(window, cx)
+                    }))
                     .on_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                            library.open_rename_dialog(window, cx);
+                            library.rename_current_project(window, cx);
                         }
                     }))
             })
     }
 
-    fn open_rename_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rename_current_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selection) = &self.selection {
+            self.open_rename_dialog(
+                selection.project.clone(),
+                self.project_name_focus.clone(),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn open_rename_dialog(
+        &mut self,
+        project: Project,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.rename_draft.is_some() || !self.can_rename_project() || window.has_active_dialog(cx)
         {
             return;
         }
-        let Some(selection) = &self.selection else {
-            return;
-        };
-        let name = selection.project.name.clone();
+        self.dismiss_project_menu(cx);
+        let name = project.name.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let invalid = Rc::new(Cell::new(false));
         self.rename_draft = Some(RenameDraft {
+            project,
             input: input.clone(),
             invalid: invalid.clone(),
         });
@@ -481,6 +548,7 @@ impl Library {
         window.open_dialog(cx, move |dialog, _, _| {
             let submit = library.clone();
             let close = library.clone();
+            let return_focus = return_focus.clone();
             dialog
                 .title(crate::dialog_title("Rename project"))
                 .close_button(false)
@@ -498,7 +566,7 @@ impl Library {
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| {
                         library.rename_draft = None;
-                        let focus = library.project_name_focus.clone();
+                        let focus = return_focus.clone();
                         window.defer(cx, move |window, app| {
                             if !window.has_active_dialog(app) {
                                 window.focus(&focus, app);
@@ -527,7 +595,7 @@ impl Library {
         if !self.can_rename_project() {
             return false;
         }
-        let (Some(draft), Some(selection)) = (&self.rename_draft, &self.selection) else {
+        let Some(draft) = &self.rename_draft else {
             return true;
         };
         let value = draft.input.read(cx).value();
@@ -538,7 +606,7 @@ impl Library {
             return false;
         }
         let name = name.to_owned();
-        let project = selection.project.clone();
+        let project = draft.project.clone();
 
         let path = self.projects_dir.clone();
         let rename = cx.background_executor().spawn(async move {
@@ -637,7 +705,7 @@ mod tests {
                 .clone();
             window.focus(&focus, app);
         });
-        cx.simulate_keystrokes("enter tab tab enter");
+        cx.simulate_keystrokes("enter tab tab tab enter");
         crate::prompt_view::answer(cx, true);
         cx.run_until_parked();
         assert!(list_projects(&projects).unwrap().is_empty());
@@ -697,7 +765,7 @@ mod tests {
             assert_eq!(view.project_menu.as_deref(), Some(original.id.as_str()));
             assert!(view.selection.is_none());
         });
-        cx.simulate_keystrokes("tab enter");
+        cx.simulate_keystrokes("tab tab enter");
         crate::prompt_view::answer(cx, false);
         cx.run_until_parked();
         assert_eq!(list_projects(&projects).unwrap().len(), 2);
@@ -709,7 +777,7 @@ mod tests {
         });
 
         cx.update(|_, app| library.update(app, |view, cx| view.set_library_grid(true, cx)));
-        cx.simulate_keystrokes("enter tab enter");
+        cx.simulate_keystrokes("enter tab tab enter");
         crate::prompt_view::answer(cx, true);
         cx.run_until_parked();
         cx.update(|window, app| {
@@ -726,6 +794,74 @@ mod tests {
             projects
                 .iter()
                 .any(|project| project.name == "Paper" && project.id == original.id)
+        );
+    }
+
+    #[gpui::test]
+    fn renames_the_project_from_its_library_menu(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let original = create_project(&projects, "Paper").unwrap();
+        let other = create_project(&projects, "Other project").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let focus = library.read(app).project_focus[&original.id]
+                .actions
+                .clone();
+            window.focus(&focus, app);
+        });
+
+        cx.simulate_keystrokes("enter tab enter");
+        cx.update(|window, app| {
+            assert!(window.has_active_dialog(app));
+            let view = library.read(app);
+            assert!(view.project_menu.is_none());
+            assert!(view.selection.is_none());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            assert!(
+                library.read(app).project_focus[&original.id]
+                    .actions
+                    .is_focused(window)
+            );
+        });
+
+        cx.simulate_keystrokes("enter tab enter");
+        cx.simulate_input("  Spectral methods  ");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            let view = library.read(app);
+            assert!(view.selection.is_none());
+            assert!(view.project_focus[&original.id].actions.is_focused(window));
+            let records = view.projects.as_ref().unwrap().as_ref().unwrap();
+            assert!(
+                records
+                    .iter()
+                    .any(|p| p.id == original.id && p.name == "Spectral methods")
+            );
+        });
+        let records = list_projects(&projects).unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|p| p.id == original.id && p.name == "Spectral methods")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|p| p.id == other.id && p.name == "Other project")
         );
     }
 
