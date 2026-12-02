@@ -10,6 +10,7 @@ pub struct PageStack {
     pub pages: Vec<PageSlot>,
     pub width: f32,
     pub height: f32,
+    shortest_page: f32,
 }
 
 pub struct PageSlot {
@@ -29,9 +30,11 @@ impl PageStack {
     pub fn new(sizes: &[PageSize], width: f32, request: PageRequest) -> io::Result<Self> {
         let mut top = INSET;
         let mut longest = width;
+        let mut shortest_page = f32::INFINITY;
         let mut pages = Vec::with_capacity(sizes.len());
         for &size in sizes {
             let layout = page_layout(size.width, size.height, request)?;
+            shortest_page = shortest_page.min(layout.height);
             longest = longest.max(layout.width + 2. * INSET);
             pages.push(PageSlot {
                 size,
@@ -45,6 +48,7 @@ impl PageStack {
             pages,
             width: longest,
             height: top - PAGE_GAP + INSET,
+            shortest_page,
         })
     }
 
@@ -59,6 +63,13 @@ impl PageStack {
             .pages
             .partition_point(|page| page.top < scroll_top + height);
         first..end.max(first)
+    }
+
+    pub fn visible_page_limit(&self, height: f32) -> usize {
+        // The first and last visible pages can be partial.
+        ((height / (self.shortest_page + PAGE_GAP)).ceil() as usize)
+            .saturating_add(1)
+            .min(self.pages.len())
     }
 
     pub fn nearest(&self, y: f32) -> Option<usize> {

@@ -23,6 +23,7 @@ use controls::{FitIndicator, PageEdit, PageNumberMotion};
 use selection::TextSelection;
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
+const NEARBY_PAGES: usize = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 struct PdfMeasurement {
@@ -157,7 +158,7 @@ impl Library {
         } else if visible
             && selection.sidebar_slide.get().is_none()
             && let Some(document) = preview.document.as_ref()
-            && let Some(index) = preview.next_visible_page()
+            && let Some(index) = preview.next_page_to_render()
         {
             let needs_text = !preview.text_pages.contains_key(&index);
             PdfWork::RenderPage(
@@ -215,7 +216,7 @@ impl Library {
                                 && pane.generation == generation =>
                         {
                             if let Some(text) = text
-                                && pane.visible.contains(&(request.index as usize))
+                                && pane.cached_range().contains(&(request.index as usize))
                             {
                                 pane.text_pages.insert(request.index, text);
                             }
@@ -297,8 +298,24 @@ impl PdfViewport {
         }
     }
 
+    fn cached_range(&self) -> Range<usize> {
+        if self.visible.is_empty() {
+            return self.visible.clone();
+        }
+        self.visible.start.saturating_sub(NEARBY_PAGES)
+            ..self
+                .visible
+                .end
+                .saturating_add(NEARBY_PAGES)
+                .min(self.layout.pages.len())
+    }
+
     fn pixel_budget(&self) -> u32 {
-        per_page_budget(self.visible.len()).min(MAX_RASTER_PIXELS)
+        let page_limit = self
+            .layout
+            .visible_page_limit(f32::from(self.viewport.height));
+        let cache_limit = (page_limit + 2 * NEARBY_PAGES).min(self.layout.pages.len());
+        per_page_budget(cache_limit).min(MAX_RASTER_PIXELS)
     }
 
     fn fits_viewport_budget(&self, page: &RasterizedPage) -> bool {
@@ -313,7 +330,7 @@ impl PdfViewport {
         frame: io::Result<RasterizedPage>,
         window: &mut Window,
     ) {
-        if !self.visible.contains(&(request.index as usize)) {
+        if !self.cached_range().contains(&(request.index as usize)) {
             return;
         }
         let error = match frame {
@@ -330,7 +347,7 @@ impl PdfViewport {
                 }
                 return;
             }
-            // A second page became visible while the worker rendered this frame.
+            // The pixel budget shrank while the worker rendered this frame.
             Ok(_) if request.pixel_budget > self.pixel_budget() => return,
             Ok(_) => "The rendered PDF page exceeds the preview size limit.".to_owned(),
             Err(error) => error.to_string(),
@@ -338,7 +355,7 @@ impl PdfViewport {
         self.failed_pages.insert(request.index, error);
     }
 
-    fn next_visible_page(&self) -> Option<u32> {
+    fn next_page_to_render(&self) -> Option<u32> {
         let need = |index| {
             self.frames
                 .get(&index)
@@ -352,6 +369,12 @@ impl PdfViewport {
                 .clone()
                 .map(|index| index as u32)
                 .find(|&index| need(index))
+                .or_else(|| {
+                    self.cached_range()
+                        .map(|index| index as u32)
+                        .filter(|&index| need(index))
+                        .min_by_key(|&index| index.abs_diff(self.page))
+                })
         }
     }
 
@@ -477,10 +500,10 @@ impl PdfViewport {
         {
             return;
         }
-        let visible = &self.visible;
+        let cached_range = self.cached_range();
         let budget = self.pixel_budget() as usize;
         self.frames.retain(|&index, page| {
-            let keep = visible.contains(&(index as usize))
+            let keep = cached_range.contains(&(index as usize))
                 && page
                     .raster
                     .image
@@ -492,10 +515,10 @@ impl PdfViewport {
             keep
         });
         self.failed_pages
-            .retain(|&index, _| visible.contains(&(index as usize)));
+            .retain(|&index, _| cached_range.contains(&(index as usize)));
         let selection = self.text_selection;
         self.text_pages.retain(|&index, _| {
-            visible.contains(&(index as usize))
+            cached_range.contains(&(index as usize))
                 || selection.is_some_and(|selection| selection.contains_page(index))
         });
     }
@@ -1185,20 +1208,36 @@ mod tests {
             view.accept_page(view.request(0, 1.), Ok(frame()), window);
             assert_eq!(view.visible, 0..1);
             let initial = view.frames[&0].raster.image.clone();
-            assert_eq!(view.next_visible_page(), None);
+            assert_eq!(view.next_page_to_render(), Some(1));
 
             view.resize_pages(Zoom::Percentage(125), window);
             assert!(Arc::ptr_eq(&initial, &view.frames[&0].raster.image));
-            assert_eq!(view.next_visible_page(), Some(0));
+            assert_eq!(view.next_page_to_render(), Some(0));
             view.accept_page(view.request(0, 1.), Ok(frame()), window);
             assert!(!Arc::ptr_eq(&initial, &view.frames[&0].raster.image));
-            assert_eq!(view.next_visible_page(), None);
+            assert_eq!(view.next_page_to_render(), Some(1));
+
+            view.accept_page(
+                view.request(1, 1.),
+                Ok(RasterizedPage {
+                    current: 1,
+                    ..frame()
+                }),
+                window,
+            );
+            let budget = view.pixel_budget();
+            let prefetched = view.frames[&1].raster.image.clone();
+            view.go_to_page(1, window);
+            assert!(view.visible.contains(&1));
+            assert!(Arc::ptr_eq(&prefetched, &view.frames[&1].raster.image));
+            assert!(view.frames.contains_key(&0));
 
             view.go_to_page(10, window);
             assert_eq!(view.visible, 9..11);
+            assert_eq!(view.pixel_budget(), budget);
             assert_eq!(view.page, 10);
             assert!(view.frames.is_empty());
-            assert_eq!(view.next_visible_page(), Some(10));
+            assert_eq!(view.next_page_to_render(), Some(10));
 
             view.jump_to(PdfPosition {
                 page: 8,
