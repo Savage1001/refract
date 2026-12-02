@@ -33,7 +33,7 @@ use std::{
 
 #[path = "model_menu.rs"]
 mod menu;
-pub(super) use menu::ModelMenu;
+pub(super) use menu::{ModelMenu, provider_logo};
 
 pub(super) const CHECKING_MODELS: &str = "Checking model availability…";
 
