@@ -220,6 +220,23 @@ impl Library {
         cx.notify();
     }
 
+    pub(super) fn project_actions_icon(palette: Palette) -> gpui::Div {
+        div()
+            .rounded(px(5.))
+            .size(px(PROJECT_ACTIONS_SIZE))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .path("refract/ellipsis.svg")
+                    .size(px(18.))
+                    .text_color(rgb(palette.muted)),
+            )
+    }
+
     pub(super) fn project_actions(
         &self,
         project: &Project,
@@ -249,26 +266,13 @@ impl Library {
                 }),
             )
             .child(
-                div()
+                Self::project_actions_icon(palette)
                     .id("project-actions-toggle")
                     .debug_selector(|| "project-actions-toggle".into())
                     .track_focus(&self.project_focus[&project.id].actions)
-                    .rounded(px(5.))
-                    .size(px(PROJECT_ACTIONS_SIZE))
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .cursor_pointer()
                     .hover(move |style| style.border_color(rgb(palette.muted)))
                     .focus(move |style| style.bg(rgb(palette.selection)))
-                    .child(
-                        svg()
-                            .path("refract/ellipsis.svg")
-                            .size(px(18.))
-                            .text_color(rgb(palette.muted)),
-                    )
                     .on_click(cx.listener(move |library, _, _, cx| {
                         cx.stop_propagation();
                         library.toggle_project_menu(&click_id, cx);

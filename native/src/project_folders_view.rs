@@ -1,7 +1,9 @@
-use super::{Library, Palette};
+use super::{
+    Library, Palette, sidebar_disclosure::rotating_chevron, workspace_motion::layout_progress,
+};
 use gpui::{
-    Anchor, AnyElement, Context, FontWeight, Hsla, SharedString, TestSupportExt as _, Window, div,
-    prelude::*, px, rgb, svg,
+    Anchor, AnyElement, App, Context, FontWeight, Hsla, Pixels, SharedString, TestSupportExt as _,
+    Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Icon, Sizable, WindowExt,
@@ -13,9 +15,12 @@ use gpui_component::{
 use refract_native::{Project, project_catalog::save_catalog};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs::File,
     path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -34,6 +39,39 @@ impl ProjectFolders {
             .ok()
             .and_then(|file| serde_json::from_reader(file).ok())
             .unwrap_or_default()
+    }
+}
+
+pub(super) struct ProjectFolderSlide {
+    folder: String,
+    start: Instant,
+    from: f32,
+    expanded: bool,
+    extent: Rc<Cell<Option<Pixels>>>,
+    frame_time: Instant,
+    paused_at: Option<Instant>,
+}
+
+impl ProjectFolderSlide {
+    fn openness(&self, now: Instant) -> Option<f32> {
+        let progress = layout_progress(self.start, self.paused_at.unwrap_or(now))?;
+        let to = if self.expanded { 1. } else { 0. };
+        Some(self.from + (to - self.from) * progress)
+    }
+
+    pub(super) fn hold(&mut self) {
+        self.paused_at.get_or_insert(self.frame_time);
+    }
+
+    pub(super) fn resume(&mut self, cx: &App) -> bool {
+        let Some(paused_at) = self.paused_at.take() else {
+            return false;
+        };
+        self.start += cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(paused_at);
+        true
     }
 }
 
@@ -275,10 +313,36 @@ impl Library {
                 folders.members.remove(project);
             }
         });
-        if saved {
-            self.catalog.expanded_folders.extend(folder);
+        if saved
+            && let Some(folder) = folder
+            && self.catalog.expanded_folders.insert(folder.clone())
+            && self.project_query.read(cx).value().is_empty()
+        {
+            self.start_project_folder_slide(&folder, true, window, cx);
         }
         saved
+    }
+
+    fn start_project_folder_slide(&self, folder: &str, expanded: bool, window: &Window, cx: &App) {
+        let mut active = self.catalog.folder_slide.borrow_mut();
+        let previous = active.take().filter(|slide| slide.folder == folder);
+        if cx.reduce_motion() || !window.is_visible() {
+            return;
+        }
+        let start = cx.background_executor().now();
+        let from = previous
+            .as_ref()
+            .and_then(|slide| slide.openness(start))
+            .unwrap_or(if expanded { 0. } else { 1. });
+        *active = Some(ProjectFolderSlide {
+            folder: folder.to_owned(),
+            start,
+            from,
+            expanded,
+            extent: previous.map_or_else(Rc::default, |slide| slide.extent),
+            frame_time: start,
+            paused_at: None,
+        });
     }
 
     pub(super) fn project_folder_rows(
@@ -288,6 +352,7 @@ impl Library {
         show_date: bool,
         columns: u16,
         palette: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let mut folders: Vec<_> = self
@@ -300,10 +365,30 @@ impl Library {
         folders.sort_by_cached_key(|(_, name)| name.to_lowercase());
         let grid = self.catalog.is_grid();
         let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
-        folders
+        let mut active = self.catalog.folder_slide.borrow_mut();
+        let slide = active.as_mut().and_then(|slide| {
+            if query.is_empty()
+                && self.catalog.folders.names.contains_key(&slide.folder)
+                && !cx.reduce_motion()
+                && window.is_visible()
+            {
+                slide.frame_time = cx.background_executor().now();
+                let openness = slide.openness(slide.frame_time)?;
+                if slide.paused_at.is_none() {
+                    window.request_animation_frame();
+                }
+                Some((&*slide, openness))
+            } else {
+                None
+            }
+        });
+        let rows = folders
             .into_iter()
             .map(|(id, name)| {
                 let expanded = query.is_empty() && self.catalog.expanded_folders.contains(id);
+                let frame = slide.filter(|(slide, _)| slide.folder == *id);
+                let body_visible = expanded || frame.is_some();
+                let openness = frame.map_or(if expanded { 1. } else { 0. }, |(_, value)| value);
                 let toggle = id.clone();
                 let drop_folder = id.clone();
                 div()
@@ -320,8 +405,8 @@ impl Library {
                             .flex()
                             .items_center()
                             .rounded_t_lg()
-                            .when(!expanded, |bar| bar.rounded_b_lg())
-                            .when(expanded, |bar| bar.border_b_1().border_color(border))
+                            .when(!body_visible, |bar| bar.rounded_b_lg())
+                            .when(body_visible, |bar| bar.border_b_1().border_color(border))
                             .bg(rgb(palette.surface))
                             .p(px(4.))
                             .child(
@@ -345,18 +430,14 @@ impl Library {
                                     } else {
                                         format!("Expand {name}")
                                     })
+                                    .aria_expanded(expanded)
                                     .flex_1()
                                     .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        svg()
-                                            .path(if expanded {
-                                                "refract/chevron-down.svg"
-                                            } else {
-                                                "refract/chevron-right.svg"
-                                            })
+                                        rotating_chevron(openness)
                                             .size(px(14.))
                                             .flex_none()
                                             .text_color(rgb(palette.muted)),
@@ -375,46 +456,86 @@ impl Library {
                                             .child(name.clone()),
                                     )
                                     .on_click(cx.listener(move |library, _, window, cx| {
-                                        if !library.project_query.read(cx).value().is_empty() {
+                                        let searching =
+                                            !library.project_query.read(cx).value().is_empty();
+                                        if searching {
                                             library.project_query.update(cx, |input, cx| {
                                                 input.set_value("", window, cx)
                                             });
-                                            library.catalog.expanded_folders.insert(toggle.clone());
-                                        } else if !library.catalog.expanded_folders.remove(&toggle)
-                                        {
+                                        }
+                                        let opening = searching
+                                            || !library.catalog.expanded_folders.remove(&toggle);
+                                        if opening {
                                             library.catalog.expanded_folders.insert(toggle.clone());
                                         }
+                                        library.start_project_folder_slide(
+                                            &toggle, opening, window, cx,
+                                        );
                                         cx.notify();
                                     })),
                             )
                             .child(self.project_folder_actions(id, name, cx)),
                     )
-                    .when(expanded, |folder| {
+                    .when(body_visible, |folder| {
                         folder.child(
                             div()
-                                .pl(px(16.))
-                                .border_l_2()
-                                .rounded_bl_lg()
-                                .border_color(Hsla::from(rgb(palette.focus)).opacity(0.55))
-                                .when(grid, |body| {
-                                    body.grid().grid_cols(columns).gap(px(16.)).pr_3().py_3()
-                                })
-                                .children(
-                                    projects
-                                        .iter()
-                                        .filter(|project| {
-                                            self.catalog.folders.members.get(&project.id)
-                                                == Some(id)
+                                .when_some(frame, |body, (slide, openness)| {
+                                    let extent = slide.extent.clone();
+                                    body.overflow_hidden()
+                                        .when_some(
+                                            extent
+                                                .get()
+                                                .map(|height| height * openness)
+                                                .or_else(|| expanded.then_some(px(0.))),
+                                            |body, height| body.h(height),
+                                        )
+                                        // Measure the unclipped list or grid at its current width.
+                                        .on_children_prepainted(move |children, _, _| {
+                                            extent.set(Some(children[0].size.height));
                                         })
-                                        .map(|project| {
-                                            self.project_row(project, show_date, palette, cx)
-                                        }),
+                                })
+                                .id("project-folder-body")
+                                .debug_selector(|| format!("project-folder-body/{id}"))
+                                .child(
+                                    div()
+                                        .pl(px(16.))
+                                        .border_l_2()
+                                        .rounded_bl_lg()
+                                        .border_color(Hsla::from(rgb(palette.focus)).opacity(0.55))
+                                        .when(grid, |body| {
+                                            body.grid()
+                                                .grid_cols(columns)
+                                                .gap(px(16.))
+                                                .pr_3()
+                                                .py_3()
+                                        })
+                                        .children(
+                                            projects
+                                                .iter()
+                                                .filter(|project| {
+                                                    self.catalog.folders.members.get(&project.id)
+                                                        == Some(id)
+                                                })
+                                                .map(|project| {
+                                                    self.project_row(
+                                                        project,
+                                                        show_date,
+                                                        Some(expanded),
+                                                        palette,
+                                                        cx,
+                                                    )
+                                                }),
+                                        ),
                                 ),
                         )
                     })
                     .into_any_element()
             })
-            .collect()
+            .collect();
+        if slide.is_none() {
+            active.take();
+        }
+        rows
     }
 
     fn project_folder_actions(&self, id: &str, name: &str, cx: &Context<Self>) -> impl IntoElement {
@@ -504,10 +625,128 @@ impl Library {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::initialize_app;
-    use gpui::{TestAppContext, test::TestWindowExt as _};
+    use crate::{initialize_app, workspace_motion::LAYOUT_DURATION};
+    use gpui::{
+        Modifiers, MouseButton, TestAppContext, VisualTestContext, point, test::TestWindowExt as _,
+    };
     use gpui_component::Root;
     use refract_native::{create_project, list_projects};
+    use std::time::Duration;
+
+    fn advance(cx: &mut VisualTestContext, duration: Duration) {
+        cx.executor().advance_clock(duration);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn project_folder_disclosure_animates_list_and_grid(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let member = create_project(&projects, "Paper in a folder").unwrap();
+        let following = create_project(&projects, "Following project").unwrap();
+        save_catalog(
+            &ProjectFolders::path(&projects),
+            &ProjectFolders {
+                names: BTreeMap::from([("papers".into(), "Papers".into())]),
+                members: BTreeMap::from([(member.id, "papers".into())]),
+            },
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+
+        for grid in [false, true] {
+            cx.update(|_, app| {
+                app.set_reduce_motion(false);
+                library.update(app, |view, cx| view.set_library_grid(grid, cx));
+            });
+            cx.refresh().unwrap();
+            let toggle = cx.debug_bounds("project-folder-toggle").unwrap().center();
+            let body = "project-folder-body/papers";
+            let following_top = |cx: &mut VisualTestContext| {
+                cx.update(|window, _| window.find(following.id.clone()).bounds().top())
+            };
+            let closed_top = following_top(cx);
+
+            cx.simulate_click(toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert_eq!(cx.debug_bounds(body).unwrap().size.height, px(0.));
+            advance(cx, LAYOUT_DURATION / 2);
+            let opening_top = following_top(cx);
+            assert!(opening_top > closed_top);
+            advance(cx, LAYOUT_DURATION);
+            let open_top = following_top(cx);
+            assert!(open_top > opening_top);
+
+            cx.simulate_click(toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert!((following_top(cx) - open_top).abs() <= px(1.));
+            cx.update(|window, _| {
+                assert!(
+                    !gpui::base::test_support::snapshots(window)
+                        .iter()
+                        .any(|node| node.label() == Some("Open Paper in a folder"))
+                );
+            });
+            advance(cx, LAYOUT_DURATION / 2);
+            let closing_top = following_top(cx);
+            assert!(closed_top < closing_top && closing_top < open_top);
+            cx.simulate_click(toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert!((following_top(cx) - closing_top).abs() <= px(1.));
+            advance(cx, LAYOUT_DURATION);
+            assert_eq!(following_top(cx), open_top);
+
+            cx.update(|_, app| app.set_reduce_motion(true));
+            cx.simulate_click(toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert!(cx.debug_bounds(body).is_none());
+            assert_eq!(following_top(cx), closed_top);
+        }
+
+        cx.update(|_, app| app.set_reduce_motion(false));
+        let toggle = cx.debug_bounds("project-folder-toggle").unwrap().center();
+        cx.simulate_click(toggle, Modifiers::none());
+        cx.refresh().unwrap();
+        advance(cx, LAYOUT_DURATION / 8);
+        let following_bounds = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.find(following.id.clone()).bounds())
+        };
+        let row = following_bounds(cx);
+        let hit = point(row.center().x, row.top() + px(6.));
+        cx.simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+        advance(cx, LAYOUT_DURATION);
+        assert_eq!(following_bounds(cx), row);
+        cx.simulate_mouse_up(
+            point(px(-5.), px(-5.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        advance(cx, LAYOUT_DURATION / 8);
+        let row = following_bounds(cx);
+        assert!(row.top() > hit.y);
+
+        let hit = point(row.center().x, row.top() + px(6.));
+        cx.simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+        advance(cx, LAYOUT_DURATION);
+        assert_eq!(following_bounds(cx), row);
+        cx.simulate_mouse_up(hit, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert_eq!(
+                library.read(app).selection.as_ref().unwrap().project.id,
+                following.id
+            )
+        });
+    }
 
     #[gpui::test]
     fn project_folders_group_multiple_projects_without_moving_their_files(cx: &mut TestAppContext) {
@@ -515,7 +754,10 @@ mod tests {
         let projects = profile.path().join("projects");
         let first = create_project(&projects, "First").unwrap();
         let second = create_project(&projects, "Second").unwrap();
-        cx.update(initialize_app);
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
         let mut library = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
