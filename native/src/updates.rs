@@ -11,9 +11,9 @@ use std::{
 };
 
 #[cfg(feature = "windows-updater")]
-mod windows;
+mod desktop;
 #[cfg(feature = "windows-updater")]
-pub use windows::{PreparedUpdate, WindowsUpdater};
+pub use desktop::{DesktopUpdater, PreparedUpdate};
 
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_INSTALLER_BYTES: u64 = 1024 * 1024 * 1024;
@@ -99,7 +99,14 @@ impl UpdateCandidate {
     }
 }
 
-pub fn select_windows_update(
+#[derive(Clone, Copy)]
+enum InstallerPlatform {
+    Windows,
+    MacOs,
+}
+
+fn select_update(
+    platform: InstallerPlatform,
     releases: &[Release],
     track: UpdateTrack,
     current: &Version,
@@ -119,7 +126,12 @@ pub fn select_windows_update(
             if !eligible || version_order(&version, current) != Ordering::Greater {
                 return None;
             }
-            let (asset, sha256) = release.native_windows_installer(&version)?;
+            let (asset, sha256) = match platform {
+                InstallerPlatform::Windows => release.native_windows_installer(&version),
+                InstallerPlatform::MacOs => {
+                    release.verified_installer(&format!("Refract-native-{version}-mac-arm64.pkg"))
+                }
+            }?;
             Some(UpdateCandidate {
                 tag: tag.clone(),
                 version,
@@ -197,6 +209,39 @@ fn version_order(a: &Version, b: &Version) -> Ordering {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn select_windows_update(
+        releases: &[Release],
+        track: UpdateTrack,
+        current: &Version,
+    ) -> Option<UpdateCandidate> {
+        select_update(InstallerPlatform::Windows, releases, track, current)
+    }
+
+    #[test]
+    fn macos_selects_only_verified_arm64_packages() {
+        let mut package = release("v1.1.0", false, false, true);
+        package.assets[0].name = "Refract-native-1.1.0-mac-arm64.pkg".into();
+        let mut wrong_arch = release("v1.2.0", false, false, true);
+        wrong_arch.assets[0].name = "Refract-native-1.2.0-mac-x64.pkg".into();
+        let mut unverified = release("v1.3.0", false, false, true);
+        unverified.assets[0].name = "Refract-native-1.3.0-mac-arm64.pkg".into();
+        unverified.assets[0].digest = None;
+        let releases = [
+            package,
+            wrong_arch,
+            unverified,
+            release("v2.0.0", false, false, true),
+        ];
+        let update = select_update(
+            InstallerPlatform::MacOs,
+            &releases,
+            UpdateTrack::Stable,
+            &Version::new(1, 0, 0),
+        )
+        .unwrap();
+        assert_eq!(update.asset_name, "Refract-native-1.1.0-mac-arm64.pkg");
+    }
 
     fn release(tag: &str, prerelease: bool, draft: bool, native: bool) -> Release {
         let version = tag.strip_prefix('v').unwrap_or(tag);

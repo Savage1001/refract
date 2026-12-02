@@ -1,5 +1,6 @@
 use super::{
-    Release, UpdateCandidate, UpdateTrack, installed_version, select_windows_update, version_order,
+    InstallerPlatform, Release, UpdateCandidate, UpdateTrack, installed_version, select_update,
+    version_order,
 };
 use crate::project_management::is_link;
 use sha2::{Digest, Sha256};
@@ -20,22 +21,33 @@ const MAX_RELEASE_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 const INSTALL_MARKER: &str = "refract-native-installed";
 
 #[derive(Clone)]
-pub struct WindowsUpdater {
+pub struct DesktopUpdater {
     profile: PathBuf,
+    platform: InstallerPlatform,
 }
 
 pub struct PreparedUpdate {
     candidate: UpdateCandidate,
     installer: TempPath,
+    platform: InstallerPlatform,
 }
 
-impl WindowsUpdater {
+impl DesktopUpdater {
     pub fn installed(profile: &Path) -> Option<Self> {
-        if !cfg!(all(windows, target_arch = "x86_64")) || !is_installed(&env::current_exe().ok()?) {
-            return None;
-        }
+        let executable = env::current_exe().ok()?;
+        let platform =
+            if cfg!(all(windows, target_arch = "x86_64")) && is_windows_install(&executable) {
+                InstallerPlatform::Windows
+            } else if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                && is_macos_install(&executable)
+            {
+                InstallerPlatform::MacOs
+            } else {
+                return None;
+            };
         Some(Self {
             profile: profile.to_path_buf(),
+            platform,
         })
     }
 
@@ -67,7 +79,7 @@ impl WindowsUpdater {
                 return Err(io::Error::other("GitHub release page is too large"));
             }
             let releases: Vec<Release> = serde_json::from_slice(&data)?;
-            if let Some(candidate) = select_windows_update(&releases, track, &current)
+            if let Some(candidate) = select_update(self.platform, &releases, track, &current)
                 && latest.as_ref().is_none_or(|latest| {
                     version_order(candidate.version(), latest.version()).is_gt()
                 })
@@ -101,7 +113,10 @@ impl WindowsUpdater {
         }
         let mut stage = tempfile::Builder::new()
             .prefix("Refract-Setup-")
-            .suffix(".exe")
+            .suffix(match self.platform {
+                InstallerPlatform::Windows => ".exe",
+                InstallerPlatform::MacOs => ".pkg",
+            })
             .tempfile_in(cache)?;
         let client = client(Duration::from_secs(10 * 60))?;
         let tag = &candidate.tag;
@@ -124,6 +139,7 @@ impl WindowsUpdater {
         Ok(PreparedUpdate {
             candidate,
             installer: stage.into_temp_path(),
+            platform: self.platform,
         })
     }
 }
@@ -135,12 +151,21 @@ impl PreparedUpdate {
 
     pub fn launch(self) -> io::Result<()> {
         let installer = self.installer.keep().map_err(|error| error.error)?;
-        let result = Command::new(&installer)
-            .args(["--updated", "--force-run"])
+        let result = installer_command(self.platform, &installer)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+            .and_then(|mut child| match self.platform {
+                InstallerPlatform::Windows => Ok(()),
+                InstallerPlatform::MacOs => {
+                    if child.wait()?.success() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("Could not open macOS Installer"))
+                    }
+                }
+            });
         if let Err(error) = result {
             let _ = fs::remove_file(&installer);
             return Err(error);
@@ -149,7 +174,26 @@ impl PreparedUpdate {
     }
 }
 
-fn is_installed(executable: &Path) -> bool {
+fn installer_command(platform: InstallerPlatform, installer: &Path) -> Command {
+    match platform {
+        InstallerPlatform::Windows => {
+            let mut command = Command::new(installer);
+            command.args(["--updated", "--force-run"]);
+            command
+        }
+        InstallerPlatform::MacOs => {
+            let mut command = Command::new("/usr/bin/open");
+            command.args(["-b", "com.apple.installer"]).arg(installer);
+            command
+        }
+    }
+}
+
+fn is_macos_install(executable: &Path) -> bool {
+    executable == Path::new("/Applications/Refract.app/Contents/MacOS/Refract")
+}
+
+fn is_windows_install(executable: &Path) -> bool {
     if !executable
         .file_name()
         .and_then(|name| name.to_str())
@@ -231,19 +275,41 @@ mod tests {
     use semver::Version;
 
     #[test]
+    fn macos_updates_target_the_installed_bundle_and_use_apple_installer() {
+        assert!(is_macos_install(Path::new(
+            "/Applications/Refract.app/Contents/MacOS/Refract"
+        )));
+        assert!(!is_macos_install(Path::new(
+            "/Volumes/Refract Installer/Refract.app/Contents/MacOS/Refract"
+        )));
+        let package = Path::new("/tmp/Refract update.pkg");
+        let command = installer_command(InstallerPlatform::MacOs, package);
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                std::ffi::OsStr::new("-b"),
+                std::ffi::OsStr::new("com.apple.installer"),
+                package.as_os_str(),
+            ]
+        );
+    }
+
+    #[test]
     fn native_updates_are_only_enabled_for_packaged_refract() {
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("Refract.exe");
-        assert!(!is_installed(&executable));
+        assert!(!is_windows_install(&executable));
         fs::write(
             root.path().join(INSTALL_MARKER),
             format!("{}\n", installed_version()),
         )
         .unwrap();
-        assert!(is_installed(&executable));
-        assert!(!is_installed(&root.path().join("refract-native.exe")));
+        assert!(is_windows_install(&executable));
+        assert!(!is_windows_install(&root.path().join("refract-native.exe")));
         fs::write(root.path().join(INSTALL_MARKER), b"0.0.0\n").unwrap();
-        assert!(!is_installed(&executable));
+        assert!(!is_windows_install(&executable));
     }
 
     #[test]
