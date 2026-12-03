@@ -444,6 +444,36 @@ fn runs_bibliography_tools_and_the_additional_latex_passes() {
 }
 
 #[test]
+fn only_publishes_pdf_and_synctex_from_the_final_latex_pass() {
+    for final_pdf in [false, true] {
+        let project = Fixture::new();
+        let pdf = project.output.join("main.pdf");
+        let sync = project.output.join("main.synctex.gz");
+        let mut passes = 0;
+        let result = project
+            .build(&AtomicBool::new(false), |_, _| {
+                passes += 1;
+                if passes == 1 {
+                    fs::write(&pdf, b"%PDF-first-pass")?;
+                    fs::write(&sync, b"first pass sync data")?;
+                } else if final_pdf {
+                    fs::write(&pdf, b"%PDF-final-pass")?;
+                }
+                Ok(success("pass finished"))
+            })
+            .unwrap();
+        assert_eq!(passes, 2);
+        assert_eq!(result.pdf.is_some(), final_pdf);
+        assert!(!sync.exists());
+        if final_pdf {
+            assert_eq!(fs::read(pdf).unwrap(), b"%PDF-final-pass");
+        } else {
+            assert!(!pdf.exists());
+        }
+    }
+}
+
+#[test]
 fn removes_pdf_and_synctex_output_from_failed_or_cancelled_builds() {
     for cancelled in [false, true] {
         let project = Fixture::new();

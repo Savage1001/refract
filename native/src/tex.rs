@@ -39,7 +39,7 @@ const SYNC_FILES: [&str; 4] = [
 const BUILD_LOG_LIMIT: usize = 250_000;
 const THUMBNAIL_PDF_LIMIT: u64 = 64 * 1024 * 1024;
 const IN_MEMORY_PDF_LIMIT: u64 = 128 * 1024 * 1024;
-const FRESH_OUTPUTS: [&str; 5] = ["main.pdf", "main.log", "main.bbl", "main.bcf", "main.fls"];
+const PASS_OUTPUTS: [&str; 3] = ["main.pdf", "main.log", "main.fls"];
 const CONTENT_LISTS: [&str; 3] = ["main.toc", "main.lof", "main.lot"];
 
 const DRAFT_WRAPPER: &str = r"\PassOptionsToPackage{draft}{graphics}
@@ -530,10 +530,11 @@ fn execute_build(
     let second_pass = bibliography
         || !(aux.single_pass_candidate || warm.is_some())
         || !first_pass_complete(dir, output, settings.engine, &build.result.log, warm);
-    if (second_pass && !build.latex(dir, settings.engine)?)
-        || (bibliography && !build.latex(dir, settings.engine)?)
-    {
-        return Ok(build.result);
+    for _ in 0..usize::from(second_pass) + usize::from(bibliography) {
+        remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
+        if !build.latex(dir, settings.engine)? {
+            return Ok(build.result);
+        }
     }
     if cancel.load(Ordering::Relaxed) {
         build.result.exit_code = None;
@@ -808,7 +809,13 @@ fn write_draft_wrapper(output: &Path, root: &Path) -> io::Result<()> {
 }
 
 fn clear_build_outputs(output: &Path, keep_aux: bool) -> io::Result<()> {
-    remove_outputs(output, SYNC_FILES.into_iter().chain(FRESH_OUTPUTS))?;
+    remove_outputs(
+        output,
+        SYNC_FILES
+            .into_iter()
+            .chain(PASS_OUTPUTS)
+            .chain(["main.bbl", "main.bcf"]),
+    )?;
     if !keep_aux {
         remove_outputs(output, ["main.aux"])?;
     }

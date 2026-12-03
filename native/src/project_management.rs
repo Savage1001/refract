@@ -1,8 +1,6 @@
 use crate::{
     METADATA_LIMIT, Project, is_project_id, open_local_file, project_directory,
-    project_entries::{checked_project_directory, rename_without_replacement},
-    read_local_file, stage_file,
-    tex::LatexEngine,
+    project_entries::checked_project_directory, read_local_file, stage_file, tex::LatexEngine,
 };
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Value};
@@ -18,6 +16,7 @@ mod legacy;
 mod trash;
 pub use archive::ProjectArchive;
 pub use legacy::migrate_legacy_projects;
+use trash::move_project;
 pub use trash::{DeletedProject, list_deleted_projects, restore_deleted_project, trash_project};
 
 const DEFAULT_SOURCE: &str = r"\documentclass[11pt]{article}
@@ -103,7 +102,7 @@ fn publish_project(
         .tempdir_in(&root)?;
     prepare(stage.path())?;
     write_new_file(&stage.path().join(".refract.json"), &metadata)?;
-    rename_without_replacement(stage.path(), &root.join(&project.id))?;
+    move_project(stage.path(), &root.join(&project.id), &project.id)?;
     let _ = stage.keep();
     Ok(project)
 }
@@ -362,6 +361,38 @@ mod tests {
         );
         assert_eq!(list_projects(&root).unwrap().len(), 1);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn publishes_a_project_after_a_short_windows_directory_lock() {
+        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let fields = new_metadata("Paper");
+        let project = thread::scope(|scope| {
+            publish_project(profile.path(), &fields, |stage| {
+                write_new_file(&stage.join("main.tex"), b"Paper")?;
+                let locked = File::options()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(stage)?;
+                scope.spawn(move || {
+                    thread::sleep(Duration::from_millis(150));
+                    drop(locked);
+                });
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            read_source(profile.path(), &project, "main.tex").unwrap(),
+            "Paper"
+        );
     }
 
     #[test]

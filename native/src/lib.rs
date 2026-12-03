@@ -358,7 +358,7 @@ fn is_project_id(id: &str) -> bool {
     id.len() == 36
         && id
             .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 fn valid_project_component(name: &str) -> bool {
@@ -440,6 +440,20 @@ mod tests {
         assert_eq!(
             read_source(root.path(), &projects[1], projects[1].root_file()).unwrap(),
             "Imported source"
+        );
+    }
+
+    #[test]
+    fn opens_a_legacy_project_with_an_uppercase_id() {
+        let root = tempfile::tempdir().unwrap();
+        let id = LEGACY_ID.to_ascii_uppercase();
+        let folder = write_metadata(root.path(), &id, json!({"id": id, "name": "Paper"}));
+        fs::write(folder.join("main.tex"), "Legacy source").unwrap();
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+        assert_eq!(project.id, id);
+        assert_eq!(
+            read_source(root.path(), &project, "main.tex").unwrap(),
+            "Legacy source"
         );
     }
 

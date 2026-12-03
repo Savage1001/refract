@@ -281,9 +281,7 @@ fn run_turn(
     let mut checkpoint_error = None;
     let mut update = |update: CodexUpdate<'_>| match update {
         CodexUpdate::Session(session) => {
-            if let Err(error) = turn.checkpoint_session(session) {
-                checkpoint_error = Some(error);
-            }
+            checkpoint_error = turn.checkpoint_session(session).err();
         }
         CodexUpdate::Progress(progress) => {
             let _ = notices.try_send(TurnNotice::Progress(progress));
@@ -377,6 +375,7 @@ fn run_turn(
         result.as_deref().map_err(String::as_str),
         session.as_deref(),
     );
+    let checkpoint_error = checkpoint_error.filter(|_| history.is_err());
     let project = server.finish().unwrap_or(work.project);
     let tree = project_tree(&work.projects, &project);
     let versions = snapshot_project(&work.projects, &project)

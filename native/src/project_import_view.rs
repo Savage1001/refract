@@ -167,7 +167,9 @@ impl Library {
             return;
         }
         let first = choices[0].clone();
-        choices.push(RootChoice::All);
+        if archive.can_import_all() {
+            choices.push(RootChoice::All);
+        }
         let root = cx.new(|cx| {
             let mut state = SelectState::new(choices, None, window, cx);
             state.set_selected_value(&first, window, cx);
