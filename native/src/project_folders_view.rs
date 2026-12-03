@@ -3,8 +3,10 @@ use super::{
     sidebar_disclosure::rotating_chevron, workspace_motion::layout_progress,
 };
 use gpui::{
-    Anchor, AnyElement, App, Context, FontWeight, Hsla, Pixels, Role, SharedString,
-    TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
+    Anchor, AnyElement, App, Bounds, Context, Element, FontWeight, GlobalElementId, HitboxBehavior,
+    Hsla, InspectorElementId, LayoutId, MouseButton, Pixels, Role, SharedString,
+    TestSupportExt as _, Window, canvas, deferred, div, fill, point, prelude::*, px, rgb, size,
+    svg,
 };
 use gpui_component::{
     Disableable, Icon, Sizable, WindowExt,
@@ -170,11 +172,79 @@ fn drag_preview(name: String) -> impl IntoElement {
 }
 
 #[derive(Clone)]
-struct FolderDrag(String, String);
+struct FolderDrag(String);
 
-impl gpui::Render for FolderDrag {
+struct FolderDragView {
+    _lift: Option<Rc<FolderLift>>,
+}
+
+impl gpui::Render for FolderDragView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        drag_preview(self.1.clone())
+        div()
+    }
+}
+
+pub(super) struct FolderLift {
+    id: String,
+    grab_y: Pixels,
+}
+
+// Keep the card's layout slot and paint the actual card above its siblings.
+struct LiftedFolder {
+    card: Option<AnyElement>,
+    grab_y: Pixels,
+}
+
+impl Element for LiftedFolder {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.card.as_mut().unwrap().request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let delta = window.mouse_position().y - self.grab_y - bounds.top();
+        window.defer_draw(
+            self.card.take().unwrap(),
+            window.element_offset() + point(px(0.), delta),
+            0,
+            None,
+        );
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
     }
 }
 
@@ -543,19 +613,24 @@ impl Library {
         slide: Option<(&ProjectFolderSlide, f32)>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        let lift = self.catalog.folder_lift.upgrade();
+        let lift = lift.as_deref().filter(|_| cx.has_active_drag());
+        let source_index = lift.and_then(|lift| folders.iter().position(|(id, _)| **id == lift.id));
+        let parents = &self.catalog.folders.parents;
         let grid = self.catalog.is_grid();
         let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
         folders
             .iter()
             .copied()
-            .filter(|(id, name)| {
+            .enumerate()
+            .filter(|(_, (id, name))| {
                 if query.is_empty() {
                     self.catalog.folders.parents.get(*id).map(String::as_str) == parent
                 } else {
                     name.to_lowercase().contains(query)
                 }
             })
-            .map(|(id, name)| {
+            .map(|(index, (id, name))| {
                 let name = if query.is_empty() {
                     name.clone()
                 } else {
@@ -576,11 +651,11 @@ impl Library {
                 let toggle = id.clone();
                 let drop_folder = id.clone();
                 let reorder_target = id.clone();
-                div()
-                    .id(SharedString::from(format!("project-folder-{id}")))
-                    .test_support()
-                    .when(grid, |row| row.col_span_full())
-                    .when(!grid, |row| row.my(px(8.)))
+                let bounds = Rc::new(Cell::new(Bounds::default()));
+                let card_bounds = bounds.clone();
+                let card = div()
+                    .debug_selector(|| format!("project-folder-card/{id}"))
+                    .relative()
                     .rounded_lg()
                     .border_1()
                     .border_color(border)
@@ -588,16 +663,6 @@ impl Library {
                     .child(
                         div()
                             .id("folder-header")
-                            .drag_over::<FolderDrag>(move |style, _, _, _| {
-                                style.bg(rgb(palette.selection))
-                            })
-                            .on_drop(cx.listener(move |library, drag: &FolderDrag, window, cx| {
-                                if drag.0 != reorder_target {
-                                    library.update_project_folders(window, cx, |folders| {
-                                        folders.reorder(&drag.0, &reorder_target);
-                                    });
-                                }
-                            }))
                             .flex()
                             .items_center()
                             .rounded_t_lg()
@@ -610,10 +675,33 @@ impl Library {
                                     .debug_selector(|| "project-folder-toggle".into())
                                     .tab_stop(live)
                                     .cursor_grab()
-                                    .on_drag(
-                                        FolderDrag(id.clone(), name.clone()),
-                                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |library, event: &gpui::MouseDownEvent, _, _| {
+                                                library.catalog.folder_grab_y =
+                                                    event.position.y - bounds.get().top();
+                                            },
+                                        ),
                                     )
+                                    .on_drag(FolderDrag(id.clone()), {
+                                        let library = cx.entity().downgrade();
+                                        move |drag, _, _, cx| {
+                                            let lift = library
+                                                .update(cx, |library, cx| {
+                                                    let lift = Rc::new(FolderLift {
+                                                        id: drag.0.clone(),
+                                                        grab_y: library.catalog.folder_grab_y,
+                                                    });
+                                                    library.catalog.folder_lift =
+                                                        Rc::downgrade(&lift);
+                                                    cx.notify();
+                                                    lift
+                                                })
+                                                .ok();
+                                            cx.new(|_| FolderDragView { _lift: lift })
+                                        }
+                                    })
                                     .drag_over::<ProjectDrag>(move |style, _, _, _| {
                                         style.bg(rgb(palette.selection))
                                     })
@@ -744,7 +832,77 @@ impl Library {
                                         ),
                                 ),
                         )
+                    });
+                div()
+                    .id(SharedString::from(format!("project-folder-{id}")))
+                    .test_support()
+                    .relative()
+                    .when(grid, |row| row.col_span_full())
+                    .when(!grid, |row| row.my(px(8.)))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| card_bounds.set(bounds),
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .child(if let Some(lift) = lift.filter(|lift| lift.id == *id) {
+                        LiftedFolder {
+                            card: Some(card.into_any_element()),
+                            grab_y: lift.grab_y,
+                        }
+                        .into_any_element()
+                    } else {
+                        card.into_any_element()
                     })
+                    .when_some(
+                        source_index.filter(|source| {
+                            live && *source != index
+                                && parents.get(folders[*source].0) == parents.get(id)
+                        }),
+                        |row, source| {
+                            row.on_drop(cx.listener(
+                                move |library, drag: &FolderDrag, window, cx| {
+                                    library.update_project_folders(window, cx, |folders| {
+                                        folders.reorder(&drag.0, &reorder_target);
+                                    });
+                                },
+                            ))
+                            .child(
+                                deferred(
+                                    canvas(
+                                        |bounds, window, _| {
+                                            window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                                        },
+                                        move |bounds, hitbox, window, _| {
+                                            if hitbox.is_hovered(window) {
+                                                let y = if source < index {
+                                                    bounds.bottom() + px(1.)
+                                                } else {
+                                                    bounds.top() - px(3.)
+                                                };
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        point(bounds.left(), y),
+                                                        size(bounds.size.width, px(2.)),
+                                                    ),
+                                                    rgb(palette.accent),
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
+                                )
+                                .with_priority(1),
+                            )
+                        },
+                    )
                     .into_any_element()
             })
             .collect()
@@ -931,18 +1089,24 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dragging_folder_headers_saves_order(cx: &mut TestAppContext) {
+    fn dragging_expanded_folder_moves_card_and_marks_saved_order(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
+        let member = create_project(&projects, "Folder member").unwrap();
         let names: BTreeMap<String, String> = BTreeMap::from([
             ("alpha".into(), "Alpha".into()),
             ("beta".into(), "Beta".into()),
+            ("child".into(), "Child".into()),
             ("gamma".into(), "Gamma".into()),
         ]);
-        // Write the original catalog format to exercise upgrade compatibility.
         save_catalog(
             &ProjectFolders::path(&projects),
-            &serde_json::json!({ "names": names, "members": {} }),
+            &ProjectFolders {
+                names,
+                parents: BTreeMap::from([("child".into(), "alpha".into())]),
+                members: BTreeMap::from([(member.id, "alpha".into())]),
+                ..Default::default()
+            },
         )
         .unwrap();
         cx.update(initialize_app);
@@ -955,21 +1119,50 @@ mod tests {
             cx.update(|window, _| window.find(id).bounds().center())
         };
         let start = center(cx, "project-folder-alpha");
+        cx.simulate_click(start, Modifiers::none());
+        advance(cx, Duration::from_secs(1));
+        let slot = center(cx, "project-folder-alpha");
+        let start_card = cx.debug_bounds("project-folder-card/alpha").unwrap();
         let end = center(cx, "project-folder-gamma");
+        let marks_drop = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                let target = window.find("project-folder-gamma").bounds();
+                let center = point(end.x, target.bottom() + px(2.)).scale(window.scale_factor());
+                let accent: Hsla = rgb(Palette::for_theme(app).accent).into();
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.bounds.contains(&center))
+                    .filter_map(|quad| quad.background.as_solid())
+                    .last()
+                    == Some(accent)
+            })
+        };
+        let child = center(cx, "project-folder-child");
+        cx.simulate_mouse_down(child, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(!marks_drop(cx));
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(ProjectFolders::read(&projects).order.is_empty());
+
         assert!(start.y < end.y);
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(
-            point(start.x, start.y + px(10.)),
-            MouseButton::Left,
-            Modifiers::none(),
-        );
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let lifted = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        let translation_error = lifted.top() - start_card.top() - (end.y - start.y);
+        assert!(translation_error.abs() <= px(1.), "{translation_error:?}");
+        assert_eq!(lifted.size, start_card.size);
+        assert_eq!(center(cx, "project-folder-alpha"), slot);
+        assert!(marks_drop(cx));
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert!(center(cx, "project-folder-alpha").y > center(cx, "project-folder-gamma").y);
         assert_eq!(
             ProjectFolders::read(&projects).order,
-            ["beta", "gamma", "alpha"]
+            ["beta", "child", "gamma", "alpha"]
         );
     }
 
