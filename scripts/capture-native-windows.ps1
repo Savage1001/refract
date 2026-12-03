@@ -161,7 +161,7 @@ function Measure-Library([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark
     $result.logoPixels = $logoPixels
     foreach ($text in @(@{ name = 'brand'; x = 70; y = 76; width = 200; height = 45 },
         @{ name = 'heading'; x = 0; y = 141; width = 220; height = 43 },
-        @{ name = 'firstProject'; x = 64; y = 411; width = 285; height = 39 })) {
+        @{ name = 'firstProject'; x = 64; y = 365; width = 285; height = 39 })) {
         $region = [Drawing.Rectangle]::new(($contentLeft + $text.x * $Scale), ($text.y * $Scale), ($text.width * $Scale), ($text.height * $Scale))
         $ink = Measure-Ink $Bitmap $region $Dark
         if ($ink.pixels -lt 35) { return }
