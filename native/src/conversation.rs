@@ -61,7 +61,18 @@ pub struct ConversationSummary {
     pub provider: Option<Provider>,
     pub last_activity: Option<SystemTime>,
     pub pin_order: Option<usize>,
+    recent_order: Option<usize>,
     pub draft_preview: Option<String>,
+}
+
+impl ConversationSummary {
+    pub fn sidebar_sort_key(&self) -> impl Ord + use<> {
+        (
+            self.pin_order.unwrap_or(usize::MAX),
+            self.recent_order.filter(|_| self.draft_preview.is_none()),
+            std::cmp::Reverse(self.last_activity),
+        )
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -180,6 +191,7 @@ impl Conversation {
                 .and_then(|value| Provider::parse(value).ok()),
             last_activity,
             pin_order: None,
+            recent_order: None,
             draft_preview,
         })
     }
@@ -252,12 +264,7 @@ pub fn list_conversations(
         }
         Err(error) => eprintln!("Could not read chat sidebar metadata: {error}"),
     }
-    conversations.sort_by_key(|chat| {
-        (
-            chat.pin_order.unwrap_or(usize::MAX),
-            std::cmp::Reverse(chat.last_activity),
-        )
-    });
+    conversations.sort_by_key(ConversationSummary::sidebar_sort_key);
     Ok(conversations)
 }
 
@@ -265,12 +272,14 @@ pub fn list_conversations(
 #[serde(default)]
 struct ChatSidebar {
     pinned: Vec<String>,
+    recent: Vec<String>,
     opened: std::collections::BTreeMap<String, SystemTime>,
 }
 
 impl ChatSidebar {
     fn apply(&self, chat: &mut ConversationSummary) {
         chat.pin_order = self.pinned.iter().position(|id| id == chat.id.as_str());
+        chat.recent_order = self.recent.iter().position(|id| id == chat.id.as_str());
         chat.last_activity = chat
             .last_activity
             .max(self.opened.get(chat.id.as_str()).copied());
@@ -301,7 +310,8 @@ pub enum ChatSidebarAction<'a> {
     Open,
     PinFirst,
     PinLast,
-    MoveTo(&'a ConversationId),
+    PinBefore(&'a ConversationId),
+    ArrangeRecent(&'a [ConversationId], usize),
     Unpin,
     Remove,
 }
@@ -333,6 +343,7 @@ pub fn update_chat_sidebar(
     match action {
         ChatSidebarAction::Open => {
             sidebar.opened.insert(id.to_owned(), SystemTime::now());
+            sidebar.recent.retain(|entry| entry != id);
         }
         ChatSidebarAction::PinFirst | ChatSidebarAction::PinLast => {
             pinned.retain(|entry| entry != id);
@@ -343,21 +354,29 @@ pub fn update_chat_sidebar(
             };
             pinned.insert(index, id.to_owned());
         }
-        ChatSidebarAction::MoveTo(target) => {
-            if id == target.as_str() {
-                return Ok(());
-            }
-            let Some(index) = pinned.iter().position(|entry| entry == target.as_str()) else {
-                return Ok(());
-            };
+        ChatSidebarAction::PinBefore(target) => {
             pinned.retain(|entry| entry != id);
+            let index = pinned
+                .iter()
+                .position(|entry| entry == target.as_str())
+                .unwrap_or(pinned.len());
             pinned.insert(index, id.to_owned());
+        }
+        ChatSidebarAction::ArrangeRecent(rows, index) => {
+            pinned.retain(|entry| entry != id);
+            sidebar.recent = rows.iter().map(|row| row.as_str().to_owned()).collect();
+            sidebar.recent.insert(index.min(rows.len()), id.to_owned());
         }
         ChatSidebarAction::Unpin => pinned.retain(|entry| entry != id),
         ChatSidebarAction::Remove => {
             let was_pinned = pinned.iter().any(|entry| entry == id);
             pinned.retain(|entry| entry != id);
-            if sidebar.opened.remove(id).is_none() && !was_pinned {
+            let recent_count = sidebar.recent.len();
+            sidebar.recent.retain(|entry| entry != id);
+            if sidebar.opened.remove(id).is_none()
+                && !was_pinned
+                && sidebar.recent.len() == recent_count
+            {
                 return Ok(());
             }
         }
@@ -717,7 +736,7 @@ mod tests {
 
         update(&first, ChatSidebarAction::PinFirst);
         update(&second, ChatSidebarAction::PinFirst);
-        update(&third, ChatSidebarAction::MoveTo(&first));
+        update(&third, ChatSidebarAction::PinBefore(&first));
         assert_eq!(
             order(),
             [
@@ -726,7 +745,7 @@ mod tests {
                 (first.clone(), Some(2)),
             ]
         );
-        update(&second, ChatSidebarAction::MoveTo(&first));
+        update(&second, ChatSidebarAction::PinLast);
         update(&first, ChatSidebarAction::Open);
         assert_eq!(order()[2], (second.clone(), Some(2)));
         update(&first, ChatSidebarAction::Unpin);
@@ -737,6 +756,26 @@ mod tests {
                 (third.clone(), Some(0)),
                 (first.clone(), None),
                 (second.clone(), None),
+            ]
+        );
+
+        let other_recent = [first.clone(), second.clone()];
+        update(&third, ChatSidebarAction::ArrangeRecent(&other_recent, 1));
+        assert_eq!(
+            order(),
+            [
+                (first.clone(), None),
+                (third.clone(), None),
+                (second.clone(), None)
+            ]
+        );
+        update(&second, ChatSidebarAction::Open);
+        assert_eq!(
+            order(),
+            [
+                (second.clone(), None),
+                (first.clone(), None),
+                (third.clone(), None)
             ]
         );
 
