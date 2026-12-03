@@ -1,8 +1,10 @@
 use super::{
     Library, Palette,
-    project_folders_view::{ProjectFolderSlide, ProjectFolders},
+    project_folders_view::{FolderLift, ProjectFolderSlide, ProjectFolders},
 };
-use gpui::{Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb,
+};
 use gpui_component::{
     Icon, Sizable, Size,
     select::{Select, SelectEvent, SelectItem, SelectState},
@@ -17,6 +19,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Weak,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -49,6 +52,8 @@ pub(super) struct ProjectCatalogView {
     preferences: LibraryPreferences,
     pub(super) folders: ProjectFolders,
     pub(super) expanded_folders: std::collections::HashSet<String>,
+    pub(super) folder_grab_y: Pixels,
+    pub(super) folder_lift: Weak<FolderLift>,
     pub(super) folder_slide: RefCell<Option<ProjectFolderSlide>>,
     path: PathBuf,
     sort: Entity<SelectState<Vec<SortChoice>>>,
@@ -106,6 +111,8 @@ impl ProjectCatalogView {
         Self {
             folders: ProjectFolders::read(projects_dir),
             expanded_folders: Default::default(),
+            folder_grab_y: px(0.),
+            folder_lift: Default::default(),
             folder_slide: Default::default(),
             preferences,
             path,
