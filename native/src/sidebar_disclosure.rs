@@ -252,9 +252,9 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = refract_native::create_project(&projects, "Paper").unwrap();
         let root = projects.join(&project.id);
-        fs::create_dir(root.join("sections")).unwrap();
-        fs::write(root.join("sections/abstract.tex"), "The abstract").unwrap();
-        fs::write(root.join("sections/notes.tex"), "Notes").unwrap();
+        fs::create_dir_all(root.join("chapters/sections")).unwrap();
+        fs::write(root.join("chapters/sections/abstract.tex"), "The abstract").unwrap();
+        fs::write(root.join("chapters/sections/notes.tex"), "Notes").unwrap();
         fs::write(root.join("z-following.tex"), "Following file").unwrap();
         fs::create_dir(root.join("z-many")).unwrap();
         for index in 0..80 {
@@ -285,10 +285,10 @@ mod tests {
         });
         cx.refresh().unwrap();
 
-        let folder = cx.debug_bounds("tree/sections").unwrap();
+        let folder = cx.debug_bounds("tree/chapters/sections").unwrap();
         let following = cx.debug_bounds("tree/z-following.tex").unwrap();
         let workspace = cx.debug_bounds("workspace-resize").unwrap();
-        let path = SharedString::from("sections");
+        let path = SharedString::from("chapters/sections");
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 let focus = view
@@ -312,7 +312,7 @@ mod tests {
             assert!(
                 !nodes
                     .iter()
-                    .any(|node| node.label() == Some("Open sections/abstract.tex"))
+                    .any(|node| node.label() == Some("Open chapters/sections/abstract.tex"))
             );
         });
 

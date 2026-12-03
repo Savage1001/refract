@@ -147,6 +147,16 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_add_items_dialog(folder, ProjectEntryKind::File, window, cx);
+    }
+
+    pub(super) fn open_add_items_dialog(
+        &mut self,
+        folder: &str,
+        initial_kind: ProjectEntryKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.entry_writes_idle() || window.has_active_dialog(cx) {
             return;
         }
@@ -185,7 +195,7 @@ impl Library {
 
         let library = cx.weak_entity();
         let field = name.clone();
-        let kind = Rc::new(Cell::new(ProjectEntryKind::File));
+        let kind = Rc::new(Cell::new(initial_kind));
         let confirm_focus = cx.focus_handle();
         window.open_dialog(cx, move |dialog, _, app| {
             let submit = library.clone();
@@ -590,6 +600,23 @@ mod tests {
             assert!(selection.expanded_folders.contains("sections"));
             assert_eq!(selection.tabs.len(), 2);
         });
+        for (parent, action, name) in [
+            ("sections", "file-actions/sections", "appendices"),
+            (
+                "sections/appendices",
+                "file-actions/sections/appendices",
+                "figures",
+            ),
+        ] {
+            cx.refresh().unwrap();
+            let actions = cx.debug_bounds(action).unwrap();
+            cx.simulate_click(actions.center(), gpui::Modifiers::none());
+            cx.simulate_keystrokes("up up enter");
+            cx.simulate_input(name);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(folder.join(parent).join(name).is_dir());
+        }
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.open_create_entry_dialog("", window, cx)

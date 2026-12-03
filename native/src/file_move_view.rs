@@ -41,6 +41,7 @@ pub(super) struct EntryMenu {
 #[derive(Clone, Copy)]
 enum EntryAction {
     AddItems,
+    NewSubfolder,
     MoveFolder,
     RenameFile,
     DownloadFile,
@@ -60,6 +61,7 @@ impl EntryAction {
     fn label(self) -> &'static str {
         match self {
             Self::AddItems => "Add items",
+            Self::NewSubfolder => "New subfolder",
             Self::MoveFolder => "Move or rename folder",
             Self::RenameFile => "Rename file",
             Self::DownloadFile => "Download file",
@@ -197,6 +199,7 @@ impl Library {
             &[
                 EntryAction::AddItems,
                 EntryAction::MoveFolder,
+                EntryAction::NewSubfolder,
                 EntryAction::Delete(ProjectEntryKind::Folder),
             ]
         } else {
@@ -294,6 +297,9 @@ impl Library {
         self.close_entry_menu(true, window, cx);
         match action {
             EntryAction::AddItems => self.open_create_entry_dialog(&path, window, cx),
+            EntryAction::NewSubfolder => {
+                self.open_add_items_dialog(&path, ProjectEntryKind::Folder, window, cx)
+            }
             EntryAction::MoveFolder => {
                 self.open_entry_move_dialog(&path, ProjectEntryKind::Folder, window, cx)
             }
