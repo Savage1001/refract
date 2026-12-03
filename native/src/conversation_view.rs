@@ -871,7 +871,8 @@ impl Library {
                     .accessibility_label(format!("Actions for {}", row.summary.title))
                     .tooltip("Chat actions")
                     .on_click(|_, _, app| app.stop_propagation())
-                    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                    .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, app| {
+                        let red = rgb(Palette::for_theme(app).error);
                         let rename = id.clone();
                         let regenerate = id.clone();
                         let delete = id.clone();
@@ -879,14 +880,17 @@ impl Library {
                         let rename_library = library.clone();
                         let regenerate_library = library.clone();
                         menu.item(
-                            PopupMenuItem::new("Rename").on_click(move |_, window, app| {
-                                let _ = rename_library.update(app, |library, cx| {
-                                    library.edit_conversation_name(rename.clone(), window, cx);
-                                });
-                            }),
+                            PopupMenuItem::new("Rename")
+                                .icon(Icon::empty().path("refract/pencil.svg"))
+                                .on_click(move |_, window, app| {
+                                    let _ = rename_library.update(app, |library, cx| {
+                                        library.edit_conversation_name(rename.clone(), window, cx);
+                                    });
+                                }),
                         )
                         .item(
                             PopupMenuItem::new("Regenerate title")
+                                .icon(Icon::empty().path("refract/compile.svg"))
                                 .disabled(generating)
                                 .on_click(move |_, window, app| {
                                     let _ = regenerate_library.update(app, |library, cx| {
@@ -900,21 +904,10 @@ impl Library {
                                 }),
                         )
                         .item(
-                            PopupMenuItem::element(|_, app| {
-                                let red = rgb(Palette::for_theme(app).error);
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .text_color(red)
-                                    .child(
-                                        svg()
-                                            .path("refract/trash.svg")
-                                            .size(px(16.))
-                                            .text_color(red),
-                                    )
-                                    .child("Delete chat")
+                            PopupMenuItem::element(move |_, _| {
+                                div().text_color(red).child("Delete chat")
                             })
+                            .icon(Icon::empty().path("refract/trash.svg").text_color(red))
                             .on_click(move |_, window, app| {
                                 let _ = delete_library.update(app, |library, cx| {
                                     library.confirm_delete_chat(delete.clone(), window, cx);
