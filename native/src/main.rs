@@ -1918,9 +1918,9 @@ impl Library {
                             .flex_none()
                             .items_center()
                             .gap(px(6.))
-                            .child(self.project_library_icon_actions(palette, cx))
                             .child(self.catalog.sort_control(palette))
                             .child(self.project_view_switch(window, palette, cx))
+                            .child(self.project_library_icon_actions(palette, cx))
                             .child(self.deleted_projects_button(palette, cx)),
                     ),
             )
