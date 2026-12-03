@@ -2,10 +2,10 @@ use super::{Library, Palette, ProjectEntry, Selection};
 use gpui::{
     Context, Div, Entity, FocusHandle, KeyDownEvent, Keystroke, MouseButton, Pixels, Point,
     SharedString, Stateful, Subscription, Window, anchored, canvas, deferred, div, point,
-    prelude::*, px, rgb, svg,
+    prelude::*, px, rems, rgb, svg,
 };
 use gpui_component::{
-    WindowExt,
+    ActiveTheme, ThemeStyled, WindowExt,
     input::{Input, InputEvent, InputState},
     tooltip::Tooltip,
 };
@@ -48,6 +48,15 @@ enum EntryAction {
 }
 
 impl EntryAction {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::AddItems => "refract/plus.svg",
+            Self::MoveFolder | Self::RenameFile => "refract/pencil.svg",
+            Self::DownloadFile => "refract/download.svg",
+            Self::Delete(_) => "refract/trash.svg",
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::AddItems => "Add items",
@@ -302,21 +311,40 @@ impl Library {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let menu = self.entry_menu.as_ref()?;
+        let theme = cx.theme();
+        let radius = theme.radius.min(px(8.));
+        let hover = theme.tokens.accent;
+        let foreground = theme.foreground;
+        let hover_foreground = theme.accent_foreground;
         let items = menu
             .actions
             .iter()
             .enumerate()
             .map(|(index, (action, focus))| {
+                let destructive = matches!(action, EntryAction::Delete(_));
+                let color = if destructive {
+                    rgb(palette.error).into()
+                } else {
+                    foreground
+                };
+                let selected_color = if destructive { color } else { hover_foreground };
+
                 div()
                     .id(action.label())
                     .track_focus(focus)
                     .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(rems(1.625))
+                    .px_2()
+                    .text_sm()
+                    .rounded(radius)
                     .cursor_pointer()
-                    .hover(move |item| item.bg(rgb(palette.selection)))
-                    .focus(move |item| item.bg(rgb(palette.selection)))
+                    .text_color(color)
+                    .hover(move |item| item.bg(hover).text_color(selected_color))
+                    .focus(move |item| item.bg(hover).text_color(selected_color))
+                    .child(svg().path(action.icon()).size_3().text_color(color))
                     .child(action.label())
                     .on_click(cx.listener(move |library, _, window, cx| {
                         cx.stop_propagation();
@@ -328,14 +356,12 @@ impl Library {
             .debug_selector(|| "entry-menu".to_owned())
             .track_focus(&menu.focus)
             .occlude()
-            .min_w(px(180.))
-            .p(px(5.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.input_border))
-            .bg(rgb(palette.surface))
-            .shadow_lg()
-            .text_size(px(12.))
+            .flex()
+            .flex_col()
+            .gap_y_0p5()
+            .min_w(rems(8.5))
+            .p_1()
+            .popover_style(cx)
             .on_key_down(cx.listener(Self::handle_entry_menu_key))
             .on_mouse_down_out(
                 cx.listener(|library, _, window, cx| library.close_entry_menu(true, window, cx)),
