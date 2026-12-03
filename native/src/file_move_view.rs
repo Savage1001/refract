@@ -52,6 +52,7 @@ impl EntryAction {
     fn icon(self) -> &'static str {
         match self {
             Self::AddItems => "refract/plus.svg",
+            Self::NewSubfolder => "refract/folder-plus.svg",
             Self::MoveFolder | Self::RenameFile => "refract/pencil.svg",
             Self::DownloadFile => "refract/download.svg",
             Self::Delete(_) => "refract/trash.svg",
