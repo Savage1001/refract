@@ -581,22 +581,13 @@ impl Library {
                 .border_color(rgb(palette.input_border))
                 .close_button(false)
                 .content(move |content, window, app| {
-                    let menu = body_owner
-                        .read_with(app, |library, _| {
-                            library.settings.title_controls.as_ref()?.menu.clone()
-                        })
-                        .ok()
-                        .flatten();
-                    content
-                        .gap_0()
-                        .child(scroll.contents(
-                            &contents.borrow(),
-                            body_owner.clone(),
-                            width,
-                            palette,
-                            window,
-                        ))
-                        .children(menu)
+                    content.gap_0().child(scroll.contents(
+                        &contents.borrow(),
+                        body_owner.clone(),
+                        width,
+                        palette,
+                        window,
+                    ))
                 })
                 .on_close(move |_, window, app| {
                     let _ = close.update(app, |library, cx| library.settings_closed(window, cx));

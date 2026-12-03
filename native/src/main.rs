@@ -1793,7 +1793,12 @@ impl Render for Library {
         let root = root
             .relative()
             .children(window_chrome::overlay(window, self.selection.is_none()));
-        root
+        div().size_full().child(root).children(
+            self.settings
+                .title_controls
+                .as_ref()
+                .and_then(|controls| controls.menu.clone()),
+        )
     }
 }
 
