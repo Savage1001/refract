@@ -81,7 +81,7 @@ pub(super) fn project_menu_item(
                 .flex_none()
                 .text_color(rgb(palette.text)),
         )
-        .child(label)
+        .child(div().text_color(rgb(palette.text)).child(label))
         .on_click(cx.listener(move |library, _, window, cx| {
             cx.stop_propagation();
             click(library, window, cx);
@@ -408,6 +408,15 @@ impl Library {
                                         .into_iter()
                                         .map(|action| {
                                             let project = project.clone();
+                                            let palette = if matches!(action, ProjectAction::Delete)
+                                            {
+                                                Palette {
+                                                    text: palette.error,
+                                                    ..palette
+                                                }
+                                            } else {
+                                                palette
+                                            };
                                             project_menu_item(
                                                 action.label(),
                                                 action.icon(),

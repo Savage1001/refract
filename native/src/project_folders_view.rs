@@ -3,8 +3,8 @@ use super::{
     sidebar_disclosure::rotating_chevron, workspace_motion::layout_progress,
 };
 use gpui::{
-    Anchor, AnyElement, App, Context, FontWeight, Hsla, Pixels, SharedString, TestSupportExt as _,
-    Window, div, prelude::*, px, rgb, svg,
+    Anchor, AnyElement, App, Context, FontWeight, Hsla, Pixels, Role, SharedString,
+    TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Icon, Sizable, WindowExt,
@@ -546,7 +546,7 @@ impl Library {
                                         cx.notify();
                                     })),
                             )
-                            .child(self.project_folder_actions(id, name, cx)),
+                            .child(self.project_folder_actions(id, name, palette, cx)),
                     )
                     .when(body_visible, |folder| {
                         folder.child(
@@ -607,7 +607,13 @@ impl Library {
         rows
     }
 
-    fn project_folder_actions(&self, id: &str, name: &str, cx: &Context<Self>) -> impl IntoElement {
+    fn project_folder_actions(
+        &self,
+        id: &str,
+        name: &str,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let folder = id.to_owned();
         let library = cx.weak_entity();
         let open_library = library.clone();
@@ -632,7 +638,7 @@ impl Library {
                         let remove_library = library.clone();
                         menu.min_w(px(148.))
                             .item(
-                                PopupMenuItem::new("Rename folder")
+                                PopupMenuItem::new("Rename")
                                     .icon(Icon::empty().path("refract/pencil.svg"))
                                     .on_click(move |_, window, app| {
                                         let _ = rename_library.update(app, |library, cx| {
@@ -645,13 +651,25 @@ impl Library {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new("Remove folder")
-                                    .icon(Icon::empty().path("refract/trash.svg"))
-                                    .on_click(move |_, window, app| {
+                                PopupMenuItem::element(move |_, _| {
+                                    div()
+                                        .role(Role::Label)
+                                        .aria_value("Delete")
+                                        .text_color(rgb(palette.error))
+                                        .child("Delete")
+                                })
+                                .icon(
+                                    Icon::empty()
+                                        .path("refract/trash.svg")
+                                        .text_color(rgb(palette.error)),
+                                )
+                                .on_click(
+                                    move |_, window, app| {
                                         let _ = remove_library.update(app, |library, cx| {
                                             library.remove_project_folder(&remove, window, cx);
                                         });
-                                    }),
+                                    },
+                                ),
                             )
                     })
                     .on_open_change(move |open, _, app| {
