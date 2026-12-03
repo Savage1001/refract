@@ -486,7 +486,7 @@ mod tests {
         let project = create_project(root.path(), "Paper").unwrap();
         let used = create_conversation(root.path(), &project).unwrap();
         let empty = create_conversation(root.path(), &project).unwrap();
-        let project_dir = root.path().join(&project.id);
+        let project_dir = checked_project_directory(root.path(), &project).unwrap();
         let opened = load(&project_dir, &empty).unwrap().last_activity.unwrap();
         let sent = opened + std::time::Duration::from_secs(60);
         let path = conversation_file(&project_dir, &used, false).unwrap();
