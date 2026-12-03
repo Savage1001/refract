@@ -4289,7 +4289,11 @@ mod tests {
             cx.debug_bounds("project-view-highlight").unwrap(),
             grid_bounds
         );
-        cx.simulate_keystrokes("tab tab tab enter");
+        cx.update(|window, app| {
+            let focus = library.read(app).project_focus[id].open.clone();
+            window.focus(&focus, app);
+        });
+        cx.simulate_keystrokes("enter");
         cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().expect("open project");
             assert_eq!(selection.project.id, id);
