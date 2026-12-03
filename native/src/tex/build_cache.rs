@@ -1,8 +1,9 @@
 use super::{
     BuildResult, BuildSettings, ReferenceFiles, build_file, check_preview_cancel, invalid,
-    recorded_pass, recorder_path, uses_previous_page_count,
+    recorded_pass, recorder_path, uses_previous_page_count, write_transfer,
 };
 use crate::{ProjectEntry, read_project_entries, source_path};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
@@ -11,14 +12,14 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{Mutex, atomic::AtomicBool},
-    time::{Duration, Instant},
 };
 
 const MAX_ENTRIES: usize = 3;
 const MAX_FILES: usize = 10_000;
 const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RECORDER_BYTES: u64 = 8 * 1024 * 1024;
-const LIFETIME: Duration = Duration::from_secs(60);
+const CACHE_FILE: &str = "preview-v1.json";
+const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
 static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new());
 
@@ -26,20 +27,16 @@ static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new
 pub(super) struct BuildKey {
     executable: PathBuf,
     settings: BuildSettings,
-    minute: i64,
     environment: Vec<(OsString, OsString)>,
-    files: BTreeMap<String, (FileStamp, blake3::Hash)>,
+    files: BTreeMap<String, (FileStamp, [u8; 32])>,
 }
 
 type Dependencies = BTreeMap<PathBuf, (PathBuf, FileStamp)>;
 
 pub(super) struct CachedBuild {
     key: BuildKey,
-    result: Option<BuildResult>,
     dependencies: Dependencies,
-    // A fresh PDF may start from verified cross-references even after the PDF cache expires.
     aux: Option<ReferenceFiles>,
-    created: Instant,
 }
 
 pub(super) fn take(dir: &Path) -> Option<CachedBuild> {
@@ -50,9 +47,7 @@ pub(super) fn take(dir: &Path) -> Option<CachedBuild> {
 
 pub(super) fn remember(dir: &Path, build: CachedBuild) {
     if let Ok(mut cache) = CACHE.lock() {
-        cache.retain(|(path, entry)| {
-            path != dir && (entry.aux.is_some() || entry.created.elapsed() < LIFETIME)
-        });
+        cache.retain(|(path, _)| path != dir);
         if cache.len() == MAX_ENTRIES {
             cache.pop_front();
         }
@@ -77,30 +72,60 @@ impl CachedBuild {
         }
         ReferenceFiles::read(output, aux.lists).filter(|current| *current == aux)
     }
+}
 
-    pub(super) fn try_reuse(
-        &self,
-        dir: &Path,
-        output: &Path,
-        key: &BuildKey,
-        cancel: &AtomicBool,
-    ) -> Option<BuildResult> {
-        let cached = self.result.as_ref()?;
-        if self.created.elapsed() >= LIFETIME || &self.key != key {
-            return None;
-        }
-        let current = dependencies(dir, output, &key.executable, cancel).ok()?;
-        if current != self.dependencies
-            || self.created.elapsed() >= LIFETIME
-            || key.minute != minute()
-            || check_preview_cancel(cancel).is_err()
-        {
-            return None;
-        }
-        let mut result = cached.clone();
-        result.cached = true;
-        Some(result)
+#[derive(Serialize, Deserialize)]
+struct SavedPreview {
+    fingerprint: String,
+    arguments: Vec<OsString>,
+    log: String,
+}
+
+fn fingerprint(key: &BuildKey, dependencies: &Dependencies) -> Option<String> {
+    let mut hash = blake3::Hasher::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            &key.executable,
+            &key.settings.root_file,
+            key.settings.engine.name(),
+            key.settings.draft_mode,
+            &key.environment,
+            &key.files,
+            dependencies,
+        ),
+    )
+    .ok()?;
+    Some(hash.finalize().to_hex().to_string())
+}
+
+pub(super) fn try_reuse(
+    dir: &Path,
+    output: &Path,
+    key: &BuildKey,
+    cancel: &AtomicBool,
+) -> Option<BuildResult> {
+    let file = build_file(&output.join(CACHE_FILE)).ok()?;
+    if file.metadata().ok()?.len() > MAX_CACHE_BYTES {
+        return None;
     }
+    let saved: SavedPreview = serde_json::from_reader(file.take(MAX_CACHE_BYTES)).ok()?;
+    let current = dependencies(dir, output, &key.executable, cancel).ok()?;
+    if saved.fingerprint != fingerprint(key, &current)? || check_preview_cancel(cancel).is_err() {
+        return None;
+    }
+    Some(BuildResult {
+        arguments: saved.arguments,
+        exit_code: Some(0),
+        log: saved.log,
+        pdf: Some(output.join("main.pdf")),
+        cached: true,
+    })
+}
+
+pub(super) fn forget(output: &Path) {
+    // The fingerprint also covers the output files, which are recreated before each build.
+    let _ = super::remove_outputs(output, [CACHE_FILE]);
 }
 
 pub(super) fn record(
@@ -118,38 +143,32 @@ pub(super) fn record(
     let Ok(dependencies) = dependencies(dir, output, &key.executable, cancel) else {
         return;
     };
-    let Some(mut current) = build_key(dir, settings, &key.executable, cancel) else {
+    if build_key(dir, settings, &key.executable, cancel).as_ref() != Some(&key) {
         return;
-    };
-    // The PDF lifetime can expire during a build. Reference reuse always typesets again.
-    let cache_pdf = current.minute == key.minute;
-    current.minute = key.minute;
-    if current != key {
-        return;
+    }
+    if let Some(fingerprint) = fingerprint(&key, &dependencies) {
+        let saved = SavedPreview {
+            fingerprint,
+            arguments: build.arguments.clone(),
+            log: build.log.clone(),
+        };
+        let _ = write_transfer(&output.join(CACHE_FILE), true, |file| {
+            serde_json::to_writer(file, &saved).map_err(io::Error::other)
+        });
     }
     let aux = recorded_pass(dir, output, settings.engine)
         .filter(|pass| pass.read_aux && !uses_previous_page_count(&pass.sources).unwrap_or(true))
         .and_then(|pass| ReferenceFiles::read(output, pass.lists));
-    if !cache_pdf && aux.is_none() {
-        return;
+    if aux.is_some() {
+        remember(
+            dir,
+            CachedBuild {
+                key,
+                dependencies,
+                aux,
+            },
+        );
     }
-    remember(
-        dir,
-        CachedBuild {
-            key,
-            result: cache_pdf.then(|| build.clone()),
-            dependencies,
-            aux,
-            created: Instant::now(),
-        },
-    );
-}
-
-fn minute() -> i64 {
-    if cfg!(test) {
-        return 0;
-    }
-    chrono::Utc::now().timestamp().div_euclid(60)
 }
 
 pub(super) fn build_key(
@@ -158,7 +177,6 @@ pub(super) fn build_key(
     executable: &Path,
     cancel: &AtomicBool,
 ) -> Option<BuildKey> {
-    let minute = minute();
     let mut environment: Vec<_> = env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy().to_ascii_uppercase();
@@ -186,7 +204,6 @@ pub(super) fn build_key(
     Some(BuildKey {
         executable: executable.to_owned(),
         settings: settings.clone(),
-        minute,
         environment,
         files,
     })
@@ -195,7 +212,7 @@ pub(super) fn build_key(
 fn read_sources(
     dir: &Path,
     entries: &[ProjectEntry],
-    files: &mut BTreeMap<String, (FileStamp, blake3::Hash)>,
+    files: &mut BTreeMap<String, (FileStamp, [u8; 32])>,
     remaining: &mut u64,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
@@ -230,7 +247,7 @@ fn read_sources(
         if before != file_stamp(&build_file(&path)?)? {
             return Err(invalid("A project input changed during verification"));
         }
-        files.insert(entry.path.clone(), (before, hash.finalize()));
+        files.insert(entry.path.clone(), (before, *hash.finalize().as_bytes()));
     }
     Ok(())
 }
@@ -288,7 +305,7 @@ fn dependencies(
         .collect()
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Eq, PartialEq, Serialize)]
 struct FileStamp {
     size: u64,
     #[cfg(unix)]

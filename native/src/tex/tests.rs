@@ -174,6 +174,8 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
         .cached
     };
     assert!(!compile(false, true));
+    // Drop process-local state to model reopening after an app restart.
+    build_cache::take(&fixture.dir);
     assert!(compile(false, false));
     assert!(!compile(true, true));
     fs::write(&dependency, "change").unwrap();
@@ -185,6 +187,13 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
     fs::remove_file(fixture.output.join("main.synctex.gz")).unwrap();
     assert!(!compile(false, true));
     assert!(compile(false, false));
+    let cache = fixture.output.join("preview-v1.json");
+    fs::write(&cache, "invalid cache").unwrap();
+    assert!(!compile(false, true));
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+    assert!(!compile(false, true));
+    assert!(!compile(true, true));
 }
 
 #[test]
@@ -561,7 +570,8 @@ fn compiles_with_the_configured_toolchain() {
     assert_eq!(result.log.matches("This is pdfTeX").count(), 1);
     assert!(fs::read(pdf).unwrap().starts_with(b"%PDF-"));
     assert!(project.output.join("main.synctex.gz").is_file());
-    let cached = compile_project(
+    build_cache::take(&project.dir);
+    let (cached, preview) = compile_project_with_preview(
         &project.projects,
         &project.project,
         &toolchain,
@@ -573,6 +583,7 @@ fn compiles_with_the_configured_toolchain() {
         cached.cached,
         "unchanged TeX inputs should reuse the last build"
     );
+    assert!(matches!(preview, Some(Ok(RetainedPdf::Bytes(_)))));
     let position = synctex::forward(
         &project.projects,
         &project.project,

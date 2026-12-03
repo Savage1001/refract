@@ -408,24 +408,22 @@ fn build(
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
-    let previous = build_cache::take(dir);
     let executable = toolchain.executable(settings.engine.name());
     let key = build_cache::build_key(dir, settings, &executable, cancel);
-    let aux = if let (Some(previous), Some(key)) = (previous, key.as_ref()) {
-        if !force && let Some(result) = previous.try_reuse(dir, &output, key, cancel) {
-            if let Some(path) = result.pdf.as_deref() {
-                capture(path);
-            }
-            build_cache::remember(dir, previous);
-            return Ok(result);
-        }
-        previous.reusable_aux(&output, key)
-    } else {
-        None
-    };
+    if !force
+        && let Some(key) = &key
+        && let Some(result) = build_cache::try_reuse(dir, &output, key, cancel)
+    {
+        capture(&output.join("main.pdf"));
+        return Ok(result);
+    }
+    let aux = build_cache::take(dir)
+        .zip(key.as_ref())
+        .and_then(|(previous, key)| previous.reusable_aux(&output, key));
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
+    build_cache::forget(&output);
     clear_build_outputs(&output, aux.is_some())?;
     let result = execute_build(
         dir, &output, &root, settings, toolchain, cancel, aux, runner,
