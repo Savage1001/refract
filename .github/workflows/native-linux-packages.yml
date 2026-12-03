@@ -50,6 +50,9 @@ jobs:
           cargo +stable test --locked --no-default-features --features codex-account --lib codex_account::
           cargo +stable test --locked --no-default-features --features codex-account --lib managed_codex::
           cargo +stable test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
+      - name: Verify TeX process cleanup
+        working-directory: native
+        run: cargo +stable test --locked --no-default-features --features codex-account --lib tex::process::tests::a_query_finishes_when_a_descendant_inherits_the_output_pipe -- --exact
 
   build:
     runs-on: ubuntu-24.04

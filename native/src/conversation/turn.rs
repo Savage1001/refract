@@ -58,6 +58,7 @@ pub struct ConversationTurn {
     id: ConversationId,
     record: Map<String, Value>,
     last_saved: Option<Vec<u8>>,
+    checkpoint_pending: bool,
     handoff: Option<usize>,
 }
 
@@ -171,6 +172,7 @@ pub fn begin_conversation_turn(
         id: id.clone(),
         record,
         last_saved,
+        checkpoint_pending: false,
         handoff,
     };
     turn.persist()?;
@@ -188,10 +190,13 @@ pub fn begin_conversation_turn(
 impl ConversationTurn {
     pub fn checkpoint_session(&mut self, session_id: &str) -> io::Result<()> {
         if !session_id.is_empty()
-            && self.record.get("sessionId").and_then(Value::as_str) != Some(session_id)
+            && (self.checkpoint_pending
+                || self.record.get("sessionId").and_then(Value::as_str) != Some(session_id))
         {
+            self.checkpoint_pending = true;
             self.record.insert("sessionId".into(), json!(session_id));
             self.persist()?;
+            self.checkpoint_pending = false;
         }
         Ok(())
     }
@@ -447,6 +452,43 @@ mod tests {
         assert!(
             matches!(&result.messages[5], Message::Assistant { text } if text == "Citations verified")
         );
+    }
+
+    #[test]
+    fn retries_the_same_session_checkpoint_after_a_failed_write() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let path = projects.join(&project.id).join(".refract-chat.json");
+        let (mut turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Check the abstract",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, "{}\n").unwrap();
+        assert!(turn.checkpoint_session("new-thread").is_err());
+        fs::write(&path, original).unwrap();
+        turn.checkpoint_session("new-thread").unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sessionId"], "new-thread");
+
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, "{}\n").unwrap();
+        assert!(turn.checkpoint_session("replacement-thread").is_err());
+        fs::write(&path, original).unwrap();
+        turn.finish(Ok("Done"), None).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sessionId"], "replacement-thread");
     }
 
     #[test]

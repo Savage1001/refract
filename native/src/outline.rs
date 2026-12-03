@@ -1,8 +1,12 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-static HEADING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\(?:sub)*section\*?\{").expect("valid heading pattern"));
+static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?P<heading>\\(?:sub)*section\*?\s*(?:\[[^\]%\r\n]*\]\s*)?\{)|(?P<verb>\\verb(?:\*[^\r\n]|[^A-Za-z*\r\n]))|\\(?s:.)|%[^\r\n]*|[{}]",
+    )
+    .expect("valid outline token pattern")
+});
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Section<'a> {
@@ -11,33 +15,38 @@ pub struct Section<'a> {
 }
 
 pub fn sections(source: &str) -> Vec<Section<'_>> {
-    let mut candidates = HEADING.find_iter(source).peekable();
     let mut openings = Vec::new();
     let mut headings = Vec::new();
     let mut depth = 0usize;
-    let mut chars = source.char_indices();
-    while let Some((position, ch)) = chars.next() {
-        match ch {
-            '\\' => {
-                chars.next();
-            }
-            '{' => {
-                depth += 1;
-                if candidates
-                    .peek()
-                    .is_some_and(|matched| matched.end() == position + 1)
-                {
-                    let matched = candidates.next().expect("next heading");
-                    openings.push((depth, matched));
-                }
-            }
-            '}' => {
+    let mut offset = 0;
+    while let Some(captures) = TOKENS.captures_at(source, offset) {
+        let token = captures.get(0).expect("outline token");
+        offset = token.end();
+        if let Some(heading) = captures.name("heading") {
+            depth += 1;
+            openings.push((depth, heading));
+            continue;
+        }
+        if captures.name("verb").is_some() {
+            let delimiter = token.as_str().chars().next_back().expect("verb delimiter");
+            let Some((end, character)) = source[offset..]
+                .char_indices()
+                .find(|&(_, character)| character == delimiter || matches!(character, '\r' | '\n'))
+            else {
+                break;
+            };
+            offset += end + character.len_utf8();
+            continue;
+        }
+        match token.as_str() {
+            "{" => depth += 1,
+            "}" => {
                 if openings
                     .last()
                     .is_some_and(|(open_depth, _)| *open_depth == depth)
                 {
                     let (_, matched) = openings.pop().expect("open heading");
-                    headings.push((matched.start(), matched.end(), position));
+                    headings.push((matched.start(), matched.end(), token.start()));
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -147,6 +156,25 @@ mod tests {
         assert_eq!(&source[rows[0].offset..][..8], r"\section");
         assert_eq!(rows[0].offset, "🙂 ".len());
         assert_eq!(rows[2].offset, source.find(r"\subsubsection").unwrap());
+    }
+
+    #[test]
+    fn ignores_commented_and_escaped_commands_and_reads_optional_short_titles() {
+        let source = concat!(
+            "% \\section{Commented out}\r\n",
+            "\\\\section{Escaped}\\subsectiontitle{Different command}\n",
+            "\\% \\section [Short]{Long title}\n",
+            "\\subsection* {First part % } ignored\nsecond part}\n",
+            "\\verb|%\\section{Literal}| \\section{After verb}\n",
+            "\\verb*+%+ \\section{After starred verb}\n",
+        );
+        let rows = sections(source);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].title, "Long title");
+        assert_eq!(rows[0].offset, source.find(r"\section [Short]").unwrap());
+        assert_eq!(rows[1].title, "First part % } ignored\nsecond part");
+        assert_eq!(rows[2].title, "After verb");
+        assert_eq!(rows[3].title, "After starred verb");
     }
 
     #[test]

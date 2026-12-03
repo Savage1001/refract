@@ -2,13 +2,7 @@ use crate::{Project, project_directory, read_local_file};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::value::{RawValue, to_raw_value};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-    io,
-    ops::Range,
-    path::Path,
-};
+use std::{collections::BTreeMap, fmt::Write, io, ops::Range, path::Path};
 
 mod update;
 pub use update::{CommentSelection, CommentUpdate, update_comments};
@@ -240,7 +234,10 @@ pub(crate) fn plan_edit(
 }
 
 pub(crate) fn has_attached_anchors(metadata: &[u8], file: &str) -> io::Result<bool> {
-    Ok(attached_files(metadata)?.contains(file))
+    Ok(commented_files(metadata)?
+        .get(file)
+        .copied()
+        .unwrap_or(false))
 }
 
 pub(crate) fn remap_files(
@@ -264,18 +261,16 @@ pub(crate) fn remap_files(
     encode_changed_comments(&records, changed)
 }
 
-pub(crate) fn attached_files(metadata: &[u8]) -> io::Result<BTreeSet<String>> {
+pub(crate) fn commented_files(metadata: &[u8]) -> io::Result<BTreeMap<String, bool>> {
     let comments: Vec<Comment> = serde_json::from_slice(metadata)?;
-    Ok(comments
-        .into_iter()
-        .filter(|comment| {
-            comment
-                .anchor
-                .as_ref()
-                .is_some_and(|anchor| anchor.status != "orphaned")
-        })
-        .map(|comment| comment.file)
-        .collect())
+    let mut files = BTreeMap::new();
+    for comment in comments {
+        let attached = comment
+            .anchor
+            .is_some_and(|anchor| anchor.status != "orphaned");
+        *files.entry(comment.file).or_default() |= attached;
+    }
+    Ok(files)
 }
 
 fn update_anchors(

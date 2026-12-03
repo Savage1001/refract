@@ -2,7 +2,7 @@ use super::{CANCEL_POLL, CANCELLED, cancelled};
 use crate::{
     assistant_launch::OpenCodeCli,
     assistant_protocol::{OpenCodeEvent, OpenCodeEventKind, OpenCodeEvents},
-    tex::process::{ProcessTree, configure_process},
+    tex::process::{ProcessTree, configure_process, try_finish_process},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -523,45 +523,6 @@ impl ManagedProcess {
         }
     }
 
-    #[cfg(windows)]
-    fn try_finish(&mut self) -> io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
-        if status.is_some() {
-            // Closing the owned job also ends descendants that kept a pipe open.
-            self.tree = None;
-        }
-        Ok(status)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn try_finish(&mut self) -> io::Result<Option<ExitStatus>> {
-        use rustix::{
-            io::Errno,
-            process::{Pid, WaitId, WaitIdOptions, waitid},
-        };
-        let pid = Pid::from_raw(self.child.id() as i32)
-            .ok_or_else(|| io::Error::other("Invalid OpenCode process ID"))?;
-        let options = WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED;
-        match waitid(WaitId::Pid(pid), options) {
-            Ok(Some(_)) => {
-                // Stop the remaining group before reaping the leader. Its pid
-                // cannot be recycled to another process while it is waitable.
-                let tree = self
-                    .tree
-                    .take()
-                    .expect("an unreaped process still owns its tree");
-                tree.stop(&mut self.child);
-                self.child.wait().map(Some)
-            }
-            Ok(None) | Err(Errno::INTR) => Ok(None),
-            Err(error @ Errno::CHILD) => {
-                self.tree = None;
-                Err(error.into())
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
     fn wait_bounded(&mut self, timeout: Duration, cancel: &AtomicBool) -> io::Result<ExitStatus> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -580,6 +541,10 @@ impl ManagedProcess {
             }
             thread::sleep(CANCEL_POLL.min(remaining));
         }
+    }
+
+    fn try_finish(&mut self) -> io::Result<Option<ExitStatus>> {
+        try_finish_process(&mut self.child, &mut self.tree)
     }
 
     fn stop(&mut self) {

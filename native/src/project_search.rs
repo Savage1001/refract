@@ -1,5 +1,6 @@
 use crate::{
-    Project, open_local_file, project_directory, project_management, valid_project_component,
+    Project, file_preview::is_text_asset, open_local_file, project_directory, project_management,
+    valid_project_component,
 };
 use regex::{Regex, RegexBuilder};
 use std::{
@@ -111,7 +112,7 @@ impl Search<'_> {
         open_local_file(root, &root.join(path))?
             .take(MAX_SEARCH_BYTES + 1)
             .read_to_end(&mut self.bytes)?;
-        if self.bytes.len() as u64 > MAX_SEARCH_BYTES || self.bytes.contains(&0) {
+        if self.bytes.len() as u64 > MAX_SEARCH_BYTES || !is_text_asset(path, &self.bytes) {
             return Ok(());
         }
         let Ok(text) = std::str::from_utf8(&self.bytes) else {
@@ -173,6 +174,9 @@ mod tests {
         )
         .unwrap();
         fs::write(folder.join("binary.bin"), b"finding\0").unwrap();
+        fs::write(folder.join("graphic.svg"), "<svg>finding</svg>").unwrap();
+        fs::write(folder.join("document.pdf"), "%PDF-1.7\nfinding").unwrap();
+        fs::write(folder.join("control.txt"), b"finding\x01").unwrap();
         fs::write(folder.join("invalid.txt"), b"finding\xff").unwrap();
         fs::write(folder.join(".hidden"), "finding").unwrap();
         let cancelled = AtomicBool::new(false);

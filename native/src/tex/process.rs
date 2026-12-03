@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{self, Read},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -87,8 +87,8 @@ fn capture_process(
     configure_process(&mut command);
     let mut child = command.spawn()?;
     drop(command);
-    let tree = match ProcessTree::attach(&child) {
-        Ok(tree) => tree,
+    let mut tree = match ProcessTree::attach(&child) {
+        Ok(tree) => Some(tree),
         Err(error) => {
             if let Ok(Some(status)) = child.try_wait() {
                 return Ok((status.code(), read_tail(&mut reader, limit)?));
@@ -103,23 +103,29 @@ fn capture_process(
         let output = scope.spawn(move || read_tail(&mut reader, limit));
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
-                tree.stop(&mut child);
+                tree.as_ref()
+                    .expect("running process tree")
+                    .stop(&mut child);
                 break child.wait().map(|_| None);
             }
             if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
-                tree.stop(&mut child);
+                tree.as_ref()
+                    .expect("running process tree")
+                    .stop(&mut child);
                 let _ = child.wait();
                 break Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "SyncTeX query timed out",
                 ));
             }
-            match child.try_wait() {
+            match try_finish_process(&mut child, &mut tree) {
                 Ok(Some(status)) => break Ok(status.code()),
                 Ok(None) => thread::sleep(Duration::from_millis(25)),
                 Err(error) => {
-                    tree.stop(&mut child);
-                    let _ = child.wait();
+                    if let Some(tree) = &tree {
+                        tree.stop(&mut child);
+                        let _ = child.wait();
+                    }
                     break Err(error);
                 }
             }
@@ -130,6 +136,49 @@ fn capture_process(
             .map_err(|_| io::Error::other("Compiler output reader failed"))??;
         Ok((status?, output))
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn try_finish_process(
+    child: &mut Child,
+    tree: &mut Option<ProcessTree>,
+) -> io::Result<Option<ExitStatus>> {
+    let status = child.try_wait()?;
+    if status.is_some() {
+        // Closing the job ends any descendants that kept the output pipe open.
+        *tree = None;
+    }
+    Ok(status)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn try_finish_process(
+    child: &mut Child,
+    tree: &mut Option<ProcessTree>,
+) -> io::Result<Option<ExitStatus>> {
+    use rustix::{
+        io::Errno,
+        process::{Pid, WaitId, WaitIdOptions, waitid},
+    };
+
+    let pid = Pid::from_raw(child.id() as i32)
+        .ok_or_else(|| io::Error::other("Invalid child process ID"))?;
+    let options = WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED;
+    match waitid(WaitId::Pid(pid), options) {
+        Ok(Some(_)) => {
+            // Stop descendants before reaping the leader so its group ID cannot be reused.
+            if let Some(tree) = tree.take() {
+                tree.stop(child);
+            }
+            child.wait().map(Some)
+        }
+        Ok(None) | Err(Errno::INTR) => Ok(None),
+        Err(error @ Errno::CHILD) => {
+            *tree = None;
+            Err(error.into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 struct CapturedOutput {
@@ -252,6 +301,17 @@ mod tests {
         .unwrap();
         assert_eq!(output.code, None);
         assert_eq!(output.log, "Compilation cancelled.");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_query_finishes_when_a_descendant_inherits_the_output_pipe() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 8 & printf 'done\\n'"]);
+        let start = Instant::now();
+        let result = query_process(command, &AtomicBool::new(false), Duration::from_secs(4), 32);
+        assert_eq!(result.unwrap(), b"done\n");
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

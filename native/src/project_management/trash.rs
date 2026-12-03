@@ -2,6 +2,7 @@ use super::{
     METADATA_LIMIT, Project, invalid_metadata, is_link, is_project_id, read_local_file,
     read_project_metadata,
 };
+use crate::project_entries::rename_without_replacement;
 use chrono::{DateTime, FixedOffset, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -210,7 +211,7 @@ fn check_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn move_project(source: &Path, target: &Path, id: &str) -> io::Result<()> {
+pub(super) fn move_project(source: &Path, target: &Path, id: &str) -> io::Result<()> {
     let target_parent = target.parent().ok_or_else(invalid_metadata)?;
     let mut delays = [80, 160, 320, 640].into_iter();
     loop {
@@ -226,7 +227,7 @@ fn move_project(source: &Path, target: &Path, id: &str) -> io::Result<()> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        match fs::rename(source, target) {
+        match rename_without_replacement(source, target) {
             Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
                 let Some(delay) = delays.next() else {
                     return Err(error);

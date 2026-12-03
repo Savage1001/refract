@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, Metadata},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
@@ -134,7 +134,7 @@ impl ArchivedProject {
             if !seen.insert(path.to_lowercase()) {
                 return Err(invalid_layout());
             }
-            files.insert(lookup_key(&path), name.clone());
+            files.insert(path.to_lowercase(), name.clone());
             add_parents(&mut directories, &path);
         }
         for name in version.directories.iter().flatten() {
@@ -190,6 +190,12 @@ impl ArchivedProject {
         if VersionTree::from_project(folder)? != tree || read_metadata(folder)?.0 != metadata {
             return Err(restore_conflict());
         }
+        let desired_files: HashSet<_> = self
+            .version
+            .files
+            .iter()
+            .map(|name| name.replace('\\', "/"))
+            .collect();
         for (index, blocker) in blockers.iter().enumerate() {
             let path = folder.join(blocker);
             let info = checked_info(&path)?;
@@ -202,32 +208,10 @@ impl ArchivedProject {
             )?;
             *modified = true;
         }
-        for name in &self.directories {
-            let path = folder.join(name);
-            match destination_info(&path)? {
-                Some(info) if info.is_dir() => {}
-                None => {
-                    fs::create_dir(path)?;
-                    *modified = true;
-                }
-                _ => return Err(restore_conflict()),
-            }
-        }
-        for (index, (name, fingerprint)) in self.version.files.iter().zip(staged).enumerate() {
-            let name = normalized_path(name)?;
-            let path = folder.join(&name);
-            let existing = destination_info(&path)?;
-            if existing.as_ref().is_some_and(|info| !info.is_file()) {
-                return Err(restore_conflict());
-            }
-            if existing.is_some() && originals.get(name.as_str()) == Some(&fingerprint) {
-                continue;
-            }
-            fs::rename(stage.join(index.to_string()), path)?;
-            *modified = true;
-        }
+        // Remove obsolete spellings before writing the restored names. On a
+        // case-insensitive volume they may identify the same files or folders.
         for name in &tree.files {
-            if self.files.contains_key(&lookup_key(name)) || covered_by(&blockers, name) {
+            if desired_files.contains(name) || covered_by(&blockers, name) {
                 continue;
             }
             let path = folder.join(name);
@@ -253,6 +237,30 @@ impl ArchivedProject {
                 }
             }
         }
+        for name in &self.directories {
+            let path = folder.join(name);
+            match existing_target(folder, name)? {
+                Some((_, info)) if info.is_dir() => {}
+                None => {
+                    fs::create_dir(path)?;
+                    *modified = true;
+                }
+                _ => return Err(restore_conflict()),
+            }
+        }
+        for (index, (name, fingerprint)) in self.version.files.iter().zip(staged).enumerate() {
+            let name = normalized_path(name)?;
+            let path = folder.join(&name);
+            let existing = existing_target(folder, &name)?;
+            if existing.as_ref().is_some_and(|(_, info)| !info.is_file()) {
+                return Err(restore_conflict());
+            }
+            if existing.is_some() && originals.get(name.as_str()) == Some(&fingerprint) {
+                continue;
+            }
+            fs::rename(stage.join(index.to_string()), path)?;
+            *modified = true;
+        }
         if metadata != next_metadata {
             staged_metadata
                 .persist(metadata_path)
@@ -264,28 +272,36 @@ impl ArchivedProject {
 
     fn blockers(&self, folder: &Path) -> io::Result<BTreeSet<String>> {
         let mut blockers = BTreeSet::new();
+        let mut blocked_targets = BTreeSet::new();
         for directory in &self.directories {
-            if !covered_by(&blockers, directory)
-                && let Some(info) = destination_info(&folder.join(directory))?
-                && !info.is_dir()
-            {
-                if !info.is_file() {
-                    return Err(invalid_layout());
-                }
-                blockers.insert(directory.clone());
+            if covered_by(&blocked_targets, directory) {
+                continue;
             }
+            let Some((path, info)) = existing_target(folder, directory)? else {
+                continue;
+            };
+            let spelling = relative_spelling(folder, &path)?;
+            if info.is_dir() && spelling == *directory {
+                continue;
+            }
+            if info.is_dir() {
+                ensure_visible_directory(&path, info)?;
+            } else if !info.is_file() {
+                return Err(invalid_layout());
+            }
+            blockers.insert(spelling);
+            blocked_targets.insert(directory.clone());
         }
         for name in &self.version.files {
             let name = normalized_path(name)?;
-            if covered_by(&blockers, &name) {
+            if covered_by(&blocked_targets, &name) {
                 continue;
             }
-            let path = folder.join(&name);
-            if let Some(info) = destination_info(&path)?
+            if let Some((path, info)) = existing_target(folder, &name)?
                 && !info.is_file()
             {
                 ensure_visible_directory(&path, info)?;
-                blockers.insert(name);
+                blockers.insert(relative_spelling(folder, &path)?);
             }
         }
         Ok(blockers)
@@ -313,20 +329,33 @@ fn normalized_path(name: &str) -> io::Result<String> {
     Ok(name.replace('\\', "/"))
 }
 
-fn lookup_key(name: &str) -> String {
-    if cfg!(windows) {
-        name.to_lowercase()
-    } else {
-        name.to_owned()
+fn existing_target(folder: &Path, name: &str) -> io::Result<Option<(PathBuf, Metadata)>> {
+    let path = match source_path(folder, name) {
+        Ok(path) => path.canonicalize()?,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if !path.starts_with(folder) {
+        return Err(invalid_layout());
     }
+    let metadata = checked_info(&path)?;
+    Ok(Some((path, metadata)))
 }
 
-fn destination_info(path: &Path) -> io::Result<Option<Metadata>> {
-    match checked_info(path) {
-        Ok(info) => Ok(Some(info)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+fn relative_spelling(folder: &Path, path: &Path) -> io::Result<String> {
+    let name = path
+        .strip_prefix(folder)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(invalid_layout)?;
+    normalized_path(name)
 }
 
 fn ensure_visible_directory(dir: &Path, info: Metadata) -> io::Result<()> {
@@ -448,26 +477,43 @@ fn prepare_comments(
         return Ok(None);
     };
     let mut updates = None;
-    for name in comments::attached_files(&original)? {
+    let mut remapped = HashMap::new();
+    for (name, has_anchor) in comments::commented_files(&original)? {
         if !valid_version_path(&name) {
             continue;
         }
-        let current = match source_path(folder, &name) {
-            Ok(path) if checked_info(&path)?.is_file() => {
-                read_anchor_text(open_local_file(folder, &path)?)?
+        let normalized = normalized_path(&name)?;
+        let mut archive_path = target.files.get(&normalized.to_lowercase());
+        if !has_anchor && archive_path.is_none_or(|path| path == &name) {
+            continue;
+        }
+        let current = existing_target(folder, &name)?.filter(|(_, info)| info.is_file());
+        if let Some(path) = archive_path {
+            let restored = normalized_path(path)?;
+            if normalized != restored {
+                let aliases_current = if let Some((current, _)) = &current {
+                    existing_target(folder, &restored)?
+                        .is_some_and(|(candidate, _)| &candidate == current)
+                } else {
+                    false
+                };
+                if !aliases_current {
+                    archive_path = None;
+                }
             }
-            Ok(_) => None,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                None
+            if archive_path.is_some() && restored != name {
+                remapped.insert(name.clone(), restored);
             }
-            Err(error) => return Err(error),
+        }
+        if !has_anchor {
+            continue;
+        }
+        let current = if let Some((path, _)) = current {
+            read_anchor_text(open_local_file(folder, &path)?)?
+        } else {
+            None
         };
-        let next = if let Some(path) = target.files.get(&lookup_key(&name.replace('\\', "/"))) {
+        let next = if let Some(path) = archive_path {
             let mut data = Vec::new();
             copy_archive_file(&mut target.archive, path, &mut data)?;
             if data.contains(&0) {
@@ -486,6 +532,14 @@ fn prepare_comments(
         )? {
             updates = Some(updated);
         }
+    }
+    if !remapped.is_empty()
+        && let Some(updated) =
+            comments::remap_files(updates.as_deref().unwrap_or(&original), |file| {
+                remapped.get(file).cloned()
+            })?
+    {
+        updates = Some(updated);
     }
     updates
         .map(|bytes| {
@@ -585,6 +639,109 @@ mod tests {
         assert_eq!(history.len(), 3);
         assert_eq!(history[1].root_file.as_deref(), Some("paper.tex"));
         assert!(history[1].files.contains(&"item/part.tex".into()));
+    }
+
+    #[test]
+    fn restores_case_only_changes_to_file_and_empty_folder_names() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        fs::create_dir(folder.join("Figures")).unwrap();
+        fs::write(folder.join("Notes.tex"), "Original").unwrap();
+        fs::write(folder.join("Document"), "Original file").unwrap();
+        let original = snapshot_project(root.path(), &project).unwrap();
+        fs::rename(folder.join("Figures"), folder.join("temporary")).unwrap();
+        fs::rename(folder.join("temporary"), folder.join("figures")).unwrap();
+        fs::remove_file(folder.join("Notes.tex")).unwrap();
+        fs::write(folder.join("notes.tex"), "Draft\nOriginal").unwrap();
+        fs::remove_file(folder.join("Document")).unwrap();
+        fs::create_dir(folder.join("document")).unwrap();
+        fs::write(folder.join("document/page.tex"), "New page").unwrap();
+        let case_aliases = folder.join("Notes.tex").is_file();
+        if case_aliases {
+            use comments::{CommentSelection, CommentUpdate, update_comments};
+            for selection in [
+                Some(CommentSelection {
+                    quote: "Original".into(),
+                    range: 6..14,
+                }),
+                None,
+            ] {
+                update_comments(
+                    root.path(),
+                    &project,
+                    CommentUpdate::Create {
+                        file: "notes.tex".into(),
+                        text: "Review".into(),
+                        selection,
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let restored = restore_project_version(root.path(), &project, &original.id).unwrap();
+        assert_eq!(restored.cleanup_pending, 0);
+
+        let tree = VersionTree::from_project(&folder).unwrap();
+        assert_eq!(tree.files, original.files);
+        assert_eq!(Some(tree.directories), original.directories);
+        assert_eq!(
+            fs::read_to_string(folder.join("Notes.tex")).unwrap(),
+            "Original"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("Document")).unwrap(),
+            "Original file"
+        );
+        if case_aliases {
+            let comments = comments::read_comments(root.path(), &project).unwrap();
+            assert_eq!(comments.len(), 2);
+            assert!(comments.iter().all(|comment| comment.file == "Notes.tex"));
+            assert_eq!(comments[0].source_position("Original"), Some((0, 0)));
+        }
+    }
+
+    #[test]
+    fn restores_inferred_parent_spelling_and_preserves_hidden_data() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        fs::create_dir(folder.join("Figures")).unwrap();
+        fs::write(folder.join("Figures/notes.tex"), "Original").unwrap();
+        let mut version = snapshot_project(root.path(), &project).unwrap();
+        version.directories = None;
+        let manifest = folder
+            .join(".refract-versions")
+            .join(format!("{}.json", version.id));
+        fs::write(manifest, serde_json::to_vec(&version).unwrap()).unwrap();
+        fs::rename(folder.join("Figures"), folder.join("temporary")).unwrap();
+        fs::rename(folder.join("temporary"), folder.join("figures")).unwrap();
+        fs::write(folder.join("figures/notes.tex"), "Changed").unwrap();
+        if folder.join("Figures").is_dir() {
+            let hidden = folder.join("figures/.keep");
+            fs::write(&hidden, "Private").unwrap();
+            let error = restore_project_version(root.path(), &project, &version.id)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("Hidden data"));
+            assert_eq!(fs::read_to_string(&hidden).unwrap(), "Private");
+            assert_eq!(
+                fs::read_to_string(folder.join("figures/notes.tex")).unwrap(),
+                "Changed"
+            );
+            fs::remove_file(hidden).unwrap();
+        }
+        let restored = restore_project_version(root.path(), &project, &version.id).unwrap();
+        assert_eq!(restored.cleanup_pending, 0);
+        assert_eq!(
+            VersionTree::from_project(&folder).unwrap().files,
+            version.files
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("Figures/notes.tex")).unwrap(),
+            "Original"
+        );
     }
 
     #[test]

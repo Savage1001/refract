@@ -28,7 +28,9 @@ Open an image from the file tree to view it in its tab. Open a project PDF in a 
 
 Under **Upload existing** in **Add to project**, choose **Upload file** or **Upload folder** to add items to the selected destination. Existing files at the destination are preserved.
 
-Use **Import** in the project library to open a ZIP archive. Select a root document when the archive has multiple candidates. **Import all** creates a separate project for each root in its own top-level folder.
+Use **Import** in the project library to open a ZIP archive. When the archive contains independent top-level project folders, selecting a root imports its folder and includes shared files from outside those folders. **Import all** creates a project for each root. If a shared path conflicts with a project path, Refract preserves the project path and places the shared copy in **Shared archive files**.
+
+An import can extract up to 1,000 MiB and 20,000 archive entries, including shared copies. If **Import all** exceeds either limit, import the roots individually.
 
 Open Comments to search discussions, add a file comment or comment on selected source, write replies, and resolve or reopen threads. Selecting a reference opens the file and moves the caret to the quoted source when the anchor can be located.
 
