@@ -11,8 +11,8 @@ use gpui_component::{
 };
 use refract_native::conversation::{
     Attachment, Conversation, ConversationDraft, ConversationId, ConversationSummary, Message,
-    Provider, create_conversation, list_conversations, load_conversation, load_conversation_draft,
-    read_conversation_image, rename_conversation,
+    Provider, create_conversation, delete_conversation, list_conversations, load_conversation,
+    load_conversation_draft, read_conversation_image, rename_conversation,
 };
 use refract_native::workspace_layout::Divider;
 use std::{cell::Cell, collections::HashMap, io, rc::Rc, time::Instant};
@@ -782,6 +782,59 @@ impl Library {
         }
     }
 
+    fn confirm_delete_chat(
+        &mut self,
+        id: ConversationId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sequence = self.project_open_sequence;
+        let answer = crate::prompt_view::open(
+            window,
+            cx,
+            "Delete chat?",
+            Some("This permanently deletes the saved conversation and its draft."),
+            "Delete chat",
+            Some("Cancel"),
+        );
+        cx.spawn_in(window, async move |library, cx| {
+            if answer.recv().await == Ok(true) {
+                let _ = library.update_in(cx, |library, window, cx| {
+                    if library.project_open_sequence == sequence {
+                        library.delete_chat(id, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn delete_chat(&mut self, id: ConversationId, window: &mut Window, cx: &mut Context<Self>) {
+        let writable = self.project_writes_ready() && self.navigation_after_save.is_none();
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        let pane = &mut selection.conversation;
+        if !writable || pane.load_task.is_some() || pane.running.is_some() {
+            pane.error = Some("Wait for the current operation before deleting a chat.".into());
+            cx.notify();
+            return;
+        }
+        match delete_conversation(&self.projects_dir, &selection.project, &id) {
+            Ok(()) => {
+                pane.error = None;
+                pane.title_jobs.remove(&id);
+                if pane.active == id {
+                    pane.composer = None;
+                    self.load_project_conversation(ConversationId::default(), window, cx);
+                }
+                self.refresh_conversation_list(cx);
+            }
+            Err(error) => pane.error = Some(format!("Could not delete chat. {error}")),
+        }
+        cx.notify();
+    }
+
     fn chat_actions(
         &self,
         row: &ConversationRow,
@@ -821,6 +874,8 @@ impl Library {
                     .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
                         let rename = id.clone();
                         let regenerate = id.clone();
+                        let delete = id.clone();
+                        let delete_library = library.clone();
                         let rename_library = library.clone();
                         let regenerate_library = library.clone();
                         menu.item(
@@ -843,6 +898,28 @@ impl Library {
                                         );
                                     });
                                 }),
+                        )
+                        .item(
+                            PopupMenuItem::element(|_, app| {
+                                let red = rgb(Palette::for_theme(app).error);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_color(red)
+                                    .child(
+                                        svg()
+                                            .path("refract/trash.svg")
+                                            .size(px(16.))
+                                            .text_color(red),
+                                    )
+                                    .child("Delete chat")
+                            })
+                            .on_click(move |_, window, app| {
+                                let _ = delete_library.update(app, |library, cx| {
+                                    library.confirm_delete_chat(delete.clone(), window, cx);
+                                });
+                            }),
                         )
                     }),
             )

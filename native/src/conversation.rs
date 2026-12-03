@@ -1,6 +1,6 @@
 use crate::{
     Project, is_project_id, open_local_file,
-    project_entries::checked_project_directory,
+    project_entries::{checked_project_directory, rename_without_replacement},
     project_management::{has_one_link, is_link},
     stage_file,
 };
@@ -158,7 +158,13 @@ pub fn list_conversations(
 ) -> io::Result<Vec<ConversationSummary>> {
     let root = checked_project_directory(projects_dir, project)?;
     let default = ConversationId::default();
-    let mut conversations = vec![load(&root, &default)?.summary(default, &root)];
+    let mut conversations = Vec::new();
+    let history_path = conversation_file(&root, &default, false)?;
+    if history_path.symlink_metadata().is_ok()
+        || draft::draft_path(&root, &default, false).is_ok_and(|path| path.exists())
+    {
+        conversations.push(load(&root, &default)?.summary(default, &root));
+    }
     let dir = match private_directory(&root, CHATS_DIRECTORY, false) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(conversations),
@@ -195,6 +201,61 @@ pub fn create_conversation(projects_dir: &Path, project: &Project) -> io::Result
         .persist_noclobber(path)
         .map_err(|error| error.error)?;
     Ok(id)
+}
+
+pub fn delete_conversation(
+    projects_dir: &Path,
+    project: &Project,
+    id: &ConversationId,
+) -> io::Result<()> {
+    let root = checked_project_directory(projects_dir, project)?;
+    let history = match conversation_file(&root, id, false) {
+        Ok(history) => Some(history),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let staged = match draft::draft_path(&root, id, false).and_then(|draft| {
+        let metadata = draft.symlink_metadata()?;
+        if !metadata.is_file() || is_link(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid chat draft",
+            ));
+        }
+        Ok(draft)
+    }) {
+        Ok(draft) => {
+            let parent = draft.parent().expect("draft path has a parent directory");
+            let directory = tempfile::tempdir_in(parent)?;
+            let staged_path = directory.path().join("draft.json");
+            match fs::rename(&draft, &staged_path) {
+                Ok(()) => Some((directory, draft, staged_path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(history) = history
+        && let Err(error) = fs::remove_file(history)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        if let Some((directory, draft, staged_path)) = staged
+            && let Err(restore) = rename_without_replacement(&staged_path, &draft)
+        {
+            let preserved = directory.keep();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}. Could not restore the draft: {restore}. Draft saved in {}",
+                    preserved.display()
+                ),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn rename_conversation(
@@ -336,19 +397,76 @@ mod tests {
     use crate::create_project;
 
     #[test]
+    fn deleting_saved_chats_removes_their_drafts_and_preserves_other_chats() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let other = create_conversation(root.path(), &project).unwrap();
+        for id in [
+            ConversationId::default(),
+            create_conversation(root.path(), &project).unwrap(),
+        ] {
+            rename_conversation(root.path(), &project, &id, "Delete me").unwrap();
+            let draft = ConversationDraft {
+                text: "Draft".into(),
+                ..Default::default()
+            };
+            save_conversation_draft(root.path(), &project, &id, &draft).unwrap();
+            delete_conversation(root.path(), &project, &id).unwrap();
+            assert!(
+                load_conversation_draft(root.path(), &project, &id)
+                    .unwrap()
+                    .text
+                    .is_empty()
+            );
+            assert!(
+                list_conversations(root.path(), &project)
+                    .unwrap()
+                    .iter()
+                    .all(|chat| chat.id != id)
+            );
+        }
+        assert_eq!(
+            list_conversations(root.path(), &project).unwrap()[0].id,
+            other
+        );
+    }
+
+    #[test]
+    fn failed_history_removal_preserves_the_chat_draft() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let id = ConversationId::default();
+        let history = root.path().join(&project.id).join(".refract-chat.json");
+        fs::create_dir(history).unwrap();
+        let draft = ConversationDraft {
+            text: "Keep this".into(),
+            ..Default::default()
+        };
+        save_conversation_draft(root.path(), &project, &id, &draft).unwrap();
+        assert!(delete_conversation(root.path(), &project, &id).is_err());
+        assert_eq!(
+            load_conversation_draft(root.path(), &project, &id)
+                .unwrap()
+                .text,
+            draft.text
+        );
+    }
+
+    #[test]
     fn reads_existing_conversation_files_without_altering_provider_or_messages() {
         let root = tempfile::tempdir().unwrap();
         let project = create_project(root.path(), "Paper").unwrap();
         let default = ConversationId::default();
         let folder = root.path().join(&project.id);
-        assert_eq!(
-            list_conversations(root.path(), &project).unwrap()[0].title,
-            "Chat"
+        assert!(
+            list_conversations(root.path(), &project)
+                .unwrap()
+                .is_empty()
         );
         assert!(!folder.join(".refract-chat.json").exists());
         let id = create_conversation(root.path(), &project).unwrap();
         assert_eq!(
-            list_conversations(root.path(), &project).unwrap()[1].title,
+            list_conversations(root.path(), &project).unwrap()[0].title,
             "New chat"
         );
         let path = folder
@@ -357,7 +475,7 @@ mod tests {
         let record = json!({"sessionId":"session", "provider":"opencode", "handoffPending":true, "messages":[{"role":"user", "text":"Explain", "metadata":7}, {"role":"handoff","from":"codex","to":"opencode","status":"pending"}]});
         fs::write(&path, record.to_string()).unwrap();
         assert_eq!(
-            list_conversations(root.path(), &project).unwrap()[1].title,
+            list_conversations(root.path(), &project).unwrap()[0].title,
             "Explain"
         );
         rename_conversation(root.path(), &project, &id, "  Review  ").unwrap();

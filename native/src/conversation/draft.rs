@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const DRAFTS_DIRECTORY: &str = ".refract-native-drafts";
@@ -21,20 +21,23 @@ pub struct ConversationDraft {
     pub provider: Option<String>,
 }
 
+pub(super) fn draft_path(root: &Path, id: &ConversationId, create: bool) -> io::Result<PathBuf> {
+    Ok(private_directory(root, DRAFTS_DIRECTORY, create)?.join(format!("{}.json", id.as_str())))
+}
+
 pub fn load_conversation_draft(
     projects_dir: &Path,
     project: &Project,
     id: &ConversationId,
 ) -> io::Result<ConversationDraft> {
     let root = checked_project_directory(projects_dir, project)?;
-    let dir = match private_directory(&root, DRAFTS_DIRECTORY, false) {
-        Ok(dir) => dir,
+    let path = match draft_path(&root, id, false) {
+        Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(ConversationDraft::default());
         }
         Err(error) => return Err(error),
     };
-    let path = dir.join(format!("{}.json", id.as_str()));
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {}
         Ok(_) => return Err(invalid_draft()),
@@ -43,7 +46,10 @@ pub fn load_conversation_draft(
         }
         Err(error) => return Err(error),
     }
-    let file = open_local_file(&dir, &path)?;
+    let file = open_local_file(
+        path.parent().expect("draft path has a parent directory"),
+        &path,
+    )?;
     if !has_one_link(&file)? || file.metadata()?.len() > DRAFT_LIMIT {
         return Err(invalid_draft());
     }
@@ -67,9 +73,9 @@ pub fn save_conversation_draft(
         return Err(invalid_draft());
     }
     let root = checked_project_directory(projects_dir, project)?;
-    let dir = private_directory(&root, DRAFTS_DIRECTORY, true)?;
-    let path = dir.join(format!("{}.json", id.as_str()));
-    let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+    let path = draft_path(&root, id, true)?;
+    let dir = path.parent().expect("draft path has a parent directory");
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
     staged.write_all(&content)?;
     private_directory(&root, DRAFTS_DIRECTORY, false)?;
     staged
