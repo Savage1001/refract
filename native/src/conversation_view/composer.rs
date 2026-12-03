@@ -142,6 +142,19 @@ impl Library {
         {
             Ok(()) => {
                 composer.dirty = false;
+                if pane.sidebar_open
+                    && pane.active == super::ConversationId::default()
+                    && (pane.list_task.is_some()
+                        || !pane
+                            .rows
+                            .as_ref()
+                            .and_then(|rows| rows.as_ref().ok())
+                            .is_some_and(|rows| {
+                                rows.iter().any(|row| row.summary.id == pane.active)
+                            }))
+                {
+                    self.refresh_conversation_list(cx);
+                }
                 true
             }
             Err(error) => {
