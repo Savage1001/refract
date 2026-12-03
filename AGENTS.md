@@ -18,6 +18,8 @@ Every future Windows installer, including stable releases, prereleases, and upda
 
 Run the full lifecycle test suite for stable releases. Prereleases require targeted tests covering their new functionality and included changes; the full lifecycle suite is not required.
 
+Open pull requests from the pushed feature branch by specifying it as the head and the intended target as the base. The active thread can stay in its current checkout. If the PR tool requires a thread-bound branch, use GitHub?s pull request API with an explicit head and base.
+
 If all CI checks for a PR have passed and another PR subsequently merges into GitHub `main`, review the intervening changes before merging. Reuse the passing CI results if the PR head is unchanged, the intervening changes are unrelated, and GitHub permits the merge. Rerun CI against the updated base if an intervening PR affects the same code or behavior, changes shared dependencies or test infrastructure relevant to the PR, could resolve an issue the PR addresses, or has an uncertain impact. Wait for CI to pass before merging.
 
 Do not include private email addresses, other nonpublic personal information, credentials, or secrets in commits or pull requests, including commit author and committer metadata, messages, file contents, titles, and descriptions. Use the owner's GitHub-provided noreply address for commit metadata. Check the staged changes and author identity before committing, and check pull request content before submission.
