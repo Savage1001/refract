@@ -142,18 +142,17 @@ impl Library {
         {
             Ok(()) => {
                 composer.dirty = false;
-                if pane.sidebar_open
-                    && pane.active == super::ConversationId::default()
-                    && (pane.list_task.is_some()
-                        || !pane
-                            .rows
-                            .as_ref()
-                            .and_then(|rows| rows.as_ref().ok())
-                            .is_some_and(|rows| {
-                                rows.iter().any(|row| row.summary.id == pane.active)
-                            }))
-                {
-                    self.refresh_conversation_list(cx);
+                if pane.sidebar_open {
+                    let updated = pane.list_task.is_none()
+                        && self
+                            .projects_dir
+                            .join(&selection.project.id)
+                            .canonicalize()
+                            .is_ok_and(|root| pane.update_draft_row(&root, &draft, cx));
+                    if !updated {
+                        self.refresh_conversation_list(cx);
+                    }
+                    cx.notify();
                 }
                 true
             }

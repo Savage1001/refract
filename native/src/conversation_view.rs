@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
-    WindowExt,
+    Icon, WindowExt,
     input::{Input, InputEvent, InputState, SelectAll},
     tooltip::Tooltip,
 };
@@ -165,6 +165,38 @@ impl ConversationPane {
             self.scroll.scroll_to_bottom();
         }
         self.history = Some(history);
+    }
+
+    fn update_draft_row(
+        &mut self,
+        root: &std::path::Path,
+        draft: &ConversationDraft,
+        cx: &mut Context<Library>,
+    ) -> bool {
+        let (Some(history), Some(Ok(rows))) = (&self.history, &mut self.rows) else {
+            return false;
+        };
+        let summary = history.draft_summary(self.active.clone(), root, draft);
+        let previous = rows.iter().position(|row| row.summary.id == self.active);
+        if let Some(summary) = summary {
+            if let Some(index) = previous {
+                rows[index].summary = summary;
+            } else {
+                rows.push(ConversationRow {
+                    summary,
+                    rename_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+                });
+            }
+            rows.sort_by_key(|row| {
+                (
+                    row.summary.pin_order.unwrap_or(usize::MAX),
+                    std::cmp::Reverse(row.summary.last_activity),
+                )
+            });
+        } else if let Some(index) = previous {
+            rows.remove(index);
+        }
+        true
     }
 
     fn set_rows(
@@ -747,63 +779,95 @@ impl Library {
         match &pane.rows {
             None => list.child("Loading chats…"),
             Some(Err(error)) => list.child(format!("Couldn’t list chats. {error}")),
-            Some(Ok(rows)) => list.children([true, false].into_iter().map(|pinned| {
-                let label = if pinned { "Pinned" } else { "Recent" };
-                div()
-                    .child(
-                        div()
-                            .id(label)
-                            .debug_selector(move || format!("chat-section/{label}"))
-                            .px_2()
-                            .py_1()
-                            .text_sm()
-                            .child(label)
-                            .drag_over::<ChatDrag>(move |style, _, _, _| {
-                                style.bg(rgb(palette.selection))
-                            })
-                            .on_drop(cx.listener(move |library, drag: &ChatDrag, _, cx| {
-                                if library.project_open_sequence == drag.project_sequence {
-                                    let action = if pinned {
-                                        ChatSidebarAction::PinFirst
-                                    } else {
-                                        ChatSidebarAction::Unpin
-                                    };
-                                    library.change_chat_sidebar(&drag.id, action, cx);
-                                }
-                            })),
-                    )
-                    .children(
-                        rows.iter()
-                            .filter(|row| row.summary.pin_order.is_some() == pinned)
-                            .map(|row| self.conversation_row(pane, row, now, window, palette, cx)),
-                    )
-                    .when(
-                        pinned && rows.iter().any(|row| row.summary.pin_order.is_some()),
-                        |section| {
-                            section.child(
-                                div()
-                                    .id("pinned-end")
-                                    .h(px(10.))
-                                    .drag_over::<ChatDrag>(move |style, _, _, _| {
-                                        style.bg(rgb(palette.selection))
-                                    })
-                                    .on_drop(cx.listener(
-                                        move |library, drag: &ChatDrag, _, cx| {
-                                            if library.project_open_sequence
-                                                == drag.project_sequence
-                                            {
-                                                library.change_chat_sidebar(
-                                                    &drag.id,
-                                                    ChatSidebarAction::PinLast,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                            )
-                        },
-                    )
-            })),
+            Some(Ok(rows)) => list
+                .when(
+                    rows.iter().any(|row| row.summary.draft_preview.is_some()),
+                    |list| {
+                        list.child(
+                            div()
+                                .id("drafts-section")
+                                .debug_selector(|| "chat-section/Drafts".into())
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Drafts"),
+                        )
+                        .children(
+                            rows.iter()
+                                .filter(|row| row.summary.draft_preview.is_some())
+                                .map(|row| {
+                                    self.conversation_row(pane, row, now, window, palette, cx)
+                                }),
+                        )
+                    },
+                )
+                .children([true, false].into_iter().map(|pinned| {
+                    let label = if pinned { "Pinned" } else { "Recent" };
+                    div()
+                        .child(
+                            div()
+                                .id(label)
+                                .debug_selector(move || format!("chat-section/{label}"))
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .child(label)
+                                .drag_over::<ChatDrag>(move |style, _, _, _| {
+                                    style.bg(rgb(palette.selection))
+                                })
+                                .on_drop(cx.listener(move |library, drag: &ChatDrag, _, cx| {
+                                    if library.project_open_sequence == drag.project_sequence {
+                                        let action = if pinned {
+                                            ChatSidebarAction::PinFirst
+                                        } else {
+                                            ChatSidebarAction::Unpin
+                                        };
+                                        library.change_chat_sidebar(&drag.id, action, cx);
+                                    }
+                                })),
+                        )
+                        .children(
+                            rows.iter()
+                                .filter(|row| {
+                                    row.summary.draft_preview.is_none()
+                                        && row.summary.pin_order.is_some() == pinned
+                                })
+                                .map(|row| {
+                                    self.conversation_row(pane, row, now, window, palette, cx)
+                                }),
+                        )
+                        .when(
+                            pinned
+                                && rows.iter().any(|row| {
+                                    row.summary.pin_order.is_some()
+                                        && row.summary.draft_preview.is_none()
+                                }),
+                            |section| {
+                                section.child(
+                                    div()
+                                        .id("pinned-end")
+                                        .h(px(10.))
+                                        .drag_over::<ChatDrag>(move |style, _, _, _| {
+                                            style.bg(rgb(palette.selection))
+                                        })
+                                        .on_drop(cx.listener(
+                                            move |library, drag: &ChatDrag, _, cx| {
+                                                if library.project_open_sequence
+                                                    == drag.project_sequence
+                                                {
+                                                    library.change_chat_sidebar(
+                                                        &drag.id,
+                                                        ChatSidebarAction::PinLast,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        )),
+                                )
+                            },
+                        )
+                })),
         }
     }
 
@@ -845,6 +909,13 @@ impl Library {
             .items_center()
             .gap(px(7.))
             .pr(px(26.))
+            .when(row.summary.draft_preview.is_some(), |header| {
+                header.child(
+                    Icon::empty()
+                        .path("refract/pencil.svg")
+                        .text_color(rgb(palette.warning)),
+                )
+            })
             .child(
                 div()
                     .size(px(CHAT_CARD_ACTION_SIZE))
@@ -921,7 +992,10 @@ impl Library {
                 .gap(px(8.))
                 .child(header)
                 .child(chat_card_title(
-                    row.summary.title.clone(),
+                    row.summary
+                        .draft_preview
+                        .clone()
+                        .unwrap_or_else(|| row.summary.title.clone()),
                     palette,
                     shimmer,
                 )),
@@ -990,7 +1064,7 @@ impl Library {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         use gpui_component::{
-            Icon, Sizable,
+            Sizable,
             button::{Button, ButtonVariants},
             menu::{DropdownMenu, PopupMenuItem},
         };
@@ -1806,13 +1880,27 @@ mod tests {
         cx.refresh().unwrap();
         let created = cx.update(|_, app| {
             let chat = &library.read(app).selection.as_ref().unwrap().conversation;
-            assert_eq!(chat.rows.as_ref().unwrap().as_ref().unwrap().len(), 3);
+            assert_eq!(chat.rows.as_ref().unwrap().as_ref().unwrap().len(), 2);
             assert_ne!(chat.active, existing);
             assert_ne!(chat.active, ConversationId::default());
             chat.active.clone()
         });
-        let actions = cx.debug_bounds("active-chat-actions").unwrap().center();
-        cx.simulate_click(actions, Modifiers::none());
+        cx.update(|window, app| {
+            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let input = &chat.composer.as_ref().unwrap().input;
+            window.focus(&input.read(app).focus_handle(app), app);
+        });
+        cx.simulate_input("Unsent prompt");
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                assert!(view.flush_chat_draft(cx));
+            })
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-section/Drafts").is_some());
+        let rename = cx.debug_bounds("active-chat-actions").unwrap().center();
+        cx.simulate_click(rename, Modifiers::none());
         cx.refresh().unwrap();
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
