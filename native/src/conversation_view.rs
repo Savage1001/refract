@@ -28,6 +28,9 @@ use composer::Composer;
 pub(super) use composer::init;
 use thumbnails::{AttachmentPreviews, ConversationThumbnails};
 
+const CHAT_CARD_ICON_SIZE: f32 = 24.;
+const CHAT_CARD_TOP_INSET: f32 = 10.;
+
 #[derive(Default)]
 pub(super) struct ConversationPane {
     pub(super) sidebar_open: bool,
@@ -714,13 +717,14 @@ impl Library {
                         .items_center()
                         .gap(px(7.))
                         .pr(px(26.))
-                        .child(
-                            div().size(px(24.)).flex_none().children(
-                                row.summary
-                                    .provider
-                                    .map(|provider| models::provider_logo(provider, 24., palette)),
-                            ),
-                        )
+                        .child(div().size(px(CHAT_CARD_ICON_SIZE)).flex_none().children(
+                            row.summary.provider.map(|provider| {
+                                models::provider_logo(provider, CHAT_CARD_ICON_SIZE, palette)
+                                    .when(active, |logo| {
+                                        logo.debug_selector(|| "active-chat-logo".into())
+                                    })
+                            }),
+                        ))
                         .child(
                             div()
                                 .flex_1()
@@ -759,7 +763,8 @@ impl Library {
                         .min_w(px(0.))
                         .rounded(px(12.))
                         .px(px(12.))
-                        .py(px(10.))
+                        .pt(px(CHAT_CARD_TOP_INSET))
+                        .pb(px(10.))
                         .flex()
                         .flex_col()
                         .gap(px(8.))
@@ -801,13 +806,14 @@ impl Library {
                 }
             })
             .absolute()
-            .top(px(9.))
+            .top(px(CHAT_CARD_TOP_INSET))
             .right(px(8.))
             .child(
                 Button::new("chat-actions")
                     .track_focus(&row.rename_focus)
                     .ghost()
                     .small()
+                    .size(px(CHAT_CARD_ICON_SIZE))
                     .icon(Icon::empty().path("refract/ellipsis.svg"))
                     .accessibility_label(format!("Actions for {}", row.summary.title))
                     .tooltip("Chat actions")
@@ -1439,6 +1445,14 @@ mod tests {
                 px(12.)
             );
         });
+        let actions = cx.debug_bounds("active-chat-actions").unwrap();
+        cx.simulate_mouse_move(actions.center(), gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let logo = cx.debug_bounds("active-chat-logo").unwrap();
+        let actions = cx.debug_bounds("active-chat-actions").unwrap();
+        assert_eq!(logo.size, gpui::size(px(24.), px(24.)));
+        assert_eq!(logo.size, actions.size);
+        assert_eq!(logo.top(), actions.top());
         assert_eq!(cx.update(sidebar_opacity), Some(0.8));
         cx.update(|window, app| {
             let chat = &library.read(app).selection.as_ref().unwrap().conversation;
