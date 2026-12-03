@@ -202,7 +202,7 @@ impl Library {
                 svg()
                     .path("refract/folder-plus.svg")
                     .size(px(18.))
-                    .text_color(rgb(palette.text)),
+                    .text_color(rgb(palette.muted)),
             )
             .on_click(
                 cx.listener(|library, _, window, cx| library.edit_project_folder(None, window, cx)),

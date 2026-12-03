@@ -55,7 +55,6 @@ impl Library {
 
     fn import_project_button(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
         let enabled = self.can_create_project();
-        let foreground = rgb(if enabled { palette.text } else { palette.muted });
         div()
             .id("import-zip")
             .test_support()
@@ -75,7 +74,7 @@ impl Library {
                 svg()
                     .path("refract/import.svg")
                     .size(px(18.))
-                    .text_color(foreground),
+                    .text_color(rgb(palette.muted)),
             )
             .when(!enabled, |button| button.opacity(0.5))
             .when(enabled, |button| {

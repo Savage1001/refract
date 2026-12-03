@@ -530,7 +530,7 @@ impl Library {
                 svg()
                     .path("refract/settings.svg")
                     .size(px(20.))
-                    .text_color(rgb(palette.text)),
+                    .text_color(rgb(palette.muted)),
             )
             .on_click(cx.listener(|library, _, window, cx| library.open_settings(window, cx)))
             .on_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
