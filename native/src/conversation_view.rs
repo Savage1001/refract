@@ -10,9 +10,10 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use refract_native::conversation::{
-    Attachment, Conversation, ConversationDraft, ConversationId, ConversationSummary, Message,
-    Provider, create_conversation, delete_conversation, list_conversations, load_conversation,
-    load_conversation_draft, read_conversation_image, rename_conversation,
+    Attachment, ChatSidebarAction, Conversation, ConversationDraft, ConversationId,
+    ConversationSummary, Message, Provider, create_conversation, delete_conversation,
+    list_conversations, load_conversation, load_conversation_draft, read_conversation_image,
+    rename_conversation, update_chat_sidebar,
 };
 use refract_native::workspace_layout::Divider;
 use std::{cell::Cell, collections::HashMap, io, rc::Rc, time::Instant};
@@ -59,6 +60,26 @@ pub(super) struct ConversationPane {
     running: Option<RunningTurn>,
     announcement: Option<&'static str>,
     error: Option<String>,
+}
+
+#[derive(Clone)]
+struct ChatDrag {
+    id: ConversationId,
+    title: String,
+    project_sequence: u64,
+}
+
+impl gpui::Render for ChatDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_theme(cx);
+        div()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(palette.surface))
+            .text_color(rgb(palette.text))
+            .child(self.title.clone())
+    }
 }
 
 struct ConversationRow {
@@ -334,6 +355,16 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_chat(id, false, window, cx);
+    }
+
+    fn load_chat(
+        &mut self,
+        id: ConversationId,
+        remember_open: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_chat_draft(cx);
         let Some(selection) = &mut self.selection else {
             return;
@@ -375,7 +406,10 @@ impl Library {
                     }
                     match result {
                         Ok(history) => {
-                            pane.display(id, history, draft, window, cx);
+                            pane.display(id.clone(), history, draft, window, cx);
+                            if remember_open {
+                                library.change_chat_sidebar(&id, ChatSidebarAction::Open, cx);
+                            }
                             if cfg!(not(all(test, feature = "ui-tests"))) {
                                 library.prepare_model_picker(window, cx);
                             }
@@ -676,6 +710,25 @@ impl Library {
             )
     }
 
+    fn change_chat_sidebar(
+        &mut self,
+        id: &ConversationId,
+        action: ChatSidebarAction<'_>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        match update_chat_sidebar(&self.projects_dir, &selection.project, id, action) {
+            Ok(()) => self.refresh_conversation_list(cx),
+            Err(error) => {
+                selection.conversation.error =
+                    Some(format!("Could not update chat order. {error}"));
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn conversation_list(
         &self,
         selection: &Selection,
@@ -694,99 +747,186 @@ impl Library {
         match &pane.rows {
             None => list.child("Loading chats…"),
             Some(Err(error)) => list.child(format!("Couldn’t list chats. {error}")),
-            Some(Ok(rows)) => list.children(rows.iter().map(|row| {
-                let id = &row.summary.id;
-                let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
-                let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
-                if let Some(draft) = pane.draft.as_ref().filter(|draft| &draft.id == id) {
-                    return row_div
-                        .capture_key_down(cx.listener(
-                            |library, event: &KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "escape" {
-                                    cx.stop_propagation();
-                                    library.finish_conversation_name(false, true, window, cx);
-                                }
-                            },
-                        ))
-                        .child(Input::new(&draft.input));
-                }
-                let open = id.clone();
-                let title_job = pane.title_jobs.get(id);
-                let shimmer = title_job
-                    .filter(|_| !cx.reduce_motion() && window.is_visible())
-                    .map(|job| {
-                        window.request_animation_frame();
-                        job.started_at
-                    });
-                let active = pane.active == *id;
-                let header =
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .pr(px(26.))
-                        .child(
-                            div()
-                                .size(px(CHAT_CARD_ACTION_SIZE))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .children(row.summary.provider.map(|provider| {
-                                    models::provider_logo(provider, CHAT_CARD_LOGO_SIZE, palette)
-                                        .when(active, |logo| {
-                                            logo.debug_selector(|| "active-chat-logo".into())
-                                        })
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .children(row.summary.last_activity.map(|activity| {
-                            div().flex_none().child(chat_timestamp(activity, now))
-                        }));
-                row_div
-                    .relative()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        palette.input_border
-                    } else {
-                        palette.border
-                    }))
-                    .bg(rgb(if active {
-                        palette.selection
-                    } else {
-                        palette.surface
-                    }))
+            Some(Ok(rows)) => list.children([true, false].into_iter().map(|pinned| {
+                let label = if pinned { "Pinned" } else { "Recent" };
+                div()
                     .child(
-                        chat_button("open-chat", palette, cx, move |library, window, cx| {
-                            if library.entry_write_task.is_none() {
-                                library.load_project_conversation(open.clone(), window, cx);
-                            }
-                        })
-                        .aria_label(row.summary.title.clone())
-                        .debug_selector({
-                            let id = id.clone();
-                            move || format!("open-chat/{}", id.as_str())
-                        })
-                        .flex_1()
-                        .min_w(px(0.))
-                        .rounded(px(12.))
-                        .px(px(12.))
-                        .pt(px(CHAT_CARD_TOP_INSET))
-                        .pb(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(header)
-                        .child(chat_card_title(
-                            row.summary.title.clone(),
-                            palette,
-                            shimmer,
-                        )),
+                        div()
+                            .id(label)
+                            .debug_selector(move || format!("chat-section/{label}"))
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .child(label)
+                            .drag_over::<ChatDrag>(move |style, _, _, _| {
+                                style.bg(rgb(palette.selection))
+                            })
+                            .on_drop(cx.listener(move |library, drag: &ChatDrag, _, cx| {
+                                if library.project_open_sequence == drag.project_sequence {
+                                    let action = if pinned {
+                                        ChatSidebarAction::PinFirst
+                                    } else {
+                                        ChatSidebarAction::Unpin
+                                    };
+                                    library.change_chat_sidebar(&drag.id, action, cx);
+                                }
+                            })),
                     )
-                    .child(self.chat_actions(row, active, title_job.is_some(), cx))
+                    .children(
+                        rows.iter()
+                            .filter(|row| row.summary.pin_order.is_some() == pinned)
+                            .map(|row| self.conversation_row(pane, row, now, window, palette, cx)),
+                    )
+                    .when(
+                        pinned && rows.iter().any(|row| row.summary.pin_order.is_some()),
+                        |section| {
+                            section.child(
+                                div()
+                                    .id("pinned-end")
+                                    .h(px(10.))
+                                    .drag_over::<ChatDrag>(move |style, _, _, _| {
+                                        style.bg(rgb(palette.selection))
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |library, drag: &ChatDrag, _, cx| {
+                                            if library.project_open_sequence
+                                                == drag.project_sequence
+                                            {
+                                                library.change_chat_sidebar(
+                                                    &drag.id,
+                                                    ChatSidebarAction::PinLast,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                            )
+                        },
+                    )
             })),
         }
+    }
+
+    fn conversation_row(
+        &self,
+        pane: &ConversationPane,
+        row: &ConversationRow,
+        now: chrono::DateTime<chrono::Local>,
+        window: &Window,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let pinned = row.summary.pin_order.is_some();
+        let sequence = self.project_open_sequence;
+        let id = &row.summary.id;
+        let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
+        let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
+        if let Some(draft) = pane.draft.as_ref().filter(|draft| &draft.id == id) {
+            return row_div
+                .capture_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        library.finish_conversation_name(false, true, window, cx);
+                    }
+                }))
+                .child(Input::new(&draft.input));
+        }
+        let open = id.clone();
+        let title_job = pane.title_jobs.get(id);
+        let shimmer = title_job
+            .filter(|_| !cx.reduce_motion() && window.is_visible())
+            .map(|job| {
+                window.request_animation_frame();
+                job.started_at
+            });
+        let active = pane.active == *id;
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .pr(px(26.))
+            .child(
+                div()
+                    .size(px(CHAT_CARD_ACTION_SIZE))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(row.summary.provider.map(|provider| {
+                        models::provider_logo(provider, CHAT_CARD_LOGO_SIZE, palette)
+                            .when(active, |logo| {
+                                logo.debug_selector(|| "active-chat-logo".into())
+                            })
+                    })),
+            )
+            .child(div().flex_1())
+            .children(
+                row.summary
+                    .last_activity
+                    .map(|activity| div().flex_none().child(chat_timestamp(activity, now))),
+            );
+        let target = id.clone();
+        row_div
+            .drag_over::<ChatDrag>(move |style, _, _, _| style.border_color(rgb(palette.text)))
+            .on_drop(cx.listener(move |library, drag: &ChatDrag, _, cx| {
+                if library.project_open_sequence == drag.project_sequence {
+                    let action = if pinned {
+                        ChatSidebarAction::MoveTo(&target)
+                    } else {
+                        ChatSidebarAction::Unpin
+                    };
+                    library.change_chat_sidebar(&drag.id, action, cx);
+                }
+            }))
+            .relative()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(if active {
+                palette.input_border
+            } else {
+                palette.border
+            }))
+            .bg(rgb(if active {
+                palette.selection
+            } else {
+                palette.surface
+            }))
+            .child(
+                chat_button("open-chat", palette, cx, move |library, window, cx| {
+                    if library.entry_write_task.is_none() {
+                        library.load_chat(open.clone(), true, window, cx);
+                    }
+                })
+                .on_drag(
+                    ChatDrag {
+                        id: id.clone(),
+                        title: row.summary.title.clone(),
+                        project_sequence: sequence,
+                    },
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+                .aria_label(row.summary.title.clone())
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("open-chat/{}", id.as_str())
+                })
+                .flex_1()
+                .min_w(px(0.))
+                .rounded(px(12.))
+                .px(px(12.))
+                .pt(px(CHAT_CARD_TOP_INSET))
+                .pb(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(header)
+                .child(chat_card_title(
+                    row.summary.title.clone(),
+                    palette,
+                    shimmer,
+                )),
+            )
+            .child(self.chat_actions(row, active, title_job.is_some(), cx))
     }
 
     fn confirm_delete_chat(
@@ -856,6 +996,8 @@ impl Library {
         };
         let id = row.summary.id.clone();
         let library = cx.weak_entity();
+        let pinned = row.summary.pin_order.is_some();
+        let sequence = self.project_open_sequence;
         div()
             .id("chat-actions-wrapper")
             .debug_selector(move || {
@@ -886,7 +1028,25 @@ impl Library {
                         let delete_library = library.clone();
                         let rename_library = library.clone();
                         let regenerate_library = library.clone();
+                        let pin = id.clone();
+                        let pin_library = library.clone();
                         menu.item(
+                            PopupMenuItem::new(if pinned { "Unpin chat" } else { "Pin chat" })
+                                .icon(Icon::empty().path("refract/pin.svg"))
+                                .on_click(move |_, _, app| {
+                                    let _ = pin_library.update(app, |library, cx| {
+                                        let action = if pinned {
+                                            ChatSidebarAction::Unpin
+                                        } else {
+                                            ChatSidebarAction::PinFirst
+                                        };
+                                        if library.project_open_sequence == sequence {
+                                            library.change_chat_sidebar(&pin, action, cx);
+                                        }
+                                    });
+                                }),
+                        )
+                        .item(
                             PopupMenuItem::new("Rename")
                                 .icon(Icon::empty().path("refract/pencil.svg"))
                                 .on_click(move |_, window, app| {
@@ -1651,10 +1811,41 @@ mod tests {
             assert_ne!(chat.active, ConversationId::default());
             chat.active.clone()
         });
-        let rename = cx.debug_bounds("active-chat-actions").unwrap().center();
-        cx.simulate_click(rename, Modifiers::none());
+        let actions = cx.debug_bounds("active-chat-actions").unwrap().center();
+        cx.simulate_click(actions, Modifiers::none());
         cx.refresh().unwrap();
         cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            list_conversations(&projects, &project).unwrap()[0].pin_order,
+            Some(0)
+        );
+
+        let source = cx
+            .debug_bounds("open-chat/ed02e1d3-c2c1-4bb2-94aa-966d9275ed14")
+            .unwrap()
+            .center();
+        let target = cx.debug_bounds("chat-section/Pinned").unwrap().center();
+        cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            source + gpui::point(px(0.), px(-8.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            list_conversations(&projects, &project).unwrap()[0].id,
+            existing
+        );
+
+        let actions = cx.debug_bounds("active-chat-actions").unwrap().center();
+        cx.simulate_click(actions, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("down down enter");
         cx.refresh().unwrap();
         cx.simulate_input("Literature review");
         cx.simulate_keystrokes("enter");
