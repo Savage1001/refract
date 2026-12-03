@@ -60,6 +60,7 @@ pub struct ConversationSummary {
     pub title: String,
     pub provider: Option<Provider>,
     pub last_activity: Option<SystemTime>,
+    pub pin_order: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -145,6 +146,7 @@ impl Conversation {
                 .as_deref()
                 .and_then(|value| Provider::parse(value).ok()),
             last_activity,
+            pin_order: None,
         }
     }
 }
@@ -185,7 +187,7 @@ pub fn list_conversations(
         Err(error) => return Err(error),
     };
     let mut named = Vec::new();
-    for file in fs::read_dir(dir)? {
+    for file in fs::read_dir(&dir)? {
         let file = file?;
         let name = file.file_name();
         if let Some(id) = name
@@ -200,8 +202,126 @@ pub fn list_conversations(
     for id in named {
         conversations.push(load(&root, &id)?.summary(id, &root));
     }
-    conversations.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
+    match read_sidebar(&root, &sidebar_path(&dir)) {
+        Ok(sidebar) => {
+            for chat in &mut conversations {
+                chat.pin_order = sidebar.pinned.iter().position(|id| id == chat.id.as_str());
+                chat.last_activity = chat
+                    .last_activity
+                    .max(sidebar.opened.get(chat.id.as_str()).copied());
+            }
+        }
+        Err(error) => eprintln!("Could not read chat sidebar metadata: {error}"),
+    }
+    conversations.sort_by_key(|chat| {
+        (
+            chat.pin_order.unwrap_or(usize::MAX),
+            std::cmp::Reverse(chat.last_activity),
+        )
+    });
     Ok(conversations)
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct ChatSidebar {
+    pinned: Vec<String>,
+    opened: std::collections::BTreeMap<String, SystemTime>,
+}
+
+fn sidebar_path(directory: &Path) -> PathBuf {
+    directory.join("sidebar.json")
+}
+
+fn read_sidebar(root: &Path, path: &Path) -> io::Result<ChatSidebar> {
+    match read_conversation(root, path, &ConversationId::default())? {
+        Some(data) => Ok(serde_json::from_slice(&data)?),
+        None => Ok(ChatSidebar::default()),
+    }
+}
+
+pub enum ChatSidebarAction<'a> {
+    Open,
+    PinFirst,
+    PinLast,
+    MoveTo(&'a ConversationId),
+    Unpin,
+    Remove,
+}
+
+pub fn update_chat_sidebar(
+    projects_dir: &Path,
+    project: &Project,
+    id: &ConversationId,
+    action: ChatSidebarAction<'_>,
+) -> io::Result<()> {
+    let root = checked_project_directory(projects_dir, project)?;
+    let directory = match private_directory(
+        &root,
+        CHATS_DIRECTORY,
+        !matches!(action, ChatSidebarAction::Remove),
+    ) {
+        Err(error)
+            if matches!(action, ChatSidebarAction::Remove)
+                && error.kind() == io::ErrorKind::NotFound =>
+        {
+            return Ok(());
+        }
+        result => result?,
+    };
+    let path = sidebar_path(&directory);
+    let mut sidebar = read_sidebar(&root, &path)?;
+    let pinned = &mut sidebar.pinned;
+    let id = id.as_str();
+    match action {
+        ChatSidebarAction::Open => {
+            sidebar.opened.insert(id.to_owned(), SystemTime::now());
+        }
+        ChatSidebarAction::PinFirst | ChatSidebarAction::PinLast => {
+            pinned.retain(|entry| entry != id);
+            let index = if matches!(action, ChatSidebarAction::PinFirst) {
+                0
+            } else {
+                pinned.len()
+            };
+            pinned.insert(index, id.to_owned());
+        }
+        ChatSidebarAction::MoveTo(target) => {
+            if id == target.as_str() {
+                return Ok(());
+            }
+            let Some(index) = pinned.iter().position(|entry| entry == target.as_str()) else {
+                return Ok(());
+            };
+            pinned.retain(|entry| entry != id);
+            pinned.insert(index, id.to_owned());
+        }
+        ChatSidebarAction::Unpin => pinned.retain(|entry| entry != id),
+        ChatSidebarAction::Remove => {
+            let was_pinned = pinned.iter().any(|entry| entry == id);
+            pinned.retain(|entry| entry != id);
+            if sidebar.opened.remove(id).is_none() && !was_pinned {
+                return Ok(());
+            }
+        }
+    }
+    let content = serde_json::to_vec(&sidebar)?;
+    match stage_file(&path, &content) {
+        Ok(staged) => {
+            private_directory(&root, CHATS_DIRECTORY, false)?;
+            staged.persist(path).map_err(|error| error.error)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
+            staged.write_all(&content)?;
+            private_directory(&root, CHATS_DIRECTORY, false)?;
+            staged
+                .persist_noclobber(path)
+                .map_err(|error| error.error)?;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 pub fn create_conversation(projects_dir: &Path, project: &Project) -> io::Result<ConversationId> {
@@ -271,6 +391,10 @@ pub fn delete_conversation(
             ));
         }
         return Err(error);
+    }
+    // History and draft deletion have already committed. Sidebar metadata is advisory.
+    if let Err(error) = update_chat_sidebar(projects_dir, project, id, ChatSidebarAction::Remove) {
+        eprintln!("Could not remove deleted chat from sidebar metadata: {error}");
     }
     Ok(())
 }
@@ -478,6 +602,79 @@ mod tests {
                 .text,
             draft.text
         );
+    }
+
+    #[test]
+    fn persists_pinned_order_separately_from_recent_activity() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let first = ConversationId::default();
+        rename_conversation(root.path(), &project, &first, "Legacy chat").unwrap();
+        let second = create_conversation(root.path(), &project).unwrap();
+        let third = create_conversation(root.path(), &project).unwrap();
+        let update = |id, action| update_chat_sidebar(root.path(), &project, id, action).unwrap();
+        let order = || {
+            list_conversations(root.path(), &project)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.id, row.pin_order))
+                .collect::<Vec<_>>()
+        };
+
+        update(&first, ChatSidebarAction::PinFirst);
+        update(&second, ChatSidebarAction::PinFirst);
+        update(&third, ChatSidebarAction::MoveTo(&first));
+        assert_eq!(
+            order(),
+            [
+                (second.clone(), Some(0)),
+                (third.clone(), Some(1)),
+                (first.clone(), Some(2)),
+            ]
+        );
+        update(&second, ChatSidebarAction::MoveTo(&first));
+        update(&first, ChatSidebarAction::Open);
+        assert_eq!(order()[2], (second.clone(), Some(2)));
+        update(&first, ChatSidebarAction::Unpin);
+        update(&second, ChatSidebarAction::Unpin);
+        assert_eq!(
+            order(),
+            [
+                (third.clone(), Some(0)),
+                (first.clone(), None),
+                (second.clone(), None),
+            ]
+        );
+
+        update(&first, ChatSidebarAction::PinLast);
+        delete_conversation(root.path(), &project, &first).unwrap();
+        rename_conversation(root.path(), &project, &first, "Replacement chat").unwrap();
+        assert!(order().contains(&(first.clone(), None)));
+        let project_dir = checked_project_directory(root.path(), &project).unwrap();
+        let sidebar = read_sidebar(
+            &project_dir,
+            &sidebar_path(&project_dir.join(CHATS_DIRECTORY)),
+        )
+        .unwrap();
+        assert!(!sidebar.opened.contains_key(first.as_str()));
+    }
+
+    #[test]
+    fn unreadable_sidebar_metadata_keeps_chats_available() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let id = create_conversation(root.path(), &project).unwrap();
+        let path = sidebar_path(&root.path().join(&project.id).join(CHATS_DIRECTORY));
+        fs::write(&path, b"unfinished JSON").unwrap();
+
+        let chats = list_conversations(root.path(), &project).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, id);
+        assert!(chats[0].pin_order.is_none());
+        assert!(
+            update_chat_sidebar(root.path(), &project, &id, ChatSidebarAction::PinFirst).is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"unfinished JSON");
     }
 
     #[test]
