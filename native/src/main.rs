@@ -3192,6 +3192,7 @@ impl Library {
                 let close_by_key = open.clone();
                 div()
                     .id(SharedString::from(format!("tab/{}", tab.path)))
+                    .debug_selector(|| format!("tab/{}", tab.path))
                     .relative()
                     .flex()
                     .flex_none()
@@ -3298,6 +3299,7 @@ impl Library {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let pane = div()
+            .debug_selector(|| "source-pane".into())
             .relative()
             .flex_1()
             .min_w(px(0.))
@@ -3326,6 +3328,7 @@ impl Library {
             .and_then(|tab| tab.editor.as_ref());
         let compact_header = viewport_width <= 800.;
         let action_padding = px(if compact_header { 6. } else { 8. });
+        let header_inset = px(if compact_header { 10. } else { 16. });
         let mut header = div()
             .flex()
             .flex_wrap()
@@ -3333,6 +3336,7 @@ impl Library {
             .min_h(px(40.))
             .gap(px(6.))
             .py(px(5.))
+            .mx(header_inset)
             .border_t_1()
             .border_color(rgb(palette.border))
             .text_size(px(if compact_header { 11. } else { 12. }))
@@ -3371,11 +3375,9 @@ impl Library {
                 if cfg!(windows) { 10. } else { 9. },
             ),
         };
-        let header_inset = if compact_header { 10. } else { 16. };
         pane.child(
             div()
                 .flex_none()
-                .px(px(header_inset))
                 .border_b_1()
                 .border_color(rgb(palette.border))
                 .child(self.file_tabs(selection, palette, cx))
@@ -3917,6 +3919,32 @@ mod tests {
             );
         });
         assert_eq!(fs::read_to_string(file).unwrap(), source);
+    }
+
+    #[gpui::test]
+    fn first_file_tab_starts_at_the_source_pane_left_edge(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = refract_native::create_project(&projects, "File tabs").unwrap();
+
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.update(|window, app| {
+            library
+                .unwrap()
+                .update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let pane = cx.debug_bounds("source-pane").unwrap();
+        let first_tab = cx.debug_bounds("tab/main.tex").unwrap();
+        assert_eq!(first_tab.origin.x, pane.origin.x);
     }
 
     #[gpui::test]
