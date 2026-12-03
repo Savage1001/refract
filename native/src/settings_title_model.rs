@@ -1,13 +1,13 @@
-use super::{Library, Palette};
+use super::{Library, Palette, settings_action};
 use crate::conversation_view::{
-    models::{ModelMenu, ModelPicker},
+    models::{ModelMenu, ModelPicker, provider_logo, title_case},
     titles::{self, TitleSettings},
 };
 use gpui::{
     Bounds, Context, Entity, FocusHandle, FontWeight, Pixels, Task, WeakEntity, Window, canvas,
     div, prelude::*, px, rgb,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::Button;
 use refract_native::conversation::Provider;
 use std::{
     cell::Cell,
@@ -22,7 +22,10 @@ use std::{
 pub(super) struct Fields {
     anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: FocusHandle,
+    reset_focus: FocusHandle,
     label: String,
+    provider: Option<Provider>,
+    effort: Option<String>,
     message: Option<String>,
     configured: bool,
 }
@@ -101,7 +104,10 @@ impl Controls {
             fields: Fields {
                 anchor: Rc::default(),
                 focus: cx.focus_handle(),
+                reset_focus: cx.focus_handle(),
                 label: String::new(),
+                provider: None,
+                effort: None,
                 message: Some("Checking model availability…".into()),
                 configured: false,
             },
@@ -125,6 +131,15 @@ impl Controls {
 
     fn refresh_label(&mut self, cx: &gpui::App) {
         self.fields.configured = self.selected.is_some();
+        self.fields.provider = self
+            .selected
+            .as_ref()
+            .and_then(|selected| Provider::parse(&selected.provider).ok());
+        self.fields.effort = self
+            .selected
+            .as_ref()
+            .and_then(|selected| selected.effort.as_deref())
+            .map(title_case);
         self.fields.label = self.selected.as_ref().map_or_else(
             || "Use chat model".into(),
             |selected| {
@@ -148,6 +163,12 @@ impl Fields {
         let anchor = self.anchor;
         let position_owner = owner.clone();
         let reset = owner.clone();
+        let picker_focus = self.focus.clone();
+        let accessible_label = std::iter::once("Choose chat title model")
+            .chain(std::iter::once(self.label.as_str()))
+            .chain(self.effort.as_deref())
+            .collect::<Vec<_>>()
+            .join(", ");
         div()
             .flex()
             .flex_col()
@@ -194,8 +215,36 @@ impl Fields {
                             .track_focus(&self.focus)
                             .outline()
                             .w(width)
-                            .label(self.label)
-                            .accessibility_label("Choose chat title model")
+                            .accessibility_label(accessible_label)
+                            .child(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .min_w(px(0.))
+                                    .text_size(px(12.))
+                                    .children(
+                                        self.provider
+                                            .map(|provider| provider_logo(provider, 16., palette)),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .when(self.configured, |label| {
+                                                label.font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .child(self.label),
+                                    )
+                                    .when_some(self.effort, |row, effort| {
+                                        row.child(
+                                            div()
+                                                .truncate()
+                                                .text_color(rgb(palette.muted))
+                                                .child(effort),
+                                        )
+                                    }),
+                            )
                             .on_click(move |_, window, app| {
                                 let _ = owner.update(app, |library, cx| {
                                     library.open_title_model_menu(window, cx)
@@ -204,16 +253,20 @@ impl Fields {
                     ),
             )
             .when(self.configured, |view| {
-                view.child(
-                    Button::new("reset-title-model")
-                        .ghost()
-                        .self_start()
-                        .label("Use chat model")
-                        .on_click(move |_, _, app| {
-                            let _ = reset
-                                .update(app, |library, cx| library.save_title_settings(None, cx));
-                        }),
-                )
+                view.child(div().flex().child(settings_action(
+                    "reset-title-model",
+                    "Use chat model",
+                    &self.reset_focus,
+                    palette,
+                    false,
+                    true,
+                    move |window, app| {
+                        let _ = reset.update(app, |library, cx| {
+                            library.save_title_settings(None, cx);
+                            window.focus(&picker_focus, cx);
+                        });
+                    },
+                )))
             })
             .when_some(self.message, |view, message| {
                 view.child(

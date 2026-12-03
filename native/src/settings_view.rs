@@ -871,7 +871,28 @@ mod tests {
         let title_model = cx.debug_bounds("settings-chat-title-model").unwrap();
         cx.simulate_click(title_model.center(), Modifiers::none());
         cx.refresh().unwrap();
-        assert!(cx.debug_bounds("model-menu").is_some());
+        let menu = cx.debug_bounds("model-menu").unwrap();
+        let overlap = menu.intersect(&surface);
+        assert!(overlap.size.width > px(0.) && overlap.size.height > px(0.));
+        cx.update(|window, app| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            let background = Some(rgb(Palette::for_theme(app).surface).into());
+            let sample = overlap.center().scale(scale);
+            let draw_order = |radius: Pixels| {
+                quads
+                    .iter()
+                    .find(|quad| {
+                        quad.bounds.contains(&sample)
+                            && quad.content_mask.bounds.contains(&sample)
+                            && quad.corner_radii.top_left == radius.scale(scale)
+                            && quad.background.as_solid() == background
+                    })
+                    .unwrap()
+                    .order
+            };
+            assert!(draw_order(px(9.)) > draw_order(px(12.)));
+        });
         cx.simulate_keystrokes("escape");
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("model-menu").is_none());

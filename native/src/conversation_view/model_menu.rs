@@ -88,11 +88,7 @@ pub(super) fn provider_label(provider: Provider) -> &'static str {
     }
 }
 
-pub(in crate::conversation_view) fn provider_logo(
-    provider: Provider,
-    size: f32,
-    palette: Palette,
-) -> gpui::Div {
+pub(crate) fn provider_logo(provider: Provider, size: f32, palette: Palette) -> gpui::Div {
     type Icon = LazyLock<Option<Arc<RenderImage>>>;
     fn asset(bytes: &[u8]) -> Option<Arc<RenderImage>> {
         crate::asset_image::render_svg_icon(bytes, 128.).ok()
@@ -1491,8 +1487,9 @@ impl Render for ModelMenu {
                     .children(details),
             )
             .child(footer);
+        // The title picker opens above the Settings dialog (priority 10).
         deferred(anchored().position(position).child(panel))
-            .with_priority(2)
+            .with_priority(if self.title { 11 } else { 2 })
             .into_any_element()
     }
 }

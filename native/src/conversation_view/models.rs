@@ -34,7 +34,7 @@ use std::{
 #[path = "model_menu.rs"]
 mod menu;
 pub(crate) use menu::ModelMenu;
-pub(super) use menu::provider_logo;
+pub(crate) use menu::provider_logo;
 
 pub(super) const CHECKING_MODELS: &str = "Checking model availability…";
 
@@ -290,12 +290,7 @@ impl ModelPicker {
     }
 
     pub(crate) fn title_label(&self) -> Option<String> {
-        let model = self.catalog()?.selected()?;
-        Some(format!(
-            "{} ? {}",
-            menu::provider_label(self.kind),
-            model.name
-        ))
+        Some(self.catalog()?.selected()?.name.clone())
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -761,7 +756,7 @@ impl Library {
     }
 }
 
-pub(super) fn title_case(value: &str) -> String {
+pub(crate) fn title_case(value: &str) -> String {
     if value == "xhigh" {
         return "Extra high".into();
     }
