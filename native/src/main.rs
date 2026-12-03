@@ -73,6 +73,7 @@ mod source_theme;
 mod synctex_view;
 mod tracked_label;
 mod version_view;
+mod vertically_lifted_card;
 #[cfg(windows)]
 mod window_chrome;
 mod workspace_layout_view;

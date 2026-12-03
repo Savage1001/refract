@@ -1,12 +1,12 @@
 use super::{
     Library, Palette, project_management_view::project_menu_item,
-    sidebar_disclosure::rotating_chevron, workspace_motion::layout_progress,
+    sidebar_disclosure::rotating_chevron, vertically_lifted_card::VerticallyLiftedCard,
+    workspace_motion::layout_progress,
 };
 use gpui::{
-    Anchor, AnyElement, App, Bounds, Context, Element, FontWeight, GlobalElementId, HitboxBehavior,
-    Hsla, InspectorElementId, LayoutId, MouseButton, Pixels, Role, SharedString,
-    TestSupportExt as _, Window, canvas, deferred, div, fill, point, prelude::*, px, rgb, size,
-    svg,
+    Anchor, AnyElement, App, Bounds, Context, FontWeight, HitboxBehavior, Hsla, MouseButton,
+    Pixels, Role, SharedString, TestSupportExt as _, Window, canvas, deferred, div, fill, point,
+    prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Disableable, Icon, Sizable, WindowExt,
@@ -187,65 +187,6 @@ impl gpui::Render for FolderDragView {
 pub(super) struct FolderLift {
     id: String,
     grab_y: Pixels,
-}
-
-// Keep the card's layout slot and paint the actual card above its siblings.
-struct LiftedFolder {
-    card: Option<AnyElement>,
-    grab_y: Pixels,
-}
-
-impl Element for LiftedFolder {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.card.as_mut().unwrap().request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        _: &mut App,
-    ) {
-        let delta = window.mouse_position().y - self.grab_y - bounds.top();
-        window.defer_draw(
-            self.card.take().unwrap(),
-            window.element_offset() + point(px(0.), delta),
-            0,
-            None,
-        );
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        _: &mut Window,
-        _: &mut App,
-    ) {
-    }
 }
 
 #[derive(Clone)]
@@ -850,9 +791,10 @@ impl Library {
                         .size_full(),
                     )
                     .child(if let Some(lift) = lift.filter(|lift| lift.id == *id) {
-                        LiftedFolder {
+                        VerticallyLiftedCard {
                             card: Some(card.into_any_element()),
                             grab_y: lift.grab_y,
+                            clip: false,
                         }
                         .into_any_element()
                     } else {

@@ -1,8 +1,10 @@
-use super::{Library, Palette, Selection, asset_image};
+use super::{
+    Library, Palette, Selection, asset_image, vertically_lifted_card::VerticallyLiftedCard,
+};
 use gpui::{
-    BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, ObjectFit,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, Window, canvas, div, img, point,
-    prelude::*, px, rgb, rgba, svg,
+    Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task,
+    Window, canvas, div, img, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -16,7 +18,13 @@ use refract_native::conversation::{
     rename_conversation, update_chat_sidebar,
 };
 use refract_native::workspace_layout::Divider;
-use std::{cell::Cell, collections::HashMap, io, rc::Rc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    io,
+    rc::{Rc, Weak},
+    time::Instant,
+};
 
 mod assistant;
 mod composer;
@@ -39,6 +47,9 @@ pub(super) struct ConversationPane {
     active: ConversationId,
     history: Option<Conversation>,
     rows: Option<io::Result<Vec<ConversationRow>>>,
+    chat_list_scroll: ScrollHandle,
+    chat_grab_y: Rc<Cell<Pixels>>,
+    chat_lift: Weak<ChatLift>,
     load_task: Option<Task<()>>,
     list_task: Option<Task<()>>,
     title_jobs: HashMap<ConversationId, titles::TitleJob>,
@@ -62,23 +73,149 @@ pub(super) struct ConversationPane {
     error: Option<String>,
 }
 
-#[derive(Clone)]
-struct ChatDrag {
-    id: ConversationId,
-    title: String,
-    project_sequence: u64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatSection {
+    Pinned,
+    Recent,
 }
 
-impl gpui::Render for ChatDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::for_theme(cx);
+impl ChatSection {
+    const ALL: [Self; 2] = [Self::Pinned, Self::Recent];
+
+    fn of(row: &ConversationRow) -> Self {
+        if row.summary.pin_order.is_some() {
+            Self::Pinned
+        } else {
+            Self::Recent
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pinned => "Pinned",
+            Self::Recent => "Recent",
+        }
+    }
+
+    fn rows(self, rows: &[ConversationRow]) -> impl Iterator<Item = &ConversationRow> {
+        rows.iter()
+            .filter(move |row| row.summary.draft_preview.is_none() && Self::of(row) == self)
+    }
+}
+
+struct ChatListLayout {
+    headers: [Cell<Bounds<Pixels>>; 2],
+    rows: [Vec<(ConversationId, Cell<Bounds<Pixels>>)>; 2],
+    drafts: Vec<ConversationId>,
+}
+
+impl ChatListLayout {
+    fn matches(&self, rows: &[ConversationRow]) -> bool {
+        rows.iter()
+            .filter(|row| row.summary.draft_preview.is_some())
+            .map(|row| &row.summary.id)
+            .eq(&self.drafts)
+            && ChatSection::ALL.into_iter().all(|section| {
+                section
+                    .rows(rows)
+                    .map(|row| &row.summary.id)
+                    .eq(self.rows[section as usize].iter().map(|(id, _)| id))
+            })
+    }
+}
+
+#[derive(Clone)]
+struct ChatDrag {
+    project_sequence: u64,
+    layout: Rc<ChatListLayout>,
+    section: ChatSection,
+    index: usize,
+}
+
+impl ChatDrag {
+    fn id(&self) -> &ConversationId {
+        &self.layout.rows[self.section as usize][self.index].0
+    }
+}
+
+enum ChatCardMode {
+    Plain,
+    Draggable(ChatDrag),
+    Lifted { action: Option<ChatSection> },
+}
+
+struct ChatLift {
+    drag: ChatDrag,
+    grab_y: Pixels,
+    height: Pixels,
+    scroll_y: Pixels,
+    section: Cell<ChatSection>,
+    gap: Cell<Option<ChatGap>>,
+}
+
+#[derive(Clone, Copy)]
+struct ChatGap {
+    landing: (ChatSection, usize),
+    bounds: Bounds<Pixels>,
+    scroll_y: Pixels,
+}
+
+impl ChatLift {
+    fn landing(&self, window: &Window, scroll: &ScrollHandle) -> Option<(ChatSection, usize)> {
+        let pointer = window.mouse_position();
+        if !scroll.bounds().contains(&pointer) {
+            self.gap.set(None);
+            return None;
+        }
+        if let Some(gap) = self.gap.get() {
+            let y = pointer.y - (scroll.offset().y - gap.scroll_y);
+            if y >= gap.bounds.top() && y < gap.bounds.bottom() {
+                return Some(gap.landing);
+            }
+            self.gap.set(None);
+        }
+
+        // Use the original geometry so moving the preview gap never moves its own target.
+        let y = pointer.y - (scroll.offset().y - self.scroll_y);
+        let layout = &self.drag.layout;
+        if y < layout.headers[ChatSection::Pinned as usize].get().top() - px(8.) {
+            return None;
+        }
+        let extent = self.height + px(8.);
+        let boundary_shift = match (self.drag.section, self.section.get()) {
+            (ChatSection::Recent, ChatSection::Pinned) => extent,
+            (ChatSection::Pinned, ChatSection::Recent) => -extent,
+            _ => px(0.),
+        };
+        // The divider moves with the gap. Keep the full visible end slot droppable.
+        let recent_top = layout.headers[ChatSection::Recent as usize].get().top();
+        let section = if y < recent_top + boundary_shift {
+            ChatSection::Pinned
+        } else {
+            ChatSection::Recent
+        };
+        self.section.set(section);
+        let y = if section == ChatSection::Recent && self.drag.section == ChatSection::Pinned {
+            y + extent
+        } else {
+            y
+        };
+        let index = layout.rows[section as usize]
+            .iter()
+            .filter(|(id, _)| id != self.drag.id())
+            .take_while(|(_, bounds)| y >= bounds.get().center().y)
+            .count();
+        Some((section, index))
+    }
+}
+
+struct ChatDragView {
+    _lift: Option<Rc<ChatLift>>,
+}
+
+impl gpui::Render for ChatDragView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgb(palette.surface))
-            .text_color(rgb(palette.text))
-            .child(self.title.clone())
     }
 }
 
@@ -187,12 +324,7 @@ impl ConversationPane {
                     rename_focus: cx.focus_handle().tab_stop(true).tab_index(1),
                 });
             }
-            rows.sort_by_key(|row| {
-                (
-                    row.summary.pin_order.unwrap_or(usize::MAX),
-                    std::cmp::Reverse(row.summary.last_activity),
-                )
-            });
+            rows.sort_by_key(|row| row.summary.sidebar_sort_key());
         } else if let Some(index) = previous {
             rows.remove(index);
         }
@@ -774,12 +906,56 @@ impl Library {
             .pt(px(8.))
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll();
+            .relative()
+            .overflow_y_scroll()
+            .track_scroll(&pane.chat_list_scroll);
         let now = chrono::Local::now();
+        let lift = pane.chat_lift.upgrade().filter(|lift| {
+            let valid = pane.list_task.is_none()
+                && lift.drag.project_sequence == self.project_open_sequence
+                && pane.rows.as_ref().is_some_and(|rows| {
+                    rows.as_ref()
+                        .is_ok_and(|rows| lift.drag.layout.matches(rows))
+                });
+            if !valid {
+                lift.gap.set(None);
+            }
+            valid
+        });
         match &pane.rows {
             None => list.child("Loading chats…"),
             Some(Err(error)) => list.child(format!("Couldn’t list chats. {error}")),
-            Some(Ok(rows)) => list
+            Some(Ok(rows)) => {
+                let landing = lift
+                    .as_ref()
+                    .and_then(|lift| lift.landing(window, &pane.chat_list_scroll));
+                let sections = ChatSection::ALL;
+                let layout = Rc::new(ChatListLayout {
+                    headers: Default::default(),
+                    drafts: rows
+                        .iter()
+                        .filter(|row| row.summary.draft_preview.is_some())
+                        .map(|row| row.summary.id.clone())
+                        .collect(),
+                    rows: sections.map(|section| {
+                        section
+                            .rows(rows)
+                            .map(|row| (row.summary.id.clone(), Cell::default()))
+                            .collect()
+                    }),
+                });
+                list.on_drag_move(cx.listener(|_, _: &gpui::DragMoveEvent<ChatDrag>, _, cx| {
+                    cx.notify();
+                }))
+                .capture_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && cx.stop_active_drag(window) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(|library, drag: &ChatDrag, window, cx| {
+                    library.finish_chat_drag(drag, window, cx);
+                }))
                 .when(
                     rows.iter().any(|row| row.summary.draft_preview.is_some()),
                     |list| {
@@ -797,78 +973,187 @@ impl Library {
                             rows.iter()
                                 .filter(|row| row.summary.draft_preview.is_some())
                                 .map(|row| {
-                                    self.conversation_row(pane, row, now, window, palette, cx)
+                                    self.conversation_row(
+                                        pane,
+                                        row,
+                                        now,
+                                        window,
+                                        palette,
+                                        ChatCardMode::Plain,
+                                        cx,
+                                    )
                                 }),
                         )
                     },
                 )
-                .children([true, false].into_iter().map(|pinned| {
-                    let label = if pinned { "Pinned" } else { "Recent" };
-                    div()
-                        .child(
-                            div()
-                                .id(label)
-                                .debug_selector(move || format!("chat-section/{label}"))
-                                .px_2()
-                                .py_1()
-                                .text_sm()
-                                .child(label)
-                                .drag_over::<ChatDrag>(move |style, _, _, _| {
-                                    style.bg(rgb(palette.selection))
-                                })
-                                .on_drop(cx.listener(move |library, drag: &ChatDrag, _, cx| {
-                                    if library.project_open_sequence == drag.project_sequence {
-                                        let action = if pinned {
-                                            ChatSidebarAction::PinFirst
-                                        } else {
-                                            ChatSidebarAction::Unpin
-                                        };
-                                        library.change_chat_sidebar(&drag.id, action, cx);
-                                    }
-                                })),
-                        )
-                        .children(
-                            rows.iter()
-                                .filter(|row| {
-                                    row.summary.draft_preview.is_none()
-                                        && row.summary.pin_order.is_some() == pinned
-                                })
-                                .map(|row| {
-                                    self.conversation_row(pane, row, now, window, palette, cx)
-                                }),
-                        )
-                        .when(
-                            pinned
-                                && rows.iter().any(|row| {
-                                    row.summary.pin_order.is_some()
-                                        && row.summary.draft_preview.is_none()
-                                }),
-                            |section| {
-                                section.child(
-                                    div()
-                                        .id("pinned-end")
-                                        .h(px(10.))
-                                        .drag_over::<ChatDrag>(move |style, _, _, _| {
-                                            style.bg(rgb(palette.selection))
-                                        })
-                                        .on_drop(cx.listener(
-                                            move |library, drag: &ChatDrag, _, cx| {
-                                                if library.project_open_sequence
-                                                    == drag.project_sequence
-                                                {
-                                                    library.change_chat_sidebar(
-                                                        &drag.id,
-                                                        ChatSidebarAction::PinLast,
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        )),
+                .children(sections.map(|section| {
+                    let label = section.label();
+                    let active = landing.is_some_and(|(target, _)| target == section);
+                    let header_layout = layout.clone();
+                    let mut section_view = div().child(
+                        div()
+                            .id(label)
+                            .debug_selector(move || format!("chat-section/{label}"))
+                            .relative()
+                            .border_t_1()
+                            .border_color(rgb(palette.accent).opacity(if lift.is_some() {
+                                1.
+                            } else {
+                                0.
+                            }))
+                            .text_color(rgb(if active { palette.accent } else { palette.text }))
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .child(label)
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        header_layout.headers[section as usize].set(bounds)
+                                    },
+                                    |_, (), _, _| {},
                                 )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    );
+                    let gap = landing
+                        .filter(|(target, _)| *target == section)
+                        .map(|(_, index)| index);
+                    let mut visible_index = 0;
+                    for (index, row) in section.rows(rows).enumerate() {
+                        if lift
+                            .as_ref()
+                            .is_some_and(|lift| lift.drag.id() == &row.summary.id)
+                        {
+                            continue;
+                        }
+                        if gap == Some(visible_index) {
+                            section_view = section_view.child(chat_drop_gap(
+                                lift.as_ref().unwrap().clone(),
+                                (section, visible_index),
+                                &pane.chat_list_scroll,
+                                palette,
+                            ));
+                        }
+                        section_view = section_view.child(self.conversation_row(
+                            pane,
+                            row,
+                            now,
+                            window,
+                            palette,
+                            if lift.is_some() {
+                                ChatCardMode::Plain
+                            } else {
+                                ChatCardMode::Draggable(ChatDrag {
+                                    project_sequence: self.project_open_sequence,
+                                    layout: layout.clone(),
+                                    section,
+                                    index,
+                                })
                             },
-                        )
-                })),
+                            cx,
+                        ));
+                        visible_index += 1;
+                    }
+                    if gap == Some(visible_index) {
+                        section_view = section_view.child(chat_drop_gap(
+                            lift.as_ref().unwrap().clone(),
+                            (section, visible_index),
+                            &pane.chat_list_scroll,
+                            palette,
+                        ));
+                    }
+                    section_view
+                }))
+                .when_some(lift.as_ref(), |list, lift| {
+                    let row = rows
+                        .iter()
+                        .find(|row| &row.summary.id == lift.drag.id())
+                        .unwrap();
+                    let action = landing
+                        .and_then(|(target, _)| (target != lift.drag.section).then_some(target));
+                    list.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .w_full()
+                            .child(VerticallyLiftedCard {
+                                card: Some(
+                                    self.conversation_row(
+                                        pane,
+                                        row,
+                                        now,
+                                        window,
+                                        palette,
+                                        ChatCardMode::Lifted { action },
+                                        cx,
+                                    )
+                                    .into_any_element(),
+                                ),
+                                grab_y: lift.grab_y,
+                                clip: true,
+                            }),
+                    )
+                })
+            }
         }
+    }
+
+    fn finish_chat_drag(&mut self, drag: &ChatDrag, window: &Window, cx: &mut Context<Self>) {
+        if drag.project_sequence != self.project_open_sequence {
+            return;
+        }
+        let Some(pane) = self
+            .selection
+            .as_ref()
+            .map(|selection| &selection.conversation)
+        else {
+            return;
+        };
+        let Some(lift) = pane.chat_lift.upgrade() else {
+            return;
+        };
+        if pane.list_task.is_some()
+            || !pane
+                .rows
+                .as_ref()
+                .is_some_and(|rows| rows.as_ref().is_ok_and(|rows| drag.layout.matches(rows)))
+        {
+            return;
+        }
+        if !pane
+            .chat_list_scroll
+            .bounds()
+            .contains(&window.mouse_position())
+        {
+            return;
+        }
+        // Mouse-up can arrive before a pending render. Commit the last painted slot.
+        let Some(ChatGap {
+            landing: (section, index),
+            ..
+        }) = lift.gap.get()
+        else {
+            return;
+        };
+        if section == drag.section && index == drag.index {
+            return;
+        }
+        let others = drag.layout.rows[section as usize]
+            .iter()
+            .filter(|(id, _)| id != drag.id())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let action = match section {
+            ChatSection::Pinned if others.is_empty() => ChatSidebarAction::PinFirst,
+            ChatSection::Pinned => others
+                .get(index)
+                .map_or(ChatSidebarAction::PinLast, ChatSidebarAction::PinBefore),
+            ChatSection::Recent => ChatSidebarAction::ArrangeRecent(&others, index),
+        };
+        self.change_chat_sidebar(drag.id(), action, cx);
     }
 
     fn conversation_row(
@@ -878,10 +1163,9 @@ impl Library {
         now: chrono::DateTime<chrono::Local>,
         window: &Window,
         palette: Palette,
+        mode: ChatCardMode,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let pinned = row.summary.pin_order.is_some();
-        let sequence = self.project_open_sequence;
         let id = &row.summary.id;
         let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
         let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
@@ -895,6 +1179,11 @@ impl Library {
                 }))
                 .child(Input::new(&draft.input));
         }
+        let (drag, action, lifted) = match mode {
+            ChatCardMode::Plain => (None, None, false),
+            ChatCardMode::Draggable(drag) => (Some(drag), None, false),
+            ChatCardMode::Lifted { action } => (None, action, true),
+        };
         let open = id.clone();
         let title_job = pane.title_jobs.get(id);
         let shimmer = title_job
@@ -930,25 +1219,44 @@ impl Library {
                             })
                     })),
             )
+            .when(
+                ChatSection::of(row) == ChatSection::Pinned && action.is_none(),
+                |header| {
+                    header.child(
+                        Icon::empty()
+                            .path("refract/pin.svg")
+                            .size(px(12.))
+                            .text_color(rgb(palette.muted)),
+                    )
+                },
+            )
             .child(div().flex_1())
-            .children(
-                row.summary
-                    .last_activity
-                    .map(|activity| div().flex_none().child(chat_timestamp(activity, now))),
-            );
-        let target = id.clone();
+            .when(!lifted, |header| {
+                header.children(
+                    row.summary
+                        .last_activity
+                        .map(|activity| div().flex_none().child(chat_timestamp(activity, now))),
+                )
+            })
+            .when_some(action, |header, target| {
+                header.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(rgb(palette.accent))
+                        .child(Icon::empty().path("refract/pin.svg").size(px(12.)))
+                        .child(if target == ChatSection::Pinned {
+                            "Pin"
+                        } else {
+                            "Unpin"
+                        }),
+                )
+            });
+        let geometry = drag
+            .as_ref()
+            .map(|drag| (drag.layout.clone(), drag.section, drag.index));
         row_div
-            .drag_over::<ChatDrag>(move |style, _, _, _| style.border_color(rgb(palette.text)))
-            .on_drop(cx.listener(move |library, drag: &ChatDrag, _, cx| {
-                if library.project_open_sequence == drag.project_sequence {
-                    let action = if pinned {
-                        ChatSidebarAction::MoveTo(&target)
-                    } else {
-                        ChatSidebarAction::Unpin
-                    };
-                    library.change_chat_sidebar(&drag.id, action, cx);
-                }
-            }))
             .relative()
             .rounded(px(12.))
             .border_1()
@@ -968,14 +1276,49 @@ impl Library {
                         library.load_chat(open.clone(), true, window, cx);
                     }
                 })
-                .on_drag(
-                    ChatDrag {
-                        id: id.clone(),
-                        title: row.summary.title.clone(),
-                        project_sequence: sequence,
-                    },
-                    |drag, _, _, cx| cx.new(|_| drag.clone()),
-                )
+                .when_some(drag, |button, drag| {
+                    let layout = drag.layout.clone();
+                    let section = drag.section;
+                    let index = drag.index;
+                    let grab_y = pane.chat_grab_y.clone();
+                    let press_y = grab_y.clone();
+                    let library = cx.entity().downgrade();
+                    button
+                        .cursor_grab()
+                        .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                            press_y.set(
+                                event.position.y
+                                    - layout.rows[section as usize][index].1.get().top(),
+                            );
+                        })
+                        .on_drag(drag, move |drag, _, _, cx| {
+                            let lift = library
+                                .update(cx, |library, cx| {
+                                    let pane = &mut library.selection.as_mut()?.conversation;
+                                    if library.project_open_sequence != drag.project_sequence {
+                                        return None;
+                                    }
+                                    let lift = Rc::new(ChatLift {
+                                        drag: drag.clone(),
+                                        grab_y: grab_y.get(),
+                                        height: drag.layout.rows[drag.section as usize][drag.index]
+                                            .1
+                                            .get()
+                                            .size
+                                            .height,
+                                        scroll_y: pane.chat_list_scroll.offset().y,
+                                        section: Cell::new(drag.section),
+                                        gap: Cell::default(),
+                                    });
+                                    pane.chat_lift = Rc::downgrade(&lift);
+                                    cx.notify();
+                                    Some(lift)
+                                })
+                                .ok()
+                                .flatten();
+                            cx.new(|_| ChatDragView { _lift: lift })
+                        })
+                })
                 .aria_label(row.summary.title.clone())
                 .debug_selector({
                     let id = id.clone();
@@ -1000,7 +1343,22 @@ impl Library {
                     shimmer,
                 )),
             )
-            .child(self.chat_actions(row, active, title_job.is_some(), cx))
+            .when(!lifted, |row_div| {
+                row_div.child(self.chat_actions(row, active, title_job.is_some(), cx))
+            })
+            .when_some(geometry, |row, (layout, section, index)| {
+                row.child(
+                    canvas(
+                        move |bounds, _, _| layout.rows[section as usize][index].1.set(bounds),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-1.))
+                    .bottom(px(-1.)),
+                )
+            })
     }
 
     fn confirm_delete_chat(
@@ -1418,6 +1776,38 @@ impl Library {
                 panel.child(self.workspace_divider(Divider::Chat, height, palette, window, cx))
             })
     }
+}
+
+fn chat_drop_gap(
+    lift: Rc<ChatLift>,
+    landing: (ChatSection, usize),
+    scroll: &ScrollHandle,
+    palette: Palette,
+) -> impl IntoElement {
+    let scroll = scroll.clone();
+    div()
+        .debug_selector(|| "chat-drop-gap".into())
+        .relative()
+        .h(lift.height)
+        .mb(px(8.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(palette.accent))
+        .bg(rgb(palette.accent).opacity(0.09))
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    lift.gap.set(Some(ChatGap {
+                        landing,
+                        bounds,
+                        scroll_y: scroll.offset().y,
+                    }));
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
 }
 
 fn chat_card_title(title: String, palette: Palette, shimmer: Option<Instant>) -> impl IntoElement {
@@ -1910,10 +2300,16 @@ mod tests {
             Some(0)
         );
 
-        let source = cx
-            .debug_bounds("open-chat/ed02e1d3-c2c1-4bb2-94aa-966d9275ed14")
-            .unwrap()
-            .center();
+        let neighbor = create_conversation(&projects, &project).unwrap();
+        rename_conversation(&projects, &project, &neighbor, "Pinned neighbor").unwrap();
+        update_chat_sidebar(&projects, &project, &neighbor, ChatSidebarAction::PinFirst).unwrap();
+        cx.update(|_, app| library.update(app, |view, cx| view.refresh_conversation_list(cx)));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let row_selector = "open-chat/ed02e1d3-c2c1-4bb2-94aa-966d9275ed14";
+        let original = cx.debug_bounds(row_selector).unwrap();
+        let source = original.center();
         let target = cx.debug_bounds("chat-section/Pinned").unwrap().center();
         cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(
@@ -1921,13 +2317,76 @@ mod tests {
             gpui::MouseButton::Left,
             Modifiers::none(),
         );
+        let target = target + point(px(24.), px(0.));
         cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let lifted = cx.debug_bounds(row_selector).unwrap();
+        assert_eq!(lifted.left(), original.left());
+        assert_eq!(lifted.size, original.size);
+        assert_eq!(lifted.center().y, target.y);
+        let gap = cx.debug_bounds("chat-drop-gap").unwrap();
+        let target = point(gap.center().x, gap.bottom() - px(4.));
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("chat-drop-gap").unwrap(), gap);
+        let unpainted = cx.debug_bounds("chat-section/Recent").unwrap().center();
+        cx.simulate_mouse_up(unpainted, gpui::MouseButton::Left, Modifiers::none());
         cx.run_until_parked();
         cx.refresh().unwrap();
         assert_eq!(
             list_conversations(&projects, &project).unwrap()[0].id,
             existing
+        );
+        assert!(cx.debug_bounds("chat-drop-gap").is_none());
+
+        let source = cx.debug_bounds(row_selector).unwrap().center();
+        let target = cx.debug_bounds("chat-section/Recent").unwrap().center();
+        cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            list_conversations(&projects, &project)
+                .unwrap()
+                .iter()
+                .find(|row| row.id == existing)
+                .unwrap()
+                .pin_order,
+            None
+        );
+
+        let source = cx.debug_bounds(row_selector).unwrap().center();
+        let target = cx.debug_bounds("chat-section/Pinned").unwrap().center();
+        cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-drop-gap").is_some());
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.selection.as_mut().unwrap().conversation.list_task = Some(Task::ready(()));
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-drop-gap").is_none());
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                view.selection.as_mut().unwrap().conversation.list_task = None;
+            });
+        });
+        cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            list_conversations(&projects, &project)
+                .unwrap()
+                .iter()
+                .find(|row| row.id == existing)
+                .unwrap()
+                .pin_order,
+            None
         );
 
         let actions = cx.debug_bounds("active-chat-actions").unwrap().center();
