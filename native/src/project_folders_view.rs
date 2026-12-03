@@ -195,6 +195,7 @@ impl Library {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         button("New folder", palette)
+            .test_support()
             .tooltip(|window, cx| {
                 gpui_component::tooltip::Tooltip::new("New folder").build(window, cx)
             })

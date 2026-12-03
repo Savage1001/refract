@@ -1,8 +1,8 @@
 use super::{Library, Palette};
 use chrono::{Local, Utc};
 use gpui::{
-    App, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, WeakEntity, Window, actions,
-    div, prelude::*, px, rgb, svg,
+    App, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, TestSupportExt as _,
+    WeakEntity, Window, actions, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::{
@@ -88,6 +88,9 @@ impl Library {
     ) -> impl IntoElement {
         div()
             .id("deleted-projects")
+            .role(gpui::Role::Button)
+            .aria_label("Deleted projects")
+            .test_support()
             .track_focus(&self.deleted_projects_focus)
             .rounded_md()
             .size(px(32.))

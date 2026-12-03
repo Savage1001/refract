@@ -1899,7 +1899,7 @@ impl Library {
                                 if cfg!(windows) { -0.037 } else { -0.025 },
                             )),
                     )
-                    .child(self.project_library_actions(palette, cx)),
+                    .child(self.create_project_button("new-project", "New project", palette, cx)),
             )
             .child(
                 div()
@@ -1912,9 +1912,17 @@ impl Library {
                     .py(px(16.))
                     .child(self.project_search_field(palette))
                     .child(div().flex_1())
-                    .child(self.catalog.sort_control(palette))
-                    .child(self.project_view_switch(window, palette, cx))
-                    .child(self.deleted_projects_button(palette, cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.project_library_icon_actions(palette, cx))
+                            .child(self.catalog.sort_control(palette))
+                            .child(self.project_view_switch(window, palette, cx))
+                            .child(self.deleted_projects_button(palette, cx)),
+                    ),
             )
             .child(match &self.projects {
                 Some(Ok(projects))
@@ -3810,13 +3818,13 @@ mod tests {
 
             let settings = node("Settings").bounds();
             let import = node("Import ZIP").bounds();
-            let create = node("New project").bounds();
+            let trash = node("Deleted projects").bounds();
+            let folder = node("New folder").bounds();
             assert_eq!(import.size, settings.size);
             assert_eq!(import.center().y, settings.center().y);
-            assert_eq!(
-                import.origin.x - (settings.origin.x + settings.size.width),
-                create.origin.x - (import.origin.x + import.size.width),
-            );
+            assert_eq!(import.center().y, folder.center().y);
+            assert_eq!(import.center().y, trash.center().y);
+            assert!(node("New project").bounds().bottom() < trash.top());
         });
     }
 
