@@ -524,7 +524,7 @@ impl Library {
             .text_color(rgb(palette.text))
             .cursor_pointer()
             .hover(move |style| style.bg(rgb(palette.selection)))
-            .focus(move |style| style.bg(rgb(palette.selection)))
+            .focus_visible(move |style| style.bg(rgb(palette.selection)))
             .tooltip(|window, cx| Tooltip::new("Settings").build(window, cx))
             .child(
                 svg()
@@ -790,6 +790,49 @@ mod tests {
             (surface.center().y - px(450.)).abs() <= px(1.),
             "{surface:?}"
         );
+    }
+
+    #[gpui::test]
+    fn settings_button_shows_restored_focus_only_for_keyboard_input(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        let is_highlighted = |window: &mut Window, app: &mut gpui::App| {
+            let sample =
+                point(trigger.left() + px(5.), trigger.center().y).scale(window.scale_factor());
+            let selection = rgb(Palette::for_theme(app).selection).into();
+            window.painted_quads().iter().any(|quad| {
+                quad.bounds.contains(&sample)
+                    && quad.content_mask.bounds.contains(&sample)
+                    && quad.background.as_solid() == Some(selection)
+            })
+        };
+
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let close = cx.debug_bounds("close-settings").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(close.center(), app));
+        cx.simulate_click(close.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-dialog").is_none());
+        assert!(!cx.update(is_highlighted));
+
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-dialog").is_none());
+        assert!(cx.update(is_highlighted));
     }
 
     #[gpui::test]
