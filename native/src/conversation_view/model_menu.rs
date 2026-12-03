@@ -1487,9 +1487,13 @@ impl Render for ModelMenu {
                     .children(details),
             )
             .child(footer);
-        // The title picker opens above the Settings dialog (priority 10).
+        // Use the interactive popup layer above the Settings dialog.
         deferred(anchored().position(position).child(panel))
-            .with_priority(if self.title { 11 } else { 2 })
+            .with_priority(if self.title {
+                gpui::base::POPUP_PRIORITY
+            } else {
+                2
+            })
             .into_any_element()
     }
 }

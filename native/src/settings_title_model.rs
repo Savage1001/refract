@@ -135,11 +135,12 @@ impl Controls {
             .selected
             .as_ref()
             .and_then(|selected| Provider::parse(&selected.provider).ok());
-        self.fields.effort = self
-            .selected
-            .as_ref()
-            .and_then(|selected| selected.effort.as_deref())
-            .map(title_case);
+        self.fields.effort = self.selected.as_ref().map(|selected| {
+            selected
+                .effort
+                .as_deref()
+                .map_or_else(|| "Default".into(), title_case)
+        });
         self.fields.label = self.selected.as_ref().map_or_else(
             || "Use chat model".into(),
             |selected| {
