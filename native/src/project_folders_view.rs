@@ -7,7 +7,7 @@ use gpui::{
     TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
-    Icon, Sizable, WindowExt,
+    Disableable, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
@@ -30,6 +30,8 @@ pub(super) struct ProjectFolders {
     pub(super) members: BTreeMap<String, String>,
     #[serde(default)]
     order: Vec<String>,
+    #[serde(default)]
+    parents: BTreeMap<String, String>,
 }
 
 impl ProjectFolders {
@@ -58,7 +60,46 @@ impl ProjectFolders {
         folders
     }
 
+    fn folder_path(&self, id: &str) -> Vec<&str> {
+        let mut path = Vec::new();
+        let mut current = self.names.get_key_value(id).map(|(id, _)| id.as_str());
+        while let Some(id) = current {
+            if path.contains(&id) {
+                break;
+            }
+            path.push(id);
+            current = self.parents.get(id).map(String::as_str);
+        }
+        path.reverse();
+        path
+    }
+
+    fn display_path(&self, id: &str) -> String {
+        self.folder_path(id)
+            .into_iter()
+            .map(|id| self.names[id].as_str())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    fn has_promotion_conflict(&self, folder: &str) -> bool {
+        let parent = self.parents.get(folder);
+        self.parents
+            .iter()
+            .filter(|(_, id)| id.as_str() == folder)
+            .any(|(child, _)| {
+                self.names.iter().any(|(id, name)| {
+                    id != folder
+                        && self.parents.get(id) == parent
+                        && name.to_lowercase() == self.names[child].to_lowercase()
+                })
+            })
+    }
+
     fn reorder(&mut self, source: &str, target: &str) {
+        if self.parents.get(source) != self.parents.get(target) {
+            return;
+        }
         let mut order: Vec<_> = self
             .ordered_folders()
             .into_iter()
@@ -205,14 +246,15 @@ impl Library {
                     .size(px(18.))
                     .text_color(rgb(palette.muted)),
             )
-            .on_click(
-                cx.listener(|library, _, window, cx| library.edit_project_folder(None, window, cx)),
-            )
+            .on_click(cx.listener(|library, _, window, cx| {
+                library.edit_project_folder(None, None, window, cx)
+            }))
     }
 
     fn edit_project_folder(
         &mut self,
         folder: Option<String>,
+        parent: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -232,9 +274,12 @@ impl Library {
             let submit = library.clone();
             let input = field.clone();
             let folder = folder.clone();
+            let parent = parent.clone();
             dialog
                 .title(crate::dialog_title(if folder.is_some() {
                     "Rename folder"
+                } else if parent.is_some() {
+                    "New subfolder"
                 } else {
                     "New folder"
                 }))
@@ -252,25 +297,45 @@ impl Library {
                         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                     submit
                         .update(app, |library, cx| {
-                            let message = if name.is_empty() {
-                                Some("Enter a folder name.")
-                            } else if library.catalog.folders.names.iter().any(
-                                |(other_id, other_name)| {
-                                    *other_id != id
-                                        && other_name.to_lowercase() == name.to_lowercase()
-                                },
-                            ) {
-                                Some("A folder with that name already exists.")
-                            } else {
-                                None
-                            };
+                            let folders = &library.catalog.folders;
+                            let parent = folder
+                                .as_ref()
+                                .and_then(|id| folders.parents.get(id))
+                                .or(parent.as_ref());
+                            let message =
+                                if parent.is_some_and(|id| !folders.names.contains_key(id)) {
+                                    Some("The parent folder no longer exists.")
+                                } else if name.is_empty() {
+                                    Some("Enter a folder name.")
+                                } else if library.catalog.folders.names.iter().any(
+                                    |(other_id, other_name)| {
+                                        *other_id != id
+                                            && folders.parents.get(other_id) == parent
+                                            && other_name.to_lowercase() == name.to_lowercase()
+                                    },
+                                ) {
+                                    Some("A folder with that name already exists.")
+                                } else {
+                                    None
+                                };
                             if let Some(message) = message {
                                 library.show_toast(message, true, window, cx);
                                 return false;
                             }
-                            library.update_project_folders(window, cx, |folders| {
+                            let parent = parent.cloned();
+                            let saved = library.update_project_folders(window, cx, |folders| {
+                                if let Some(parent) = &parent {
+                                    folders.parents.insert(id.clone(), parent.clone());
+                                }
                                 folders.names.insert(id, name);
-                            })
+                            });
+                            if saved
+                                && folder.is_none()
+                                && let Some(parent) = parent
+                            {
+                                library.reveal_project_folder(&parent, window, cx);
+                            }
+                            saved
                         })
                         .unwrap_or(true)
                 })
@@ -316,7 +381,10 @@ impl Library {
             .folders
             .names
             .iter()
-            .map(|(id, name)| FolderChoice(format!("In {name}"), Some(id.clone())))
+            .map(|(id, _)| {
+                let path = self.catalog.folders.display_path(id);
+                FolderChoice(format!("In {path}"), Some(id.clone()))
+            })
             .collect();
         choices.sort_by_cached_key(|choice| choice.0.to_lowercase());
         choices.insert(0, FolderChoice("Your projects".into(), None));
@@ -365,14 +433,24 @@ impl Library {
                 folders.members.remove(project);
             }
         });
-        if saved
-            && let Some(folder) = folder
-            && self.catalog.expanded_folders.insert(folder.clone())
-            && self.project_query.read(cx).value().is_empty()
-        {
-            self.start_project_folder_slide(&folder, true, window, cx);
+        if saved && let Some(folder) = folder {
+            self.reveal_project_folder(&folder, window, cx);
         }
         saved
+    }
+
+    fn reveal_project_folder(&mut self, id: &str, window: &Window, cx: &App) {
+        let mut first_opened = None;
+        for folder in self.catalog.folders.folder_path(id) {
+            if self.catalog.expanded_folders.insert(folder.to_owned()) {
+                first_opened.get_or_insert(folder);
+            }
+        }
+        if let Some(folder) = first_opened
+            && self.project_query.read(cx).value().is_empty()
+        {
+            self.start_project_folder_slide(folder, true, window, cx);
+        }
     }
 
     fn start_project_folder_slide(&self, folder: &str, expanded: bool, window: &Window, cx: &App) {
@@ -407,16 +485,22 @@ impl Library {
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let folders = self.catalog.folders.ordered_folders();
-        let grid = self.catalog.is_grid();
-        let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
         let mut active = self.catalog.folder_slide.borrow_mut();
         let slide = active.as_mut().and_then(|slide| {
             // Tab is handled by GPUI's root action before raw key listeners run.
             let keyboard_focus_in_body = slide.expanded
                 && window.last_input_was_keyboard()
                 && projects.iter().any(|project| {
-                    self.catalog.folders.members.get(&project.id) == Some(&slide.folder)
+                    self.catalog
+                        .folders
+                        .members
+                        .get(&project.id)
+                        .is_some_and(|id| {
+                            self.catalog
+                                .folders
+                                .folder_path(id)
+                                .contains(&slide.folder.as_str())
+                        })
                         && self.project_focus[&project.id]
                             .open
                             .contains_focused(window, cx)
@@ -437,10 +521,54 @@ impl Library {
                 None
             }
         });
-        let rows = folders
-            .into_iter()
-            .filter(|(_, name)| name.to_lowercase().contains(query))
+        let folders = self.catalog.folders.ordered_folders();
+        let rows = self.project_folder_level(
+            None, &folders, projects, query, show_date, columns, palette, slide, cx,
+        );
+        if slide.is_none() {
+            active.take();
+        }
+        rows
+    }
+
+    fn project_folder_level(
+        &self,
+        parent: Option<&str>,
+        folders: &[(&String, &String)],
+        projects: &[&Project],
+        query: &str,
+        show_date: bool,
+        columns: u16,
+        palette: Palette,
+        slide: Option<(&ProjectFolderSlide, f32)>,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let grid = self.catalog.is_grid();
+        let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
+        folders
+            .iter()
+            .copied()
+            .filter(|(id, name)| {
+                if query.is_empty() {
+                    self.catalog.folders.parents.get(*id).map(String::as_str) == parent
+                } else {
+                    name.to_lowercase().contains(query)
+                }
+            })
             .map(|(id, name)| {
+                let name = if query.is_empty() {
+                    name.clone()
+                } else {
+                    self.catalog.folders.display_path(id)
+                };
+                let live = parent.is_none()
+                    || self
+                        .catalog
+                        .folders
+                        .folder_path(id)
+                        .into_iter()
+                        .take_while(|ancestor| *ancestor != id)
+                        .all(|ancestor| self.catalog.expanded_folders.contains(ancestor));
                 let expanded = query.is_empty() && self.catalog.expanded_folders.contains(id);
                 let frame = slide.filter(|(slide, _)| slide.folder == *id);
                 let body_visible = expanded || frame.is_some();
@@ -480,6 +608,7 @@ impl Library {
                             .child(
                                 button("Open folder", palette)
                                     .debug_selector(|| "project-folder-toggle".into())
+                                    .tab_stop(live)
                                     .cursor_grab()
                                     .on_drag(
                                         FolderDrag(id.clone(), name.clone()),
@@ -529,15 +658,21 @@ impl Library {
                                             .child(name.clone()),
                                     )
                                     .on_click(cx.listener(move |library, _, window, cx| {
+                                        if !live {
+                                            return;
+                                        }
                                         let searching =
                                             !library.project_query.read(cx).value().is_empty();
                                         if searching {
                                             library.project_query.update(cx, |input, cx| {
                                                 input.set_value("", window, cx)
                                             });
+                                            library.reveal_project_folder(&toggle, window, cx);
+                                            cx.notify();
+                                            return;
                                         }
-                                        let opening = searching
-                                            || !library.catalog.expanded_folders.remove(&toggle);
+                                        let opening =
+                                            !library.catalog.expanded_folders.remove(&toggle);
                                         if opening {
                                             library.catalog.expanded_folders.insert(toggle.clone());
                                         }
@@ -547,7 +682,7 @@ impl Library {
                                         cx.notify();
                                     })),
                             )
-                            .child(self.project_folder_actions(id, name, palette, cx)),
+                            .child(self.project_folder_actions(id, &name, live, palette, cx)),
                     )
                     .when(body_visible, |folder| {
                         folder.child(
@@ -579,6 +714,17 @@ impl Library {
                                                 .pr_3()
                                                 .py_3()
                                         })
+                                        .children(self.project_folder_level(
+                                            Some(id.as_str()),
+                                            folders,
+                                            projects,
+                                            query,
+                                            show_date,
+                                            columns,
+                                            palette,
+                                            slide,
+                                            cx,
+                                        ))
                                         .children(
                                             projects
                                                 .iter()
@@ -590,7 +736,7 @@ impl Library {
                                                     self.project_row(
                                                         project,
                                                         show_date,
-                                                        Some(expanded),
+                                                        Some(live && expanded),
                                                         palette,
                                                         cx,
                                                     )
@@ -601,17 +747,14 @@ impl Library {
                     })
                     .into_any_element()
             })
-            .collect();
-        if slide.is_none() {
-            active.take();
-        }
-        rows
+            .collect()
     }
 
     fn project_folder_actions(
         &self,
         id: &str,
         name: &str,
+        live: bool,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -625,6 +768,7 @@ impl Library {
             .child(
                 Button::new("folder-actions-toggle")
                     .ghost()
+                    .disabled(!live)
                     .small()
                     .icon(Icon::empty().path("refract/ellipsis.svg"))
                     .accessibility_label(format!("Actions for {name}"))
@@ -633,6 +777,8 @@ impl Library {
                     // opens the popover through the usual trigger handler.
                     .on_click(|_, _, app| app.stop_propagation())
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let parent = folder.clone();
+                        let create_library = library.clone();
                         let rename = folder.clone();
                         let remove = folder.clone();
                         let rename_library = library.clone();
@@ -645,6 +791,7 @@ impl Library {
                                         let _ = rename_library.update(app, |library, cx| {
                                             library.edit_project_folder(
                                                 Some(rename.clone()),
+                                                None,
                                                 window,
                                                 cx,
                                             );
@@ -673,6 +820,20 @@ impl Library {
                                     },
                                 ),
                             )
+                            .item(
+                                PopupMenuItem::new("New subfolder")
+                                    .icon(Icon::empty().path("refract/folder-plus.svg"))
+                                    .on_click(move |_, window, app| {
+                                        let _ = create_library.update(app, |library, cx| {
+                                            library.edit_project_folder(
+                                                None,
+                                                Some(parent.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
                     })
                     .on_open_change(move |open, _, app| {
                         if *open {
@@ -696,14 +857,36 @@ impl Library {
                 .title(crate::dialog_title("Remove folder?"))
                 .close_button(false)
                 .footer(crate::dialog_form_footer(&confirm_focus, "Remove folder"))
-                .child("Projects in this folder will return to Your projects.")
+                .child("Projects and subfolders in this folder will move up one level.")
                 .on_ok(move |_, window, app| {
                     submit
                         .update(app, |library, cx| {
+                            if library.catalog.folders.has_promotion_conflict(&folder) {
+                                library.show_toast(
+                                    "Rename conflicting subfolders before removing this folder.",
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                                return false;
+                            }
                             library.update_project_folders(window, cx, |folders| {
                                 folders.names.remove(&folder);
                                 folders.order.retain(|id| id != &folder);
-                                folders.members.retain(|_, id| id != &folder);
+                                if let Some(parent) = folders.parents.remove(&folder) {
+                                    for id in folders
+                                        .members
+                                        .values_mut()
+                                        .chain(folders.parents.values_mut())
+                                    {
+                                        if *id == folder {
+                                            *id = parent.clone();
+                                        }
+                                    }
+                                } else {
+                                    folders.members.retain(|_, id| id != &folder);
+                                    folders.parents.retain(|_, id| id != &folder);
+                                }
                             })
                         })
                         .unwrap_or(true)
@@ -727,6 +910,24 @@ mod tests {
         cx.executor().advance_clock(duration);
         cx.update(|window, app| window.simulate_next_frame(app));
         cx.refresh().unwrap();
+    }
+
+    #[test]
+    fn nested_folder_paths_and_promotion_conflicts() {
+        let mut folders: ProjectFolders = serde_json::from_str(
+            r#"{"names":{"research":"Research","root-drafts":"drafts"},"members":{}}"#,
+        )
+        .unwrap();
+        assert!(folders.parents.is_empty());
+        folders.names.insert("drafts".into(), "Drafts".into());
+        folders.parents.insert("drafts".into(), "research".into());
+        assert_eq!(folders.display_path("drafts"), "Research / Drafts");
+        assert_eq!(folders.display_path("root-drafts"), "drafts");
+        assert!(folders.has_promotion_conflict("research"));
+        folders.reorder("drafts", "root-drafts");
+        assert!(folders.order.is_empty());
+        folders.names.insert("root-drafts".into(), "Archive".into());
+        assert!(!folders.has_promotion_conflict("research"));
     }
 
     #[gpui::test]
@@ -781,7 +982,11 @@ mod tests {
         save_catalog(
             &ProjectFolders::path(&projects),
             &ProjectFolders {
-                names: BTreeMap::from([("papers".into(), "Papers".into())]),
+                names: BTreeMap::from([
+                    ("papers".into(), "Papers".into()),
+                    ("research".into(), "Research".into()),
+                ]),
+                parents: BTreeMap::from([("papers".into(), "research".into())]),
                 members: BTreeMap::from([(member.id.clone(), "papers".into())]),
                 ..Default::default()
             },
@@ -796,6 +1001,12 @@ mod tests {
         });
         let library = library.unwrap();
         cx.run_until_parked();
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.catalog.expanded_folders.insert("research".into());
+                cx.notify();
+            })
+        });
 
         for grid in [false, true] {
             cx.update(|_, app| {
@@ -803,7 +1014,9 @@ mod tests {
                 library.update(app, |view, cx| view.set_library_grid(grid, cx));
             });
             cx.refresh().unwrap();
-            let toggle = cx.debug_bounds("project-folder-toggle").unwrap().center();
+            let toggle = cx
+                .update(|window, _| window.find("project-folder-papers").bounds().origin)
+                + point(px(30.), px(16.));
             let body = "project-folder-body/papers";
             let following_top = |cx: &mut VisualTestContext| {
                 cx.update(|window, _| window.find(following.id.clone()).bounds().top())
@@ -872,7 +1085,8 @@ mod tests {
         }
 
         cx.update(|_, app| app.set_reduce_motion(false));
-        let toggle = cx.debug_bounds("project-folder-toggle").unwrap().center();
+        let toggle = cx.update(|window, _| window.find("project-folder-papers").bounds().origin)
+            + point(px(30.), px(16.));
         cx.simulate_click(toggle, Modifiers::none());
         cx.refresh().unwrap();
         advance(cx, LAYOUT_DURATION / 8);
@@ -991,6 +1205,39 @@ mod tests {
         cx.simulate_keystrokes("enter");
         assert_eq!(ProjectFolders::read(&projects).names["papers"], "Research");
 
+        cx.refresh().unwrap();
+        let actions = cx.debug_bounds("project-folder-actions").unwrap();
+        cx.simulate_click(actions.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("down down down enter");
+        cx.simulate_input("Experiments");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let stored = ProjectFolders::read(&projects);
+        let child = stored
+            .names
+            .iter()
+            .find(|(_, name)| *name == "Experiments")
+            .unwrap()
+            .0
+            .clone();
+        assert_eq!(stored.parents[&child], "papers");
+        cx.update(|_, app| {
+            assert!(
+                library
+                    .read(app)
+                    .catalog
+                    .expanded_folders
+                    .contains("papers")
+            );
+        });
+        cx.refresh().unwrap();
+        let parent = cx.update(|window, _| window.find("project-folder-papers").bounds());
+        cx.simulate_click(
+            parent.origin + point(px(30.), px(16.)),
+            gpui::Modifiers::none(),
+        );
+
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 assert!(view.move_project_to_folder(&first.id, None, window, cx));
@@ -1010,7 +1257,9 @@ mod tests {
         });
         cx.run_until_parked();
         let stored = ProjectFolders::read(&projects);
-        assert!(stored.names.is_empty());
+        assert_eq!(stored.names.len(), 1);
+        assert_eq!(stored.names[&child], "Experiments");
+        assert!(stored.parents.is_empty());
         assert!(stored.members.is_empty());
         assert_eq!(list_projects(&projects).unwrap().len(), 2);
     }
