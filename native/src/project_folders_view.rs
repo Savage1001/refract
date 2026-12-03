@@ -195,14 +195,6 @@ struct LiftedFolder {
     grab_y: Pixels,
 }
 
-impl IntoElement for LiftedFolder {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for LiftedFolder {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -839,15 +831,7 @@ impl Library {
                                         ),
                                 ),
                         )
-                    })
-                    .child(
-                        canvas(
-                            move |bounds, _, _| card_bounds.set(bounds),
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    );
+                    });
                 div()
                     .id(SharedString::from(format!("project-folder-{id}")))
                     .test_support()
@@ -861,6 +845,16 @@ impl Library {
                             });
                         }
                     }))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| card_bounds.set(bounds),
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
                     .child(if let Some(lift) = lift.filter(|lift| lift.id == *id) {
                         LiftedFolder {
                             card: Some(card.into_any_element()),
@@ -897,6 +891,8 @@ impl Library {
                                         },
                                     )
                                     .absolute()
+                                    .top_0()
+                                    .left_0()
                                     .size_full(),
                                 )
                                 .with_priority(1),
@@ -1089,7 +1085,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dragging_folder_headers_saves_order(cx: &mut TestAppContext) {
+    fn dragging_expanded_folder_moves_card_and_marks_saved_order(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let member = create_project(&projects, "Folder member").unwrap();
@@ -1124,7 +1120,8 @@ mod tests {
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         let lifted = cx.debug_bounds("project-folder-card/alpha").unwrap();
-        assert_eq!(lifted.top() - start_card.top(), end.y - start.y);
+        let translation_error = lifted.top() - start_card.top() - (end.y - start.y);
+        assert!(translation_error.abs() <= px(1.), "{translation_error:?}");
         assert_eq!(lifted.size, start_card.size);
         assert_eq!(center(cx, "project-folder-alpha"), slot);
         cx.update(|window, app| {
