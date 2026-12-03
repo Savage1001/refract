@@ -146,6 +146,7 @@ pub fn begin_conversation_turn(
         .map(|item| json!({"token": item.token, "name": truncate_utf16(&item.name, 255)}))
         .collect();
     messages.push(json!({"role": "user", "text": options.prompt, "attachments": attachments}));
+    record.insert("lastActivity".into(), json!(std::time::SystemTime::now()));
     if changed_provider || !history.is_empty() {
         record.insert("handoffPending".into(), json!(true));
     }

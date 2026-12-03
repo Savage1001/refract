@@ -10,6 +10,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 const MAX_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
@@ -58,13 +59,15 @@ pub struct ConversationSummary {
     pub id: ConversationId,
     pub title: String,
     pub provider: Option<Provider>,
-    pub modified: Option<std::time::SystemTime>,
+    pub last_activity: Option<SystemTime>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Conversation {
     pub title: Option<String>,
     pub provider: Option<String>,
+    #[serde(rename = "lastActivity")]
+    pub last_activity: Option<SystemTime>,
     #[serde(default)]
     pub messages: Vec<Message>,
 }
@@ -127,10 +130,13 @@ impl Conversation {
                 }
                 "New chat".into()
             });
-        let modified = conversation_file(root, &id, false)
-            .ok()
-            .and_then(|path| path.symlink_metadata().ok())
-            .and_then(|metadata| metadata.modified().ok());
+        let last_activity = self.last_activity.or_else(|| {
+            let path = conversation_file(root, &id, false).ok()?;
+            legacy_activity(&path, self.messages.is_empty()).or_else(|| {
+                let draft = draft::draft_path(root, &id, false).ok()?;
+                legacy_activity(&draft, true)
+            })
+        });
         ConversationSummary {
             id,
             title,
@@ -138,9 +144,17 @@ impl Conversation {
                 .provider
                 .as_deref()
                 .and_then(|value| Provider::parse(value).ok()),
-            modified,
+            last_activity,
         }
     }
+}
+
+fn legacy_activity(path: &Path, empty: bool) -> Option<SystemTime> {
+    let metadata = path.symlink_metadata().ok()?;
+    if empty {
+        return metadata.created().or_else(|_| metadata.modified()).ok();
+    }
+    metadata.modified().ok()
 }
 
 pub fn load_conversation(
@@ -186,6 +200,7 @@ pub fn list_conversations(
     for id in named {
         conversations.push(load(&root, &id)?.summary(id, &root));
     }
+    conversations.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
     Ok(conversations)
 }
 
@@ -195,7 +210,9 @@ pub fn create_conversation(projects_dir: &Path, project: &Project) -> io::Result
     let path = conversation_file(&root, &id, true)?;
     let parent = path.parent().expect("chat path has a parent directory");
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(br#"{"sessionId":null,"messages":[]}"#)?;
+    let mut record = empty_conversation();
+    record.insert("lastActivity".into(), json!(SystemTime::now()));
+    serde_json::to_writer(&mut staged, &record)?;
     private_directory(&root, CHATS_DIRECTORY, false)?;
     staged
         .persist_noclobber(path)
@@ -278,6 +295,17 @@ pub fn rename_conversation(
         Some(bytes) => serde_json::from_slice(bytes)?,
         None => empty_conversation(),
     };
+    if !document.contains_key("lastActivity") {
+        let empty = document
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if let Some(activity) = legacy_activity(&path, empty)
+            .or_else(|| legacy_activity(&draft::draft_path(&root, id, false).ok()?, true))
+        {
+            document.insert("lastActivity".into(), json!(activity));
+        }
+    }
     document.insert("title".into(), json!(title));
     let content = serde_json::to_vec(&document)?;
     write_conversation(&root, &path, id, original.as_deref(), &content)
@@ -453,6 +481,34 @@ mod tests {
     }
 
     #[test]
+    fn lists_chats_by_saved_activity_and_keeps_it_when_renaming() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let used = create_conversation(root.path(), &project).unwrap();
+        let empty = create_conversation(root.path(), &project).unwrap();
+        let project_dir = root.path().join(&project.id);
+        let opened = load(&project_dir, &empty).unwrap().last_activity.unwrap();
+        let sent = opened + std::time::Duration::from_secs(60);
+        let path = conversation_file(&project_dir, &used, false).unwrap();
+        fs::write(
+            path,
+            json!({
+                "lastActivity": sent,
+                "messages": [{"role": "user", "text": "Hello"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        rename_conversation(root.path(), &project, &empty, "Draft").unwrap();
+        let chats = list_conversations(root.path(), &project).unwrap();
+        assert_eq!(chats[0].id, used);
+        assert_eq!(chats[0].last_activity, Some(sent));
+        assert_eq!(chats[1].id, empty);
+        assert_eq!(chats[1].last_activity, Some(opened));
+    }
+
+    #[test]
     fn reads_existing_conversation_files_without_altering_provider_or_messages() {
         let root = tempfile::tempdir().unwrap();
         let project = create_project(root.path(), "Paper").unwrap();
@@ -484,6 +540,7 @@ mod tests {
             saved.as_object_mut().unwrap().remove("title"),
             Some(json!("Review"))
         );
+        saved.as_object_mut().unwrap().remove("lastActivity");
         assert_eq!(saved, record);
         assert!(rename_conversation(root.path(), &project, &id, &"🙂".repeat(51)).is_err());
         rename_conversation(root.path(), &project, &default, "Original").unwrap();

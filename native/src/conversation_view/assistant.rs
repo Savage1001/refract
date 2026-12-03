@@ -499,7 +499,11 @@ impl Library {
                                 if let Some(composer) = &mut pane.composer {
                                     composer.dirty = true;
                                 }
+                                let sidebar_open = pane.sidebar_open;
                                 library.flush_chat_draft(cx);
+                                if sidebar_open {
+                                    library.refresh_conversation_list(cx);
+                                }
                             }
                         }
                         TurnNotice::Progress(progress) => {

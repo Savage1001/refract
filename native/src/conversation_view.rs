@@ -740,8 +740,8 @@ impl Library {
                                 })),
                         )
                         .child(div().flex_1())
-                        .children(row.summary.modified.map(|modified| {
-                            div().flex_none().child(chat_timestamp(modified, now))
+                        .children(row.summary.last_activity.map(|activity| {
+                            div().flex_none().child(chat_timestamp(activity, now))
                         }));
                 row_div
                     .relative()
