@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) type TitleModel = (InstalledProvider, ModelSelection);
@@ -122,6 +122,7 @@ pub(super) fn selection(
 }
 
 pub(super) struct TitleJob {
+    pub(super) started_at: Instant,
     _task: Task<()>,
     cancel: Arc<AtomicBool>,
 }
@@ -254,6 +255,7 @@ impl Library {
             .insert(
                 id,
                 TitleJob {
+                    started_at: Instant::now(),
                     _task: task,
                     cancel,
                 },

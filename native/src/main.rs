@@ -2877,7 +2877,7 @@ impl Library {
                                             ))
                                         })
                                         .when(selection.conversation.sidebar_open, |sidebar| {
-                                            sidebar.child(self.conversation_list(selection, palette, cx))
+                                            sidebar.child(self.conversation_list(selection, window, palette, cx))
                                         })))
                             }),
                     )

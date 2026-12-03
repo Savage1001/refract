@@ -1,8 +1,8 @@
 use super::{Library, Palette, Selection, asset_image};
 use gpui::{
     BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, ObjectFit,
-    ScrollHandle, SharedString, Subscription, Task, Window, div, img, point, prelude::*, px, rgb,
-    rgba, svg,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, Window, canvas, div, img, point,
+    prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     WindowExt,
@@ -678,6 +678,7 @@ impl Library {
     pub(super) fn conversation_list(
         &self,
         selection: &Selection,
+        window: &Window,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -709,7 +710,13 @@ impl Library {
                         .child(Input::new(&draft.input));
                 }
                 let open = id.clone();
-                let generating = pane.title_jobs.contains_key(id);
+                let title_job = pane.title_jobs.get(id);
+                let shimmer = title_job
+                    .filter(|_| !cx.reduce_motion() && window.is_visible())
+                    .map(|job| {
+                        window.request_animation_frame();
+                        job.started_at
+                    });
                 let active = pane.active == *id;
                 let header =
                     div()
@@ -725,12 +732,7 @@ impl Library {
                                     })
                             }),
                         ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .truncate()
-                                .when(generating, |status| status.child("Generating title…")),
-                        )
+                        .child(div().flex_1())
                         .children(row.summary.modified.map(|modified| {
                             div().flex_none().child(chat_timestamp(modified, now))
                         }));
@@ -769,15 +771,13 @@ impl Library {
                         .flex_col()
                         .gap(px(8.))
                         .child(header)
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(rgb(palette.text))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(row.summary.title.clone()),
-                        ),
+                        .child(chat_card_title(
+                            row.summary.title.clone(),
+                            palette,
+                            shimmer,
+                        )),
                     )
-                    .child(self.chat_actions(row, active, generating, cx))
+                    .child(self.chat_actions(row, active, title_job.is_some(), cx))
             })),
         }
     }
@@ -831,22 +831,18 @@ impl Library {
                             }),
                         )
                         .item(
-                            PopupMenuItem::new(if generating {
-                                "Regenerating title…"
-                            } else {
-                                "Regenerate title"
-                            })
-                            .disabled(generating)
-                            .on_click(move |_, window, app| {
-                                let _ = regenerate_library.update(app, |library, cx| {
-                                    library.generate_chat_title(
-                                        regenerate.clone(),
-                                        false,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
+                            PopupMenuItem::new("Regenerate title")
+                                .disabled(generating)
+                                .on_click(move |_, window, app| {
+                                    let _ = regenerate_library.update(app, |library, cx| {
+                                        library.generate_chat_title(
+                                            regenerate.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
                         )
                     }),
             )
@@ -1111,6 +1107,70 @@ impl Library {
                 panel.child(self.workspace_divider(Divider::Chat, height, palette, window, cx))
             })
     }
+}
+
+fn chat_card_title(title: String, palette: Palette, shimmer: Option<Instant>) -> impl IntoElement {
+    let title_row = div()
+        .truncate()
+        .text_color(rgb(palette.text))
+        .font_weight(FontWeight::SEMIBOLD);
+    let Some(started_at) = shimmer else {
+        return title_row.child(title);
+    };
+
+    let title = StyledText::new(title);
+    let layout = title.layout().clone();
+    title_row
+        .relative()
+        .child(div().opacity(0.).child(title))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let progress = (started_at.elapsed().as_secs_f32() / 2.2).fract();
+                    let radius = 36.;
+                    let muted = rgb(palette.muted);
+                    let bright = rgb(palette.text);
+                    let line_height = layout.line_height();
+
+                    // Repaint the already truncated and shaped text in visual order.
+                    let mut origin = layout.bounds().origin;
+                    for line in layout.line_layouts() {
+                        let center = progress * (f32::from(line.width()) + 2. * radius) - radius;
+                        let line = &line.unwrapped_layout;
+                        let baseline =
+                            origin + point(px(0.), (line_height + line.ascent - line.descent) / 2.);
+                        for run in &line.runs {
+                            for glyph in &run.glyphs {
+                                let position = baseline + glyph.position;
+                                if glyph.is_emoji {
+                                    let _ = window.paint_emoji(
+                                        position,
+                                        run.font_id,
+                                        glyph.id,
+                                        line.font_size,
+                                    );
+                                } else {
+                                    let distance = (f32::from(glyph.position.x) - center).abs();
+                                    let strength = (1. - distance / radius).max(0.);
+                                    let color = muted.blend(bright.alpha(strength));
+                                    let _ = window.paint_glyph(
+                                        position,
+                                        run.font_id,
+                                        glyph.id,
+                                        line.font_size,
+                                        color.into(),
+                                    );
+                                }
+                            }
+                        }
+                        origin.y += line_height;
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
 }
 
 fn chat_timestamp(modified: std::time::SystemTime, now: chrono::DateTime<chrono::Local>) -> String {
