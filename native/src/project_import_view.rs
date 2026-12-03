@@ -37,7 +37,7 @@ pub(super) struct ImportDraft {
 }
 
 impl Library {
-    pub(super) fn project_library_actions(
+    pub(super) fn project_library_icon_actions(
         &self,
         palette: Palette,
         cx: &Context<Self>,
@@ -50,7 +50,6 @@ impl Library {
             .child(self.new_project_folder_button(palette, cx))
             .child(self.settings_button(palette, cx))
             .child(self.import_project_button(palette, cx))
-            .child(self.create_project_button("new-project", "New project", palette, cx))
     }
 
     fn import_project_button(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {

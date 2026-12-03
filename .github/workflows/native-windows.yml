@@ -327,7 +327,7 @@ jobs:
               exit 1
             fi
           done
-          click 1078 187 # Settings gear in the 1440x900 library capture
+          click 925 284 # Settings gear in the 1440x900 library capture
           sleep 0.4
           capture settings 1440 900
           require_redraw library-grid settings
