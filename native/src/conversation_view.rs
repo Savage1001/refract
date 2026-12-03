@@ -28,7 +28,8 @@ use composer::Composer;
 pub(super) use composer::init;
 use thumbnails::{AttachmentPreviews, ConversationThumbnails};
 
-const CHAT_CARD_ICON_SIZE: f32 = 24.;
+const CHAT_CARD_ACTION_SIZE: f32 = 24.;
+const CHAT_CARD_LOGO_SIZE: f32 = 16.;
 const CHAT_CARD_TOP_INSET: f32 = 10.;
 
 #[derive(Default)]
@@ -724,14 +725,20 @@ impl Library {
                         .items_center()
                         .gap(px(7.))
                         .pr(px(26.))
-                        .child(div().size(px(CHAT_CARD_ICON_SIZE)).flex_none().children(
-                            row.summary.provider.map(|provider| {
-                                models::provider_logo(provider, CHAT_CARD_ICON_SIZE, palette)
-                                    .when(active, |logo| {
-                                        logo.debug_selector(|| "active-chat-logo".into())
-                                    })
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .size(px(CHAT_CARD_ACTION_SIZE))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .children(row.summary.provider.map(|provider| {
+                                    models::provider_logo(provider, CHAT_CARD_LOGO_SIZE, palette)
+                                        .when(active, |logo| {
+                                            logo.debug_selector(|| "active-chat-logo".into())
+                                        })
+                                })),
+                        )
                         .child(div().flex_1())
                         .children(row.summary.modified.map(|modified| {
                             div().flex_none().child(chat_timestamp(modified, now))
@@ -866,7 +873,7 @@ impl Library {
                     .track_focus(&row.rename_focus)
                     .ghost()
                     .small()
-                    .size(px(CHAT_CARD_ICON_SIZE))
+                    .size(px(CHAT_CARD_ACTION_SIZE))
                     .icon(Icon::empty().path("refract/ellipsis.svg"))
                     .accessibility_label(format!("Actions for {}", row.summary.title))
                     .tooltip("Chat actions")
@@ -1580,9 +1587,9 @@ mod tests {
         cx.refresh().unwrap();
         let logo = cx.debug_bounds("active-chat-logo").unwrap();
         let actions = cx.debug_bounds("active-chat-actions").unwrap();
-        assert_eq!(logo.size, gpui::size(px(24.), px(24.)));
-        assert_eq!(logo.size, actions.size);
-        assert_eq!(logo.top(), actions.top());
+        assert_eq!(logo.size, gpui::size(px(16.), px(16.)));
+        assert_eq!(actions.size, gpui::size(px(24.), px(24.)));
+        assert_eq!(logo.center().y, actions.center().y);
         assert_eq!(cx.update(sidebar_opacity), Some(0.8));
         cx.update(|window, app| {
             let chat = &library.read(app).selection.as_ref().unwrap().conversation;
