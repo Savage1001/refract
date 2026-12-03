@@ -316,7 +316,7 @@ jobs:
             fi
           }
           capture library-list 1440 900
-          click 1220 284
+          click 1088 284 # Grid view
           sleep 0.4
           capture library-grid 1440 900
           require_redraw library-list library-grid
@@ -327,7 +327,7 @@ jobs:
               exit 1
             fi
           done
-          click 925 284 # Settings gear in the 1440x900 library capture
+          click 1178 284 # Settings gear in the 1440x900 library capture
           sleep 0.4
           capture settings 1440 900
           require_redraw library-grid settings
@@ -340,7 +340,7 @@ jobs:
           fi
           xdotool key Escape
           sleep 0.4
-          click 1174 284
+          click 1042 284 # List view
           sleep 0.4
           click 340 615
           rendered_pdf="$REFRACT_DATA_DIR/projects/2b98e215-1a9f-4f24-972b-000000000000/.refract-build/main.pdf"
