@@ -161,7 +161,7 @@ function Measure-Library([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark
     $result.logoPixels = $logoPixels
     foreach ($text in @(@{ name = 'brand'; x = 70; y = 76; width = 200; height = 45 },
         @{ name = 'heading'; x = 0; y = 141; width = 220; height = 43 },
-        @{ name = 'firstProject'; x = 64; y = 411; width = 285; height = 39 })) {
+        @{ name = 'firstProject'; x = 64; y = 365; width = 285; height = 39 })) {
         $region = [Drawing.Rectangle]::new(($contentLeft + $text.x * $Scale), ($text.y * $Scale), ($text.width * $Scale), ($text.height * $Scale))
         $ink = Measure-Ink $Bitmap $region $Dark
         if ($ink.pixels -lt 35) { return }
@@ -297,7 +297,7 @@ function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [s
 }
 
 $workspace = Split-Path -Parent $PSScriptRoot
-$names = @('Spectral methods for fluid dynamics', 'Conference paper - autumn notes', 'A short introduction to graph theory')
+$names = @('Spectral methods for fluid dynamics', 'Conference paper - autumn notes', 'A short introduction to graph theory', 'Older project for scrollbar coverage')
 $scratch = Join-Path $env:RUNNER_TEMP ('refract-visual-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $OutputDirectory, $scratch -Force | Out-Null
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
@@ -313,7 +313,8 @@ try {
             $id = '2b98e215-1a9f-4f24-972b-{0:D12}' -f $index
             $project = Join-Path $fixtureProfile "projects/$id"
             New-Item -ItemType Directory -Path $project | Out-Null
-            @{ id = $id; name = $names[$index]; created = '2026-01-01T12:00:00.000Z'; rootFile = 'main.tex' } |
+            $created = if ($index -eq 3) { '2025-12-31T12:00:00.000Z' } else { '2026-01-01T12:00:00.000Z' }
+            @{ id = $id; name = $names[$index]; created = $created; rootFile = 'main.tex' } |
                 ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $project '.refract.json') -Encoding utf8NoBOM
             Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.tex') -Destination (Join-Path $project 'main.tex')
             $sections = Join-Path $project 'sections'

@@ -321,7 +321,7 @@ jobs:
           capture library-grid 1440 900
           require_redraw library-list library-grid
           for offset in 235 519 803; do
-            ink=$(convert "$output/$theme-library-grid.png" -crop "158x66+$offset+404" -colorspace Gray -threshold 50% -format '%[fx:mean]' info:)
+            ink=$(convert "$output/$theme-library-grid.png" -crop "158x66+$offset+358" -colorspace Gray -threshold 50% -format '%[fx:mean]' info:)
             if ! awk -v theme="$theme" -v ink="$ink" 'BEGIN { exit !(theme == "light" ? ink < 0.995 : ink > 0.005) }'; then
               echo "The $theme grid card at x=$offset did not paint its title" >&2
               exit 1
@@ -342,7 +342,7 @@ jobs:
           sleep 0.4
           click 1042 284 # List view
           sleep 0.4
-          click 340 615
+          click 340 569
           rendered_pdf="$REFRACT_DATA_DIR/projects/2b98e215-1a9f-4f24-972b-000000000000/.refract-build/main.pdf"
           for attempt in {1..40}; do
             if cmp -s "$REFRACT_CAPTURE_PDF" "$rendered_pdf"; then
@@ -512,7 +512,7 @@ jobs:
             return 1
           }
           (output="$REFRACT_DATA_DIR"; capture library-list 1440 900)
-          click 340 615
+          click 340 569
           wait_for_preference codex-preferences.json '"model":"model-a"'
           before="$REFRACT_DATA_DIR/before-model-picker.png"
           import -window "$client" "$before"
@@ -540,7 +540,7 @@ jobs:
           cp ../resources/logo.png "$project/.refract-attachments/2b98e215-1a9f-4f24-972b-000000000010.png"
           start_app "$output/native-$theme-assistant-math.log"
           (output="$REFRACT_DATA_DIR"; capture library-list 1440 900)
-          click 340 615
+          click 340 569
           shot="$output/$theme-assistant-math.png"
           mask="$REFRACT_DATA_DIR/conversation-thumbnail-mask.png"
           ink_mode=()

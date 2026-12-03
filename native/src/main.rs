@@ -1932,26 +1932,12 @@ impl Library {
                     let folders =
                         self.project_folder_rows(&projects, &query, !narrow, columns, palette, window, cx);
                     let empty = projects.is_empty() && folders.is_empty();
-                    let count = if projects.len() == 1 {
-                        "1 project".to_owned()
-                    } else {
-                        format!("{} projects", projects.len())
-                    };
                     div()
                         .when(empty, |content| {
                             content.child(self.no_project_matches(palette, cx))
                         })
                         .when(!empty, |content| {
                             content
-                                .child(
-                                    div()
-                                        .pt(px(20.))
-                                        .pb(px(8.))
-                                        .text_size(px(12.))
-                                        .line_height(px(18.))
-                                        .text_color(rgb(palette.muted))
-                                        .child(count),
-                                )
                                 .when(!self.catalog.is_grid(), |content| {
                                     content.child(
                                         div()
