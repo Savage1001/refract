@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DRAFTS_DIRECTORY: &str = ".refract-native-drafts";
+pub(super) const DRAFTS_DIRECTORY: &str = ".refract-native-drafts";
 const DRAFT_LIMIT: u64 = 6 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -19,6 +19,29 @@ pub struct ConversationDraft {
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+}
+
+impl ConversationDraft {
+    pub fn has_content(&self) -> bool {
+        !self.text.trim().is_empty() || !self.attachments.is_empty()
+    }
+
+    pub(super) fn preview(&self) -> Option<String> {
+        let preview: String = self
+            .text
+            .split_whitespace()
+            .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+            .take(160)
+            .collect();
+        let preview = preview.trim_end();
+        if preview.is_empty() {
+            self.attachments
+                .first()
+                .map(|attachment| attachment.name.chars().take(160).collect())
+        } else {
+            Some(preview.to_owned())
+        }
+    }
 }
 
 pub(super) fn draft_path(root: &Path, id: &ConversationId, create: bool) -> io::Result<PathBuf> {
@@ -31,7 +54,11 @@ pub fn load_conversation_draft(
     id: &ConversationId,
 ) -> io::Result<ConversationDraft> {
     let root = checked_project_directory(projects_dir, project)?;
-    let path = match draft_path(&root, id, false) {
+    load(&root, id)
+}
+
+pub(super) fn load(root: &Path, id: &ConversationId) -> io::Result<ConversationDraft> {
+    let path = match draft_path(root, id, false) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(ConversationDraft::default());
@@ -73,6 +100,13 @@ pub fn save_conversation_draft(
         return Err(invalid_draft());
     }
     let root = checked_project_directory(projects_dir, project)?;
+    let has_history = super::conversation_file(&root, id, false).is_ok_and(|path| path.is_file());
+    if !draft.has_content() && !has_history {
+        return match draft_path(&root, id, false).and_then(std::fs::remove_file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
     let path = draft_path(&root, id, true)?;
     let dir = path.parent().expect("draft path has a parent directory");
     let mut staged = tempfile::NamedTempFile::new_in(dir)?;

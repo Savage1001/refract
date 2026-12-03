@@ -60,6 +60,7 @@ pub struct ConversationSummary {
     pub title: String,
     pub provider: Option<Provider>,
     pub last_activity: Option<SystemTime>,
+    pub draft_preview: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,7 +102,15 @@ pub struct Attachment {
 }
 
 impl Conversation {
-    fn summary(&self, id: ConversationId, root: &Path) -> ConversationSummary {
+    pub fn summary(
+        &self,
+        id: ConversationId,
+        root: &Path,
+        draft: &ConversationDraft,
+    ) -> Option<ConversationSummary> {
+        if self.messages.is_empty() && self.title.is_none() && !draft.has_content() {
+            return None;
+        }
         let title = self
             .title
             .as_deref()
@@ -137,15 +146,27 @@ impl Conversation {
                 legacy_activity(&draft, true)
             })
         });
-        ConversationSummary {
+        let draft_preview = draft.preview();
+        let last_activity = if draft_preview.is_some() {
+            draft::draft_path(root, &id, false)
+                .ok()
+                .and_then(|path| legacy_activity(&path, false))
+                .or(last_activity)
+        } else {
+            last_activity
+        };
+        Some(ConversationSummary {
             id,
             title,
-            provider: self
+            provider: draft
                 .provider
                 .as_deref()
+                .filter(|_| draft_preview.is_some())
+                .or(self.provider.as_deref())
                 .and_then(|value| Provider::parse(value).ok()),
             last_activity,
-        }
+            draft_preview,
+        })
     }
 }
 
@@ -171,53 +192,50 @@ pub fn list_conversations(
     project: &Project,
 ) -> io::Result<Vec<ConversationSummary>> {
     let root = checked_project_directory(projects_dir, project)?;
-    let default = ConversationId::default();
-    let mut conversations = Vec::new();
-    let history_path = conversation_file(&root, &default, false)?;
-    if history_path.symlink_metadata().is_ok()
-        || draft::draft_path(&root, &default, false).is_ok_and(|path| path.exists())
-    {
-        conversations.push(load(&root, &default)?.summary(default, &root));
-    }
-    let dir = match private_directory(&root, CHATS_DIRECTORY, false) {
-        Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(conversations),
-        Err(error) => return Err(error),
-    };
-    let mut named = Vec::new();
-    for file in fs::read_dir(dir)? {
-        let file = file?;
-        let name = file.file_name();
-        if let Some(id) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".json"))
-            .filter(|id| is_project_id(id))
-        {
-            named.push(ConversationId(id.to_owned()));
+    let mut ids = std::collections::BTreeSet::new();
+    ids.insert("default".to_owned());
+    for directory in [CHATS_DIRECTORY, draft::DRAFTS_DIRECTORY] {
+        let dir = match private_directory(&root, directory, false) {
+            Ok(dir) => dir,
+            Err(_) if directory == draft::DRAFTS_DIRECTORY => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) if directory == draft::DRAFTS_DIRECTORY => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let file = match entry {
+                Ok(file) => file,
+                Err(_) if directory == draft::DRAFTS_DIRECTORY => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(id) = file
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .filter(|id| is_project_id(id))
+            {
+                ids.insert(id.to_owned());
+            }
         }
     }
-    named.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    for id in named {
-        conversations.push(load(&root, &id)?.summary(id, &root));
+
+    let mut conversations = Vec::new();
+    for id in ids.into_iter().map(ConversationId) {
+        let history = load(&root, &id)?;
+        let draft = draft::load(&root, &id).unwrap_or_default();
+        conversations.extend(history.summary(id, &root, &draft));
     }
     conversations.sort_by_key(|chat| std::cmp::Reverse(chat.last_activity));
     Ok(conversations)
 }
 
 pub fn create_conversation(projects_dir: &Path, project: &Project) -> io::Result<ConversationId> {
-    let root = checked_project_directory(projects_dir, project)?;
-    let id = ConversationId(uuid::Uuid::new_v4().to_string());
-    let path = conversation_file(&root, &id, true)?;
-    let parent = path.parent().expect("chat path has a parent directory");
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    let mut record = empty_conversation();
-    record.insert("lastActivity".into(), json!(SystemTime::now()));
-    serde_json::to_writer(&mut staged, &record)?;
-    private_directory(&root, CHATS_DIRECTORY, false)?;
-    staged
-        .persist_noclobber(path)
-        .map_err(|error| error.error)?;
-    Ok(id)
+    checked_project_directory(projects_dir, project)?;
+    Ok(ConversationId(uuid::Uuid::new_v4().to_string()))
 }
 
 pub fn delete_conversation(
@@ -289,8 +307,8 @@ pub fn rename_conversation(
         ));
     }
     let root = checked_project_directory(projects_dir, project)?;
-    let path = conversation_file(&root, id, false)?;
-    let original = read_conversation(&root, &path, id)?;
+    let path = conversation_file(&root, id, true)?;
+    let original = read_conversation(&root, &path)?;
     let mut document: Map<String, Value> = match &original {
         Some(bytes) => serde_json::from_slice(bytes)?,
         None => empty_conversation(),
@@ -327,7 +345,7 @@ fn write_conversation(
     if let Some(original) = original {
         let staged = stage_file(path, content)?;
         conversation_file(root, id, false)?;
-        if read_conversation(root, path, id)?.as_deref() != Some(original) {
+        if read_conversation(root, path)?.as_deref() != Some(original) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "The conversation changed before it could be saved",
@@ -379,10 +397,10 @@ fn conversation_file(root: &Path, id: &ConversationId, create_dir: bool) -> io::
     }
 }
 
-fn read_conversation(root: &Path, path: &Path, id: &ConversationId) -> io::Result<Option<Vec<u8>>> {
+fn read_conversation(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> {
     let metadata = match path.symlink_metadata() {
         Ok(metadata) => metadata,
-        Err(error) if id.is_default() && error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -412,8 +430,12 @@ fn read_conversation(root: &Path, path: &Path, id: &ConversationId) -> io::Resul
 }
 
 fn load(root: &Path, id: &ConversationId) -> io::Result<Conversation> {
-    let path = conversation_file(root, id, false)?;
-    match read_conversation(root, &path, id)? {
+    let path = match conversation_file(root, id, false) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Conversation::default()),
+        Err(error) => return Err(error),
+    };
+    match read_conversation(root, &path)? {
         Some(data) => Ok(serde_json::from_slice(&data)?),
         None => Ok(Conversation::default()),
     }
@@ -425,10 +447,52 @@ mod tests {
     use crate::create_project;
 
     #[test]
+    fn lists_unsent_prompts_with_or_without_history() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let fresh = create_conversation(root.path(), &project).unwrap();
+        let existing = ConversationId::default();
+        let project_dir = checked_project_directory(root.path(), &project).unwrap();
+        let history = conversation_file(&project_dir, &existing, false).unwrap();
+        fs::write(
+            &history,
+            r#"{"messages":[{"role":"user","text":"Earlier message"}]}"#,
+        )
+        .unwrap();
+
+        for id in [&fresh, &existing] {
+            let draft = ConversationDraft {
+                text: "Unsent\nfollow-up".into(),
+                ..Default::default()
+            };
+            save_conversation_draft(root.path(), &project, id, &draft).unwrap();
+        }
+        let chats = list_conversations(root.path(), &project).unwrap();
+        assert_eq!(chats.len(), 2);
+        assert!(
+            chats
+                .iter()
+                .all(|chat| chat.draft_preview.as_deref() == Some("Unsent follow-up"))
+        );
+        assert!(load(&project_dir, &fresh).unwrap().messages.is_empty());
+        assert_eq!(load(&project_dir, &existing).unwrap().messages.len(), 1);
+
+        for id in [&fresh, &existing] {
+            save_conversation_draft(root.path(), &project, id, &ConversationDraft::default())
+                .unwrap();
+        }
+        let chats = list_conversations(root.path(), &project).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, existing);
+        assert!(chats[0].draft_preview.is_none());
+    }
+
+    #[test]
     fn deleting_saved_chats_removes_their_drafts_and_preserves_other_chats() {
         let root = tempfile::tempdir().unwrap();
         let project = create_project(root.path(), "Paper").unwrap();
         let other = create_conversation(root.path(), &project).unwrap();
+        rename_conversation(root.path(), &project, &other, "Keep me").unwrap();
         for id in [
             ConversationId::default(),
             create_conversation(root.path(), &project).unwrap(),
@@ -487,7 +551,9 @@ mod tests {
         let used = create_conversation(root.path(), &project).unwrap();
         let empty = create_conversation(root.path(), &project).unwrap();
         let project_dir = checked_project_directory(root.path(), &project).unwrap();
-        let opened = load(&project_dir, &empty).unwrap().last_activity.unwrap();
+        let opened = SystemTime::now();
+        let empty_path = conversation_file(&project_dir, &empty, true).unwrap();
+        fs::write(empty_path, json!({"lastActivity": opened}).to_string()).unwrap();
         let sent = opened + std::time::Duration::from_secs(60);
         let path = conversation_file(&project_dir, &used, false).unwrap();
         fs::write(
@@ -521,10 +587,13 @@ mod tests {
         );
         assert!(!folder.join(".refract-chat.json").exists());
         let id = create_conversation(root.path(), &project).unwrap();
-        assert_eq!(
-            list_conversations(root.path(), &project).unwrap()[0].title,
-            "New chat"
+        assert!(
+            list_conversations(root.path(), &project)
+                .unwrap()
+                .is_empty()
         );
+        assert!(!folder.join(CHATS_DIRECTORY).exists());
+        private_directory(&folder.canonicalize().unwrap(), CHATS_DIRECTORY, true).unwrap();
         let path = folder
             .join(".refract-chats")
             .join(format!("{}.json", id.as_str()));
@@ -563,6 +632,7 @@ mod tests {
         let path = folder
             .join(".refract-chats")
             .join(format!("{}.json", id.as_str()));
+        rename_conversation(root.path(), &project, &id, "Original").unwrap();
         let linked = folder.join("linked.json");
         fs::hard_link(&path, &linked).unwrap();
         assert!(load_conversation(root.path(), &project, &id).is_err());

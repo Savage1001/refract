@@ -80,8 +80,8 @@ pub fn begin_conversation_turn(
         .to_str()
         .ok_or_else(|| invalid("Project path is not valid UTF-8"))?;
     let (with_files, images) = prepare_attachments(&root, &options)?;
-    let path = conversation_file(&root, id, false)?;
-    let last_saved = read_conversation(&root, &path, id)?;
+    let path = conversation_file(&root, id, true)?;
+    let last_saved = read_conversation(&root, &path)?;
     let mut record: Map<String, Value> = match &last_saved {
         Some(bytes) => serde_json::from_slice(bytes)?,
         None => empty_conversation(),

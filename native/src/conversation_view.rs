@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
-    WindowExt,
+    Icon, WindowExt,
     input::{Input, InputEvent, InputState, SelectAll},
     tooltip::Tooltip,
 };
@@ -144,6 +144,33 @@ impl ConversationPane {
             self.scroll.scroll_to_bottom();
         }
         self.history = Some(history);
+    }
+
+    fn update_draft_row(
+        &mut self,
+        root: &std::path::Path,
+        draft: &ConversationDraft,
+        cx: &mut Context<Library>,
+    ) -> bool {
+        let (Some(history), Some(Ok(rows))) = (&self.history, &mut self.rows) else {
+            return false;
+        };
+        let summary = history.summary(self.active.clone(), root, draft);
+        let previous = rows.iter().position(|row| row.summary.id == self.active);
+        if let Some(summary) = summary {
+            if let Some(index) = previous {
+                rows[index].summary = summary;
+            } else {
+                rows.push(ConversationRow {
+                    summary,
+                    rename_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+                });
+            }
+            rows.sort_by_key(|row| std::cmp::Reverse(row.summary.last_activity));
+        } else if let Some(index) = previous {
+            rows.remove(index);
+        }
+        true
     }
 
     fn set_rows(
@@ -691,101 +718,135 @@ impl Library {
             .min_h(px(0.))
             .overflow_y_scroll();
         let now = chrono::Local::now();
-        match &pane.rows {
-            None => list.child("Loading chats…"),
-            Some(Err(error)) => list.child(format!("Couldn’t list chats. {error}")),
-            Some(Ok(rows)) => list.children(rows.iter().map(|row| {
-                let id = &row.summary.id;
-                let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
-                let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
-                if let Some(draft) = pane.draft.as_ref().filter(|draft| &draft.id == id) {
-                    return row_div
-                        .capture_key_down(cx.listener(
-                            |library, event: &KeyDownEvent, window, cx| {
-                                if event.keystroke.key == "escape" {
-                                    cx.stop_propagation();
-                                    library.finish_conversation_name(false, true, window, cx);
-                                }
-                            },
-                        ))
-                        .child(Input::new(&draft.input));
-                }
-                let open = id.clone();
-                let title_job = pane.title_jobs.get(id);
-                let shimmer = title_job
-                    .filter(|_| !cx.reduce_motion() && window.is_visible())
-                    .map(|job| {
-                        window.request_animation_frame();
-                        job.started_at
-                    });
-                let active = pane.active == *id;
-                let header =
+        let render_row = |row: &ConversationRow| {
+            let id = &row.summary.id;
+            let drafts = row.summary.draft_preview.is_some();
+            let row_id = SharedString::from(format!("chat-row/{}", id.as_str()));
+            let row_div = div().id(row_id).mb(px(8.)).flex().items_center();
+            if let Some(draft) = pane.draft.as_ref().filter(|draft| &draft.id == id) {
+                return row_div
+                    .capture_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            library.finish_conversation_name(false, true, window, cx);
+                        }
+                    }))
+                    .child(Input::new(&draft.input));
+            }
+            let open = id.clone();
+            let title_job = pane.title_jobs.get(id);
+            let shimmer = title_job
+                .filter(|_| !cx.reduce_motion() && window.is_visible())
+                .map(|job| {
+                    window.request_animation_frame();
+                    job.started_at
+                });
+            let active = pane.active == *id;
+            let header = div()
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .pr(px(26.))
+                .when(drafts, |header| {
+                    header.child(
+                        Icon::empty()
+                            .path("refract/pencil.svg")
+                            .text_color(rgb(palette.warning)),
+                    )
+                })
+                .child(
                     div()
+                        .size(px(CHAT_CARD_ACTION_SIZE))
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(7.))
-                        .pr(px(26.))
-                        .child(
-                            div()
-                                .size(px(CHAT_CARD_ACTION_SIZE))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .children(row.summary.provider.map(|provider| {
-                                    models::provider_logo(provider, CHAT_CARD_LOGO_SIZE, palette)
-                                        .when(active, |logo| {
-                                            logo.debug_selector(|| "active-chat-logo".into())
-                                        })
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .children(row.summary.last_activity.map(|activity| {
-                            div().flex_none().child(chat_timestamp(activity, now))
-                        }));
-                row_div
-                    .relative()
+                        .justify_center()
+                        .children(row.summary.provider.map(|provider| {
+                            models::provider_logo(provider, CHAT_CARD_LOGO_SIZE, palette)
+                                .when(active, |logo| {
+                                    logo.debug_selector(|| "active-chat-logo".into())
+                                })
+                        })),
+                )
+                .child(div().flex_1())
+                .children(
+                    row.summary
+                        .last_activity
+                        .map(|activity| div().flex_none().child(chat_timestamp(activity, now))),
+                );
+            row_div
+                .relative()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(if active {
+                    palette.input_border
+                } else {
+                    palette.border
+                }))
+                .bg(rgb(if active {
+                    palette.selection
+                } else {
+                    palette.surface
+                }))
+                .child(
+                    chat_button("open-chat", palette, cx, move |library, window, cx| {
+                        if library.entry_write_task.is_none() {
+                            library.load_project_conversation(open.clone(), window, cx);
+                        }
+                    })
+                    .aria_label(row.summary.title.clone())
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("open-chat/{}", id.as_str())
+                    })
+                    .flex_1()
+                    .min_w(px(0.))
                     .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        palette.input_border
-                    } else {
-                        palette.border
-                    }))
-                    .bg(rgb(if active {
-                        palette.selection
-                    } else {
-                        palette.surface
-                    }))
-                    .child(
-                        chat_button("open-chat", palette, cx, move |library, window, cx| {
-                            if library.entry_write_task.is_none() {
-                                library.load_project_conversation(open.clone(), window, cx);
-                            }
-                        })
-                        .aria_label(row.summary.title.clone())
-                        .debug_selector({
-                            let id = id.clone();
-                            move || format!("open-chat/{}", id.as_str())
-                        })
-                        .flex_1()
-                        .min_w(px(0.))
-                        .rounded(px(12.))
-                        .px(px(12.))
-                        .pt(px(CHAT_CARD_TOP_INSET))
-                        .pb(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(header)
-                        .child(chat_card_title(
-                            row.summary.title.clone(),
-                            palette,
-                            shimmer,
-                        )),
-                    )
-                    .child(self.chat_actions(row, active, title_job.is_some(), cx))
-            })),
+                    .px(px(12.))
+                    .pt(px(CHAT_CARD_TOP_INSET))
+                    .pb(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(header)
+                    .child(chat_card_title(
+                        row.summary
+                            .draft_preview
+                            .clone()
+                            .unwrap_or_else(|| row.summary.title.clone()),
+                        palette,
+                        shimmer,
+                    )),
+                )
+                .child(self.chat_actions(row, active, title_job.is_some(), cx))
+        };
+        match &pane.rows {
+            None => list.child("Loading chats?"),
+            Some(Err(error)) => list.child(format!("Couldn?t list chats. {error}")),
+            Some(Ok(rows)) => list
+                .when(
+                    rows.iter().any(|row| row.summary.draft_preview.is_some()),
+                    |list| {
+                        list.child(
+                            div()
+                                .px_2()
+                                .pb_2()
+                                .text_sm()
+                                .text_color(rgb(palette.muted))
+                                .child("Drafts"),
+                        )
+                        .children(
+                            rows.iter()
+                                .filter(|row| row.summary.draft_preview.is_some())
+                                .map(&render_row),
+                        )
+                    },
+                )
+                .children(
+                    rows.iter()
+                        .filter(|row| row.summary.draft_preview.is_none())
+                        .map(&render_row),
+                ),
         }
     }
 
@@ -850,7 +911,7 @@ impl Library {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         use gpui_component::{
-            Icon, Sizable,
+            Sizable,
             button::{Button, ButtonVariants},
             menu::{DropdownMenu, PopupMenuItem},
         };
@@ -1646,11 +1707,24 @@ mod tests {
         cx.refresh().unwrap();
         let created = cx.update(|_, app| {
             let chat = &library.read(app).selection.as_ref().unwrap().conversation;
-            assert_eq!(chat.rows.as_ref().unwrap().as_ref().unwrap().len(), 3);
+            assert_eq!(chat.rows.as_ref().unwrap().as_ref().unwrap().len(), 2);
             assert_ne!(chat.active, existing);
             assert_ne!(chat.active, ConversationId::default());
             chat.active.clone()
         });
+        cx.update(|window, app| {
+            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let input = &chat.composer.as_ref().unwrap().input;
+            window.focus(&input.read(app).focus_handle(app), app);
+        });
+        cx.simulate_input("Unsent prompt");
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                assert!(view.flush_chat_draft(cx));
+            })
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
         let rename = cx.debug_bounds("active-chat-actions").unwrap().center();
         cx.simulate_click(rename, Modifiers::none());
         cx.refresh().unwrap();
