@@ -653,6 +653,7 @@ impl Library {
                             .item(
                                 PopupMenuItem::element(move |_, _| {
                                     div()
+                                        .id("folder-delete-label")
                                         .role(Role::Label)
                                         .aria_value("Delete")
                                         .text_color(rgb(palette.error))
