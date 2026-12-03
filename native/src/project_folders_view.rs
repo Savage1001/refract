@@ -28,6 +28,8 @@ use std::{
 pub(super) struct ProjectFolders {
     pub(super) names: BTreeMap<String, String>,
     pub(super) members: BTreeMap<String, String>,
+    #[serde(default)]
+    order: Vec<String>,
 }
 
 impl ProjectFolders {
@@ -40,6 +42,37 @@ impl ProjectFolders {
             .ok()
             .and_then(|file| serde_json::from_reader(file).ok())
             .unwrap_or_default()
+    }
+
+    fn ordered_folders(&self) -> Vec<(&String, &String)> {
+        let mut folders: Vec<_> = self.names.iter().collect();
+        folders.sort_by_cached_key(|(id, name)| {
+            (
+                self.order
+                    .iter()
+                    .position(|ordered| ordered == *id)
+                    .unwrap_or(usize::MAX),
+                name.to_lowercase(),
+            )
+        });
+        folders
+    }
+
+    fn reorder(&mut self, source: &str, target: &str) {
+        let mut order: Vec<_> = self
+            .ordered_folders()
+            .into_iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let Some(from) = order.iter().position(|id| id == source) else {
+            return;
+        };
+        let Some(to) = order.iter().position(|id| id == target) else {
+            return;
+        };
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        self.order = order;
     }
 }
 
@@ -81,13 +114,26 @@ pub(super) struct ProjectDrag(pub(super) String, pub(super) String);
 
 impl gpui::Render for ProjectDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgb(0x30333a))
-            .text_color(rgb(0xffffff))
-            .child(self.1.clone())
+        drag_preview(self.1.clone())
+    }
+}
+
+fn drag_preview(name: String) -> impl IntoElement {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(0x30333a))
+        .text_color(rgb(0xffffff))
+        .child(name)
+}
+
+#[derive(Clone)]
+struct FolderDrag(String, String);
+
+impl gpui::Render for FolderDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        drag_preview(self.1.clone())
     }
 }
 
@@ -360,14 +406,7 @@ impl Library {
         window: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut folders: Vec<_> = self
-            .catalog
-            .folders
-            .names
-            .iter()
-            .filter(|(_, name)| name.to_lowercase().contains(query))
-            .collect();
-        folders.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        let folders = self.catalog.folders.ordered_folders();
         let grid = self.catalog.is_grid();
         let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
         let mut active = self.catalog.folder_slide.borrow_mut();
@@ -399,6 +438,7 @@ impl Library {
         });
         let rows = folders
             .into_iter()
+            .filter(|(_, name)| name.to_lowercase().contains(query))
             .map(|(id, name)| {
                 let expanded = query.is_empty() && self.catalog.expanded_folders.contains(id);
                 let frame = slide.filter(|(slide, _)| slide.folder == *id);
@@ -406,6 +446,7 @@ impl Library {
                 let openness = frame.map_or(if expanded { 1. } else { 0. }, |(_, value)| value);
                 let toggle = id.clone();
                 let drop_folder = id.clone();
+                let reorder_target = id.clone();
                 div()
                     .id(SharedString::from(format!("project-folder-{id}")))
                     .test_support()
@@ -417,6 +458,17 @@ impl Library {
                     .bg(rgb(palette.canvas))
                     .child(
                         div()
+                            .id("folder-header")
+                            .drag_over::<FolderDrag>(move |style, _, _, _| {
+                                style.bg(rgb(palette.selection))
+                            })
+                            .on_drop(cx.listener(move |library, drag: &FolderDrag, window, cx| {
+                                if drag.0 != reorder_target {
+                                    library.update_project_folders(window, cx, |folders| {
+                                        folders.reorder(&drag.0, &reorder_target);
+                                    });
+                                }
+                            }))
                             .flex()
                             .items_center()
                             .rounded_t_lg()
@@ -427,6 +479,11 @@ impl Library {
                             .child(
                                 button("Open folder", palette)
                                     .debug_selector(|| "project-folder-toggle".into())
+                                    .cursor_grab()
+                                    .on_drag(
+                                        FolderDrag(id.clone(), name.clone()),
+                                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                    )
                                     .drag_over::<ProjectDrag>(move |style, _, _, _| {
                                         style.bg(rgb(palette.selection))
                                     })
@@ -625,6 +682,7 @@ impl Library {
                         .update(app, |library, cx| {
                             library.update_project_folders(window, cx, |folders| {
                                 folders.names.remove(&folder);
+                                folders.order.retain(|id| id != &folder);
                                 folders.members.retain(|_, id| id != &folder);
                             })
                         })
@@ -652,6 +710,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn dragging_folder_headers_saves_order(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let names: BTreeMap<String, String> = BTreeMap::from([
+            ("alpha".into(), "Alpha".into()),
+            ("beta".into(), "Beta".into()),
+            ("gamma".into(), "Gamma".into()),
+        ]);
+        // Write the original catalog format to exercise upgrade compatibility.
+        save_catalog(
+            &ProjectFolders::path(&projects),
+            &serde_json::json!({ "names": names, "members": {} }),
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let center = |cx: &mut VisualTestContext, id| {
+            cx.update(|window, _| window.find(id).bounds().center())
+        };
+        let start = center(cx, "project-folder-alpha");
+        let end = center(cx, "project-folder-gamma");
+        assert!(start.y < end.y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(start.x, start.y + px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(center(cx, "project-folder-alpha").y > center(cx, "project-folder-gamma").y);
+        assert_eq!(
+            ProjectFolders::read(&projects).order,
+            ["beta", "gamma", "alpha"]
+        );
+    }
+
+    #[gpui::test]
     fn project_folder_disclosure_animates_list_and_grid(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
@@ -662,6 +763,7 @@ mod tests {
             &ProjectFolders {
                 names: BTreeMap::from([("papers".into(), "Papers".into())]),
                 members: BTreeMap::from([(member.id.clone(), "papers".into())]),
+                ..Default::default()
             },
         )
         .unwrap();
