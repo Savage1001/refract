@@ -616,6 +616,7 @@ impl Library {
         let lift = self.catalog.folder_lift.upgrade();
         let lift = lift.as_deref().filter(|_| cx.has_active_drag());
         let source_index = lift.and_then(|lift| folders.iter().position(|(id, _)| **id == lift.id));
+        let parents = &self.catalog.folders.parents;
         let grid = self.catalog.is_grid();
         let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
         folders
@@ -838,13 +839,6 @@ impl Library {
                     .relative()
                     .when(grid, |row| row.col_span_full())
                     .when(!grid, |row| row.my(px(8.)))
-                    .on_drop(cx.listener(move |library, drag: &FolderDrag, window, cx| {
-                        if drag.0 != reorder_target {
-                            library.update_project_folders(window, cx, |folders| {
-                                folders.reorder(&drag.0, &reorder_target);
-                            });
-                        }
-                    }))
                     .child(
                         canvas(
                             move |bounds, _, _| card_bounds.set(bounds),
@@ -865,9 +859,19 @@ impl Library {
                         card.into_any_element()
                     })
                     .when_some(
-                        source_index.filter(|source| *source != index),
+                        source_index.filter(|source| {
+                            live && *source != index
+                                && parents.get(folders[*source].0) == parents.get(id)
+                        }),
                         |row, source| {
-                            row.child(
+                            row.on_drop(cx.listener(
+                                move |library, drag: &FolderDrag, window, cx| {
+                                    library.update_project_folders(window, cx, |folders| {
+                                        folders.reorder(&drag.0, &reorder_target);
+                                    });
+                                },
+                            ))
+                            .child(
                                 deferred(
                                     canvas(
                                         |bounds, window, _| {
@@ -1092,12 +1096,17 @@ mod tests {
         let names: BTreeMap<String, String> = BTreeMap::from([
             ("alpha".into(), "Alpha".into()),
             ("beta".into(), "Beta".into()),
+            ("child".into(), "Child".into()),
             ("gamma".into(), "Gamma".into()),
         ]);
-        // Write the original catalog format to exercise upgrade compatibility.
         save_catalog(
             &ProjectFolders::path(&projects),
-            &serde_json::json!({ "names": names, "members": { (member.id): "alpha" } }),
+            &ProjectFolders {
+                names,
+                parents: BTreeMap::from([("child".into(), "alpha".into())]),
+                members: BTreeMap::from([(member.id, "alpha".into())]),
+                ..Default::default()
+            },
         )
         .unwrap();
         cx.update(initialize_app);
@@ -1115,6 +1124,29 @@ mod tests {
         let slot = center(cx, "project-folder-alpha");
         let start_card = cx.debug_bounds("project-folder-card/alpha").unwrap();
         let end = center(cx, "project-folder-gamma");
+        let marks_drop = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                let target = window.find("project-folder-gamma").bounds();
+                let center = point(end.x, target.bottom() + px(2.)).scale(window.scale_factor());
+                let accent: Hsla = rgb(Palette::for_theme(app).accent).into();
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.bounds.contains(&center))
+                    .filter_map(|quad| quad.background.as_solid())
+                    .last()
+                    == Some(accent)
+            })
+        };
+        let child = center(cx, "project-folder-child");
+        cx.simulate_mouse_down(child, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(!marks_drop(cx));
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(ProjectFolders::read(&projects).order.is_empty());
+
         assert!(start.y < end.y);
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
@@ -1124,26 +1156,13 @@ mod tests {
         assert!(translation_error.abs() <= px(1.), "{translation_error:?}");
         assert_eq!(lifted.size, start_card.size);
         assert_eq!(center(cx, "project-folder-alpha"), slot);
-        cx.update(|window, app| {
-            let target = window.find("project-folder-gamma").bounds();
-            let center = point(end.x, target.bottom() + px(2.)).scale(window.scale_factor());
-            let accent: Hsla = rgb(Palette::for_theme(app).accent).into();
-            assert_eq!(
-                window
-                    .painted_quads()
-                    .iter()
-                    .filter(|quad| quad.bounds.contains(&center))
-                    .filter_map(|quad| quad.background.as_solid())
-                    .last(),
-                Some(accent),
-            );
-        });
+        assert!(marks_drop(cx));
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert!(center(cx, "project-folder-alpha").y > center(cx, "project-folder-gamma").y);
         assert_eq!(
             ProjectFolders::read(&projects).order,
-            ["beta", "gamma", "alpha"]
+            ["beta", "child", "gamma", "alpha"]
         );
     }
 
