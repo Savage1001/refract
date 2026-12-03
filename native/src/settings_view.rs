@@ -874,24 +874,26 @@ mod tests {
         let menu = cx.debug_bounds("model-menu").unwrap();
         let overlap = menu.intersect(&surface);
         assert!(overlap.size.width > px(0.) && overlap.size.height > px(0.));
-        cx.update(|window, app| {
+        cx.update(|window, _| {
             let scale = window.scale_factor();
             let quads = window.painted_quads();
-            let background = Some(rgb(Palette::for_theme(app).surface).into());
             let sample = overlap.center().scale(scale);
-            let draw_order = |radius: Pixels| {
+            let draw_order = |bounds: gpui::Bounds<Pixels>| {
+                let bounds = bounds.scale(scale);
                 quads
                     .iter()
                     .find(|quad| {
-                        quad.bounds.contains(&sample)
+                        quad.background.as_solid().is_some()
                             && quad.content_mask.bounds.contains(&sample)
-                            && quad.corner_radii.top_left == radius.scale(scale)
-                            && quad.background.as_solid() == background
+                            && f64::from(quad.bounds.left() - bounds.left()).abs() <= 1.
+                            && f64::from(quad.bounds.top() - bounds.top()).abs() <= 1.
+                            && f64::from(quad.bounds.right() - bounds.right()).abs() <= 1.
+                            && f64::from(quad.bounds.bottom() - bounds.bottom()).abs() <= 1.
                     })
-                    .unwrap()
+                    .unwrap_or_else(|| panic!("Missing surface quad at {bounds:?}"))
                     .order
             };
-            assert!(draw_order(px(9.)) > draw_order(px(12.)));
+            assert!(draw_order(menu) > draw_order(surface));
         });
         cx.simulate_keystrokes("escape");
         cx.refresh().unwrap();
