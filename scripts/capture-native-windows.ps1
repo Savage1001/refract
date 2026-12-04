@@ -27,6 +27,30 @@ public static class RefractCaptureWindow {
     [StructLayout(LayoutKind.Sequential)]
     public struct MonitorInfo { public int Size; public Rect Bounds, WorkArea; public int Flags; }
 
+    private const uint GetClientAreaAnimation = 0x1042;
+    private const uint SetClientAreaAnimation = 0x1043;
+
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+    private static extern bool GetSystemParameter(uint action, uint value, out int result, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
+    private static extern bool SetSystemParameter(uint action, uint value, IntPtr parameter, uint flags);
+
+    public static bool ClientAnimationsEnabled() {
+        int enabled;
+        if (!GetSystemParameter(GetClientAreaAnimation, 0, out enabled, 0)) {
+            throw new InvalidOperationException("Could not query Windows client-area animations.");
+        }
+        return enabled != 0;
+    }
+
+    public static void EnableClientAnimations() {
+        if (!SetSystemParameter(SetClientAreaAnimation, 0, new IntPtr(1), 0) ||
+            !ClientAnimationsEnabled()) {
+            throw new InvalidOperationException("Could not enable Windows client-area animations.");
+        }
+    }
+
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
@@ -329,6 +353,9 @@ $start.CreateNoWindow = $true
 $start.EnvironmentVariables['REFRACT_DATA_DIR'] = $fixture
 $start.EnvironmentVariables['REFRACT_TEX_BIN'] = $fixture
 $oldDpi = [RefractCaptureWindow]::SetThreadDpiAwarenessContext([IntPtr] -4)
+# Refract reads this preference at startup. Only the disposable runner is changed.
+Write-Host "Client-area animations before capture setup: $([RefractCaptureWindow]::ClientAnimationsEnabled())"
+[RefractCaptureWindow]::EnableClientAnimations()
 $app = [Diagnostics.Process]::Start($start)
 try {
     for ($i=0; $i -lt 150; $i++) {
