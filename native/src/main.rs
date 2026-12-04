@@ -228,6 +228,7 @@ struct Selection {
     file_thumbnails: FileThumbnails,
 
     expanded_folders: HashSet<String>,
+    file_root_preview: Option<gpui::Bounds<Pixels>>,
     entry_landing: Option<(project_drag::DragLanding, gpui::Bounds<Pixels>)>,
     file_order: file_move_view::FileOrder,
     entry_reorder: Option<file_move_view::EntryReorder>,
@@ -496,6 +497,7 @@ impl Library {
             file_thumbnails: FileThumbnails::default(),
 
             expanded_folders: HashSet::new(),
+            file_root_preview: None,
             entry_landing: None,
             file_order,
             entry_reorder: None,
@@ -3144,6 +3146,7 @@ impl Library {
                                                 selection,
                                                 sidebar_disclosure.as_ref(),
                                                 palette,
+                                                window,
                                                 cx,
                                             ))
                                             .child(self.outline_pane(
@@ -3212,6 +3215,7 @@ impl Library {
         selection: &Selection,
         disclosure: Option<&DisclosureFrame>,
         palette: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let tree = div()
@@ -3235,41 +3239,54 @@ impl Library {
             .flatten()
             .map(|entry| entry.name.clone())
             .collect();
-        let slot_names = root_names.clone();
-        let slot_project = selection.project.id.clone();
+        let preview_names = root_names.clone();
+        let show_slot = cx.has_active_drag()
+            && selection
+                .file_root_preview
+                .is_some_and(|bounds| bounds.contains(&window.mouse_position()));
         let background = Self::file_tree_drop_target(
             div()
                 .id("file-tree-background")
                 .debug_selector(|| "file-tree-background".into())
                 .role(gpui::Role::Group)
                 .aria_label("File list background")
-                .group("file-tree-background")
                 .flex_grow(1.)
                 .flex_shrink_0()
                 .min_h(px(48.))
-                .child(
-                    div()
-                        .id("file-tree-root-slot")
-                        .debug_selector(|| "file-tree-root-slot".into())
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top_0()
-                        .h(px(31.5))
-                        .opacity(0.)
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(palette.accent).opacity(0.7))
-                        .bg(rgb(palette.accent).opacity(0.09))
-                        .can_drop(move |value, _, _| {
-                            value.downcast_ref::<FileTreeDrag>().is_some_and(|drag| {
-                                drag.project == slot_project && drag.can_move_into("", &slot_names)
-                            })
-                        })
-                        .group_drag_over::<FileTreeDrag>("file-tree-background", |style| {
-                            style.opacity(1.)
-                        }),
-                ),
+                .on_drag_move(cx.listener(
+                    move |library, event: &gpui::DragMoveEvent<FileTreeDrag>, _, cx| {
+                        let scroll = library.outline.file_scroll.bounds();
+                        let drag = event.drag(cx);
+                        let Some(selection) = &mut library.selection else {
+                            return;
+                        };
+                        let preview = (drag.project == selection.project.id
+                            && event.bounds.contains(&event.event.position)
+                            && scroll.contains(&event.event.position)
+                            && drag.can_move_into("", &preview_names))
+                        .then_some(event.bounds);
+                        if selection.file_root_preview != preview {
+                            selection.file_root_preview = preview;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .when(show_slot, |background| {
+                    background.child(
+                        div()
+                            .id("file-tree-root-slot")
+                            .debug_selector(|| "file-tree-root-slot".into())
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top_0()
+                            .h(px(31.5))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(palette.accent).opacity(0.7))
+                            .bg(rgb(palette.accent).opacity(0.09)),
+                    )
+                }),
             selection,
             SharedString::default(),
             Some(true),

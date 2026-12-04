@@ -1147,10 +1147,8 @@ mod tests {
         cx.refresh().unwrap();
         assert!(folder.join("sections").is_dir());
         assert!(!folder.join("archive/sections").exists());
-        cx.simulate_click(
-            cx.debug_bounds("tree/archive").unwrap().center(),
-            Modifiers::none(),
-        );
+        let folder_row = cx.debug_bounds("tree/archive").unwrap().center();
+        cx.simulate_click(folder_row, Modifiers::none());
         cx.refresh().unwrap();
 
         let start = cx.debug_bounds("tree/sections").unwrap().center();
@@ -1168,10 +1166,8 @@ mod tests {
         );
         assert!(cx.debug_bounds("tree/archive/sections").is_some());
 
-        cx.simulate_click(
-            cx.debug_bounds("tree/archive/sections").unwrap().center(),
-            Modifiers::none(),
-        );
+        let folder_row = cx.debug_bounds("tree/archive/sections").unwrap().center();
+        cx.simulate_click(folder_row, Modifiers::none());
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("tree/archive/sections/intro.tex").is_none());
 
@@ -1198,16 +1194,32 @@ mod tests {
             let end = cx.debug_bounds("file-tree-background").unwrap().center();
             cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
             cx.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(
+                end + point(px(1.), px(0.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
             cx.refresh().unwrap();
+            assert!(cx.debug_bounds("file-tree-root-slot").is_some());
             cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
             cx.run_until_parked();
             cx.refresh().unwrap();
+            assert!(cx.debug_bounds("file-tree-root-slot").is_none());
             assert!(!folder.join(path).exists());
         }
         assert!(folder.join("main.tex").is_file());
         assert!(folder.join("sections/intro.tex").is_file());
         assert_eq!(list_projects(&projects).unwrap()[0].root_file(), "main.tex");
-        let assert_order = || {
+        for reopen in [false, true] {
+            if reopen {
+                cx.update(|window, app| {
+                    library.update(app, |view, cx| {
+                        view.open_project(project.clone(), window, cx)
+                    });
+                });
+                cx.run_until_parked();
+                cx.refresh().unwrap();
+            }
             assert!(
                 cx.debug_bounds("tree/archive").unwrap().top()
                     < cx.debug_bounds("tree/main.tex").unwrap().top()
@@ -1216,21 +1228,7 @@ mod tests {
                 cx.debug_bounds("tree/main.tex").unwrap().top()
                     < cx.debug_bounds("tree/sections").unwrap().top()
             );
-        };
-        assert_order();
-        cx.update(|window, app| {
-            library.update(app, |view, cx| view.open_project(project, window, cx));
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        assert!(
-            cx.debug_bounds("tree/archive").unwrap().top()
-                < cx.debug_bounds("tree/main.tex").unwrap().top()
-        );
-        assert!(
-            cx.debug_bounds("tree/main.tex").unwrap().top()
-                < cx.debug_bounds("tree/sections").unwrap().top()
-        );
+        }
     }
 
     #[gpui::test]
