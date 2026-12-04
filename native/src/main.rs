@@ -61,6 +61,7 @@ mod outline_view;
 mod pdf_test_fixture;
 mod pdf_view;
 mod project_catalog_view;
+mod project_drag;
 mod project_folders_view;
 mod project_import_view;
 mod project_info_view;
@@ -1734,6 +1735,17 @@ impl Render for Library {
             .active_editor()
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
         source_theme::set_editor_focus(editor_focused, cx);
+        if self.selection.is_some()
+            || self
+                .catalog
+                .project_landing
+                .as_ref()
+                .is_some_and(|landing| {
+                    cx.reduce_motion() || landing.finished(cx.background_executor().now())
+                })
+        {
+            self.catalog.project_landing = None;
+        }
         self.thumbnails.release_replaced(window);
         self.refresh_file_thumbnails(window, cx);
         if !self.pdf_is_visible(window)
@@ -1810,6 +1822,16 @@ impl Library {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let landing = self.catalog.project_landing.as_ref().map(|landing| {
+            // Folder rows refresh these measurements during layout.
+            let header = self
+                .catalog
+                .folder_headers
+                .borrow()
+                .get(&landing.folder)
+                .copied();
+            landing.render(window, cx.background_executor().now(), header)
+        });
         let width = f32::from(window.viewport_size().width);
         let narrow = width <= 800.;
         let (padding, vertical_padding) = if narrow {
@@ -2054,6 +2076,7 @@ impl Library {
                 ),
             )
             .child(desktop_scrollbar(scroll, palette).axis(ScrollbarAxis::Vertical))
+            .children(landing)
     }
 
     fn project_search_field(&self, palette: Palette) -> impl IntoElement {
@@ -2389,8 +2412,12 @@ impl Library {
         let accessible_project = project.clone();
         let accessible_library = cx.weak_entity();
         row.on_drag(
-            project_folders_view::ProjectDrag(project.id.clone(), project.name.clone()),
-            |drag, _, _, cx| cx.new(|_| drag.clone()),
+            project_drag::ProjectDrag::new(project, self.thumbnails.preview(&project.id), palette),
+            |drag, offset, _, cx| {
+                let preview =
+                    drag.lift(offset, cx.background_executor().now(), !cx.reduce_motion());
+                cx.new(|_| preview)
+            },
         )
         .test_support()
         .role(gpui::Role::Button)
@@ -3092,9 +3119,7 @@ impl Library {
             let row = row
                 .cursor_grab()
                 .on_drag(drag, |drag, _, _, cx| {
-                    cx.new(|_| {
-                        project_folders_view::ProjectDrag(drag.path.to_string(), drag.name.clone())
-                    })
+                    cx.new(|_| project_folders_view::FileDragPreview(drag.name.clone()))
                 })
                 .when(is_folder, |row| {
                     let target = path.clone();
