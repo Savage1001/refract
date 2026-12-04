@@ -589,6 +589,80 @@ impl Library {
         saved
     }
 
+    fn drop_project(
+        &mut self,
+        drag: &ProjectDrag,
+        folder: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.move_project_to_folder(&drag.id, folder.clone(), window, cx) && !cx.reduce_motion()
+        {
+            self.catalog.project_landing =
+                ProjectLanding::new(drag, window, folder, cx.background_executor().now());
+        }
+    }
+
+    pub(super) fn project_root_drop_target(
+        &self,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let dragging_from_folder = cx.has_active_drag()
+            && self
+                .catalog
+                .project_drag_from_folder
+                .as_ref()
+                .and_then(|preview| preview.upgrade())
+                .is_some();
+        let landing_at_root = self
+            .catalog
+            .project_landing
+            .as_ref()
+            .is_some_and(|landing| landing.folder.is_none());
+        (dragging_from_folder || landing_at_root).then(|| {
+            div()
+                .absolute()
+                .bottom(px(20.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("move-project-out-drop")
+                        .debug_selector(|| "move-project-out-drop".into())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(palette.input_border))
+                        .bg(rgb(palette.surface))
+                        .shadow_md()
+                        .child(
+                            svg()
+                                .path("refract/folder.svg")
+                                .size(px(16.))
+                                .text_color(rgb(palette.muted)),
+                        )
+                        .child("Move out of folder")
+                        .drag_over::<ProjectDrag>(move |style, _, _, _| {
+                            style
+                                .bg(rgb(palette.selection))
+                                .border_color(rgb(palette.focus))
+                        })
+                        .on_drop(cx.listener(|library, drag: &ProjectDrag, window, cx| {
+                            if library.catalog.folders.members.contains_key(&drag.id) {
+                                library.drop_project(drag, None, window, cx);
+                            }
+                        })),
+                )
+        })
+    }
+
     fn reveal_project_folder(&mut self, id: &str, window: &Window, cx: &App) {
         let mut first_opened = None;
         for folder in self.catalog.folders.folder_path(id) {
@@ -901,21 +975,12 @@ impl Library {
                                     })
                                     .on_drop(cx.listener(
                                         move |library, drag: &ProjectDrag, window, cx| {
-                                            if library.move_project_to_folder(
-                                                &drag.id,
+                                            library.drop_project(
+                                                drag,
                                                 Some(drop_folder.clone()),
                                                 window,
                                                 cx,
-                                            ) && !cx.reduce_motion()
-                                            {
-                                                library.catalog.project_landing =
-                                                    ProjectLanding::new(
-                                                        drag,
-                                                        window,
-                                                        drop_folder.clone(),
-                                                        cx.background_executor().now(),
-                                                    );
-                                            }
+                                            );
                                         },
                                     ))
                                     .aria_label(if expanded {
@@ -1705,8 +1770,10 @@ mod tests {
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(pickup, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        assert!(cx.debug_bounds("move-project-out-drop").is_some());
         let lifted = cx.debug_bounds("project-drag-card").unwrap();
         assert!(lifted.size.width < px(180.));
+        assert!((lifted.origin - pickup).magnitude() < 1.);
 
         advance(cx, Duration::from_millis(200));
         let held = cx.debug_bounds("project-drag-card").unwrap();
@@ -1733,6 +1800,38 @@ mod tests {
         assert!(landing.center().y < folder.top());
         advance(cx, Duration::from_millis(160));
         assert!(cx.debug_bounds("project-drag-card").is_none());
+        assert!(cx.debug_bounds("move-project-out-drop").is_none());
+
+        let row = cx.update(|window, _| window.find(project.id.clone()).bounds());
+        let start = point(row.left() + px(40.), row.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            start + point(px(12.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        let root = cx.debug_bounds("move-project-out-drop").unwrap().center();
+        advance(cx, Duration::from_millis(200));
+        cx.simulate_mouse_move(root, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let held = cx.debug_bounds("project-drag-card").unwrap();
+
+        cx.simulate_mouse_up(root, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("project-drag-card"), Some(held));
+        assert!(
+            !ProjectFolders::read(&projects)
+                .members
+                .contains_key(&project.id)
+        );
+        advance(cx, Duration::from_millis(90));
+        let landing = cx.debug_bounds("project-drag-card").unwrap();
+        assert!(landing.size.width < held.size.width);
+        assert!((landing.center() - root).magnitude() < (held.center() - root).magnitude());
+        advance(cx, Duration::from_millis(160));
+        assert!(cx.debug_bounds("project-drag-card").is_none());
+        assert!(cx.debug_bounds("move-project-out-drop").is_none());
     }
 
     #[gpui::test]

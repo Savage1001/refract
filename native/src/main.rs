@@ -1825,12 +1825,10 @@ impl Library {
     ) -> impl IntoElement {
         let landing = self.catalog.project_landing.as_ref().map(|landing| {
             // Folder rows refresh these measurements during layout.
-            let header = self
-                .catalog
-                .folder_headers
-                .borrow()
-                .get(&landing.folder)
-                .copied();
+            let header = landing
+                .folder
+                .as_ref()
+                .and_then(|folder| self.catalog.folder_headers.borrow().get(folder).copied());
             landing.render(window, cx.background_executor().now(), header)
         });
         let width = f32::from(window.viewport_size().width);
@@ -2077,6 +2075,7 @@ impl Library {
                 ),
             )
             .child(desktop_scrollbar(scroll, palette).axis(ScrollbarAxis::Vertical))
+            .children(self.project_root_drop_target(palette, cx))
             .children(landing)
     }
 
@@ -2412,12 +2411,23 @@ impl Library {
         let click_project = project.clone();
         let accessible_project = project.clone();
         let accessible_library = cx.weak_entity();
+        let drag_library = cx.weak_entity();
         row.on_drag(
             project_drag::ProjectDrag::new(project, self.thumbnails.preview(&project.id), palette),
-            |drag, offset, _, cx| {
-                let preview =
-                    drag.lift(offset, cx.background_executor().now(), !cx.reduce_motion());
-                cx.new(|_| preview)
+            move |drag, offset, _, cx| {
+                let view = drag.lift(offset, cx.background_executor().now(), !cx.reduce_motion());
+                let preview = cx.new(|_| view);
+                let _ = drag_library.update(cx, |library, cx| {
+                    library.catalog.project_drag_from_folder = library
+                        .catalog
+                        .folders
+                        .members
+                        .contains_key(&drag.id)
+                        .then(|| preview.downgrade());
+                    library.catalog.project_landing = None;
+                    cx.notify();
+                });
+                preview
             },
         )
         .test_support()
