@@ -312,6 +312,7 @@ impl Library {
                 &self.catalog.folder_headers.borrow(),
             )
             .map(str::to_owned);
+        let mut nested = false;
         if let Some(target) = nesting_target.as_deref() {
             if self.catalog.folders.can_nest(&drag.0, target)
                 && self.update_project_folders(window, cx, |folders| {
@@ -319,6 +320,12 @@ impl Library {
                 })
             {
                 self.reveal_project_folder(target, window, cx);
+                // Lay out the destination immediately so its disclosure does not
+                // clip the folder while it travels from the release position.
+                for ancestor in self.catalog.folders.folder_path(target) {
+                    self.catalog.folder_slides.get_mut().remove(ancestor);
+                }
+                nested = true;
             }
         } else if let Some(target) =
             lift.landing(window, &self.project_scroll, &self.catalog.folders.parents)
@@ -336,6 +343,9 @@ impl Library {
                 from: top,
                 start: cx.background_executor().now(),
             }));
+        if nested {
+            self.catalog.folder_motion_scope = Some(nesting_target);
+        }
         cx.notify();
     }
 
@@ -765,14 +775,39 @@ impl Library {
                 if preview.is_some_and(|preview| preview.id == project.id) {
                     return destination.then(|| {
                         let slot = self.catalog.project_drop_slot.clone();
+                        let to_library = matches!(
+                            preview.map(|preview| &preview.target),
+                            Some(ProjectDropTarget::Library)
+                        );
+                        let reveal = self
+                            .catalog
+                            .project_landing
+                            .as_ref()
+                            .filter(|_| to_library)
+                            .map_or(0., |landing| landing.reveal(cx.background_executor().now()));
                         div()
                             .debug_selector(|| "project-drop-slot".into())
                             .relative()
                             .min_h(super::project_tile_height(grid))
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(palette.accent).opacity(0.55))
-                            .bg(rgb(palette.accent).opacity(0.09))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(palette.accent).opacity(0.55))
+                                    .bg(rgb(palette.accent).opacity(0.09))
+                                    .opacity(1. - reveal),
+                            )
+                            .when(to_library, |slot| {
+                                slot.child(div().opacity(reveal).child(self.project_row(
+                                    project,
+                                    show_date,
+                                    Some(false),
+                                    palette,
+                                    cx,
+                                )))
+                            })
                             .child(
                                 canvas(
                                     move |bounds, _, _| slot.set(Some(bounds)),
@@ -1192,7 +1227,7 @@ impl Library {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.accent))
-                                        .child("Nest here")
+                                        .child("Drop to move inside")
                                         .with_animation(
                                             "nest-here",
                                             Animation::new(
@@ -1776,8 +1811,13 @@ mod tests {
             .center();
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let released = cx.debug_bounds("project-folder-card/alpha").unwrap();
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let landed = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!((landed.top() - released.top()).abs() <= px(1.));
+        advance(cx, Duration::from_secs(1));
+        assert!(cx.debug_bounds("project-folder-card/alpha").unwrap().top() > landed.top());
         let folders = ProjectFolders::read(&projects);
         assert_eq!(folders.parents["alpha"], "gamma");
         assert_eq!(folders.parents["child"], "alpha");
