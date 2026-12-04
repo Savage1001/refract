@@ -1,5 +1,6 @@
 use super::{
     Library, Palette,
+    project_drag::ProjectLanding,
     project_folders_view::{FolderLift, ProjectFolderSlide, ProjectFolders},
     vertically_lifted_card::CardPosition,
 };
@@ -55,6 +56,7 @@ pub(super) struct ProjectCatalogView {
     pub(super) folders: ProjectFolders,
     pub(super) expanded_folders: std::collections::HashSet<String>,
     pub(super) folder_grab_y: Pixels,
+    pub(super) project_landing: Option<ProjectLanding>,
     pub(super) folder_lift: Weak<FolderLift>,
     pub(super) folder_headers: Rc<RefCell<BTreeMap<String, Bounds<Pixels>>>>,
     pub(super) folder_bounds: Rc<RefCell<BTreeMap<String, Bounds<Pixels>>>>,
@@ -118,6 +120,7 @@ impl ProjectCatalogView {
             folders: ProjectFolders::read(projects_dir),
             expanded_folders: Default::default(),
             folder_grab_y: px(0.),
+            project_landing: None,
             folder_lift: Default::default(),
             folder_headers: Default::default(),
             folder_bounds: Default::default(),

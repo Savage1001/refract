@@ -1,5 +1,6 @@
 use super::{
     Library, Palette,
+    project_drag::{ProjectDrag, ProjectLanding},
     project_management_view::project_menu_item,
     sidebar_disclosure::rotating_chevron,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
@@ -165,12 +166,11 @@ impl ProjectFolderSlide {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct ProjectDrag(pub(super) String, pub(super) String);
+pub(super) struct FileDragPreview(pub(super) String);
 
-impl gpui::Render for ProjectDrag {
+impl gpui::Render for FileDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        drag_preview(self.1.clone())
+        drag_preview(self.0.clone())
     }
 }
 
@@ -901,12 +901,21 @@ impl Library {
                                     })
                                     .on_drop(cx.listener(
                                         move |library, drag: &ProjectDrag, window, cx| {
-                                            library.move_project_to_folder(
-                                                &drag.0,
+                                            if library.move_project_to_folder(
+                                                &drag.id,
                                                 Some(drop_folder.clone()),
                                                 window,
                                                 cx,
-                                            );
+                                            ) && !cx.reduce_motion()
+                                            {
+                                                library.catalog.project_landing =
+                                                    ProjectLanding::new(
+                                                        drag,
+                                                        window,
+                                                        drop_folder.clone(),
+                                                        cx.background_executor().now(),
+                                                    );
+                                            }
                                         },
                                     ))
                                     .aria_label(if expanded {
@@ -1658,6 +1667,71 @@ mod tests {
         assert!(!stored.members.contains_key(&project.id));
         assert_eq!(stored.parents["drafts"], "research");
         assert_eq!(list_projects(&projects).unwrap().len(), 1);
+    }
+
+    #[gpui::test]
+    fn project_drag_tracks_the_cursor_and_lands_in_a_folder(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Draft").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                assert!(view.update_project_folders(window, cx, |folders| {
+                    folders.names.insert("drafts".into(), "Drafts".into());
+                    folders.names.insert("papers".into(), "Papers".into());
+                    folders.members.insert(project.id.clone(), "drafts".into());
+                }));
+                view.catalog.expanded_folders.insert("drafts".into());
+            });
+        });
+        cx.refresh().unwrap();
+
+        let row = cx.update(|window, _| window.find(project.id.clone()).bounds());
+        let start = point(row.left() + px(40.), row.center().y);
+        let pickup = start + point(px(12.), px(0.));
+        let folder =
+            cx.update(|_, app| library.read(app).catalog.folder_headers.borrow()["papers"]);
+        let target = point(folder.left() + px(90.), folder.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(pickup, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let lifted = cx.debug_bounds("project-drag-card").unwrap();
+        assert!(lifted.size.width < px(180.));
+
+        advance(cx, Duration::from_millis(200));
+        let held = cx.debug_bounds("project-drag-card").unwrap();
+        assert!((held.origin - pickup - point(px(10.), px(10.))).magnitude() < 1.);
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let over_folder = cx.debug_bounds("project-drag-card").unwrap();
+        assert!((over_folder.origin - target - point(px(10.), px(10.))).magnitude() < 1.);
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("project-drag-card"), Some(over_folder));
+        assert_eq!(
+            ProjectFolders::read(&projects).members[&project.id],
+            "papers"
+        );
+        advance(cx, Duration::from_millis(90));
+        let landing = cx.debug_bounds("project-drag-card").unwrap();
+        assert!(landing.size.width < over_folder.size.width);
+        assert!(landing.center().x < over_folder.center().x);
+        let header =
+            cx.update(|_, app| library.read(app).catalog.folder_headers.borrow()["papers"]);
+        assert!(header.center().y < folder.center().y);
+        assert!(landing.center().y < folder.top());
+        advance(cx, Duration::from_millis(160));
+        assert!(cx.debug_bounds("project-drag-card").is_none());
     }
 
     #[gpui::test]

@@ -77,6 +77,12 @@ impl ProjectThumbnails {
         self.loaded = true;
     }
 
+    pub(super) fn preview(&self, id: &str) -> Option<Arc<RenderImage>> {
+        self.entries
+            .get(id)
+            .map(|thumbnail| thumbnail.image.clone())
+    }
+
     pub(super) fn image(&self, id: &str, grid: bool, palette: Palette) -> Option<impl IntoElement> {
         let thumbnail = self.entries.get(id)?;
         let (width, height) = if grid { (44., 60.) } else { (38., 48.) };
