@@ -571,17 +571,25 @@ impl Library {
         let mut first_opened = None;
         for folder in self.catalog.folders.folder_path(id) {
             if self.catalog.expanded_folders.insert(folder.to_owned()) {
-                first_opened.get_or_insert(folder);
+                first_opened.get_or_insert_with(|| folder.to_owned());
             }
         }
         if let Some(folder) = first_opened
             && self.project_query.read(cx).value().is_empty()
         {
-            self.start_project_folder_slide(folder, true, window, cx);
+            self.start_project_folder_slide(&folder, true, window, cx);
         }
     }
 
-    fn start_project_folder_slide(&self, folder: &str, expanded: bool, window: &Window, cx: &App) {
+    fn start_project_folder_slide(
+        &mut self,
+        folder: &str,
+        expanded: bool,
+        window: &Window,
+        cx: &App,
+    ) {
+        // The disclosure changes row positions through layout on every frame.
+        self.catalog.folder_motion_scope = None;
         let mut active = self.catalog.folder_slide.borrow_mut();
         let previous = active.take().filter(|slide| slide.folder == folder);
         if cx.reduce_motion() || !window.is_visible() {
@@ -1358,6 +1366,84 @@ mod tests {
         assert_eq!(folders.parents["alpha"], "gamma");
         assert_eq!(folders.parents["child"], "alpha");
         assert!(!folders.can_nest("gamma", "child"));
+    }
+
+    #[gpui::test]
+    fn project_folder_and_project_stay_aligned_during_collapse(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let member = create_project(&projects, "Paper in a folder").unwrap();
+        let following = create_project(&projects, "Following project").unwrap();
+        save_catalog(
+            &ProjectFolders::path(&projects),
+            &ProjectFolders {
+                names: BTreeMap::from([
+                    ("papers".into(), "Papers".into()),
+                    ("research".into(), "Research".into()),
+                    ("archive".into(), "Z Archive".into()),
+                ]),
+                parents: BTreeMap::from([("papers".into(), "research".into())]),
+                members: BTreeMap::from([(member.id.clone(), "papers".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.catalog.expanded_folders.insert("research".into());
+                view.catalog.expanded_folders.insert("papers".into());
+                cx.notify();
+            })
+        });
+
+        for grid in [false, true] {
+            cx.update(|_, app| {
+                app.set_reduce_motion(false);
+                library.update(app, |view, cx| {
+                    view.set_library_grid(grid, cx);
+                    view.catalog.expanded_folders.insert("papers".into());
+                    view.catalog.folder_motion_scope = Some(None);
+                    cx.notify();
+                });
+            });
+            cx.refresh().unwrap();
+            advance(cx, LAYOUT_DURATION);
+
+            let positions = |cx: &mut VisualTestContext| {
+                let folder = cx
+                    .debug_bounds("project-folder-card/archive")
+                    .unwrap()
+                    .top();
+                let project =
+                    cx.update(|window, _| window.find(following.id.clone()).bounds().top());
+                (folder, project)
+            };
+            let (open_folder, open_project) = positions(cx);
+            cx.update(|window, app| {
+                library.update(app, |view, cx| {
+                    view.catalog.expanded_folders.remove("papers");
+                    view.start_project_folder_slide("papers", false, window, cx);
+                    cx.notify();
+                });
+            });
+            cx.refresh().unwrap();
+            advance(cx, LAYOUT_DURATION / 2);
+            let (closing_folder, closing_project) = positions(cx);
+            assert!(closing_project < open_project);
+            assert!(
+                ((open_folder - closing_folder) - (open_project - closing_project)).abs() <= px(1.)
+            );
+            advance(cx, LAYOUT_DURATION);
+        }
     }
 
     #[gpui::test]
