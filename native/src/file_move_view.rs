@@ -479,7 +479,7 @@ impl Library {
     }
 
     fn submit_entry_move(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let (Some(draft), Some(selection)) = (&self.move_draft, &self.selection) else {
+        let Some(draft) = &self.move_draft else {
             return true;
         };
         if draft.busy.get() {
@@ -521,15 +521,56 @@ impl Library {
         if destination == draft.source {
             return true;
         }
-        if !self.entry_writes_ready() {
-            return fail(
-                "Wait for the current project operation to finish.".into(),
-                cx,
-            );
-        }
         let entry = match ProjectEntryMove::new(&draft.source, &destination, draft.kind) {
             Ok(entry) => entry,
             Err(error) => return fail(error.to_string(), cx),
+        };
+        if let Err(error) = self.start_entry_move(entry, None, window, cx) {
+            *self.move_draft.as_ref().unwrap().error.borrow_mut() = Some(error.into());
+            cx.notify();
+        }
+        false
+    }
+
+    pub(super) fn drop_file_tree_entry(
+        &mut self,
+        drag: &crate::FileTreeDrag,
+        target: &str,
+        target_bottom: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = drag.path.as_ref();
+        let name = source.rsplit('/').next().unwrap_or(source);
+        let destination = format!("{target}/{name}");
+        let kind = if drag.is_folder {
+            ProjectEntryKind::Folder
+        } else {
+            ProjectEntryKind::File
+        };
+        let result = ProjectEntryMove::new(source, &destination, kind)
+            .map_err(|error| error.to_string())
+            .and_then(|entry| {
+                self.start_entry_move(entry, Some(target_bottom), window, cx)
+                    .map_err(str::to_owned)
+            });
+        if let Err(error) = result {
+            self.show_toast(error, true, window, cx);
+        }
+    }
+
+    fn start_entry_move(
+        &mut self,
+        entry: ProjectEntryMove,
+        target_bottom: Option<gpui::Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.entry_writes_ready() {
+            return Err("Wait for the current project operation to finish.");
+        }
+        let Some(selection) = &self.selection else {
+            return Err("Open a project before moving a folder.");
         };
         let remapped: HashSet<String> = selection
             .tabs
@@ -545,10 +586,13 @@ impl Library {
                     .is_some_and(|editor| editor.saved != editor.state.read(cx).value().as_ref())
         });
         if conflicting {
-            return fail("Save pending changes before moving this item.".into(), cx);
+            return Err("Save pending changes before moving this item.");
         }
-        draft.busy.set(true);
-        draft.error.borrow_mut().take();
+        let from_dialog = target_bottom.is_none();
+        if from_dialog && let Some(draft) = &self.move_draft {
+            draft.busy.set(true);
+            draft.error.borrow_mut().take();
+        }
         let project = selection.project.clone();
         let submitted_focus = window.focused(cx);
         let dir = self.projects_dir.clone();
@@ -572,15 +616,17 @@ impl Library {
                         moved,
                         &entry,
                         remapped,
-                        submitted_focus,
+                        (target_bottom, submitted_focus),
                         window,
                         cx,
                     ),
                     Err(error) => {
-                        if let Some(draft) = &library.move_draft {
+                        if from_dialog && let Some(draft) = &library.move_draft {
                             draft.busy.set(false);
                             *draft.error.borrow_mut() = Some(error.to_string());
                             draft.field.update(cx, |field, cx| field.focus(window, cx));
+                        } else {
+                            library.show_toast(error.to_string(), true, window, cx);
                         }
                     }
                 }
@@ -593,7 +639,7 @@ impl Library {
             });
         }));
         cx.notify();
-        false
+        Ok(())
     }
 
     fn finish_entry_move(
@@ -601,15 +647,17 @@ impl Library {
         moved: MovedEntry,
         entry: &ProjectEntryMove,
         remapped: HashSet<String>,
-        submitted_focus: Option<FocusHandle>,
+        (target_bottom, submitted_focus): (Option<gpui::Pixels>, Option<FocusHandle>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.move_draft = None;
         let newer_focus = window
             .focused(cx)
             .filter(|focus| submitted_focus.as_ref() != Some(focus));
-        window.close_dialog(cx);
+        if target_bottom.is_none() {
+            self.move_draft = None;
+            window.close_dialog(cx);
+        }
         let restored_focus = window.focused(cx);
         if let Some(Ok(projects)) = &mut self.projects
             && let Some(stored) = projects
@@ -640,6 +688,10 @@ impl Library {
             .drain()
             .map(|path| entry.remap_path(&path).unwrap_or(path))
             .collect();
+        let animated_destination = target_bottom
+            .zip(entry.destination().rsplit_once('/'))
+            .filter(|(_, (parent, _))| !selection.expanded_folders.contains(*parent))
+            .map(|(bottom, (parent, _))| (bottom, SharedString::from(parent.to_owned())));
         let target = source.as_deref().unwrap_or(entry.destination());
         selection.expanded_folders.extend(
             target
@@ -665,6 +717,14 @@ impl Library {
             window.focus(&destination_focus, app);
         });
         let comments = selection.tool == Some(crate::WorkspaceTool::Comments);
+        if let Some((bottom, parent)) = animated_destination {
+            self.selection
+                .as_mut()
+                .unwrap()
+                .expanded_folders
+                .remove(parent.as_ref());
+            self.toggle_folder(&parent, bottom, window, cx);
+        }
         if let Some(path) = source {
             self.open_file(path, window, cx);
         }
@@ -711,6 +771,60 @@ mod tests {
     use gpui_component::{Root, input::Position};
     use refract_native::{create_project, list_projects};
     use std::fs;
+
+    #[gpui::test]
+    fn dragging_file_tree_entries_moves_them_into_folders(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let folder = projects.join(&project.id);
+        fs::create_dir(folder.join("sections")).unwrap();
+        fs::create_dir(folder.join("archive")).unwrap();
+        fs::write(folder.join("sections/intro.tex"), "Introduction").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let start = cx.debug_bounds("tree/sections").unwrap().center();
+        let end = cx.debug_bounds("tree/archive").unwrap().center();
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!folder.join("sections").exists());
+        assert_eq!(
+            fs::read_to_string(folder.join("archive/sections/intro.tex")).unwrap(),
+            "Introduction"
+        );
+        assert!(cx.debug_bounds("tree/archive/sections").is_some());
+
+        let start = cx.debug_bounds("tree/main.tex").unwrap().center();
+        let end = cx.debug_bounds("tree/archive/sections").unwrap().center();
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!folder.join("main.tex").exists());
+        assert!(folder.join("archive/sections/main.tex").is_file());
+        assert!(cx.debug_bounds("tree/archive/sections/main.tex").is_some());
+    }
 
     #[gpui::test]
     fn tree_context_menu_restores_focus_and_dispatches_actions(cx: &mut TestAppContext) {

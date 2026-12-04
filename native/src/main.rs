@@ -3081,10 +3081,60 @@ impl Library {
                     }
                 };
             let click = activate.clone();
+            let drag = FileTreeDrag {
+                project: selection.project.id.clone(),
+                path: path.clone(),
+                name: entry.name.clone(),
+                is_folder,
+            };
             let row = row
+                .cursor_grab()
+                .on_drag(drag, |drag, _, _, cx| {
+                    cx.new(|_| {
+                        project_folders_view::ProjectDrag(drag.path.to_string(), drag.name.clone())
+                    })
+                })
+                .when(is_folder, |row| {
+                    let target = path.clone();
+                    let drop_bottom = row_bottom.clone();
+                    let drop_target = target.clone();
+                    let target_project = selection.project.id.clone();
+                    row.can_drop(move |value, _, _| {
+                        value.downcast_ref::<FileTreeDrag>().is_some_and(|drag| {
+                            drag.project == target_project
+                                && drag.path != drop_target
+                                && !drop_target
+                                    .strip_prefix(drag.path.as_ref())
+                                    .is_some_and(|suffix| suffix.starts_with('/'))
+                                && !drag
+                                    .path
+                                    .rsplit_once('/')
+                                    .is_some_and(|(parent, _)| parent == drop_target.as_ref())
+                        })
+                    })
+                    .drag_over::<FileTreeDrag>(move |style, _, _, _| {
+                        style.bg(rgb(palette.selection)).shadow(vec![BoxShadow {
+                            inset: true,
+                            color: rgb(palette.accent).into(),
+                            offset: point(px(2.), px(0.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(0.),
+                        }])
+                    })
+                    .on_drop(cx.listener(
+                        move |library, drag: &FileTreeDrag, window, cx| {
+                            library.drop_file_tree_entry(
+                                drag,
+                                &target,
+                                drop_bottom.get(),
+                                window,
+                                cx,
+                            );
+                        },
+                    ))
+                })
                 .tab_index(1)
                 .role(gpui::Role::Button)
-                .cursor_pointer()
                 .hover(move |style| style.bg(rgb(palette.hover)))
                 .focus(move |style| style.text_color(rgb(palette.focus)))
                 .when_some(folder_focus.as_ref(), |row, focus| {
@@ -3455,6 +3505,14 @@ fn tool_heading(text: &'static str) -> impl gpui::IntoElement {
         .line_height(px(27.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(tracked_label::tracked_label(text, -0.02))
+}
+
+#[derive(Clone)]
+struct FileTreeDrag {
+    project: String,
+    path: SharedString,
+    name: String,
+    is_folder: bool,
 }
 
 fn file_tree_row_height(folder: bool, thumbnail: bool) -> Pixels {
