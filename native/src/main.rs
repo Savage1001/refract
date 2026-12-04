@@ -67,6 +67,7 @@ mod project_import_view;
 mod project_info_view;
 mod project_management_view;
 mod project_thumbnails;
+mod project_view_transition;
 mod prompt_view;
 mod settings_view;
 mod sidebar_disclosure;
@@ -100,6 +101,10 @@ use project_import_view::ImportDraft;
 use project_info_view::ProjectInfoState;
 use project_management_view::{ProjectFocus, RenameDraft};
 use project_thumbnails::ProjectThumbnails;
+use project_view_transition::{
+    CardKey, MovingCard, ProjectCardBounds, ProjectCardContent, ProjectCardMorph, ProjectViewSlide,
+    TransitioningCard,
+};
 use settings_view::SettingsView;
 use sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarDisclosure, SidebarGeometry};
 use synctex_view::RunningSync;
@@ -150,7 +155,9 @@ struct Library {
     project_query: Entity<InputState>,
     project_scroll: ScrollHandle,
     project_list_fade: LayoutFade,
-    project_view_slide: Cell<Option<(std::time::Instant, f32, bool)>>,
+    project_view_slide: Cell<Option<ProjectViewSlide>>,
+    project_card_bounds: Rc<ProjectCardBounds>,
+    project_card_origins: HashMap<CardKey, Bounds<Pixels>>,
     _project_query_events: Subscription,
     project_open_sequence: u64,
     project_library_task: Option<Task<()>>,
@@ -375,6 +382,8 @@ impl Library {
             project_scroll: ScrollHandle::new(),
             project_list_fade: LayoutFade::new(cx, 0.72),
             project_view_slide: Cell::default(),
+            project_card_bounds: Default::default(),
+            project_card_origins: HashMap::new(),
             _project_query_events: project_query_events,
             project_open_sequence: 0,
             project_library_task: None,
@@ -448,6 +457,7 @@ impl Library {
         self.catalog.cancel_edit_scan();
         self.project_list_fade.stop();
         self.project_view_slide.set(None);
+        self.project_card_origins.clear();
         self.catalog.folder_slide.get_mut().take();
         self.thumbnails.cancel();
         self.project_menu = None;
@@ -1865,6 +1875,7 @@ impl Library {
         let columns = (((width - padding * 2. - f32::from(gutter)).min(1120.) + 16.) / 256.)
             .floor()
             .max(1.) as u16;
+        self.project_card_bounds.measured.borrow_mut().clear();
         let page = div()
             .on_children_prepainted({
                 let scroll = scroll.clone();
@@ -2267,15 +2278,14 @@ impl Library {
     }
 
     fn project_view_slide_position(&self, window: &Window, cx: &App) -> Option<f32> {
-        let (start, from, destination) = self.project_view_slide.get()?;
+        let slide = self.project_view_slide.get()?;
         if !cx.reduce_motion()
             && window.is_visible()
-            && destination == self.catalog.is_grid()
+            && slide.grid == self.catalog.is_grid()
             && let Some(progress) =
-                workspace_motion::layout_progress(start, cx.background_executor().now())
+                workspace_motion::layout_progress(slide.start, cx.background_executor().now())
         {
-            let target = if destination { 1. } else { 0. };
-            return Some(from + (target - from) * progress);
+            return Some(slide.highlight_from + (slide.target() - slide.highlight_from) * progress);
         }
         self.project_view_slide.set(None);
         None
@@ -2285,16 +2295,29 @@ impl Library {
         if self.catalog.is_grid() != grid {
             self.catalog.folder_slide.get_mut().take();
             let slide = if !cx.reduce_motion() && window.is_visible() {
-                Some((
-                    cx.background_executor().now(),
-                    self.project_view_slide_position(window, cx)
-                        .unwrap_or(if grid { 0. } else { 1. }),
+                let now = cx.background_executor().now();
+                let previous = if grid { 0. } else { 1. };
+                let highlight_from = self
+                    .project_view_slide_position(window, cx)
+                    .unwrap_or(previous);
+                Some(ProjectViewSlide {
+                    start: now,
+                    highlight_from,
+                    cards_from: self
+                        .project_view_slide
+                        .get()
+                        .map_or(previous, |slide| slide.cards_fraction(now)),
                     grid,
-                ))
+                })
             } else {
                 None
             };
             self.project_view_slide.set(slide);
+            self.project_card_origins.clear();
+            if slide.is_some() {
+                self.project_card_origins =
+                    std::mem::take(&mut *self.project_card_bounds.measured.borrow_mut());
+            }
             self.project_list_fade.restart(window, cx);
             self.set_library_grid(grid, cx);
         }
@@ -2305,6 +2328,58 @@ impl Library {
         project: &Project,
         show_date: bool,
         folder_expanded: Option<bool>,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let card = self.project_card(project, show_date, folder_expanded, None, palette, cx);
+        if folder_expanded == Some(false) {
+            return card;
+        }
+        let key = CardKey::Project(project.id.clone());
+        let motion = self
+            .project_card_motion(&key, cx)
+            .map(|(progress, morph, from)| {
+                (
+                    progress,
+                    from,
+                    MovingCard::Project(self.project_card(
+                        project,
+                        show_date,
+                        folder_expanded,
+                        Some(morph),
+                        palette,
+                        cx,
+                    )),
+                )
+            });
+        TransitioningCard {
+            key,
+            card,
+            motion,
+            geometry: self.project_card_bounds.clone(),
+            scroll: self.project_scroll.clone(),
+        }
+        .into_any_element()
+    }
+
+    fn project_card_motion(
+        &self,
+        key: &CardKey,
+        cx: &App,
+    ) -> Option<(ProjectCardMorph, ProjectCardMorph, Bounds<Pixels>)> {
+        let slide = self.project_view_slide.get()?;
+        let from = *self.project_card_origins.get(key)?;
+        let mix = slide.cards_fraction(cx.background_executor().now());
+        let (progress, morph) = ProjectCardMorph::between(slide.cards_from, mix, slide.target());
+        Some((progress, morph, from))
+    }
+
+    fn project_card(
+        &self,
+        project: &Project,
+        show_date: bool,
+        folder_expanded: Option<bool>,
+        transition: Option<ProjectCardMorph>,
         palette: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -2321,9 +2396,18 @@ impl Library {
                     .to_string()
             });
 
-        let project_icon = self
-            .thumbnails
-            .image(&project.id, grid, palette)
+        let resting_list = transition.is_none() && !grid;
+        let resting_grid = transition.is_none() && grid;
+        let content = transition
+            .map(|morph| ProjectCardContent::new(morph, show_date, folder_expanded.is_some()));
+        let vertical = transition.map_or(if grid { 1. } else { 0. }, |morph| morph.vertical);
+        let thumbnail = self.thumbnails.image(&project.id, vertical, palette);
+        let icon_height = if thumbnail.is_some() {
+            48. + 12. * vertical
+        } else {
+            50.
+        };
+        let project_icon = thumbnail
             .map(IntoElement::into_any_element)
             .unwrap_or_else(|| {
                 div()
@@ -2351,8 +2435,10 @@ impl Library {
             .rounded_lg()
             .border_b_1()
             .border_color(rgb(palette.border))
-            .min_h(project_tile_height(grid))
-            .when(!grid, |row| {
+            .when(transition.is_none(), |row| {
+                row.min_h(project_tile_height(grid))
+            })
+            .when(resting_list, |row| {
                 row.items_center()
                     .gap(px(16.))
                     .px(px(14.))
@@ -2360,7 +2446,7 @@ impl Library {
                     .when(folder_expanded.is_some(), |row| row.pr(px(13.)))
                     .py(px(12.))
             })
-            .when(grid, |row| {
+            .when(resting_grid, |row| {
                 row.relative()
                     .flex_col()
                     .justify_between()
@@ -2369,12 +2455,28 @@ impl Library {
                     .border_1()
                     .bg(rgb(palette.surface))
             })
+            .when_some(transition, |row, morph| {
+                let mut row = row
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .bg(gpui::Hsla::from(rgb(palette.surface)).opacity(morph.horizontal));
+                let edge = Some(px(morph.horizontal).into());
+                let border = &mut row.style().border_widths;
+                border.top = edge;
+                border.left = edge;
+                border.right = edge;
+                row
+            })
             .child(
                 div()
                     .flex()
                     .min_w(px(0.))
-                    .when(grid, |body| body.w_full().flex_none().gap(px(16.)))
-                    .when(!grid, |body| body.flex_1().gap(px(14.)))
+                    .when(resting_grid, |body| body.w_full().flex_none().gap(px(16.)))
+                    .when(resting_list, |body| body.flex_1().gap(px(14.)))
+                    .when_some(content.as_ref(), |body, layout| {
+                        layout.body(body, icon_height)
+                    })
                     .items_center()
                     .child(project_icon)
                     .child(
@@ -2383,18 +2485,31 @@ impl Library {
                             .flex()
                             .flex_1()
                             .flex_col()
+                            .when(transition.is_some(), |name| name.max_h_full())
                             .child(
                                 div()
-                                    .when(!grid, |name| name.truncate())
+                                    .id(SharedString::from(format!("project-title/{}", project.id)))
+                                    .test_support()
+                                    .when(!resting_grid && vertical <= 0.5, |name| name.truncate())
+                                    .when(transition.is_some(), |name| {
+                                        name.min_h(px(0.)).overflow_hidden()
+                                    })
                                     .text_size(px(14.))
                                     .line_height(px(21.))
                                     .font_weight(FontWeight(550.))
                                     .child(project.name.clone()),
                             )
-                            .when(grid, |name| {
+                            .when(grid || transition.is_some(), |name| {
                                 name.child(
                                     div()
                                         .mt(px(6.))
+                                        .when(transition.is_some(), |hint| {
+                                            hint.mt(px(6. * vertical))
+                                                .h(px(18. * vertical))
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
+                                                .opacity(vertical)
+                                        })
                                         .text_size(px(12.))
                                         .line_height(px(18.))
                                         .text_color(rgb(palette.muted))
@@ -2409,23 +2524,58 @@ impl Library {
                     .flex_none()
                     .items_center()
                     .gap(px(PROJECT_ACTIONS_GAP))
-                    .when(grid, |footer| footer.w_full().justify_between())
+                    .when(resting_grid, |footer| footer.w_full().justify_between())
+                    .when_some(content.as_ref(), |footer, layout| layout.footer(footer))
+                    .id(SharedString::from(format!("project-footer/{}", project.id)))
+                    .test_support()
+                    .when_some(content.as_ref(), |footer, layout| {
+                        footer.child(
+                            div()
+                                .flex_basis(px(0.))
+                                .flex_grow(1. - layout.footer_spread()),
+                        )
+                    })
                     .when(show_date, |footer| {
                         footer.child(
                             div()
                                 .debug_selector(|| format!("project-created-{}", project.id))
-                                .when(!grid, |date| date.w(px(PROJECT_DATE_WIDTH)).flex_none())
+                                .id(SharedString::from(format!(
+                                    "project-created-{}",
+                                    project.id
+                                )))
+                                .test_support()
+                                .when(resting_list, |date| {
+                                    date.w(px(PROJECT_DATE_WIDTH)).flex_none()
+                                })
+                                .when_some(transition, |date, morph| {
+                                    date.w(morph.date_width()).flex_none()
+                                })
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(rgb(palette.muted))
                                 .children(date),
                         )
                     })
+                    .when(show_date, |footer| {
+                        footer.when_some(content.as_ref(), |footer, layout| {
+                            footer.child(
+                                div()
+                                    .min_w(px(PROJECT_ACTIONS_GAP))
+                                    .flex_basis(px(PROJECT_ACTIONS_GAP))
+                                    .flex_grow(layout.footer_spread()),
+                            )
+                        })
+                    })
                     .when(interactive, |footer| {
                         footer.child(self.project_actions(project, palette, cx))
                     })
                     .when(!interactive, |footer| {
                         footer.child(Self::project_actions_icon(palette))
+                    })
+                    .when(!show_date, |footer| {
+                        footer.when_some(content.as_ref(), |footer, layout| {
+                            footer.child(div().flex_basis(px(0.)).flex_grow(layout.footer_spread()))
+                        })
                     }),
             );
         if !interactive {

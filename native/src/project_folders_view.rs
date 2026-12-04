@@ -5,6 +5,7 @@ use super::{
         ProjectLift,
     },
     project_management_view::project_menu_item,
+    project_view_transition::{CardKey, MovingCard, TransitioningCard},
     sidebar_disclosure::rotating_chevron,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
     workspace_motion::layout_progress,
@@ -1024,6 +1025,19 @@ impl Library {
                 let header_id = id.clone();
                 let highlighted = nesting_target == Some(id.as_str())
                     && lift.is_some_and(|lift| self.catalog.folders.can_nest(&lift.id, id));
+                let key = CardKey::Folder(id.clone());
+                let motion = self
+                    .project_card_motion(&key, cx)
+                    .map(|(progress, _, from)| {
+                        (
+                            progress,
+                            from,
+                            MovingCard::Folder {
+                                background: rgb(palette.canvas).into(),
+                                border,
+                            },
+                        )
+                    });
                 let card = div()
                     .debug_selector(|| format!("project-folder-card/{id}"))
                     .relative()
@@ -1031,6 +1045,10 @@ impl Library {
                     .border_1()
                     .border_color(border)
                     .bg(rgb(palette.canvas))
+                    .when(motion.is_some(), |card| {
+                        card.border_color(gpui::transparent_black())
+                            .bg(gpui::transparent_black())
+                    })
                     .child(
                         div()
                             .id("folder-header")
@@ -1302,12 +1320,19 @@ impl Library {
                             })
                             .into_any_element()
                     } else {
-                        SlidingCard {
-                            card: card.into_any_element(),
-                            position,
-                            held_top: None,
+                        TransitioningCard {
+                            key,
+                            card: SlidingCard {
+                                card: card.into_any_element(),
+                                position,
+                                held_top: None,
+                                scroll: self.project_scroll.clone(),
+                                animate: animate && motion.is_none(),
+                            }
+                            .into_any_element(),
+                            motion,
+                            geometry: self.project_card_bounds.clone(),
                             scroll: self.project_scroll.clone(),
-                            animate,
                         }
                         .into_any_element()
                     })
@@ -1477,6 +1502,168 @@ mod tests {
         cx.executor().advance_clock(duration);
         cx.update(|window, app| window.simulate_next_frame(app));
         cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn project_folders_slide_when_switching_library_views(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let member = create_project(
+            &projects,
+            "A longer project title that wraps onto another line in the grid",
+        )
+        .unwrap();
+        let first = create_project(&projects, "First project").unwrap();
+        let second = create_project(&projects, "Second project").unwrap();
+        save_catalog(
+            &ProjectFolders::path(&projects),
+            &ProjectFolders {
+                names: BTreeMap::from([
+                    ("papers".into(), "Papers".into()),
+                    ("archive".into(), "Z Archive".into()),
+                ]),
+                members: BTreeMap::from([(member.id.clone(), "papers".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| app.set_reduce_motion(false));
+        cx.simulate_resize(gpui::size(px(1024.), px(900.)));
+        cx.refresh().unwrap();
+        let header = cx.update(|window, _| window.find("project-folder-papers").bounds().origin);
+        cx.simulate_click(header + point(px(28.), px(20.)), Modifiers::none());
+        advance(cx, LAYOUT_DURATION);
+
+        let top = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("project-folder-card/archive")
+                .unwrap()
+                .top()
+        };
+        let card = |cx: &mut VisualTestContext, id: &str| {
+            cx.update(|window, _| window.find(id.to_owned()).bounds())
+        };
+        let switch = |cx: &mut VisualTestContext, label| {
+            let button = cx.debug_bounds(label).unwrap().center();
+            cx.simulate_click(button, Modifiers::none());
+            cx.refresh().unwrap();
+        };
+        let contents = |cx: &mut VisualTestContext, id: &str| {
+            cx.update(|window, _| {
+                [
+                    window.find(format!("project-title/{id}")).bounds(),
+                    window.find(format!("project-created-{id}")).bounds(),
+                    window.find(format!("project-footer/{id}")).bounds(),
+                ]
+            })
+        };
+        let check_frame = |cx: &mut VisualTestContext| {
+            let first_bounds = card(cx, &first.id);
+            let second_bounds = card(cx, &second.id);
+            let member_bounds = card(cx, &member.id);
+            let panel = cx.update(|_, app| {
+                let view = library.read(app);
+                let mut bounds =
+                    view.project_card_bounds.measured.borrow()[&CardKey::Folder("papers".into())];
+                bounds.origin += view.project_scroll.offset();
+                bounds
+            });
+            assert!(!first_bounds.intersects(&second_bounds));
+            assert!(
+                member_bounds.bottom() <= panel.bottom(),
+                "{member_bounds:?} {panel:?}"
+            );
+            assert!(panel.bottom() <= top(cx));
+            for (id, bounds) in [
+                (&first.id, first_bounds),
+                (&second.id, second_bounds),
+                (&member.id, member_bounds),
+            ] {
+                for content in contents(cx, id) {
+                    assert!(
+                        content.left() >= bounds.left()
+                            && content.top() >= bounds.top()
+                            && content.right() <= bounds.right()
+                            && content.bottom() <= bounds.bottom(),
+                        "{bounds:?} {content:?}"
+                    );
+                }
+            }
+            [first_bounds, second_bounds]
+        };
+        for label in ["Grid", "List"] {
+            let start = top(cx);
+            let source = check_frame(cx);
+            let title = contents(cx, &member.id)[0];
+            switch(cx, label);
+            assert_eq!(top(cx), start);
+            assert_eq!(check_frame(cx), source);
+            assert_eq!(contents(cx, &member.id)[0].size.height, title.size.height);
+            let frames: Vec<_> = (0..8)
+                .map(|_| {
+                    advance(cx, LAYOUT_DURATION / 8);
+                    (top(cx), check_frame(cx))
+                })
+                .collect();
+            let end = top(cx);
+            let end_title = contents(cx, &member.id)[0];
+            assert_ne!(title.size.height, end_title.size.height);
+            let between = |start: Pixels, middle: Pixels, end: Pixels| {
+                start.min(end) < middle && middle < start.max(end)
+            };
+            assert!(frames.iter().any(|(top, _)| between(start, *top, end)));
+            let destination = frames.last().unwrap().1;
+            for (index, (start, end)) in source.into_iter().zip(destination).enumerate() {
+                assert!(frames.iter().any(|(_, cards)| between(
+                    start.size.width,
+                    cards[index].size.width,
+                    end.size.width
+                )));
+                assert!(frames.iter().any(|(_, cards)| between(
+                    start.size.height,
+                    cards[index].size.height,
+                    end.size.height
+                )));
+            }
+            let rightmost = |[first, second]: [Bounds<Pixels>; 2]| first.left().max(second.left());
+            assert!(frames.iter().any(|(_, cards)| between(
+                rightmost(source),
+                rightmost(*cards),
+                rightmost(destination)
+            )));
+        }
+
+        switch(cx, "Grid");
+        advance(cx, LAYOUT_DURATION * 3 / 4);
+        let reversing = check_frame(cx);
+        let reversing_contents = contents(cx, &first.id);
+        switch(cx, "List");
+        assert_eq!(check_frame(cx), reversing);
+        assert_eq!(contents(cx, &first.id), reversing_contents);
+        for _ in 0..8 {
+            advance(cx, LAYOUT_DURATION / 8);
+            check_frame(cx);
+        }
+
+        cx.update(|_, app| app.set_reduce_motion(true));
+        let list_top = top(cx);
+        let list_card = card(cx, &first.id);
+        switch(cx, "Grid");
+        let grid_top = top(cx);
+        let grid_card = card(cx, &first.id);
+        assert_ne!(list_top, grid_top);
+        assert_ne!(list_card.size, grid_card.size);
+        advance(cx, LAYOUT_DURATION / 2);
+        assert_eq!(top(cx), grid_top);
+        assert_eq!(card(cx, &first.id), grid_card);
     }
 
     #[test]
