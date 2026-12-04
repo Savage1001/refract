@@ -1444,6 +1444,7 @@ impl Render for ModelMenu {
                                     div()
                                         .debug_selector(|| "model-search-field".into())
                                         .mx(px(11.))
+                                        .mt(px(4.))
                                         .relative()
                                         .h(px(39.))
                                         .flex_none()
@@ -1966,6 +1967,11 @@ mod tests {
             let input = menu.query.clone();
             input.update(app, |input, cx| input.focus(window, cx));
         });
+        cx.refresh().unwrap();
+        let menu = cx.debug_bounds("model-menu").unwrap();
+        let search = cx.debug_bounds("model-search-field").unwrap();
+        assert!(search.top() - px(2.) > menu.top());
+
         cx.simulate_input("Research");
         cx.run_until_parked();
         cx.refresh().unwrap();
