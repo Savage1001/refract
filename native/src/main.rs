@@ -3000,13 +3000,15 @@ impl Library {
             .when(active, |row| {
                 row.bg(rgb(palette.selection))
                     .font_weight(FontWeight(550.))
-                    .shadow(vec![BoxShadow {
-                        inset: true,
-                        color: rgb(palette.accent).into(),
-                        offset: point(px(2.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(0.),
-                    }])
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(rgb(palette.accent)),
+                    )
             })
             .when(is_folder, |row| {
                 row.text_color(rgb(palette.muted))
