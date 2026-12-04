@@ -230,28 +230,51 @@ impl FolderLift {
         scroll: &gpui::ScrollHandle,
         folders: &ProjectFolders,
         headers: &'a BTreeMap<String, Bounds<Pixels>>,
+        cards: &BTreeMap<String, Bounds<Pixels>>,
     ) -> Option<&'a str> {
         let pointer = window.mouse_position();
         if !scroll.bounds().contains(&pointer) {
             return None;
         }
-        if self
+        let over_gap = self
             .gap_bounds
             .get()
-            .is_some_and(|gap| gap.contains(&pointer))
-        {
-            // A reorder preview may move the header away before the pointer
-            // reaches its center. Keep that header's original drop area usable.
-            let original = pointer - gpui::point(px(0.), scroll.offset().y - self.scroll_y);
-            let target = self.target.borrow();
-            return self.headers.iter().find_map(|(id, bounds)| {
-                (target.as_ref() == Some(id) && bounds.contains(&original)).then_some(id.as_str())
-            });
-        }
-        headers.iter().find_map(|(id, bounds)| {
-            (bounds.contains(&pointer) && !folders.folder_path(id).contains(&self.id.as_str()))
-                .then_some(id.as_str())
-        })
+            .is_some_and(|gap| gap.contains(&pointer));
+        let original = pointer - gpui::point(px(0.), scroll.offset().y - self.scroll_y);
+        let reorder_target = self.target.borrow();
+        headers
+            .iter()
+            .filter_map(|(id, header)| {
+                let path = folders.folder_path(id);
+                if path.contains(&self.id.as_str()) {
+                    return None;
+                }
+                let hit_header = if over_gap {
+                    reorder_target.as_ref() == Some(id)
+                        && self
+                            .headers
+                            .get(id)
+                            .is_some_and(|header| header.contains(&original))
+                } else {
+                    header.contains(&pointer)
+                };
+                let hit_body = cards.get(id).is_some_and(|bounds| {
+                    pointer.y >= header.bottom() + px(7.) && bounds.contains(&pointer)
+                });
+                (hit_header || hit_body).then_some((path.len(), id.as_str()))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, id)| id)
+    }
+
+    fn over_library(&self, window: &Window, scroll: &gpui::ScrollHandle) -> bool {
+        let pointer = window.mouse_position();
+        let original = pointer - gpui::point(px(0.), scroll.offset().y - self.scroll_y);
+        scroll.bounds().contains(&pointer)
+            && !self
+                .bounds
+                .values()
+                .any(|bounds| bounds.contains(&original))
     }
 
     fn landing(
@@ -331,10 +354,15 @@ impl Library {
                 &self.project_scroll,
                 &self.catalog.folders,
                 &self.catalog.folder_headers.borrow(),
+                &self.catalog.folder_bounds.borrow(),
             )
             .map(str::to_owned);
         let mut nested = false;
-        if let Some(target) = nesting_target.as_deref() {
+        let parent = self.catalog.folders.parents.get(&drag.0);
+        if let Some(target) = nesting_target
+            .as_deref()
+            .filter(|target| parent.is_none_or(|parent| parent != target))
+        {
             if self.catalog.folders.can_nest(&drag.0, target)
                 && self.update_project_folders(window, cx, |folders| {
                     folders.parents.insert(drag.0.clone(), target.to_owned());
@@ -347,6 +375,19 @@ impl Library {
             lift.landing(window, &self.project_scroll, &self.catalog.folders.parents)
         {
             self.update_project_folders(window, cx, |folders| folders.reorder(&drag.0, &target));
+        } else if nesting_target.is_none()
+            && parent.is_some()
+            && self.project_query.read(cx).value().is_empty()
+            && lift.over_library(window, &self.project_scroll)
+            && !self.catalog.folders.names.iter().any(|(id, name)| {
+                !self.catalog.folders.parents.contains_key(id)
+                    && name.to_lowercase() == self.catalog.folders.names[&drag.0].to_lowercase()
+            })
+            && self.update_project_folders(window, cx, |folders| {
+                folders.parents.remove(&drag.0);
+            })
+        {
+            self.catalog.folder_motion_scope = Some(None);
         }
         let top = window.mouse_position().y - lift.grab_y - self.project_scroll.offset().y;
         self.catalog
@@ -1011,7 +1052,7 @@ impl Library {
         {
             window.request_animation_frame();
         }
-        self.catalog.folder_bounds.borrow_mut().clear();
+        let cards = std::mem::take(&mut *self.catalog.folder_bounds.borrow_mut());
         let headers = std::mem::take(&mut *self.catalog.folder_headers.borrow_mut());
         let lift = self.catalog.folder_lift.upgrade();
         let nesting_target = lift
@@ -1023,7 +1064,15 @@ impl Library {
                     &self.project_scroll,
                     &self.catalog.folders,
                     &headers,
+                    &cards,
                 )
+                .filter(|target| {
+                    self.catalog
+                        .folders
+                        .parents
+                        .get(&lift.id)
+                        .is_none_or(|parent| parent != target)
+                })
             });
         let folders = self.catalog.folders.ordered_folders();
         self.project_folder_level(
@@ -1344,6 +1393,7 @@ impl Library {
                             .when(highlighted, |header| {
                                 header.child(
                                     div()
+                                        .debug_selector(|| format!("folder-nesting-target/{id}"))
                                         .flex_none()
                                         .px_2()
                                         .text_xs()
@@ -1991,6 +2041,32 @@ mod tests {
         assert_eq!(restored.left(), settled.left());
         assert_eq!(restored.size, settled.size);
         assert_eq!(ProjectFolders::read(&projects).parents["alpha"], "gamma");
+
+        let start = restored.origin + point(px(30.), px(16.));
+        let bottom = cx.update(|_, app| library.read(app).project_scroll.bounds().bottom());
+        let root = point(start.x, bottom - px(5.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(root, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(root, MouseButton::Left, Modifiers::none());
+        advance(cx, Duration::from_secs(1));
+        let saved = ProjectFolders::read(&projects);
+        assert!(!saved.parents.contains_key("alpha"));
+        assert_eq!(saved.parents["child"], "alpha");
+
+        let alpha = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        let edge = point(alpha.center().x, alpha.top() + px(3.));
+        let beta = center(cx, "project-folder-beta");
+        cx.simulate_mouse_down(beta, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
+        advance(cx, Duration::from_secs(1));
+        let body = cx.debug_bounds("project-folder-body/alpha").unwrap();
+        let target = point(body.left() + px(4.), body.center().y);
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("folder-nesting-target/alpha").is_some());
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert_eq!(ProjectFolders::read(&projects).parents["beta"], "alpha");
     }
 
     #[gpui::test]
