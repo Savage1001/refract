@@ -1,4 +1,4 @@
-use super::{Library, Palette, ProjectEntry, Selection};
+use super::{FileDropZone, Library, Palette, ProjectEntry, Selection, entry_parent};
 use gpui::{
     Context, Div, Entity, FocusHandle, KeyDownEvent, Keystroke, MouseButton, Pixels, Point,
     SharedString, Stateful, Subscription, Window, anchored, canvas, deferred, div, point,
@@ -15,9 +15,12 @@ use refract_native::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
-    io,
+    collections::{HashMap, HashSet},
+    fs,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
     rc::Rc,
+    time::Instant,
 };
 
 pub(super) struct EntryMoveDraft {
@@ -70,6 +73,111 @@ impl EntryAction {
             Self::Delete(ProjectEntryKind::Folder) => "Delete folder",
         }
     }
+}
+
+#[derive(Clone)]
+pub(super) struct FileOrder {
+    path: PathBuf,
+    siblings: HashMap<String, Vec<String>>,
+}
+
+impl FileOrder {
+    pub(super) fn load(projects: &Path, id: &str) -> Self {
+        let path = projects.join(".file-order").join(format!("{id}.json"));
+        let siblings = fs::read(&path)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
+        Self { path, siblings }
+    }
+
+    pub(super) fn retry(&self) -> io::Result<()> {
+        self.save(&self.siblings)
+    }
+
+    fn save(&self, siblings: &HashMap<String, Vec<String>>) -> io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .expect("order file has a parent directory");
+        fs::create_dir_all(parent)?;
+        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut stage, siblings)?;
+        stage.flush()?;
+        stage.as_file().sync_all()?;
+        stage.persist(&self.path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
+    pub(super) fn apply(&self, parent: &str, entries: &mut [ProjectEntry]) {
+        if let Some(order) = self.siblings.get(parent) {
+            let ranks: HashMap<_, _> = order
+                .iter()
+                .enumerate()
+                .map(|(index, name)| (name, index))
+                .collect();
+            entries.sort_by_key(|entry| ranks.get(&entry.name).copied().unwrap_or(usize::MAX));
+        }
+        for entry in entries {
+            if let Some(children) = &mut entry.children {
+                self.apply(&entry.path, children);
+            }
+        }
+    }
+
+    fn remap(&mut self, entry: &ProjectEntryMove) -> io::Result<()> {
+        let siblings = self
+            .siblings
+            .iter()
+            .map(|(parent, order)| {
+                let destination = entry.remap_path(parent).unwrap_or_else(|| parent.clone());
+                let order = order
+                    .iter()
+                    .filter_map(|name| {
+                        let path = if parent.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{parent}/{name}")
+                        };
+                        match entry.remap_path(&path) {
+                            Some(path) if entry_parent(&path) == destination => {
+                                path.rsplit('/').next().map(str::to_owned)
+                            }
+                            Some(_) => None,
+                            None => Some(name.clone()),
+                        }
+                    })
+                    .collect();
+                (destination, order)
+            })
+            .collect();
+        if siblings != self.siblings {
+            let result = self.save(&siblings);
+            self.siblings = siblings;
+            result?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct EntryReorder {
+    start: Instant,
+    offsets: HashMap<String, Pixels>,
+}
+
+impl EntryReorder {
+    pub(super) fn progress(&self, now: Instant) -> Option<f32> {
+        crate::workspace_motion::layout_progress(self.start, now)
+    }
+
+    pub(super) fn offset(&self, path: &str, now: Instant) -> Option<Pixels> {
+        Some(*self.offsets.get(path)? * (1. - self.progress(now)?))
+    }
+}
+
+struct EntryDrop {
+    bounds: gpui::Bounds<Pixels>,
+    landing: Option<crate::project_drag::DragLanding>,
 }
 
 struct MovedEntry {
@@ -532,11 +640,137 @@ impl Library {
         false
     }
 
+    pub(super) fn reorder_file_tree_entry(
+        &mut self,
+        drag: &crate::FileTreeDrag,
+        target: &str,
+        side: FileDropZone,
+        bounds: gpui::Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.entry_writes_idle() {
+            return;
+        }
+        let Some(selection) = self
+            .selection
+            .as_mut()
+            .filter(|selection| selection.project.id == drag.project)
+        else {
+            return;
+        };
+        let Some(Ok(tree)) = &selection.tree else {
+            return;
+        };
+        let parent = entry_parent(target);
+        let Some(entries) = (if parent.is_empty() {
+            Some(tree.as_slice())
+        } else {
+            crate::folder_children(tree, parent)
+        }) else {
+            return;
+        };
+        let Some(source) = entries
+            .iter()
+            .find(|entry| entry.path == drag.path.as_ref())
+        else {
+            return;
+        };
+        let Some(target_entry) = entries.iter().find(|entry| entry.path == target) else {
+            return;
+        };
+        let mut order = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.path == source.path {
+                continue;
+            }
+            if entry.path == target && side == FileDropZone::Before {
+                order.push(source.name.clone());
+            }
+            order.push(entry.name.clone());
+            if entry.path == target && side == FileDropZone::After {
+                order.push(source.name.clone());
+            }
+        }
+        if entries.iter().map(|entry| &entry.name).eq(&order) {
+            return;
+        }
+        let motion = (!cx.reduce_motion() && window.is_visible()).then(|| {
+            let now = cx.background_executor().now();
+            let mut heights = HashMap::new();
+            let mut old_offsets = HashMap::new();
+            let mut old_top = px(0.);
+            for entry in entries {
+                let height = crate::visible_folder_extent(
+                    std::slice::from_ref(entry),
+                    selection,
+                    px(f32::MAX),
+                    window,
+                );
+                heights.insert(entry.name.as_str(), height);
+                old_offsets.insert(entry.name.as_str(), (entry.path.as_str(), old_top));
+                old_top += height;
+            }
+            let target_top = old_offsets[target_entry.name.as_str()].1;
+            let mut top = px(0.);
+            let mut offsets = HashMap::new();
+            let mut landing = None;
+            for name in &order {
+                let (path, previous) = old_offsets[name.as_str()];
+                if path == source.path {
+                    let target = gpui::Bounds::new(
+                        point(bounds.left(), bounds.top() + top - target_top),
+                        gpui::size(
+                            bounds.size.width,
+                            crate::file_tree_row_height(
+                                source.children.is_some(),
+                                selection.file_thumbnails.get(source).is_some(),
+                            ),
+                        ),
+                    );
+                    landing = crate::project_drag::DragLanding::new(&drag.preview, window, now)
+                        .map(|motion| (motion, target));
+                } else if previous != top {
+                    offsets.insert(path.to_owned(), previous - top);
+                }
+                top += heights[name.as_str()];
+            }
+            (
+                EntryReorder {
+                    start: now,
+                    offsets,
+                },
+                landing,
+            )
+        });
+        let mut siblings = selection.file_order.siblings.clone();
+        siblings.insert(parent.to_owned(), order);
+        if let Err(error) = selection.file_order.save(&siblings) {
+            self.show_toast(
+                format!("Couldn’t save file order: {error}"),
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
+        selection.file_order.siblings = siblings;
+        self.pending_file_orders.remove(&selection.project.id);
+        if let Some(Ok(tree)) = &mut selection.tree {
+            selection.file_order.apply("", tree);
+        }
+        if let Some((reorder, landing)) = motion {
+            selection.entry_reorder = Some(reorder);
+            selection.entry_landing = landing;
+        }
+        cx.notify();
+    }
+
     pub(super) fn drop_file_tree_entry(
         &mut self,
         drag: &crate::FileTreeDrag,
         target: &str,
-        target_bottom: gpui::Pixels,
+        bounds: gpui::Bounds<Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -559,7 +793,16 @@ impl Library {
         let result = ProjectEntryMove::new(source, &destination, kind)
             .map_err(|error| error.to_string())
             .and_then(|entry| {
-                self.start_entry_move(entry, Some(target_bottom), window, cx)
+                let landing = (!cx.reduce_motion() && window.is_visible())
+                    .then(|| {
+                        crate::project_drag::DragLanding::new(
+                            &drag.preview,
+                            window,
+                            cx.background_executor().now(),
+                        )
+                    })
+                    .flatten();
+                self.start_entry_move(entry, Some(EntryDrop { bounds, landing }), window, cx)
                     .map_err(str::to_owned)
             });
         if let Err(error) = result {
@@ -570,7 +813,7 @@ impl Library {
     fn start_entry_move(
         &mut self,
         entry: ProjectEntryMove,
-        target_bottom: Option<gpui::Pixels>,
+        drop: Option<EntryDrop>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
@@ -596,7 +839,7 @@ impl Library {
         if conflicting {
             return Err("Save pending changes before moving this item.");
         }
-        let from_dialog = target_bottom.is_none();
+        let from_dialog = drop.is_none();
         if from_dialog && let Some(draft) = &self.move_draft {
             draft.busy.set(true);
             draft.error.borrow_mut().take();
@@ -624,7 +867,7 @@ impl Library {
                         moved,
                         &entry,
                         remapped,
-                        (target_bottom, submitted_focus),
+                        (drop, submitted_focus),
                         window,
                         cx,
                     ),
@@ -655,14 +898,14 @@ impl Library {
         moved: MovedEntry,
         entry: &ProjectEntryMove,
         remapped: HashSet<String>,
-        (target_bottom, submitted_focus): (Option<gpui::Pixels>, Option<FocusHandle>),
+        (drop, submitted_focus): (Option<EntryDrop>, Option<FocusHandle>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let newer_focus = window
             .focused(cx)
             .filter(|focus| submitted_focus.as_ref() != Some(focus));
-        if target_bottom.is_none() {
+        if drop.is_none() {
             self.move_draft = None;
             window.close_dialog(cx);
         }
@@ -681,6 +924,23 @@ impl Library {
             return;
         }
         selection.project = moved.project;
+        let order_error = selection
+            .file_order
+            .remap(entry)
+            .and_then(|()| {
+                if self.pending_file_orders.contains_key(&selection.project.id) {
+                    selection.file_order.retry()
+                } else {
+                    Ok(())
+                }
+            })
+            .err();
+        if order_error.is_some() {
+            self.pending_file_orders
+                .insert(selection.project.id.clone(), selection.file_order.clone());
+        } else {
+            self.pending_file_orders.remove(&selection.project.id);
+        }
         selection.set_tree(moved.tree);
         selection.build.invalidate();
         selection.versions = Some(moved.versions);
@@ -696,6 +956,13 @@ impl Library {
             .drain()
             .map(|path| entry.remap_path(&path).unwrap_or(path))
             .collect();
+        let target_bottom = drop.map(|drop| {
+            selection.entry_landing = drop.landing.map(|mut motion| {
+                motion.restart(cx.background_executor().now());
+                (motion, drop.bounds)
+            });
+            drop.bounds.bottom()
+        });
         let animated_destination = target_bottom
             .zip(entry.destination().rsplit_once('/'))
             .filter(|(_, (parent, _))| !selection.expanded_folders.contains(*parent))
@@ -738,6 +1005,14 @@ impl Library {
         }
         if comments {
             self.load_comments(cx);
+        }
+        if let Some(error) = order_error {
+            self.show_toast(
+                format!("Couldn’t save file order: {error}"),
+                true,
+                window,
+                cx,
+            );
         }
     }
 }
@@ -853,6 +1128,48 @@ mod tests {
         assert!(folder.join("main.tex").is_file());
         assert!(folder.join("sections/intro.tex").is_file());
         assert_eq!(list_projects(&projects).unwrap()[0].root_file(), "main.tex");
+    }
+
+    #[gpui::test]
+    fn dragging_folder_edges_reorders_siblings_and_saves_order(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let folder = projects.join(&project.id);
+        fs::create_dir(folder.join("archive")).unwrap();
+        fs::create_dir(folder.join("sections")).unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            view.update(cx, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let start = cx.debug_bounds("tree/sections").unwrap().center();
+        let archive = cx.debug_bounds("tree/archive").unwrap();
+        let end = point(archive.center().x, archive.top() + px(3.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("tree/sections").unwrap().top()
+                < cx.debug_bounds("tree/archive").unwrap().top()
+        );
+        assert!(folder.join("sections").is_dir());
+        assert!(!folder.join("archive/sections").exists());
+        let mut tree = project_tree(&projects, &project).unwrap();
+        FileOrder::load(&projects, &project.id).apply("", &mut tree);
+        assert_eq!(tree[0].name, "sections");
     }
 
     #[gpui::test]

@@ -22,6 +22,11 @@ on:
       - test/fixtures/parity-document.*
 
   workflow_dispatch:
+    inputs:
+      sidebar-drags:
+        description: Record sidebar file and folder drag animations
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       captures-only:
@@ -70,13 +75,18 @@ jobs:
         id: desktop-build
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: cargo +stable build --locked
+      - name: Install FFmpeg for sidebar recordings
+        if: ${{ inputs.sidebar-drags && steps.desktop-build.outcome == 'success' }}
+        run: choco install ffmpeg --yes --no-progress
       - name: Capture desktop visuals and verify Windows UI Automation
         id: desktop-capture
         if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
         working-directory: .
         shell: pwsh
         timeout-minutes: 5
-        run: ./scripts/capture-native-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/refract-window-captures/desktop"
+        run: |
+          $captureDrags = '${{ inputs.sidebar-drags }}' -eq 'true'
+          ./scripts/capture-native-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/refract-window-captures/desktop" -CaptureSidebarDrags:$captureDrags
       - name: Upload desktop captures
         if: ${{ !cancelled() && steps.desktop-capture.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -174,24 +174,6 @@ impl ProjectFolderSlide {
     }
 }
 
-pub(super) struct FileDragPreview(pub(super) String);
-
-impl gpui::Render for FileDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        drag_preview(self.0.clone())
-    }
-}
-
-fn drag_preview(name: String) -> impl IntoElement {
-    div()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(rgb(0x30333a))
-        .text_color(rgb(0xffffff))
-        .child(name)
-}
-
 #[derive(Clone)]
 pub(super) struct FolderDrag(String);
 

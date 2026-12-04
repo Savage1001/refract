@@ -1,5 +1,8 @@
 #Requires -Version 7.0
-param([Parameter(Mandatory)][string] $OutputDirectory)
+param(
+    [Parameter(Mandatory)][string] $OutputDirectory,
+    [switch] $CaptureSidebarDrags
+)
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP) {
@@ -41,6 +44,7 @@ public static class RefractCaptureWindow {
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr order, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extraInfo);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
 }
 '@
@@ -249,6 +253,97 @@ function Invoke-DesktopAction([IntPtr] $Window, [string] $Action, [string] $Repo
     $automation | Set-Content -LiteralPath (Join-Path $OutputDirectory $Report) -Encoding utf8NoBOM
 }
 
+function Find-CaptureControl([IntPtr] $Window, [string] $Label) {
+    $filter = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $Label)
+    $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $element = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $filter)
+        if ($element -and !$element.Current.BoundingRectangle.IsEmpty) {
+            return $element.Current.BoundingRectangle
+        }
+        Start-Sleep -Milliseconds 100
+    } while ($deadline.Elapsed.TotalSeconds -lt 5)
+    throw "Could not find the file tree control '$Label'."
+}
+
+function Save-SidebarDrag(
+    [IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale,
+    [string] $Clip, [string] $Source, [string] $Destination,
+    [switch] $Before, [switch] $Cancel
+) {
+    $sourceRow = Find-CaptureControl $Window $Source
+    $targetRow = Find-CaptureControl $Window $Destination
+    $x = $sourceRow.Left + 55 * $Scale
+    $y = $sourceRow.Top + $sourceRow.Height / 2
+    $targetX = $targetRow.Left + 55 * $Scale
+    $targetY = $targetRow.Top + $(if ($Before) { 3 * $Scale } else { $targetRow.Height / 2 })
+    [RefractCaptureWindow]::SetCursorPos([int] $x, [int] $y) | Out-Null
+    if (!(Test-ClientVisible $Window $Client)) { throw 'The capture window is obstructed.' }
+    $ffmpeg = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
+    $width = [int] [Math]::Min($Client.Width, 540 * $Scale)
+    $width -= $width % 2
+    $height = $Client.Height - ($Client.Height % 2)
+    $video = Join-Path $OutputDirectory "$Clip.mp4"
+    $record = Start-Process $ffmpeg -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-y', '-loglevel', 'error', '-f', 'gdigrab', '-framerate', '30',
+        '-offset_x', $Client.X, '-offset_y', $Client.Y, '-video_size', "${width}x${height}",
+        '-i', 'desktop', '-t', '3', '-threads', '2', '-pix_fmt', 'yuv420p',
+        '-preset', 'ultrafast', ('"' + $video + '"')
+    )
+    Start-Sleep -Milliseconds 500
+    [RefractCaptureWindow]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    try {
+        for ($step = 1; $step -le 24; $step++) {
+            $progress = $step / 24.0
+            [RefractCaptureWindow]::SetCursorPos(
+                [int] ($x + ($targetX - $x) * $progress),
+                [int] ($y + ($targetY - $y) * $progress)) | Out-Null
+            Start-Sleep -Milliseconds 18
+        }
+        Start-Sleep -Milliseconds 350
+        if ($Cancel) {
+            [RefractCaptureWindow]::keybd_event(0x1b, 0, 0, [UIntPtr]::Zero)
+            [RefractCaptureWindow]::keybd_event(0x1b, 0, 2, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 200
+        }
+    } finally {
+        [RefractCaptureWindow]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    }
+    if (!$record.WaitForExit(12000) -or $record.ExitCode -ne 0 -or !(Test-Path -LiteralPath $video)) {
+        throw "Recording failed for $Clip."
+    }
+    $record.Dispose()
+    & $ffmpeg -y -loglevel error -i $video -filter_complex_threads 2 -filter_complex `
+        'fps=24,scale=540:-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse' `
+        -loop 0 (Join-Path $OutputDirectory "$Clip.gif")
+    if ($LASTEXITCODE -ne 0) { throw "GIF encoding failed for $Clip." }
+    Remove-Item -LiteralPath $video
+}
+
+function Save-SidebarDrags([IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale, [string] $Project) {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $archive = Find-CaptureControl $Window 'archive'
+    [RefractCaptureWindow]::SetCursorPos([int] ($archive.Left + 55 * $Scale), [int] ($archive.Top + $archive.Height / 2)) | Out-Null
+    [RefractCaptureWindow]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [RefractCaptureWindow]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 350
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-file-into-closed-folder' 'Open sections/diagram.svg' 'archive'
+    if (!(Test-Path -LiteralPath (Join-Path $Project 'archive/diagram.svg'))) { throw 'The file did not move into the closed folder.' }
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-file-to-root' 'Open archive/diagram.svg' 'Project files'
+    if (!(Test-Path -LiteralPath (Join-Path $Project 'diagram.svg'))) { throw 'The file did not move to the project root.' }
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-folder-into-folder' 'sections' 'archive'
+    if (!(Test-Path -LiteralPath (Join-Path $Project 'archive/sections/intro.tex'))) { throw 'The folder and its contents did not move.' }
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-folder-to-root' 'sections' 'Project files'
+    if (!(Test-Path -LiteralPath (Join-Path $Project 'sections/intro.tex'))) { throw 'The folder did not return to the project root.' }
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-reorder-siblings' 'sections' 'archive' -Before
+    if ((Find-CaptureControl $Window 'sections').Top -ge (Find-CaptureControl $Window 'archive').Top) { throw 'The folder did not reorder.' }
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-cancel-drag' 'sections' 'archive' -Cancel
+    if (!(Test-Path -LiteralPath (Join-Path $Project 'sections/intro.tex'))) { throw 'Canceling the drag moved the folder.' }
+}
+
 function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [string] $Theme) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.WorkingDirectory = $workspace
@@ -285,6 +380,9 @@ function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [s
         Invoke-DesktopAction $window workspace "$name-workspace-automation.json"
         Save-ClientCapture $app $window $client $scale "$name-workspace" $dark ${function:Measure-Workspace}
         if ($Theme -eq 'light') {
+            if ($CaptureSidebarDrags) {
+                Save-SidebarDrags $window $client $scale (Join-Path $FixtureProfile 'projects/2b98e215-1a9f-4f24-972b-000000000000')
+            }
             Invoke-DesktopAction $window create 'native-library-accessibility.json'
         }
     } finally {
@@ -320,6 +418,10 @@ try {
             $sections = Join-Path $project 'sections'
             New-Item -ItemType Directory -Path $sections | Out-Null
             Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.svg') -Destination (Join-Path $sections 'diagram.svg')
+            if ($CaptureSidebarDrags) {
+                New-Item -ItemType Directory -Path (Join-Path $project 'archive') | Out-Null
+                Set-Content -LiteralPath (Join-Path $sections 'intro.tex') -Value 'Introduction' -Encoding utf8NoBOM
+            }
         }
         Save-DesktopCaptures (Join-Path $workspace 'native/target/debug/refract-native.exe') $fixtureProfile $theme
     }
