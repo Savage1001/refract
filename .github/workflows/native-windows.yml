@@ -70,6 +70,8 @@ jobs:
         id: desktop-build
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: cargo +stable build --locked
+      - name: Install FFmpeg for drag recordings
+        run: choco install ffmpeg --yes --no-progress
       - name: Capture desktop visuals and verify Windows UI Automation
         id: desktop-capture
         if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
