@@ -253,6 +253,11 @@ impl ProjectLanding {
         progress(self.start, now, LANDING_SECONDS) >= 1.
     }
 
+    pub(super) fn reveal(&self, now: Instant) -> f32 {
+        let t = progress(self.start, now, LANDING_SECONDS);
+        ((t - 0.35) / 0.65).clamp(0., 1.)
+    }
+
     pub(super) fn render(
         &self,
         window: &Window,
