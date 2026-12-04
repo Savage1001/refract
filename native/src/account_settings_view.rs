@@ -475,6 +475,7 @@ impl AccountSection {
 
 fn account_action_button(id: &'static str, label: String, palette: Palette) -> Button {
     Button::new(id)
+        .cursor_pointer()
         .ghost()
         .with_size(Size::Size(px(33.5)))
         .h(px(33.5))

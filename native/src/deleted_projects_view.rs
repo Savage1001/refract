@@ -374,6 +374,7 @@ pub(super) fn recovery_button(
         .py_1()
         .child(label)
         .focus(move |style| style.bg(rgb(palette.selection)))
+        .when(enabled, |button| button.cursor_pointer())
         .when(!enabled, |button| button.text_color(rgb(palette.muted)))
         .on_click(move |_, window, app| {
             if enabled {

@@ -555,7 +555,7 @@ impl Library {
                 .title(crate::dialog_title("Move to folder"))
                 .close_button(false)
                 .footer(crate::dialog_form_footer(&confirm_focus, "Move"))
-                .child(Select::new(&select))
+                .child(Select::new(&select).cursor_pointer())
                 .on_ok(move |_, window, app| {
                     let Some(folder) = destination.read(app).selected_value().cloned() else {
                         return false;
@@ -1146,6 +1146,7 @@ impl Library {
             .flex_none()
             .child(
                 Button::new("folder-actions-toggle")
+                    .when(live, |button| button.cursor_pointer())
                     .ghost()
                     .disabled(!live)
                     .small()

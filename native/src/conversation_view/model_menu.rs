@@ -490,6 +490,7 @@ impl ModelMenu {
                 )
                 .child(
                     Button::new("clear-model-search")
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .label("Clear search")
@@ -559,6 +560,7 @@ impl ModelMenu {
         let retry = source.downgrade();
         let retry_button = |id, label| {
             Button::new(id)
+                .cursor_pointer()
                 .small()
                 .outline()
                 .self_start()
@@ -574,6 +576,7 @@ impl ModelMenu {
                 status("Settings weren’t saved", error.message.clone(), colors)
                     .child(
                         Button::new("retry-model-save")
+                            .when(picker.loading.is_none(), |button| button.cursor_pointer())
                             .small()
                             .ghost()
                             .label("Retry saving")
@@ -618,6 +621,7 @@ impl ModelMenu {
                     .unwrap_or(false);
                 status("Codex requires sign-in", error.message().to_owned(), colors).child(
                     Button::new("model-picker-sign-in")
+                        .when(!busy, |button| button.cursor_pointer())
                         .small()
                         .label(if busy {
                             "Connecting…"
@@ -1181,6 +1185,7 @@ fn speed_control(
                     colors.muted
                 });
                 Button::new(label)
+                    .when(!disabled, |button| button.cursor_pointer())
                     .ghost()
                     .with_size(gpui_component::Size::Size(px(23.)))
                     .h(px(23.))
@@ -1347,6 +1352,7 @@ impl Render for ModelMenu {
             .when(compact, |footer| {
                 footer.child(
                     Button::new("toggle-model-details")
+                        .cursor_pointer()
                         .ghost()
                         .small()
                         .label(if self.details { "Models" } else { "Settings" })
@@ -1363,6 +1369,7 @@ impl Render for ModelMenu {
             })
             .child(
                 Button::new("close-model-menu")
+                    .cursor_pointer()
                     .ghost()
                     .with_size(gpui_component::Size::Size(px(27.)))
                     .size(px(27.))

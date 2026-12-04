@@ -306,6 +306,7 @@ impl Library {
                     .child("LaTeX engine")
                     .child(
                         Select::new(&info.engine)
+                            .when(!engine_pending, |select| select.cursor_pointer())
                             .accessibility_label("LaTeX engine")
                             .w(px(240.))
                             .max_w_full()
@@ -330,6 +331,7 @@ impl Library {
                             .bg(rgb(palette.surface))
                             .child(
                                 Checkbox::new("draft-mode")
+                                    .when(!draft_pending, |checkbox| checkbox.cursor_pointer())
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))

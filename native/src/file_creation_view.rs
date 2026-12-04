@@ -252,7 +252,7 @@ impl Library {
                                 .flex_col()
                                 .gap_2()
                                 .child(section_label("Destination", palette))
-                                .child(Select::new(&destination)),
+                                .child(Select::new(&destination).cursor_pointer()),
                         )
                         .child(
                             div()
@@ -476,6 +476,7 @@ fn panel_button(
 ) -> Button {
     let keyboard = activate.clone();
     Button::new(id)
+        .cursor_pointer()
         .outline()
         .label(label)
         .key_context("FileCreationAlternative")

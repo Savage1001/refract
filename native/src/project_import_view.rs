@@ -196,7 +196,11 @@ impl Library {
                         .child(
                             "The selected document will be used to compile the imported project.",
                         )
-                        .child(Select::new(&root).accessibility_label("Main LaTeX document")),
+                        .child(
+                            Select::new(&root)
+                                .cursor_pointer()
+                                .accessibility_label("Main LaTeX document"),
+                        ),
                 )
                 .on_ok(move |_, window, app| {
                     submit
