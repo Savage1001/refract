@@ -155,7 +155,8 @@ impl Library {
                 .justify_center()
                 .child(
                     img(image.clone())
-                        .id("project-image")
+                        // GPUI stores the playback position by element ID.
+                        .id(("project-image", image.id.0))
                         .object_fit(ObjectFit::ScaleDown)
                         .max_w_full(),
                 ),

@@ -19,7 +19,7 @@ const LANDING_SECONDS: f32 = 0.24;
 pub(super) struct ProjectDrag {
     pub(super) id: String,
     card: DragCard,
-    pickup: Cell<Option<Pickup>>,
+    pickup: RefCell<Option<Rc<Pickup>>>,
 }
 
 impl ProjectDrag {
@@ -35,7 +35,7 @@ impl ProjectDrag {
                 thumbnail,
                 palette,
             },
-            pickup: Cell::default(),
+            pickup: RefCell::default(),
         }
     }
 
@@ -45,12 +45,13 @@ impl ProjectDrag {
         now: Instant,
         animate: bool,
     ) -> ProjectDragView {
-        let pickup = Pickup {
+        let pickup = Rc::new(Pickup {
             start: now,
             offset,
-            animate,
-        };
-        self.pickup.set(Some(pickup));
+            animate: Cell::new(animate),
+            rendered_at: Cell::new(now),
+        });
+        self.pickup.replace(Some(pickup.clone()));
         ProjectDragView {
             card: self.card.clone(),
             pickup,
@@ -149,21 +150,21 @@ impl DragCard {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Pickup {
     start: Instant,
     offset: Point<Pixels>,
-    animate: bool,
+    animate: Cell<bool>,
+    rendered_at: Cell<Instant>,
 }
 
 impl Pickup {
     fn frame(
-        self,
+        &self,
         now: Instant,
         cursor: Point<Pixels>,
         viewport: Size<Pixels>,
     ) -> (Point<Pixels>, f32, f32, bool) {
-        let t = if self.animate {
+        let t = if self.animate.get() {
             progress(self.start, now, PICKUP_SECONDS)
         } else {
             1.
@@ -187,16 +188,19 @@ impl Pickup {
 pub(super) struct ProjectDragView {
     pub(super) lift: Rc<ProjectLift>,
     card: DragCard,
-    pickup: Pickup,
+    pickup: Rc<Pickup>,
 }
 
 impl Render for ProjectDragView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (origin, scale, opacity, moving) = self.pickup.frame(
-            cx.background_executor().now(),
-            window.mouse_position(),
-            window.viewport_size(),
-        );
+        if cx.reduce_motion() || !window.is_visible() {
+            self.pickup.animate.set(false);
+        }
+        let now = cx.background_executor().now();
+        self.pickup.rendered_at.set(now);
+        let (origin, scale, opacity, moving) =
+            self.pickup
+                .frame(now, window.mouse_position(), window.viewport_size());
         if moving {
             window.request_animation_frame();
         }
@@ -226,10 +230,11 @@ impl ProjectLanding {
         now: Instant,
     ) -> Option<Self> {
         let cursor = window.mouse_position();
+        let pickup = drag.pickup.borrow();
+        let pickup = pickup.as_ref()?;
+        // Mouse-up can arrive between frames. Start from the last painted scale and opacity.
         let (offset, scale, opacity, _) =
-            drag.pickup
-                .get()?
-                .frame(now, cursor, window.viewport_size());
+            pickup.frame(pickup.rendered_at.get(), cursor, window.viewport_size());
         Some(Self {
             card: drag.card.clone(),
             start: now,

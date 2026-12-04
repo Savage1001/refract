@@ -26,7 +26,7 @@ use refract_native::{Project, project_catalog::save_catalog};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     path::{Path, PathBuf},
     rc::Rc,
@@ -138,7 +138,6 @@ impl ProjectFolders {
 }
 
 pub(super) struct ProjectFolderSlide {
-    folder: String,
     start: Instant,
     from: f32,
     expanded: bool,
@@ -726,13 +725,16 @@ impl Library {
             ProjectDropTarget::Library => return,
         };
         let preview_expanded = changed
+            && self.catalog.project_drop_slot.get().is_some()
             && folder.as_ref().is_some_and(|folder| {
-                query.is_empty() && !self.catalog.expanded_folders.contains(folder)
+                query.is_empty()
+                    && !self.catalog.expanded_folders.contains(folder)
+                    && !self.catalog.folder_slides.get_mut().contains_key(folder)
             });
         if self.move_project_to_folder(&drag.id, folder, window, cx) && changed {
-            if preview_expanded {
+            if preview_expanded && let ProjectDropTarget::Folder(folder) = &target {
                 // Its body already opened to display the insertion slot.
-                self.catalog.folder_slide.get_mut().take();
+                self.catalog.folder_slides.get_mut().remove(folder);
             }
             if !cx.reduce_motion() {
                 self.catalog.project_landing =
@@ -821,25 +823,28 @@ impl Library {
     ) {
         // The disclosure changes row positions through layout on every frame.
         self.catalog.folder_motion_scope = None;
-        let mut active = self.catalog.folder_slide.borrow_mut();
-        let previous = active.take().filter(|slide| slide.folder == folder);
+        let active = self.catalog.folder_slides.get_mut();
         if cx.reduce_motion() || !window.is_visible() {
+            active.clear();
             return;
         }
+        let previous = active.remove(folder);
         let start = cx.background_executor().now();
         let from = previous
             .as_ref()
             .and_then(|slide| slide.openness(start))
             .unwrap_or(if expanded { 0. } else { 1. });
-        *active = Some(ProjectFolderSlide {
-            folder: folder.to_owned(),
-            start,
-            from,
-            expanded,
-            extent: previous.map_or_else(Rc::default, |slide| slide.extent),
-            frame_time: start,
-            paused_at: None,
-        });
+        active.insert(
+            folder.to_owned(),
+            ProjectFolderSlide {
+                start,
+                from,
+                expanded,
+                extent: previous.map_or_else(Rc::default, |slide| slide.extent),
+                frame_time: start,
+                paused_at: None,
+            },
+        );
     }
 
     pub(super) fn project_folder_rows(
@@ -853,8 +858,17 @@ impl Library {
         project_preview: Option<&ProjectDropPreview>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut active = self.catalog.folder_slide.borrow_mut();
-        let slide = active.as_mut().and_then(|slide| {
+        let mut slides = self.catalog.folder_slides.borrow_mut();
+        let now = cx.background_executor().now();
+        slides.retain(|folder, slide| {
+            if !query.is_empty()
+                || !self.catalog.folders.names.contains_key(folder)
+                || cx.reduce_motion()
+                || !window.is_visible()
+                || slide.openness(now).is_none()
+            {
+                return false;
+            }
             // Tab is handled by GPUI's root action before raw key listeners run.
             let keyboard_focus_in_body = slide.expanded
                 && window.last_input_was_keyboard()
@@ -867,28 +881,18 @@ impl Library {
                             self.catalog
                                 .folders
                                 .folder_path(id)
-                                .contains(&slide.folder.as_str())
+                                .contains(&folder.as_str())
                         })
                         && self.project_focus[&project.id]
                             .open
                             .contains_focused(window, cx)
                 });
-            if query.is_empty()
-                && self.catalog.folders.names.contains_key(&slide.folder)
-                && !cx.reduce_motion()
-                && window.is_visible()
-                && !keyboard_focus_in_body
-            {
-                slide.frame_time = cx.background_executor().now();
-                let openness = slide.openness(slide.frame_time)?;
-                if slide.paused_at.is_none() {
-                    window.request_animation_frame();
-                }
-                Some((&*slide, openness))
-            } else {
-                None
-            }
+            slide.frame_time = now;
+            !keyboard_focus_in_body
         });
+        if slides.values().any(|slide| slide.paused_at.is_none()) {
+            window.request_animation_frame();
+        }
         self.catalog.folder_bounds.borrow_mut().clear();
         let headers = std::mem::take(&mut *self.catalog.folder_headers.borrow_mut());
         let lift = self.catalog.folder_lift.upgrade();
@@ -904,7 +908,7 @@ impl Library {
                 )
             });
         let folders = self.catalog.folders.ordered_folders();
-        let rows = self.project_folder_level(
+        self.project_folder_level(
             None,
             &folders,
             projects,
@@ -912,16 +916,12 @@ impl Library {
             show_date,
             columns,
             palette,
-            slide,
+            &slides,
             nesting_target,
             window,
             project_preview,
             cx,
-        );
-        if slide.is_none() {
-            active.take();
-        }
-        rows
+        )
     }
 
     fn project_folder_level(
@@ -933,7 +933,7 @@ impl Library {
         show_date: bool,
         columns: u16,
         palette: Palette,
-        slide: Option<(&ProjectFolderSlide, f32)>,
+        slides: &HashMap<String, ProjectFolderSlide>,
         nesting_target: Option<&str>,
         window: &Window,
         project_preview: Option<&ProjectDropPreview>,
@@ -1003,7 +1003,11 @@ impl Library {
                         .take_while(|ancestor| *ancestor != id)
                         .all(|ancestor| self.catalog.expanded_folders.contains(ancestor));
                 let expanded = query.is_empty() && self.catalog.expanded_folders.contains(id);
-                let frame = slide.filter(|(slide, _)| slide.folder == *id);
+                let frame = slides.get(id).and_then(|slide| {
+                    slide
+                        .openness(slide.frame_time)
+                        .map(|openness| (slide, openness))
+                });
                 let project_hovered = project_preview.is_some_and(|preview| {
                     matches!(&preview.target, ProjectDropTarget::Folder(folder) if folder == id)
                 });
@@ -1026,18 +1030,16 @@ impl Library {
                 let highlighted = nesting_target == Some(id.as_str())
                     && lift.is_some_and(|lift| self.catalog.folders.can_nest(&lift.id, id));
                 let key = CardKey::Folder(id.clone());
-                let motion = self
-                    .project_card_motion(&key, cx)
-                    .map(|(progress, _, from)| {
-                        (
-                            progress,
-                            from,
-                            MovingCard::Folder {
-                                background: rgb(palette.canvas).into(),
-                                border,
-                            },
-                        )
-                    });
+                let motion = self.project_card_motion(&key).map(|(progress, _, from)| {
+                    (
+                        progress,
+                        from,
+                        MovingCard::Folder {
+                            background: rgb(palette.canvas).into(),
+                            border,
+                        },
+                    )
+                });
                 let card = div()
                     .debug_selector(|| format!("project-folder-card/{id}"))
                     .relative()
@@ -1216,9 +1218,12 @@ impl Library {
                                                 .or_else(|| expanded.then_some(px(0.))),
                                             |body, height| body.h(height),
                                         )
-                                        // Measure the unclipped list or grid at its current width.
+                                        // Freeze the closing extent so a descendant opening
+                                        // inside this clip cannot make it grow again.
                                         .on_children_prepainted(move |children, _, _| {
-                                            extent.set(Some(children[0].size.height));
+                                            if expanded || extent.get().is_none() {
+                                                extent.set(Some(children[0].size.height));
+                                            }
                                         })
                                 })
                                 .id("project-folder-body")
@@ -1242,7 +1247,7 @@ impl Library {
                                                 show_date,
                                                 columns,
                                                 palette,
-                                                slide,
+                                                slides,
                                                 nesting_target,
                                                 window,
                                                 project_preview,
@@ -1645,7 +1650,12 @@ mod tests {
         advance(cx, LAYOUT_DURATION * 3 / 4);
         let reversing = check_frame(cx);
         let reversing_contents = contents(cx, &first.id);
-        switch(cx, "List");
+        cx.executor().advance_clock(LAYOUT_DURATION * 3 / 8);
+        // Dispatch the reversal without pointer events that can draw a frame first.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.change_library_view(false, window, cx));
+        });
+        cx.refresh().unwrap();
         assert_eq!(check_frame(cx), reversing);
         assert_eq!(contents(cx, &first.id), reversing_contents);
         for _ in 0..8 {
@@ -1908,6 +1918,26 @@ mod tests {
             advance(cx, LAYOUT_DURATION / 2);
             let opening_top = following_top(cx);
             assert!(opening_top > closed_top);
+            let opening_height = cx.debug_bounds(body).unwrap().size.height;
+            let parent_toggle = cx
+                .debug_bounds("project-folder-card/research")
+                .unwrap()
+                .origin
+                + point(px(30.), px(16.));
+            cx.simulate_click(parent_toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert_eq!(cx.debug_bounds(body).unwrap().size.height, opening_height);
+            let parent_body = "project-folder-body/research";
+            let parent_height = cx.debug_bounds(parent_body).unwrap().size.height;
+            advance(cx, LAYOUT_DURATION / 8);
+            assert!(cx.debug_bounds(parent_body).unwrap().size.height < parent_height);
+            advance(cx, LAYOUT_DURATION / 8);
+            let expected = parent_height * (1. - crate::workspace_motion::layout_ease(0.25));
+            assert!((cx.debug_bounds(parent_body).unwrap().size.height - expected).abs() <= px(1.));
+            let opening_height = cx.debug_bounds(body).unwrap().size.height;
+            cx.simulate_click(parent_toggle, Modifiers::none());
+            cx.refresh().unwrap();
+            assert_eq!(cx.debug_bounds(body).unwrap().size.height, opening_height);
             advance(cx, LAYOUT_DURATION);
             let open_top = following_top(cx);
             assert!(open_top > opening_top);
@@ -2086,13 +2116,13 @@ mod tests {
         assert!(lifted.size.width < px(180.));
         assert!((lifted.origin - pickup).magnitude() < 1.);
 
-        advance(cx, Duration::from_millis(200));
+        advance(cx, Duration::from_millis(75));
         let held = cx.debug_bounds("project-drag-card").unwrap();
-        assert!((held.origin - pickup - point(px(10.), px(10.))).magnitude() < 1.);
+        assert!(held.size.width > lifted.size.width && held.size.width < px(180.));
         cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         let over_folder = cx.debug_bounds("project-drag-card").unwrap();
-        assert!((over_folder.origin - target - point(px(10.), px(10.))).magnitude() < 1.);
+        assert!((over_folder.origin - target - (held.origin - pickup)).magnitude() < 1.);
 
         let slot = cx.debug_bounds("project-drop-slot").unwrap();
         let body = cx.debug_bounds("project-folder-body/papers").unwrap();
@@ -2108,6 +2138,7 @@ mod tests {
             ProjectFolders::read(&projects).members[&project.id],
             "drafts"
         );
+        cx.executor().advance_clock(Duration::from_millis(90));
         cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert_eq!(cx.debug_bounds("project-drag-card"), Some(over_folder));
@@ -2137,7 +2168,14 @@ mod tests {
         cx.refresh().unwrap();
         let folder = cx.debug_bounds("project-folder-card/papers").unwrap();
         let outside = point(folder.left() + px(90.), folder.bottom() + px(20.));
-        advance(cx, Duration::from_millis(200));
+        assert!(cx.debug_bounds("project-drag-card").unwrap().size.width < px(180.));
+        cx.update(|_, app| app.set_reduce_motion(true));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-drag-card").unwrap().size.width,
+            px(180.)
+        );
+        cx.update(|_, app| app.set_reduce_motion(false));
         cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         let smaller = cx.debug_bounds("project-folder-card/papers").unwrap();
@@ -2154,6 +2192,7 @@ mod tests {
         cx.refresh().unwrap();
         assert_eq!(cx.debug_bounds("project-drop-slot"), Some(slot));
         let held = cx.debug_bounds("project-drag-card").unwrap();
+        assert_eq!(held.size.width, px(180.));
 
         cx.simulate_mouse_up(root, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();

@@ -22,6 +22,7 @@ pub(super) enum CardKey {
 #[derive(Default)]
 pub(super) struct ProjectCardBounds {
     pub(super) measured: RefCell<HashMap<CardKey, Bounds<Pixels>>>,
+    pub(super) rendered_mix: Cell<f32>,
     folder_offset: Cell<Point<Pixels>>,
 }
 

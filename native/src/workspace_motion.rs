@@ -14,9 +14,12 @@ pub(super) fn layout_ease(progress: f32) -> f32 {
 }
 
 pub(super) fn layout_progress(start: Instant, now: Instant) -> Option<f32> {
+    progress_over(start, now, LAYOUT_DURATION)
+}
+
+fn progress_over(start: Instant, now: Instant, duration: Duration) -> Option<f32> {
     let elapsed = now.saturating_duration_since(start);
-    (elapsed < LAYOUT_DURATION)
-        .then(|| layout_ease(elapsed.as_secs_f32() / LAYOUT_DURATION.as_secs_f32()))
+    (elapsed < duration).then(|| layout_ease(elapsed.as_secs_f32() / duration.as_secs_f32()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,13 +33,14 @@ pub(super) struct PaneSizes {
 #[derive(Clone, Copy)]
 struct PaneSlide {
     start: Instant,
+    end: Instant,
     from: PaneSizes,
     to: PaneSizes,
 }
 
 impl PaneSlide {
     fn sample(self, now: Instant) -> Option<PaneSizes> {
-        let progress = layout_progress(self.start, now)?;
+        let progress = progress_over(self.start, now, self.end - self.start)?;
         let mix = |from, to| from + (to - from) * progress;
         Some(PaneSizes {
             left: mix(self.from.left, self.to.left),
@@ -49,7 +53,7 @@ impl PaneSlide {
 
 #[derive(Clone, Copy, Default)]
 struct PaneTimeline {
-    previous: Option<(PaneVisibility, PaneSizes)>,
+    previous: Option<(PaneVisibility, PaneSizes, f32)>,
     slide: Option<PaneSlide>,
 }
 
@@ -58,24 +62,42 @@ impl PaneTimeline {
         &mut self,
         visible: PaneVisibility,
         target: PaneSizes,
+        viewport_width: f32,
         now: Instant,
     ) -> Option<PaneSizes> {
-        if let Some((previous, sizes)) = self.previous.replace((visible, target)) {
+        if let Some((previous, sizes, previous_width)) =
+            self.previous.replace((visible, target, viewport_width))
+        {
             if previous != visible {
-                let from = self
+                let current = self
                     .slide
-                    .and_then(|slide| slide.sample(now))
-                    .unwrap_or(sizes);
+                    .and_then(|slide| slide.sample(now).map(|sizes| (sizes, slide.end)));
+                let (from, end) = current.map_or((sizes, now + LAYOUT_DURATION), |(from, end)| {
+                    // A viewport resize can also change visibility at the compact breakpoint.
+                    let end = if previous_width != viewport_width {
+                        end
+                    } else {
+                        now + LAYOUT_DURATION
+                    };
+                    (from, end)
+                });
                 self.slide = (from != target).then_some(PaneSlide {
                     start: now,
+                    end,
                     from,
                     to: target,
                 });
             } else if sizes != target {
-                // Keep the current timeline when the sidebar or viewport changes.
-                if let Some(slide) = &mut self.slide {
-                    slide.to = target;
-                }
+                // Keep the current geometry and deadline when the sidebar or viewport changes.
+                self.slide = self.slide.and_then(|slide| {
+                    let from = slide.sample(now)?;
+                    (from != target).then_some(PaneSlide {
+                        start: now,
+                        end: slide.end,
+                        from,
+                        to: target,
+                    })
+                });
             }
         }
         let frame = self.slide.and_then(|slide| slide.sample(now));
@@ -324,7 +346,12 @@ impl WorkspaceMotion {
             return None;
         }
         let mut timeline = self.panes.get();
-        let frame = timeline.frame(visible, target, cx.background_executor().now());
+        let frame = timeline.frame(
+            visible,
+            target,
+            f32::from(window.viewport_size().width),
+            cx.background_executor().now(),
+        );
         self.panes.set(timeline);
         if frame.is_some() {
             window.request_animation_frame();
@@ -416,6 +443,8 @@ mod tests {
     fn panes_reverse_and_retarget_from_the_current_geometry() {
         let mut timeline = PaneTimeline::default();
         let start = Instant::now();
+        let wide = 1440.;
+        let compact = 1100.;
         let both = PaneVisibility::default();
         let preview = PaneVisibility {
             editor: false,
@@ -446,25 +475,50 @@ mod tests {
             agent_top: 16.,
         };
 
-        assert_eq!(timeline.frame(both, split, start), None);
-        assert_eq!(timeline.frame(preview, full_preview, start), Some(split));
+        assert_eq!(timeline.frame(both, split, wide, start), None);
+        assert_eq!(
+            timeline.frame(preview, full_preview, wide, start),
+            Some(split)
+        );
         let middle = start + LAYOUT_DURATION / 2;
-        let closing = timeline.frame(preview, full_preview, middle).unwrap();
+        let closing = timeline.frame(preview, full_preview, wide, middle).unwrap();
         assert!(closing.left > 0. && closing.left < split.left);
         assert!(closing.editor > 0. && closing.editor < split.editor);
         assert!(closing.agent > 0. && closing.agent < split.agent);
-        assert_eq!(timeline.frame(agent, full_agent, middle), Some(closing));
+        assert_eq!(
+            timeline.frame(agent, full_agent, wide, middle),
+            Some(closing)
+        );
 
         let reverse = middle + LAYOUT_DURATION / 2;
         let resized_agent = PaneSizes {
             left: 1100.,
             ..full_agent
         };
-        let opening = timeline.frame(agent, resized_agent, reverse).unwrap();
+        let opening = timeline.frame(agent, full_agent, wide, reverse).unwrap();
         assert!(opening.left > closing.left && opening.left < resized_agent.left);
         assert!(opening.agent > closing.agent && opening.agent < full_agent.agent);
-        assert_eq!(timeline.frame(both, split, reverse), Some(opening));
-        assert_eq!(timeline.frame(both, split, reverse + LAYOUT_DURATION), None);
+        assert_eq!(
+            timeline.frame(agent, resized_agent, wide, reverse),
+            Some(opening)
+        );
+        let mut retargeted = timeline;
+        assert_eq!(
+            retargeted.frame(preview, full_preview, compact, reverse),
+            Some(opening)
+        );
+        assert_eq!(
+            retargeted.frame(preview, full_preview, compact, middle + LAYOUT_DURATION),
+            None
+        );
+        let later = reverse + LAYOUT_DURATION / 4;
+        let resized = timeline.frame(agent, resized_agent, wide, later).unwrap();
+        assert!(resized.left > opening.left);
+        assert_eq!(timeline.frame(both, split, wide, later), Some(resized));
+        assert_eq!(
+            timeline.frame(both, split, wide, later + LAYOUT_DURATION),
+            None
+        );
     }
 
     #[test]
