@@ -337,7 +337,9 @@ function Save-Drag($name,$label,$target) {
                 Start-Sleep -Milliseconds 17
             }
         }
-        Start-Sleep -Milliseconds 350
+        # Release the project while its collapsed destination is still opening.
+        $hold = if ($name -like '02-*') { 65 } else { 350 }
+        Start-Sleep -Milliseconds $hold
     } finally {
         [RefractCaptureWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     }
