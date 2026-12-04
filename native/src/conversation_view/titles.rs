@@ -200,12 +200,7 @@ impl Library {
             let mut result = Some(worker.await);
             while library
                 .update_in(cx, |library, window, cx| {
-                    if library.project_open_sequence != sequence
-                        || library.navigation_after_save.is_some()
-                    {
-                        if let Some(selection) = &mut library.selection {
-                            selection.conversation.title_jobs.remove(&target);
-                        }
+                    if library.project_open_sequence != sequence {
                         return false;
                     }
                     let renaming = library.selection.as_ref().is_some_and(|selection| {
@@ -216,7 +211,9 @@ impl Library {
                             .is_some_and(|draft| draft.id == target)
                     });
                     if matches!(result, Some(Ok(Some(_))))
-                        && (renaming || !library.project_writes_ready())
+                        && (renaming
+                            || library.navigation_after_save.is_some()
+                            || !library.project_writes_ready())
                     {
                         return true;
                     }
