@@ -38,6 +38,7 @@ use composer::Composer;
 pub(super) use composer::init;
 use thumbnails::{AttachmentPreviews, ConversationThumbnails};
 
+const CHAT_SECTION_HEADER_HEIGHT: f32 = 22.;
 const CHAT_CARD_ACTION_SIZE: f32 = 24.;
 const CHAT_CARD_LOGO_SIZE: f32 = 16.;
 const CHAT_CARD_TOP_INSET: f32 = 10.;
@@ -210,8 +211,14 @@ impl ChatLift {
             (ChatSection::Pinned, ChatSection::Recent) => -extent,
             _ => px(0.),
         };
-        // The divider moves with the gap. Keep the full visible end slot droppable.
-        let recent_top = layout.headers[ChatSection::Recent as usize].get().top();
+        let recent_top = if unpinned_only {
+            // Reserve the full heading height even before the empty section is revealed.
+            layout.headers[ChatSection::Pinned as usize].get().top()
+                + px(CHAT_SECTION_HEADER_HEIGHT)
+        } else {
+            // The divider moves with the gap. Keep the full visible end slot droppable.
+            layout.headers[ChatSection::Recent as usize].get().top()
+        };
         let section = if y < recent_top + boundary_shift {
             ChatSection::Pinned
         } else {
@@ -974,7 +981,11 @@ impl Library {
                 pane.chat_card_positions
                     .borrow_mut()
                     .retain(|id, _| rows.iter().any(|row| &row.summary.id == id));
-                let visible = ChatSection::Pinned.rows(rows).next().is_some();
+                let has_pinned = ChatSection::Pinned.rows(rows).next().is_some();
+                let first_pin_drag = !has_pinned && lift.is_some();
+                let visible = has_pinned
+                    || (first_pin_drag
+                        && landing.is_some_and(|(section, _)| section == ChatSection::Pinned));
                 let frame_time = cx.background_executor().now();
                 let target = if visible { 1. } else { 0. };
                 let previous = pane.chat_section_motion.get();
@@ -985,7 +996,7 @@ impl Library {
                         from: previous.map_or(target, |motion| motion.progress(frame_time)),
                         start: frame_time,
                     });
-                let progress = if cx.reduce_motion() || !window.is_visible() {
+                let progress = if first_pin_drag || cx.reduce_motion() || !window.is_visible() {
                     pane.chat_section_motion.set(Some(ChatSectionMotion {
                         from: target,
                         ..motion
@@ -1067,9 +1078,13 @@ impl Library {
                             })
                             .relative()
                             .h(px(if section == ChatSection::Pinned {
-                                (22. * progress).max(8.)
+                                if first_pin_drag {
+                                    CHAT_SECTION_HEADER_HEIGHT
+                                } else {
+                                    (CHAT_SECTION_HEADER_HEIGHT * progress).max(8.)
+                                }
                             } else {
-                                22. * progress
+                                CHAT_SECTION_HEADER_HEIGHT * progress
                             }))
                             .overflow_hidden()
                             .when(
@@ -1095,7 +1110,7 @@ impl Library {
                                         .child(
                                             div()
                                                 .px_2()
-                                                .h(px(22.))
+                                                .h(px(CHAT_SECTION_HEADER_HEIGHT))
                                                 .flex()
                                                 .items_center()
                                                 .text_size(px(11.))
@@ -2653,9 +2668,12 @@ mod tests {
         cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("chat-drop-gap").is_some());
-        let recent_top = point(target.x, pin_zone.bottom() + px(2.));
+        assert!(cx.debug_bounds("chat-section/Pinned").is_some());
+        let expanded_zone = cx.debug_bounds("chat-pin-drop-zone").unwrap();
+        let recent_top = point(target.x, expanded_zone.bottom() + px(2.));
         cx.simulate_mouse_move(recent_top, gpui::MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-section/Pinned").is_none());
         cx.update(|_, app| {
             let pane = &library.read(app).selection.as_ref().unwrap().conversation;
             let lift = pane.chat_lift.upgrade().unwrap();
@@ -2686,8 +2704,12 @@ mod tests {
         cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let expanded_zone = cx.debug_bounds("chat-pin-drop-zone").unwrap();
+        let expanded_target = point(target.x, expanded_zone.bottom() - px(2.));
+        cx.simulate_mouse_move(expanded_target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
         let lifted = cx.debug_bounds(row_selector).unwrap();
-        cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(expanded_target, gpui::MouseButton::Left, Modifiers::none());
         cx.run_until_parked();
         cx.refresh().unwrap();
         assert!((cx.debug_bounds(row_selector).unwrap().top() - lifted.top()).abs() <= px(1.));
