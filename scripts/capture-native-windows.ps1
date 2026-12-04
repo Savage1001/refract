@@ -261,7 +261,7 @@ New-Item -ItemType Directory -Path $project,$OutputDirectory -Force | Out-Null
 @{ id=$projectId; name='Sample manuscript'; rootFile='main.tex' } | ConvertTo-Json | Set-Content "$project/.refract.json" -Encoding Ascii
 Copy-Item 'test/fixtures/parity-document.tex' "$project/main.tex"
 $folderFile = Join-Path $fixture '.refract-native-project-folders.json'
-@{ names=@{ alpha='Research'; beta='Archive'; child='Drafts'; notes='Notes' }; parents=@{ child='alpha' }; members=@{ $projectId='alpha' }; order=@('alpha','beta','child','notes') } |
+@{ names=@{ alpha='Research'; beta='Archive'; child='Drafts'; notes='Notes' }; parents=@{ child='alpha'; notes='beta' }; members=@{ $projectId='alpha' }; order=@('alpha','beta','child','notes') } |
     ConvertTo-Json | Set-Content $folderFile -Encoding Ascii
 function Find-Control($label) {
     $filter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $label)
@@ -340,11 +340,15 @@ try {
     $scale = [RefractCaptureWindow]::GetDpiForWindow($window) / 96.0
     $client = Set-ClientSize $window ([int](900*$scale)) ([int](650*$scale))
     Click-Control 'Expand Research'
-    Save-Drag '01-project-out-of-folder' 'Open Sample manuscript' @(($client.Left+450*$scale),($client.Bottom-8*$scale))
+    Save-Drag '01-project-out-of-folder' 'Open Sample manuscript' @(($client.Left+450*$scale),($client.Top+620*$scale))
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).members.$projectId) { throw 'Project did not move to library.' }
     Save-Drag '02-project-into-collapsed-folder' 'Open Sample manuscript' (Center-Of 'Expand Archive')
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).members.$projectId -ne 'beta') { throw 'Project did not move to Archive.' }
     Click-Control 'Collapse Archive'
+    $research = Find-Control 'Collapse Research'
+    Save-Drag '07-reorder-root-folders' 'Expand Archive' @(($research.Left+35*$scale),($research.Top-4*$scale))
+    $order = (Get-Content $folderFile -Raw | ConvertFrom-Json).order
+    if ([array]::IndexOf($order, 'beta') -gt [array]::IndexOf($order, 'alpha')) { throw 'Root folders did not reorder.' }
     Save-Drag '03-expanded-folder-into-collapsed-folder' 'Collapse Research' (Center-Of 'Expand Archive')
     $saved = Get-Content $folderFile -Raw | ConvertFrom-Json
     if ($saved.parents.alpha -ne 'beta' -or $saved.parents.child -ne 'alpha') { throw 'Folder subtree did not move.' }
@@ -354,10 +358,6 @@ try {
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).parents.alpha -ne 'beta') { throw 'Canceled drop changed folders.' }
     Save-Drag '06-reject-folder-cycle' 'Collapse Archive' (Center-Of 'Collapse Research')
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).parents.beta) { throw 'Cycle drop changed folders.' }
-    $notes = Find-Control 'Expand Notes'
-    Save-Drag '07-reorder-root-folders' 'Collapse Archive' @(($notes.Left+35*$scale),($notes.Top-4*$scale))
-    $order = (Get-Content $folderFile -Raw | ConvertFrom-Json).order
-    if ([array]::IndexOf($order, 'beta') -lt [array]::IndexOf($order, 'notes')) { throw 'Root folders did not reorder.' }
 } finally {
     if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
     [RefractCaptureWindow]::SetThreadDpiAwarenessContext($oldDpi) | Out-Null
