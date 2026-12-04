@@ -1845,6 +1845,14 @@ impl Library {
             .test_support()
             .overflow_y_scroll()
             .track_scroll(scroll)
+            .on_drag_move(cx.listener(
+                |_, _: &gpui::DragMoveEvent<project_folders_view::FolderDrag>, _, cx| cx.notify(),
+            ))
+            .on_drop(cx.listener(
+                |library, drag: &project_folders_view::FolderDrag, window, cx| {
+                    library.finish_folder_drag(drag, window, cx);
+                },
+            ))
             .capture_any_mouse_down(cx.listener(|library, event: &gpui::MouseDownEvent, _, _| {
                 if event.button == gpui::MouseButton::Left
                     && let Some(slide) = library.catalog.folder_slide.get_mut()

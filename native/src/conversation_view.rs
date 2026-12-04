@@ -1,5 +1,6 @@
 use super::{
-    Library, Palette, Selection, asset_image, vertically_lifted_card::VerticallyLiftedCard,
+    Library, Palette, Selection, asset_image,
+    vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
     Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
@@ -48,7 +49,8 @@ pub(super) struct ConversationPane {
     history: Option<Conversation>,
     rows: Option<io::Result<Vec<ConversationRow>>>,
     chat_list_scroll: ScrollHandle,
-    chat_card_positions: RefCell<HashMap<ConversationId, Rc<Cell<Option<ChatCardPosition>>>>>,
+    chat_card_positions: RefCell<HashMap<ConversationId, Rc<Cell<Option<CardPosition>>>>>,
+    chat_drop_origin: Option<(ConversationId, Pixels)>,
     chat_section_motion: Cell<Option<ChatSectionMotion>>,
     chat_grab_y: Rc<Cell<Pixels>>,
     chat_lift: Weak<ChatLift>,
@@ -120,98 +122,6 @@ impl ChatSectionMotion {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ChatCardPosition {
-    target: Pixels,
-    from: Pixels,
-    start: Instant,
-}
-
-impl ChatCardPosition {
-    fn offset(self, now: Instant) -> Pixels {
-        let progress = super::workspace_motion::layout_progress(self.start, now).unwrap_or(1.);
-        (self.from - self.target) * (1. - progress)
-    }
-}
-
-struct SlidingChatElement {
-    card: gpui::AnyElement,
-    position: Rc<Cell<Option<ChatCardPosition>>>,
-    scroll: ScrollHandle,
-    animate: bool,
-}
-
-impl gpui::Element for SlidingChatElement {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) -> (gpui::LayoutId, ()) {
-        (self.card.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        let now = cx.background_executor().now();
-        let target = bounds.top() - self.scroll.offset().y;
-        let previous = self.position.get();
-        let position = match previous {
-            Some(previous) if self.animate && previous.target == target => previous,
-            Some(previous) if self.animate => ChatCardPosition {
-                target,
-                from: previous.target + previous.offset(now),
-                start: now,
-            },
-            _ => ChatCardPosition {
-                target,
-                from: target,
-                start: now,
-            },
-        };
-        self.position.set(Some(position));
-        let offset = position.offset(now);
-        if offset != px(0.) {
-            window.request_animation_frame();
-        }
-        window.with_element_offset(point(px(0.), offset), |window| {
-            self.card.prepaint(window, cx);
-        });
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        self.card.paint(window, cx);
-    }
-}
-
 struct ChatListLayout {
     headers: [Cell<Bounds<Pixels>>; 2],
     rows: [Vec<(ConversationId, Cell<Bounds<Pixels>>)>; 2],
@@ -260,7 +170,7 @@ struct ChatLift {
     scroll_y: Pixels,
     section: Cell<ChatSection>,
     gap: Cell<Option<ChatGap>>,
-    gap_position: Rc<Cell<Option<ChatCardPosition>>>,
+    gap_position: Rc<Cell<Option<CardPosition>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -277,7 +187,11 @@ impl ChatLift {
             self.gap.set(None);
             return None;
         }
-        if let Some(gap) = self.gap.get() {
+        let layout = &self.drag.layout;
+        let unpinned_only = layout.rows[ChatSection::Pinned as usize].is_empty();
+        if let Some(gap) = self.gap.get()
+            && !(unpinned_only && gap.landing.0 == ChatSection::Pinned)
+        {
             let y = pointer.y - (scroll.offset().y - gap.scroll_y);
             if y >= gap.bounds.top() && y < gap.bounds.bottom() {
                 return Some(gap.landing);
@@ -287,13 +201,12 @@ impl ChatLift {
 
         // Use the original geometry so moving the preview gap never moves its own target.
         let y = pointer.y - (scroll.offset().y - self.scroll_y);
-        let layout = &self.drag.layout;
         if y < layout.headers[ChatSection::Pinned as usize].get().top() - px(8.) {
             return None;
         }
         let extent = self.height + px(8.);
         let boundary_shift = match (self.drag.section, self.section.get()) {
-            (ChatSection::Recent, ChatSection::Pinned) => extent,
+            (ChatSection::Recent, ChatSection::Pinned) if !unpinned_only => extent,
             (ChatSection::Pinned, ChatSection::Recent) => -extent,
             _ => px(0.),
         };
@@ -439,6 +352,18 @@ impl ConversationPane {
             rows.remove(index);
         }
         true
+    }
+
+    fn seed_chat_drop(&self, id: ConversationId, top: Pixels, now: Instant) {
+        self.chat_card_positions
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .set(Some(CardPosition {
+                target: top,
+                from: top,
+                start: now,
+            }));
     }
 
     fn set_rows(
@@ -714,7 +639,11 @@ impl Library {
                     && let Some(selection) = &mut library.selection
                 {
                     selection.conversation.list_task = None;
-                    selection.conversation.set_rows(result, cx);
+                    let pane = &mut selection.conversation;
+                    pane.set_rows(result, cx);
+                    if let Some((id, top)) = pane.chat_drop_origin.take() {
+                        pane.seed_chat_drop(id, top, cx.background_executor().now());
+                    }
                     cx.notify();
                 }
             });
@@ -996,6 +925,7 @@ impl Library {
         match update_chat_sidebar(&self.projects_dir, &selection.project, id, action) {
             Ok(()) => self.refresh_conversation_list(cx),
             Err(error) => {
+                selection.conversation.chat_drop_origin = None;
                 selection.conversation.error =
                     Some(format!("Could not update chat order. {error}"));
                 cx.notify();
@@ -1211,7 +1141,7 @@ impl Library {
                                 animate,
                             ));
                         }
-                        section_view = section_view.child(SlidingChatElement {
+                        section_view = section_view.child(SlidingCard {
                             card: self
                                 .conversation_row(
                                     pane,
@@ -1238,6 +1168,11 @@ impl Library {
                                 .entry(row.summary.id.clone())
                                 .or_default()
                                 .clone(),
+                            held_top: pane
+                                .chat_drop_origin
+                                .as_ref()
+                                .filter(|(id, _)| id == &row.summary.id)
+                                .map(|(_, top)| *top),
                             scroll: pane.chat_list_scroll.clone(),
                             animate,
                         });
@@ -1318,17 +1253,15 @@ impl Library {
         {
             return;
         }
-        // Mouse-up can arrive before a pending render. Commit the last painted slot.
-        let Some(ChatGap {
-            landing: (section, index),
-            ..
-        }) = lift.gap.get()
-        else {
+        // With an empty Pinned section, its preview must not capture a release in Recent.
+        let landing = if drag.layout.rows[ChatSection::Pinned as usize].is_empty() {
+            lift.landing(window, &pane.chat_list_scroll)
+        } else {
+            lift.gap.get().map(|gap| gap.landing)
+        };
+        let Some((section, index)) = landing else {
             return;
         };
-        if section == drag.section && index == drag.index {
-            return;
-        }
         let others = drag.layout.rows[section as usize]
             .iter()
             .filter(|(id, _)| id != drag.id())
@@ -1347,15 +1280,15 @@ impl Library {
             (viewport.bottom() - lift.height).max(viewport.top()),
         );
         let target = top - pane.chat_list_scroll.offset().y;
-        pane.chat_card_positions
-            .borrow_mut()
-            .entry(drag.id().clone())
-            .or_default()
-            .set(Some(ChatCardPosition {
-                target,
-                from: target,
-                start: cx.background_executor().now(),
-            }));
+        if section == drag.section && index == drag.index {
+            pane.seed_chat_drop(drag.id().clone(), target, cx.background_executor().now());
+            return;
+        }
+        self.selection
+            .as_mut()
+            .unwrap()
+            .conversation
+            .chat_drop_origin = Some((drag.id().clone(), target));
         self.change_chat_sidebar(drag.id(), action, cx);
     }
 
@@ -1992,7 +1925,7 @@ fn chat_drop_gap(
     let scroll = scroll.clone();
     let gap_scroll = scroll.clone();
     let position = lift.gap_position.clone();
-    SlidingChatElement {
+    SlidingCard {
         card: div()
             .debug_selector(|| "chat-drop-gap".into())
             .relative()
@@ -2028,6 +1961,7 @@ fn chat_drop_gap(
             )
             .into_any_element(),
         position,
+        held_top: None,
         scroll,
         animate,
     }
@@ -2713,13 +2647,50 @@ mod tests {
         assert!(cx.debug_bounds("chat-section/Recent").is_none());
 
         let source = cx.debug_bounds(row_selector).unwrap().center();
-        let target = cx.debug_bounds("chat-pin-drop-zone").unwrap().center();
+        let pin_zone = cx.debug_bounds("chat-pin-drop-zone").unwrap();
+        let target = pin_zone.center();
         cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("chat-drop-gap").is_some());
+        let recent_top = point(target.x, pin_zone.bottom() + px(2.));
+        cx.simulate_mouse_move(recent_top, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let lift = pane.chat_lift.upgrade().unwrap();
+            assert!(
+                lift.gap
+                    .get()
+                    .is_some_and(|gap| gap.landing == (ChatSection::Recent, 0))
+            );
+        });
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(recent_top, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(
+            list_conversations(&projects, &project)
+                .unwrap()
+                .iter()
+                .find(|row| row.id == existing)
+                .is_some_and(|row| row.pin_order.is_none())
+        );
+
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let source = cx.debug_bounds(row_selector).unwrap().center();
+        let target = cx.debug_bounds("chat-pin-drop-zone").unwrap().center();
+        cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let lifted = cx.debug_bounds(row_selector).unwrap();
         cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
         cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!((cx.debug_bounds(row_selector).unwrap().top() - lifted.top()).abs() <= px(1.));
         assert!(
             list_conversations(&projects, &project)
                 .unwrap()

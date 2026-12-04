@@ -1,7 +1,9 @@
+use gpui::ScrollHandle;
 use gpui::{
     AnyElement, App, Bounds, Element, GlobalElementId, InspectorElementId, LayoutId, Pixels,
     Window, point, px,
 };
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 // Keep the card's layout slot and paint the actual card above its siblings.
 pub(super) struct VerticallyLiftedCard {
@@ -66,5 +68,104 @@ impl Element for VerticallyLiftedCard {
         _: &mut Window,
         _: &mut App,
     ) {
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CardPosition {
+    pub(super) target: Pixels,
+    pub(super) from: Pixels,
+    pub(super) start: Instant,
+}
+
+impl CardPosition {
+    fn offset(self, now: Instant) -> Pixels {
+        let progress = super::workspace_motion::layout_progress(self.start, now).unwrap_or(1.);
+        (self.from - self.target) * (1. - progress)
+    }
+}
+
+pub(super) struct SlidingCard {
+    pub(super) card: gpui::AnyElement,
+    pub(super) position: Rc<Cell<Option<CardPosition>>>,
+    pub(super) held_top: Option<Pixels>,
+    pub(super) scroll: ScrollHandle,
+    pub(super) animate: bool,
+}
+
+impl gpui::Element for SlidingCard {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.card.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let now = cx.background_executor().now();
+        let target = bounds.top() - self.scroll.offset().y;
+        if let Some(top) = self.held_top.filter(|_| self.animate) {
+            window.with_element_offset(point(px(0.), top - target), |window| {
+                self.card.prepaint(window, cx);
+            });
+            return;
+        }
+        let previous = self.position.get();
+        let position = match previous {
+            Some(previous) if self.animate && previous.target == target => previous,
+            Some(previous) if self.animate => CardPosition {
+                target,
+                from: previous.target + previous.offset(now),
+                start: now,
+            },
+            _ => CardPosition {
+                target,
+                from: target,
+                start: now,
+            },
+        };
+        self.position.set(Some(position));
+        let offset = position.offset(now);
+        if offset != px(0.) {
+            window.request_animation_frame();
+        }
+        window.with_element_offset(point(px(0.), offset), |window| {
+            self.card.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.card.paint(window, cx);
     }
 }

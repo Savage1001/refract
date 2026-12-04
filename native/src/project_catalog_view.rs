@@ -1,9 +1,11 @@
 use super::{
     Library, Palette,
     project_folders_view::{FolderLift, ProjectFolderSlide, ProjectFolders},
+    vertically_lifted_card::CardPosition,
 };
 use gpui::{
-    Context, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px, rgb,
+    Bounds, Context, Entity, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    rgb,
 };
 use gpui_component::{
     Icon, Sizable, Size,
@@ -16,10 +18,10 @@ use refract_native::{
     project_catalog::{LibraryPreferences, ProjectSort, latest_edits, visible_projects},
 };
 use std::{
-    cell::RefCell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    rc::Weak,
+    rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -54,6 +56,9 @@ pub(super) struct ProjectCatalogView {
     pub(super) expanded_folders: std::collections::HashSet<String>,
     pub(super) folder_grab_y: Pixels,
     pub(super) folder_lift: Weak<FolderLift>,
+    pub(super) folder_bounds: Rc<RefCell<BTreeMap<String, Bounds<Pixels>>>>,
+    pub(super) folder_positions: RefCell<HashMap<String, Rc<Cell<Option<CardPosition>>>>>,
+    pub(super) folder_motion_scope: Option<Option<String>>,
     pub(super) folder_slide: RefCell<Option<ProjectFolderSlide>>,
     path: PathBuf,
     sort: Entity<SelectState<Vec<SortChoice>>>,
@@ -113,6 +118,9 @@ impl ProjectCatalogView {
             expanded_folders: Default::default(),
             folder_grab_y: px(0.),
             folder_lift: Default::default(),
+            folder_bounds: Default::default(),
+            folder_positions: Default::default(),
+            folder_motion_scope: None,
             folder_slide: Default::default(),
             preferences,
             path,
