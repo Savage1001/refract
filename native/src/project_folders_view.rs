@@ -26,7 +26,7 @@ use refract_native::{Project, project_catalog::save_catalog};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     path::{Path, PathBuf},
     rc::Rc,
@@ -221,6 +221,7 @@ pub(super) struct FolderLift {
     target: RefCell<Option<String>>,
     gap_bounds: Cell<Option<Bounds<Pixels>>>,
     gap_position: Rc<Cell<Option<CardPosition>>>,
+    root_slot_bounds: Cell<Option<Bounds<Pixels>>>,
 }
 
 impl FolderLift {
@@ -229,6 +230,7 @@ impl FolderLift {
         window: &Window,
         scroll: &gpui::ScrollHandle,
         folders: &ProjectFolders,
+        expanded: &HashSet<String>,
         headers: &'a BTreeMap<String, Bounds<Pixels>>,
         cards: &BTreeMap<String, Bounds<Pixels>>,
     ) -> Option<&'a str> {
@@ -264,6 +266,7 @@ impl FolderLift {
                 (hit_header || hit_body).then_some((path.len(), id.as_str()))
             })
             .max_by_key(|(depth, _)| *depth)
+            .filter(|(_, id)| expanded.contains(*id))
             .map(|(_, id)| id)
     }
 
@@ -275,6 +278,24 @@ impl FolderLift {
                 .bounds
                 .values()
                 .any(|bounds| bounds.contains(&original))
+    }
+
+    fn can_land_at_root(
+        &self,
+        window: &Window,
+        scroll: &gpui::ScrollHandle,
+        folders: &ProjectFolders,
+    ) -> bool {
+        folders.parents.contains_key(&self.id)
+            && (self.root_slot_bounds.get().is_some_and(|slot| {
+                let pointer = window.mouse_position();
+                scroll.bounds().contains(&pointer) && slot.contains(&pointer)
+            }) || (self.over_library(window, scroll)
+                && self.landing(window, scroll, &folders.parents).is_none()))
+            && !folders.names.iter().any(|(id, name)| {
+                !folders.parents.contains_key(id)
+                    && name.to_lowercase() == folders.names[&self.id].to_lowercase()
+            })
     }
 
     fn landing(
@@ -348,18 +369,33 @@ impl Library {
         else {
             return;
         };
-        let nesting_target = lift
-            .nesting_target(
-                window,
-                &self.project_scroll,
-                &self.catalog.folders,
-                &self.catalog.folder_headers.borrow(),
-                &self.catalog.folder_bounds.borrow(),
-            )
-            .map(str::to_owned);
-        let mut nested = false;
+        let unfiltered = self.project_query.read(cx).value().is_empty();
+        let root_drop = unfiltered
+            && lift.can_land_at_root(window, &self.project_scroll, &self.catalog.folders);
+        let nesting_target = (unfiltered && !root_drop)
+            .then(|| {
+                lift.nesting_target(
+                    window,
+                    &self.project_scroll,
+                    &self.catalog.folders,
+                    &self.catalog.expanded_folders,
+                    &self.catalog.folder_headers.borrow(),
+                    &self.catalog.folder_bounds.borrow(),
+                )
+                .map(str::to_owned)
+            })
+            .flatten();
+        let mut landing_width = None;
+        let mut moved_scope = None;
         let parent = self.catalog.folders.parents.get(&drag.0);
-        if let Some(target) = nesting_target
+        if root_drop {
+            if self.update_project_folders(window, cx, |folders| {
+                folders.parents.remove(&drag.0);
+            }) {
+                landing_width = lift.root_slot_bounds.get().map(|slot| slot.size.width);
+                moved_scope = Some(None);
+            }
+        } else if let Some(target) = nesting_target
             .as_deref()
             .filter(|target| parent.is_none_or(|parent| parent != target))
         {
@@ -369,25 +405,21 @@ impl Library {
                 })
             {
                 self.reveal_project_folder(target, window, cx);
-                nested = true;
+                landing_width = lift.bounds.get(target).map(|bounds| {
+                    let grid_padding = if self.catalog.is_grid() {
+                        FOLDER_GRID_END_PADDING
+                    } else {
+                        0.
+                    };
+                    let body_inset = px(FOLDER_BODY_INDENT + grid_padding + 2. * FOLDER_BORDER);
+                    bounds.size.width - body_inset
+                });
+                moved_scope = Some(nesting_target);
             }
         } else if let Some(target) =
             lift.landing(window, &self.project_scroll, &self.catalog.folders.parents)
         {
             self.update_project_folders(window, cx, |folders| folders.reorder(&drag.0, &target));
-        } else if nesting_target.is_none()
-            && parent.is_some()
-            && self.project_query.read(cx).value().is_empty()
-            && lift.over_library(window, &self.project_scroll)
-            && !self.catalog.folders.names.iter().any(|(id, name)| {
-                !self.catalog.folders.parents.contains_key(id)
-                    && name.to_lowercase() == self.catalog.folders.names[&drag.0].to_lowercase()
-            })
-            && self.update_project_folders(window, cx, |folders| {
-                folders.parents.remove(&drag.0);
-            })
-        {
-            self.catalog.folder_motion_scope = Some(None);
         }
         let top = window.mouse_position().y - lift.grab_y - self.project_scroll.offset().y;
         self.catalog
@@ -400,20 +432,13 @@ impl Library {
                 from: top,
                 start: cx.background_executor().now(),
             }));
-        if nested {
+        if let Some(scope) = moved_scope {
             let scroll = self.project_scroll.offset();
             if !cx.reduce_motion()
-                && let Some(target) = nesting_target.as_ref().and_then(|id| lift.bounds.get(id))
+                && let Some(target_width) = landing_width
                 && let Some(mut from) = lift.bounds.get(&drag.0).copied()
             {
-                // The destination body indents the child inside its border and padding.
-                let grid_padding = if self.catalog.is_grid() {
-                    FOLDER_GRID_END_PADDING
-                } else {
-                    0.
-                };
-                let body_inset = px(FOLDER_BODY_INDENT + grid_padding + 2. * FOLDER_BORDER);
-                let width_delta = from.size.width - (target.size.width - body_inset);
+                let width_delta = from.size.width - target_width;
                 from.origin.x -= scroll.x;
                 from.origin.y = top;
                 self.catalog.folder_landing = Some(FolderLanding {
@@ -423,7 +448,7 @@ impl Library {
                     width_delta,
                 });
             }
-            self.catalog.folder_motion_scope = Some(nesting_target);
+            self.catalog.folder_motion_scope = Some(scope);
         }
         cx.notify();
     }
@@ -1055,14 +1080,20 @@ impl Library {
         let cards = std::mem::take(&mut *self.catalog.folder_bounds.borrow_mut());
         let headers = std::mem::take(&mut *self.catalog.folder_headers.borrow_mut());
         let lift = self.catalog.folder_lift.upgrade();
+        let root_drop = cx.has_active_drag()
+            && query.is_empty()
+            && lift.as_ref().is_some_and(|lift| {
+                lift.can_land_at_root(window, &self.project_scroll, &self.catalog.folders)
+            });
         let nesting_target = lift
             .as_ref()
-            .filter(|_| cx.has_active_drag())
+            .filter(|_| cx.has_active_drag() && query.is_empty() && !root_drop)
             .and_then(|lift| {
                 lift.nesting_target(
                     window,
                     &self.project_scroll,
                     &self.catalog.folders,
+                    &self.catalog.expanded_folders,
                     &headers,
                     &cards,
                 )
@@ -1085,6 +1116,7 @@ impl Library {
             palette,
             &slides,
             nesting_target,
+            root_drop,
             window,
             project_preview,
             cx,
@@ -1102,6 +1134,7 @@ impl Library {
         palette: Palette,
         slides: &HashMap<String, ProjectFolderSlide>,
         nesting_target: Option<&str>,
+        root_drop: bool,
         window: &Window,
         project_preview: Option<&ProjectDropPreview>,
         cx: &Context<Self>,
@@ -1111,6 +1144,12 @@ impl Library {
         let source_index = lift.and_then(|lift| folders.iter().position(|(id, _)| **id == lift.id));
         let parents = &self.catalog.folders.parents;
         let grid = self.catalog.is_grid();
+        let root_slot = lift.filter(|_| parent.is_none() && root_drop);
+        if parent.is_none()
+            && let Some(lift) = lift
+        {
+            lift.root_slot_bounds.set(None);
+        }
         let border = Hsla::from(rgb(palette.muted)).opacity(0.32);
         let mut visible: Vec<_> = folders
             .iter()
@@ -1119,6 +1158,7 @@ impl Library {
             .filter(|(_, (id, name))| {
                 if query.is_empty() {
                     parents.get(*id).map(String::as_str) == parent
+                        || root_slot.is_some_and(|lift| lift.id == **id)
                 } else {
                     name.to_lowercase().contains(query)
                 }
@@ -1130,14 +1170,20 @@ impl Library {
                 .catalog
                 .folder_motion_scope
                 .as_ref()
-                .is_some_and(|scope| !query.is_empty() || scope.as_deref() == parent);
+                .is_some_and(|scope| {
+                    !query.is_empty()
+                        || scope.as_deref() == parent
+                        || (parent.is_none() && lift.is_some())
+                });
         let mut show_gap = false;
         if let Some(lift) = lift
             && let Some(source) = source_index
             && let Some(from) = visible.iter().position(|(index, _)| *index == source)
         {
             // Keep the destination under the pointer when switching from an active reorder.
-            let target = if nesting_target.is_some() {
+            let target = if root_drop {
+                None
+            } else if nesting_target.is_some() {
                 lift.target.borrow().clone()
             } else {
                 lift.landing(window, &self.project_scroll, parents)
@@ -1156,11 +1202,48 @@ impl Library {
         visible
             .into_iter()
             .map(|(_, (id, name))| {
+                if let Some(lift) = root_slot.filter(|lift| lift.id == *id)
+                    && let Some(source) = lift.bounds.get(id)
+                {
+                    let lift = Rc::clone(lift);
+                    return div()
+                        .debug_selector(|| "project-folder-root-drop-slot".into())
+                        .relative()
+                        .when(grid, |slot| slot.col_span_full())
+                        .when(!grid, |slot| slot.my(px(8.)))
+                        .h(source.size.height)
+                        .child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(palette.accent).opacity(0.7))
+                                .bg(rgb(palette.accent).opacity(0.09))
+                                .text_sm()
+                                .child("Move to library"),
+                        )
+                        .child(
+                            canvas(
+                                move |bounds, _, _| lift.root_slot_bounds.set(Some(bounds)),
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .into_any_element();
+                }
                 let name = if query.is_empty() {
                     name.clone()
                 } else {
                     self.catalog.folders.display_path(id)
                 };
+                let root_lift_width = lift
+                    .filter(|lift| root_drop && lift.id == *id)
+                    .and_then(|lift| lift.bounds.get(id))
+                    .map(|bounds| bounds.size.width);
                 let live = parent.is_none()
                     || self
                         .catalog
@@ -1200,24 +1283,34 @@ impl Library {
                 let highlighted = nesting_target == Some(id.as_str())
                     && lift.is_some_and(|lift| self.catalog.folders.can_nest(&lift.id, id));
                 let key = CardKey::Folder(id.clone());
-                let landing = self.catalog.folder_landing.as_ref().and_then(|landing| {
-                    if landing.id != *id || cx.reduce_motion() {
-                        return None;
-                    }
-                    let progress = layout_progress(landing.start, cx.background_executor().now())?;
-                    window.request_animation_frame();
-                    Some((
-                        ProjectCardMorph {
-                            horizontal: progress,
-                            vertical: progress,
-                        },
-                        landing.from,
-                        if query.is_empty() {
-                            landing.width_delta * (1. - progress)
-                        } else {
-                            px(0.)
-                        },
-                    ))
+                let landing = self
+                    .catalog
+                    .folder_landing
+                    .as_ref()
+                    .filter(|landing| landing.id == *id && !cx.reduce_motion())
+                    .and_then(|landing| {
+                        let progress =
+                            layout_progress(landing.start, cx.background_executor().now())?;
+                        window.request_animation_frame();
+                        Some((
+                            ProjectCardMorph {
+                                horizontal: progress,
+                                vertical: progress,
+                            },
+                            landing.from,
+                            if query.is_empty() {
+                                landing.width_delta * (1. - progress)
+                            } else {
+                                px(0.)
+                            },
+                        ))
+                    });
+                let landing_position = landing.map(|_| {
+                    (
+                        position.clone(),
+                        self.project_scroll.clone(),
+                        cx.background_executor().now(),
+                    )
                 });
                 let width_delta = landing.map_or(px(0.), |(_, _, delta)| delta);
                 let motion = landing
@@ -1316,6 +1409,7 @@ impl Library {
                                                         target: RefCell::default(),
                                                         gap_bounds: Cell::default(),
                                                         gap_position: Rc::default(),
+                                                        root_slot_bounds: Cell::default(),
                                                     });
                                                     library.catalog.folder_landing = None;
                                                     library.catalog.folder_motion_scope = Some(
@@ -1437,6 +1531,7 @@ impl Library {
                                 .debug_selector(|| format!("project-folder-body/{id}"))
                                 .child(
                                     div()
+                                        .relative()
                                         .pl(px(FOLDER_BODY_INDENT))
                                         .when(grid, |body| {
                                             body.grid()
@@ -1456,6 +1551,7 @@ impl Library {
                                                 palette,
                                                 slides,
                                                 nesting_target,
+                                                root_drop,
                                                 window,
                                                 project_preview,
                                                 cx,
@@ -1479,12 +1575,25 @@ impl Library {
                     .test_support()
                     .relative()
                     .when(grid, |row| row.col_span_full())
-                    .when(!grid, |row| row.my(px(8.)))
+                    .when(!grid && root_lift_width.is_none(), |row| row.my(px(8.)))
+                    .when_some(root_lift_width, |row, width| {
+                        // The root slot replaces the source slot while the held card
+                        // continues to paint from its original horizontal position.
+                        row.absolute().left(px(FOLDER_BODY_INDENT)).top_0().w(width)
+                    })
                     .child(
                         canvas(
                             move |bounds, _, _| {
                                 card_bounds.set(bounds);
                                 measured.borrow_mut().insert(measured_id, bounds);
+                                if let Some((position, scroll, now)) = &landing_position {
+                                    let top = bounds.top() - scroll.offset().y;
+                                    position.set(Some(CardPosition {
+                                        target: top,
+                                        from: top,
+                                        start: *now,
+                                    }));
+                                }
                             },
                             |_, (), _, _| {},
                         )
@@ -1542,16 +1651,21 @@ impl Library {
                             })
                             .into_any_element()
                     } else {
+                        let card = div().child(card.mr(-width_delta)).into_any_element();
                         TransitioningCard {
                             key,
-                            card: SlidingCard {
-                                card: div().child(card.mr(-width_delta)).into_any_element(),
-                                position,
-                                held_top: None,
-                                scroll: self.project_scroll.clone(),
-                                animate: animate && motion.is_none(),
-                            }
-                            .into_any_element(),
+                            card: if landing.is_some() {
+                                card
+                            } else {
+                                SlidingCard {
+                                    card,
+                                    position,
+                                    held_top: None,
+                                    scroll: self.project_scroll.clone(),
+                                    animate: animate && motion.is_none(),
+                                }
+                                .into_any_element()
+                            },
                             motion,
                             geometry: self.project_card_bounds.clone(),
                             scroll: self.project_scroll.clone(),
@@ -1949,7 +2063,7 @@ mod tests {
         advance(cx, Duration::from_secs(1));
         let start_card = cx.debug_bounds("project-folder-card/alpha").unwrap();
         let gamma = cx.debug_bounds("project-folder-card/gamma").unwrap();
-        let end = point(gamma.center().x, gamma.bottom() - px(3.));
+        let end = gamma.center();
         let child = center(cx, "project-folder-child");
         cx.simulate_mouse_down(child, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
@@ -1982,6 +2096,9 @@ mod tests {
             ["beta", "child", "gamma", "alpha"]
         );
 
+        let gamma_toggle = center(cx, "project-folder-gamma");
+        cx.simulate_click(gamma_toggle, Modifiers::none());
+        advance(cx, Duration::from_secs(1));
         let start =
             cx.debug_bounds("project-folder-card/alpha").unwrap().origin + point(px(30.), px(16.));
         let gamma = cx.debug_bounds("project-folder-card/gamma").unwrap();
@@ -1992,16 +2109,13 @@ mod tests {
         assert!(cx.debug_bounds("project-folder-drop-gap").is_some());
         // The reorder gap has displaced Gamma. Continue into the header's
         // original center, as a pointer traveling towards Gamma would.
-        let end = gamma.center();
+        let end = point(gamma.center().x, gamma.top() + px(17.));
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         let released = cx.debug_bounds("project-folder-card/alpha").unwrap();
-        let collapsed = cx.debug_bounds("project-folder-card/gamma").unwrap();
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         let landed = cx.debug_bounds("project-folder-card/alpha").unwrap();
-        let opening = cx.debug_bounds("project-folder-card/gamma").unwrap();
-        assert!((opening.size.height - collapsed.size.height).abs() <= px(1.));
         assert!((landed.top() - released.top()).abs() <= px(1.));
         assert!((landed.left() - released.left()).abs() <= px(1.));
         assert!((landed.right() - released.right()).abs() <= px(1.));
@@ -2012,14 +2126,11 @@ mod tests {
 
         advance(cx, LAYOUT_DURATION / 2);
         let moving = cx.debug_bounds("project-folder-card/alpha").unwrap();
-        let mid_open = cx.debug_bounds("project-folder-card/gamma").unwrap();
         advance(cx, Duration::from_secs(1));
         let settled = cx.debug_bounds("project-folder-card/alpha").unwrap();
         assert!(settled.size.width < moving.size.width);
         assert!(moving.size.width < landed.size.width);
         let destination = cx.debug_bounds("project-folder-card/gamma").unwrap();
-        assert!(opening.size.height < mid_open.size.height);
-        assert!(mid_open.size.height < destination.size.height);
         assert!(settled.top() > destination.top());
         assert!(settled.left() > landed.left());
 
@@ -2048,8 +2159,36 @@ mod tests {
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(root, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let root_slot = cx.debug_bounds("project-folder-root-drop-slot").unwrap();
+        let root = root_slot.center();
+        cx.simulate_mouse_move(root, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("project-folder-root-drop-slot"),
+            Some(root_slot)
+        );
+        let held = cx.debug_bounds("project-folder-card/alpha").unwrap();
         cx.simulate_mouse_up(root, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("project-folder-root-drop-slot").is_none());
+        let released = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!((released.origin - held.origin).magnitude() <= 1.);
+        assert!(
+            (released.size.width - held.size.width).abs() <= px(1.),
+            "released width {:?}, held width {:?}, slot width {:?}",
+            released.size.width,
+            held.size.width,
+            root_slot.size.width
+        );
         advance(cx, Duration::from_secs(1));
+        let promoted = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!(
+            (promoted.origin - root_slot.origin).magnitude() <= 1.,
+            "promoted origin {:?}, slot origin {:?}",
+            promoted.origin,
+            root_slot.origin
+        );
+        assert!((promoted.size.width - root_slot.size.width).abs() <= px(1.));
         let saved = ProjectFolders::read(&projects);
         assert!(!saved.parents.contains_key("alpha"));
         assert_eq!(saved.parents["child"], "alpha");
@@ -2067,6 +2206,22 @@ mod tests {
         assert!(cx.debug_bounds("folder-nesting-target/alpha").is_some());
         cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
         assert_eq!(ProjectFolders::read(&projects).parents["beta"], "alpha");
+
+        advance(cx, Duration::from_secs(1));
+        let (gamma, beta) = cx.update(|_, app| {
+            let headers = library.read(app).catalog.folder_headers.borrow();
+            (headers["gamma"].center(), headers["beta"].center())
+        });
+        cx.simulate_mouse_down(gamma, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(beta, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("folder-nesting-target/alpha").is_none());
+        cx.simulate_mouse_up(beta, MouseButton::Left, Modifiers::none());
+        assert!(
+            !ProjectFolders::read(&projects)
+                .parents
+                .contains_key("gamma")
+        );
     }
 
     #[gpui::test]
