@@ -817,10 +817,9 @@ impl Library {
                 if preview.is_some_and(|preview| preview.id == project.id) {
                     return destination.then(|| {
                         let slot = self.catalog.project_drop_slot.clone();
-                        let reveal =
-                            self.catalog.project_landing.as_ref().map_or(0., |landing| {
-                                landing.reveal(cx.background_executor().now())
-                            });
+                        let landing = self.catalog.project_landing.clone();
+                        let now = cx.background_executor().now();
+                        let reveal = landing.as_ref().map_or(0., |landing| landing.reveal(now));
                         div()
                             .debug_selector(|| "project-drop-slot".into())
                             .relative()
@@ -844,7 +843,23 @@ impl Library {
                             )))
                             .child(
                                 canvas(
-                                    move |bounds, _, _| slot.set(Some(bounds)),
+                                    move |bounds, window, cx| {
+                                        slot.set(Some(bounds));
+                                        if let Some(landing) = &landing {
+                                            let mut card = landing.render(window, now, bounds);
+                                            card.layout_as_root(
+                                                window.viewport_size().map(Into::into),
+                                                window,
+                                                cx,
+                                            );
+                                            window.defer_draw(
+                                                card,
+                                                gpui::Point::default(),
+                                                1,
+                                                None,
+                                            );
+                                        }
+                                    },
                                     |_, (), _, _| {},
                                 )
                                 .absolute()
@@ -2295,12 +2310,22 @@ mod tests {
         );
         advance(cx, Duration::from_millis(90));
         let landing = cx.debug_bounds("project-drag-card").unwrap();
-        assert!(landing.size.width < over_folder.size.width);
+        assert!(landing.size.width > over_folder.size.width);
+        assert!(landing.size.width < slot.size.width);
         assert!(
             (landing.center() - slot.center()).magnitude()
                 < (over_folder.center() - slot.center()).magnitude()
         );
-        advance(cx, Duration::from_millis(160));
+        cx.executor().advance_clock(Duration::from_millis(135));
+        cx.simulate_resize(gpui::size(px(1000.), px(900.)));
+        cx.refresh().unwrap();
+        let landing = cx.debug_bounds("project-drag-card").unwrap();
+        let resized_slot = cx.debug_bounds("project-drop-slot").unwrap();
+        assert_ne!(resized_slot.size.width, slot.size.width);
+        assert!((landing.origin - resized_slot.origin).magnitude() < 1.);
+        assert!((landing.size.width - resized_slot.size.width).abs() < px(1.));
+        assert!((landing.size.height - resized_slot.size.height).abs() < px(1.));
+        advance(cx, Duration::from_millis(25));
         assert!(cx.debug_bounds("project-drag-card").is_none());
         assert!(cx.debug_bounds("project-drop-slot").is_none());
 
@@ -2351,7 +2376,8 @@ mod tests {
         );
         advance(cx, Duration::from_millis(90));
         let landing = cx.debug_bounds("project-drag-card").unwrap();
-        assert!(landing.size.width < held.size.width);
+        assert!(landing.size.width > held.size.width);
+        assert!(landing.size.width < slot.size.width);
         assert!((landing.center() - root).magnitude() < (held.center() - root).magnitude());
         advance(cx, Duration::from_millis(160));
         assert!(cx.debug_bounds("project-drag-card").is_none());
@@ -2407,12 +2433,26 @@ mod tests {
         cx.simulate_mouse_move(release, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert_eq!(cx.debug_bounds("project-drop-slot"), Some(slot));
+        let held = cx.debug_bounds("project-drag-card").unwrap();
         cx.simulate_mouse_up(release, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let released = cx.debug_bounds("project-drag-card").unwrap();
+        assert!((released.origin - held.origin).magnitude() <= 1.);
+        assert_eq!(released.size, held.size);
         assert_eq!(
             ProjectFolders::read(&projects).members[&moving.id],
             "papers"
         );
+
+        advance(cx, Duration::from_millis(90));
+        let expanding = cx.debug_bounds("project-drag-card").unwrap();
+        assert!(expanding.size.height > held.size.height);
+        assert!(expanding.size.height < slot.size.height);
+        advance(cx, Duration::from_millis(160));
+        assert!(cx.debug_bounds("project-drag-card").is_none());
+        let row = cx.update(|window, _| window.find(moving.id.clone()).bounds());
+        assert!((row.origin - slot.origin).magnitude() <= 1.);
+        assert_eq!(row.size, slot.size);
     }
 
     #[gpui::test]
