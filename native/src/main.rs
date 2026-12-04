@@ -223,6 +223,7 @@ struct Library {
 
 struct Selection {
     project: Project,
+    project_directory: PathBuf,
     tree: Option<io::Result<Vec<ProjectEntry>>>,
     file_thumbnails: FileThumbnails,
 
@@ -490,6 +491,7 @@ impl Library {
         };
         self.selection = Some(Selection {
             project: project.clone(),
+            project_directory: self.projects_dir.join(&project.id),
             tree: None,
             file_thumbnails: FileThumbnails::default(),
 
@@ -3225,18 +3227,53 @@ impl Library {
                     cx.notify();
                 }
             }));
+        let root_names: Rc<[String]> = selection
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.as_ref().ok())
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let slot_names = root_names.clone();
+        let slot_project = selection.project.id.clone();
         let background = Self::file_tree_drop_target(
             div()
                 .id("file-tree-background")
                 .debug_selector(|| "file-tree-background".into())
                 .role(gpui::Role::Group)
                 .aria_label("File list background")
+                .group("file-tree-background")
                 .flex_grow(1.)
                 .flex_shrink_0()
-                .min_h(px(32.)),
+                .min_h(px(48.))
+                .child(
+                    div()
+                        .id("file-tree-root-slot")
+                        .debug_selector(|| "file-tree-root-slot".into())
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top_0()
+                        .h(px(31.5))
+                        .opacity(0.)
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(palette.accent).opacity(0.7))
+                        .bg(rgb(palette.accent).opacity(0.09))
+                        .can_drop(move |value, _, _| {
+                            value.downcast_ref::<FileTreeDrag>().is_some_and(|drag| {
+                                drag.project == slot_project && drag.can_move_into("", &slot_names)
+                            })
+                        })
+                        .group_drag_over::<FileTreeDrag>("file-tree-background", |style| {
+                            style.opacity(1.)
+                        }),
+                ),
             selection,
             SharedString::default(),
-            true,
+            Some(true),
+            root_names,
             palette,
             cx,
         );
@@ -3260,7 +3297,8 @@ impl Library {
         row: gpui::Stateful<gpui::Div>,
         selection: &Selection,
         target: SharedString,
-        is_folder: bool,
+        folder_expanded: Option<bool>,
+        child_names: Rc<[String]>,
         palette: Palette,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -3271,9 +3309,17 @@ impl Library {
         let drop_target = target.clone();
         let background = target.is_empty();
         let zone = move |drag: &FileTreeDrag, window: &Window| {
-            (drag.project == project)
-                .then(|| drag.drop_zone(&target, is_folder, bounds.get(), window.mouse_position()))
-                .flatten()
+            if drag.project != project {
+                return None;
+            }
+            let zone = drag.drop_zone(
+                &target,
+                folder_expanded,
+                bounds.get(),
+                window.mouse_position(),
+            )?;
+            (zone != FileDropZone::Into || drag.can_move_into(&target, &child_names))
+                .then_some(zone)
         };
         let eligible = zone.clone();
         let hover = zone.clone();
@@ -3293,7 +3339,7 @@ impl Library {
             })
             .drag_over::<FileTreeDrag>(move |style, drag, window, _| {
                 let offset = match hover(drag, window) {
-                    Some(FileDropZone::Into) if background => point(px(0.), px(2.)),
+                    Some(FileDropZone::Into) if background => return style,
                     Some(FileDropZone::Into) => point(px(2.), px(0.)),
                     Some(FileDropZone::Before) => point(px(0.), px(2.)),
                     Some(FileDropZone::After) => point(px(0.), px(-2.)),
@@ -3459,47 +3505,60 @@ impl Library {
             let click = activate.clone();
             let drag = FileTreeDrag {
                 project: selection.project.id.clone(),
+                project_directory: selection.project_directory.clone(),
                 path: path.clone(),
                 preview: project_drag::ProjectDrag::for_entry(entry, thumbnail.cloned(), palette),
                 is_folder,
             };
-            let row =
-                Self::file_tree_drop_target(row, selection, path.clone(), is_folder, palette, cx)
-                    .cursor(grab_cursor())
-                    .on_drag(drag, |drag, offset, _, cx| {
-                        let now = cx.background_executor().now();
-                        let animate = !cx.reduce_motion();
-                        cx.new(|_| drag.preview.lift(offset, now, animate))
-                    })
-                    .tab_index(1)
-                    .role(gpui::Role::Button)
-                    .hover(move |style| style.bg(rgb(palette.hover)))
-                    .focus(move |style| style.text_color(rgb(palette.focus)))
-                    .when_some(folder_focus.as_ref(), |row, focus| {
-                        row.track_focus(&focus.trigger)
-                            .aria_label(entry.name.clone())
-                            .aria_expanded(expanded)
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| row_bottom.set(bounds.bottom()),
-                                    |_, (), _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                    })
-                    .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
-                    .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
-                    .on_key_down(cx.listener(
-                        move |library, event: &gpui::KeyDownEvent, window, cx| {
-                            if !event.keystroke.modifiers.modified()
-                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                            {
-                                window.prevent_default();
-                                activate(library, window, cx);
-                            }
-                        },
-                    ));
+            let row = Self::file_tree_drop_target(
+                row,
+                selection,
+                path.clone(),
+                is_folder.then_some(expanded),
+                entry
+                    .children
+                    .iter()
+                    .flatten()
+                    .map(|child| child.name.clone())
+                    .collect(),
+                palette,
+                cx,
+            )
+            .cursor(grab_cursor())
+            .on_drag(drag, |drag, offset, _, cx| {
+                let now = cx.background_executor().now();
+                let animate = !cx.reduce_motion();
+                cx.new(|_| drag.preview.lift(offset, now, animate))
+            })
+            .tab_index(1)
+            .role(gpui::Role::Button)
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .focus(move |style| style.text_color(rgb(palette.focus)))
+            .when_some(folder_focus.as_ref(), |row, focus| {
+                row.track_focus(&focus.trigger)
+                    .aria_label(entry.name.clone())
+                    .aria_expanded(expanded)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| row_bottom.set(bounds.bottom()),
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+            })
+            .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
+            .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
+            .on_key_down(cx.listener(
+                move |library, event: &gpui::KeyDownEvent, window, cx| {
+                    if !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        window.prevent_default();
+                        activate(library, window, cx);
+                    }
+                },
+            ));
             let actions_focus = selection
                 .entry_action_focus
                 .as_ref()
@@ -3868,6 +3927,7 @@ fn tool_heading(text: &'static str) -> impl gpui::IntoElement {
 
 struct FileTreeDrag {
     project: String,
+    project_directory: PathBuf,
     path: SharedString,
     preview: project_drag::ProjectDrag,
     is_folder: bool,
@@ -3888,7 +3948,7 @@ impl FileTreeDrag {
     fn drop_zone(
         &self,
         target: &str,
-        folder: bool,
+        folder_expanded: Option<bool>,
         bounds: gpui::Bounds<Pixels>,
         pointer: gpui::Point<Pixels>,
     ) -> Option<FileDropZone> {
@@ -3897,7 +3957,11 @@ impl FileTreeDrag {
             && entry_parent(target) == entry_parent(&self.path)
         {
             let edge = bounds.size.height * 0.25;
-            if !folder || pointer.y <= bounds.top() + edge || pointer.y >= bounds.bottom() - edge {
+            if folder_expanded.is_none()
+                || (self.is_folder && folder_expanded == Some(false))
+                || pointer.y <= bounds.top() + edge
+                || pointer.y >= bounds.bottom() - edge
+            {
                 return Some(if pointer.y < bounds.center().y {
                     FileDropZone::Before
                 } else {
@@ -3905,7 +3969,29 @@ impl FileTreeDrag {
                 });
             }
         }
-        (folder && self.destination(target).is_some()).then_some(FileDropZone::Into)
+        (folder_expanded.is_some_and(|expanded| expanded || !self.is_folder)
+            && self.destination(target).is_some())
+        .then_some(FileDropZone::Into)
+    }
+
+    fn can_move_into(&self, target: &str, child_names: &[String]) -> bool {
+        let Some(destination) = self.destination(target) else {
+            return false;
+        };
+        let name = destination.rsplit('/').next().unwrap_or(&destination);
+        if child_names.iter().any(|child| child == name) {
+            return false;
+        }
+        let folded = name.to_lowercase();
+        // Consult the filesystem only for differently cased names that might collide.
+        !child_names
+            .iter()
+            .any(|child| child.to_lowercase() == folded)
+            || self
+                .project_directory
+                .join(destination)
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
     fn destination(&self, target: &str) -> Option<String> {
