@@ -1816,12 +1816,18 @@ mod tests {
         cx.refresh().unwrap();
         let landed = cx.debug_bounds("project-folder-card/alpha").unwrap();
         assert!((landed.top() - released.top()).abs() <= px(1.));
-        advance(cx, Duration::from_secs(1));
-        assert!(cx.debug_bounds("project-folder-card/alpha").unwrap().top() > landed.top());
         let folders = ProjectFolders::read(&projects);
         assert_eq!(folders.parents["alpha"], "gamma");
         assert_eq!(folders.parents["child"], "alpha");
         assert!(!folders.can_nest("gamma", "child"));
+
+        advance(cx, Duration::from_secs(1));
+        let settled = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!(
+            (settled.top() - landed.top()).abs() > px(1.),
+            "{landed:?} to {settled:?}"
+        );
+        assert!(settled.top() > center(cx, "project-folder-gamma").y);
     }
 
     #[gpui::test]
