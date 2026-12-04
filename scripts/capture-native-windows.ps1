@@ -290,7 +290,7 @@ function Save-SidebarDrag(
         '-y', '-loglevel', 'error', '-f', 'gdigrab', '-framerate', '30',
         '-offset_x', $Client.X, '-offset_y', $Client.Y, '-video_size', "${width}x${height}",
         '-i', 'desktop', '-t', '3', '-threads', '2', '-pix_fmt', 'yuv420p',
-        '-preset', 'ultrafast', ('"' + $video + '"')
+        '-preset', 'ultrafast', '-movflags', '+faststart', ('"' + $video + '"')
     )
     Start-Sleep -Milliseconds 500
     [RefractCaptureWindow]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
@@ -319,7 +319,6 @@ function Save-SidebarDrag(
         'fps=24,scale=540:-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse' `
         -loop 0 (Join-Path $OutputDirectory "$Clip.gif")
     if ($LASTEXITCODE -ne 0) { throw "GIF encoding failed for $Clip." }
-    Remove-Item -LiteralPath $video
 }
 
 function Save-SidebarDrags([IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale, [string] $Project) {
@@ -332,11 +331,11 @@ function Save-SidebarDrags([IntPtr] $Window, [Drawing.Rectangle] $Client, [doubl
     Start-Sleep -Milliseconds 350
     Save-SidebarDrag $Window $Client $Scale 'sidebar-file-into-closed-folder' 'Open sections/diagram.svg' 'archive'
     if (!(Test-Path -LiteralPath (Join-Path $Project 'archive/diagram.svg'))) { throw 'The file did not move into the closed folder.' }
-    Save-SidebarDrag $Window $Client $Scale 'sidebar-file-to-root' 'Open archive/diagram.svg' 'Project files'
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-file-to-root' 'Open archive/diagram.svg' 'File list background'
     if (!(Test-Path -LiteralPath (Join-Path $Project 'diagram.svg'))) { throw 'The file did not move to the project root.' }
     Save-SidebarDrag $Window $Client $Scale 'sidebar-folder-into-folder' 'sections' 'archive'
     if (!(Test-Path -LiteralPath (Join-Path $Project 'archive/sections/intro.tex'))) { throw 'The folder and its contents did not move.' }
-    Save-SidebarDrag $Window $Client $Scale 'sidebar-folder-to-root' 'sections' 'Project files'
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-folder-to-root' 'sections' 'File list background'
     if (!(Test-Path -LiteralPath (Join-Path $Project 'sections/intro.tex'))) { throw 'The folder did not return to the project root.' }
     Save-SidebarDrag $Window $Client $Scale 'sidebar-reorder-siblings' 'sections' 'archive' -Before
     if ((Find-CaptureControl $Window 'sections').Top -ge (Find-CaptureControl $Window 'archive').Top) { throw 'The folder did not reorder.' }

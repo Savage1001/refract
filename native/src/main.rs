@@ -3215,6 +3215,8 @@ impl Library {
         let tree = div()
             .id("file-tree")
             .track_scroll(&self.outline.file_scroll)
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -3223,23 +3225,15 @@ impl Library {
                     cx.notify();
                 }
             }));
-        let root = Self::file_tree_drop_target(
+        let background = Self::file_tree_drop_target(
             div()
-                .id("file-tree-root")
-                .debug_selector(|| "file-tree-root".into())
+                .id("file-tree-background")
+                .debug_selector(|| "file-tree-background".into())
                 .role(gpui::Role::Group)
-                .aria_label("Project files")
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .h(px(31.5))
-                .px_2()
-                .rounded(px(5.))
-                .text_size(px(13.))
-                .text_color(rgb(palette.muted))
-                .child(svg().path("refract/folder.svg").size(px(15.)))
-                .child("Project files"),
+                .aria_label("File list background")
+                .flex_grow(1.)
+                .flex_shrink_0()
+                .min_h(px(32.)),
             selection,
             SharedString::default(),
             true,
@@ -3259,8 +3253,7 @@ impl Library {
             .flex_1()
             .min_h(px(48.))
             .pt(px(10.))
-            .child(root)
-            .child(tree)
+            .child(tree.child(background))
     }
 
     fn file_tree_drop_target(
@@ -3276,6 +3269,7 @@ impl Library {
         let layout_bounds = bounds.clone();
         let drop_bounds = bounds.clone();
         let drop_target = target.clone();
+        let background = target.is_empty();
         let zone = move |drag: &FileTreeDrag, window: &Window| {
             (drag.project == project)
                 .then(|| drag.drop_zone(&target, is_folder, bounds.get(), window.mouse_position()))
@@ -3299,12 +3293,18 @@ impl Library {
             })
             .drag_over::<FileTreeDrag>(move |style, drag, window, _| {
                 let offset = match hover(drag, window) {
+                    Some(FileDropZone::Into) if background => point(px(0.), px(2.)),
                     Some(FileDropZone::Into) => point(px(2.), px(0.)),
                     Some(FileDropZone::Before) => point(px(0.), px(2.)),
                     Some(FileDropZone::After) => point(px(0.), px(-2.)),
                     None => return style,
                 };
-                style.bg(rgb(palette.selection)).shadow(vec![BoxShadow {
+                let style = if background {
+                    style
+                } else {
+                    style.bg(rgb(palette.selection))
+                };
+                style.shadow(vec![BoxShadow {
                     inset: true,
                     color: rgb(palette.accent).into(),
                     offset,
@@ -3520,6 +3520,7 @@ impl Library {
         };
         let mut node = div()
             .id(SharedString::from(format!("entry/{}", entry.path)))
+            .flex_none()
             .when_some(
                 selection.entry_reorder.as_ref().and_then(|reorder| {
                     reorder.offset(&entry.path, cx.background_executor().now())

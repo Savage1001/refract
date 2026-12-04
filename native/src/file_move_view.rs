@@ -958,8 +958,40 @@ impl Library {
             .collect();
         let target_bottom = drop.map(|drop| {
             selection.entry_landing = drop.landing.map(|mut motion| {
+                let bounds = match selection.tree.as_ref() {
+                    Some(Ok(entries)) if entry_parent(entry.destination()).is_empty() => entries
+                        .iter()
+                        .position(|row| row.path == entry.destination())
+                        .map(|index| {
+                            let scroll = &self.outline.file_scroll;
+                            let top = scroll.bounds().top()
+                                + scroll.offset().y
+                                + crate::visible_folder_extent(
+                                    &entries[..index],
+                                    selection,
+                                    px(f32::MAX),
+                                    window,
+                                );
+                            let row = &entries[index];
+                            let viewport = scroll.bounds();
+                            let height = crate::file_tree_row_height(
+                                row.children.is_some(),
+                                selection.file_thumbnails.get(row).is_some(),
+                            )
+                            .min(viewport.size.height);
+                            // An item may sort above the scroll viewport after it leaves a folder.
+                            // End at the viewport edge instead of flying over the sidebar controls.
+                            let top = top.clamp(viewport.top(), viewport.bottom() - height);
+                            gpui::Bounds::new(
+                                point(drop.bounds.left(), top),
+                                gpui::size(drop.bounds.size.width, height),
+                            )
+                        })
+                        .unwrap_or(drop.bounds),
+                    _ => drop.bounds,
+                };
                 motion.restart(cx.background_executor().now());
-                (motion, drop.bounds)
+                (motion, bounds)
             });
             drop.bounds.bottom()
         });
@@ -1116,7 +1148,7 @@ mod tests {
             ("archive/sections", "tree/archive/sections"),
         ] {
             let start = cx.debug_bounds(selector).unwrap().center();
-            let end = cx.debug_bounds("file-tree-root").unwrap().center();
+            let end = cx.debug_bounds("file-tree-background").unwrap().center();
             cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
             cx.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::none());
             cx.refresh().unwrap();
