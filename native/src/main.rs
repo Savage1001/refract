@@ -1763,6 +1763,18 @@ impl Render for Library {
         {
             self.catalog.project_landing = None;
         }
+        if self.selection.is_some()
+            || self.catalog.folder_landing.as_ref().is_some_and(|landing| {
+                cx.reduce_motion()
+                    || workspace_motion::layout_progress(
+                        landing.start,
+                        cx.background_executor().now(),
+                    )
+                    .is_none()
+            })
+        {
+            self.catalog.folder_landing = None;
+        }
         self.thumbnails.release_replaced(window);
         self.refresh_file_thumbnails(window, cx);
         if !self.pdf_is_visible(window)
