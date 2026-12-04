@@ -1,7 +1,7 @@
 use super::Palette;
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, ObjectFit, Pixels, Point, Render, RenderImage, Size,
-    Window, div, img, point, prelude::*, px, rgb,
+    Window, div, img, point, prelude::*, px, rgb, size,
 };
 use refract_native::Project;
 use std::{
@@ -95,15 +95,15 @@ struct DragCard {
 }
 
 impl DragCard {
-    fn render(&self, origin: Point<Pixels>, scale: f32, opacity: f32) -> impl IntoElement {
+    fn render(&self, bounds: Bounds<Pixels>, scale: f32, opacity: f32) -> impl IntoElement {
         let palette = self.palette;
         div()
             .debug_selector(|| "project-drag-card".into())
             .absolute()
-            .left(origin.x)
-            .top(origin.y)
-            .w(px(WIDTH * scale))
-            .h(px(HEIGHT * scale))
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .w(bounds.size.width)
+            .h(bounds.size.height)
             .flex()
             .items_center()
             .gap(px(10. * scale))
@@ -205,19 +205,19 @@ impl Render for ProjectDragView {
             window.request_animation_frame();
         }
         // GPUI paints the drag view at the cursor minus the original grab offset.
-        div().relative().child(
-            self.card
-                .render(self.pickup.offset + origin, scale, opacity),
-        )
+        let bounds = Bounds::new(self.pickup.offset + origin, drag_card_size(scale));
+        div()
+            .relative()
+            .child(self.card.render(bounds, scale, opacity))
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ProjectLanding {
     card: DragCard,
     start: Instant,
-    from: Point<Pixels>,
+    from: Bounds<Pixels>,
     pub(super) preview: ProjectDropPreview,
-    release: Point<Pixels>,
     scale: f32,
     opacity: f32,
 }
@@ -238,12 +238,11 @@ impl ProjectLanding {
         Some(Self {
             card: drag.card.clone(),
             start: now,
-            from: cursor + offset,
+            from: Bounds::new(cursor + offset, drag_card_size(scale)),
             preview: ProjectDropPreview {
                 id: drag.id.clone(),
                 target,
             },
-            release: cursor,
             scale,
             opacity,
         })
@@ -255,26 +254,40 @@ impl ProjectLanding {
 
     pub(super) fn reveal(&self, now: Instant) -> f32 {
         let t = progress(self.start, now, LANDING_SECONDS);
-        ((t - 0.35) / 0.65).clamp(0., 1.)
+        ((t - 0.6) / 0.4).clamp(0., 1.)
     }
 
     pub(super) fn render(
         &self,
         window: &Window,
         now: Instant,
-        slot: Option<Bounds<Pixels>>,
+        target: Bounds<Pixels>,
     ) -> AnyElement {
         let t = progress(self.start, now, LANDING_SECONDS);
         window.request_animation_frame();
         let eased = ease_out(t);
-        let scale = self.scale * (1. - 0.78 * eased);
-        let half_size = point(px(WIDTH * 0.5), px(HEIGHT * 0.5));
-        let center = self.from + half_size * self.scale;
-        let target = slot.map_or(self.release, |bounds| bounds.center());
-        let origin = center + (target - center) * eased - half_size * scale;
-        let opacity = self.opacity * (1. - t * t);
-        self.card.render(origin, scale, opacity).into_any_element()
+        let interpolate = |from: Pixels, to: Pixels| from + (to - from) * eased;
+        let bounds = Bounds::new(
+            point(
+                interpolate(self.from.origin.x, target.origin.x),
+                interpolate(self.from.origin.y, target.origin.y),
+            ),
+            size(
+                interpolate(self.from.size.width, target.size.width),
+                interpolate(self.from.size.height, target.size.height),
+            ),
+        );
+        let opacity = self.opacity * (1. - self.reveal(now));
+        div()
+            .relative()
+            .size_full()
+            .child(self.card.render(bounds, self.scale, opacity))
+            .into_any_element()
     }
+}
+
+fn drag_card_size(scale: f32) -> Size<Pixels> {
+    size(px(WIDTH * scale), px(HEIGHT * scale))
 }
 
 fn progress(start: Instant, now: Instant, seconds: f32) -> f32 {
