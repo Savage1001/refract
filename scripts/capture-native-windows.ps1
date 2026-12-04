@@ -1,15 +1,15 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 param([Parameter(Mandatory)][string] $OutputDirectory)
 
 $ErrorActionPreference = 'Stop'
-if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP) {
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$env:RUNNER_TEMP) {
     throw 'Windows desktop captures require a disposable GitHub-hosted Windows runner.'
 }
 if (![Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
     throw 'The hosted runner has no interactive Windows desktop for GPUI capture.'
 }
 
-Add-Type -AssemblyName System.Drawing.Common
+Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -41,6 +41,7 @@ public static class RefractCaptureWindow {
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr order, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
 }
 '@
@@ -249,82 +250,97 @@ function Invoke-DesktopAction([IntPtr] $Window, [string] $Action, [string] $Repo
     $automation | Set-Content -LiteralPath (Join-Path $OutputDirectory $Report) -Encoding utf8NoBOM
 }
 
-function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [string] $Theme) {
-    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
-    $start.WorkingDirectory = $workspace
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $start.Environment['REFRACT_DATA_DIR'] = $FixtureProfile
-    $start.Environment['REFRACT_TEX_BIN'] = $FixtureProfile
-    $app = [Diagnostics.Process]::Start($start)
-    try {
-        $deadline = [Diagnostics.Stopwatch]::StartNew()
-        while ($deadline.Elapsed.TotalSeconds -lt 30) {
-            $app.Refresh()
-            if ($app.HasExited) { throw "Refract exited with code $($app.ExitCode) before showing its library." }
-            $window = $app.MainWindowHandle
-            if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'Refract' -and [RefractCaptureWindow]::IsWindowVisible($window)) { break }
-            Start-Sleep -Milliseconds 200
-        }
-        if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne 'Refract') { throw "Refract did not show a window on the hosted desktop." }
-        $scale = [RefractCaptureWindow]::GetDpiForWindow($window) / 96.0
-        if ($scale -le 0) { throw 'Could not determine the Refract display DPI.' }
-        $client = Set-ClientSize $window ([int] (900 * $scale)) ([int] (650 * $scale))
-        $dark = $Theme -eq 'dark'
-        $name = "native-$Theme"
-        Save-ClientCapture $app $window $client $scale "$name-library" $dark ${function:Measure-Library}
 
-        Invoke-DesktopAction $window settings "$name-settings-automation.json"
-        Save-ClientCapture $app $window $client $scale "$name-settings" $dark ${function:Measure-Settings}
-        if ([RefractCaptureWindow]::GetForegroundWindow() -ne $window) {
-            throw "The $name window lost focus before the Settings keyboard test."
-        }
-        [RefractCaptureWindow]::keybd_event(0x1b, 0, 0, [UIntPtr]::Zero)
-        [RefractCaptureWindow]::keybd_event(0x1b, 0, 2, [UIntPtr]::Zero)
-
-        Invoke-DesktopAction $window workspace "$name-workspace-automation.json"
-        Save-ClientCapture $app $window $client $scale "$name-workspace" $dark ${function:Measure-Workspace}
-        if ($Theme -eq 'light') {
-            Invoke-DesktopAction $window create 'native-library-accessibility.json'
-        }
-    } finally {
-        if (!$app.HasExited) {
-            $app.Kill($true)
-            $app.WaitForExit(5000) | Out-Null
-        }
-        $app.Dispose()
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$workspace = (Get-Location).Path
+$fixture = Join-Path $env:RUNNER_TEMP 'refract-drag-fixture'
+$projectId = '2b98e215-1a9f-4f24-972b-000000000001'
+$project = Join-Path $fixture "projects/$projectId"
+New-Item -ItemType Directory -Path $project,$OutputDirectory -Force | Out-Null
+@{ id=$projectId; name='Sample manuscript'; rootFile='main.tex' } | ConvertTo-Json | Set-Content "$project/.refract.json" -Encoding Ascii
+Copy-Item 'test/fixtures/parity-document.tex' "$project/main.tex"
+$folderFile = Join-Path $fixture '.refract-native-project-folders.json'
+@{ names=@{ alpha='Research'; beta='Archive'; child='Drafts' }; parents=@{ child='alpha' }; members=@{ $projectId='alpha' }; order=@('alpha','beta','child') } |
+    ConvertTo-Json | Set-Content $folderFile -Encoding Ascii
+function Find-Control($label) {
+    $filter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $label)
+    for ($attempt=0; $attempt -lt 30; $attempt++) {
+        $root = [Windows.Automation.AutomationElement]::FromHandle($window)
+        $found = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $filter)
+        if ($found -and !$found.Current.BoundingRectangle.IsEmpty) { return $found.Current.BoundingRectangle }
+        Start-Sleep -Milliseconds 100
     }
+    throw "Missing control $label"
 }
-
-$workspace = Split-Path -Parent $PSScriptRoot
-$names = @('Spectral methods for fluid dynamics', 'Conference paper - autumn notes', 'A short introduction to graph theory', 'Older project for scrollbar coverage')
-$scratch = Join-Path $env:RUNNER_TEMP ('refract-visual-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $OutputDirectory, $scratch -Force | Out-Null
-$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
-$original = Get-ItemPropertyValue -LiteralPath $key -Name AppsUseLightTheme -ErrorAction SilentlyContinue
-if (!(Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
-# Read Win32 client geometry in physical pixels even when the display DPI is not 96.
-$oldDpi = [RefractCaptureWindow]::SetThreadDpiAwarenessContext([IntPtr] -4)
-try {
-    foreach ($theme in @('light', 'dark')) {
-        New-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -Value ([int] ($theme -eq 'light')) -PropertyType DWord -Force | Out-Null
-        $fixtureProfile = Join-Path $scratch $theme
-        for ($index = 0; $index -lt $names.Count; $index++) {
-            $id = '2b98e215-1a9f-4f24-972b-{0:D12}' -f $index
-            $project = Join-Path $fixtureProfile "projects/$id"
-            New-Item -ItemType Directory -Path $project | Out-Null
-            $created = if ($index -eq 3) { '2025-12-31T12:00:00.000Z' } else { '2026-01-01T12:00:00.000Z' }
-            @{ id = $id; name = $names[$index]; created = $created; rootFile = 'main.tex' } |
-                ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $project '.refract.json') -Encoding utf8NoBOM
-            Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.tex') -Destination (Join-Path $project 'main.tex')
-            $sections = Join-Path $project 'sections'
-            New-Item -ItemType Directory -Path $sections | Out-Null
-            Copy-Item -LiteralPath (Join-Path $workspace 'test/fixtures/parity-document.svg') -Destination (Join-Path $sections 'diagram.svg')
+function Set-Pointer([double] $x, [double] $y) {
+    [RefractCaptureWindow]::SetCursorPos([int]$x,[int]$y) | Out-Null
+}
+function Click-Control($label) {
+    $rect = Find-Control $label
+    Set-Pointer ($rect.Left + 28 * $scale) ($rect.Top + $rect.Height / 2)
+    [RefractCaptureWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [RefractCaptureWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 400
+}
+function Save-Drag($name,$label,$target) {
+    $source = Find-Control $label
+    $x = $source.Left + 48 * $scale
+    $y = $source.Top + $source.Height / 2
+    Set-Pointer $x $y
+    $video = Join-Path $OutputDirectory "$name.mp4"
+    $ffmpeg = (Get-Command ffmpeg.exe).Source
+    $width = $client.Width - ($client.Width % 2)
+    $height = $client.Height - ($client.Height % 2)
+    $record = Start-Process $ffmpeg -PassThru -WindowStyle Hidden -ArgumentList @('-y','-loglevel','error','-f','gdigrab','-framerate','60','-offset_x',$client.X,'-offset_y',$client.Y,'-video_size',"${width}x${height}",'-i','desktop','-t','4','-threads','2','-pix_fmt','yuv420p','-preset','ultrafast','-movflags','+faststart',"`"$video`"")
+    Start-Sleep -Milliseconds 750
+    [RefractCaptureWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    try {
+        for ($i=1; $i -le 24; $i++) {
+            $t = $i/24.0
+            Set-Pointer ($x + ($target[0]-$x)*$t) ($y + ($target[1]-$y)*$t)
+            Start-Sleep -Milliseconds 17
         }
-        Save-DesktopCaptures (Join-Path $workspace 'native/target/debug/refract-native.exe') $fixtureProfile $theme
+        Start-Sleep -Milliseconds 350
+    } finally {
+        [RefractCaptureWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     }
+    if (!$record.WaitForExit(12000) -or $record.ExitCode -ne 0 -or !(Test-Path $video)) { throw "Recording failed for $name" }
+}
+function Center-Of($label) {
+    $rect=Find-Control $label
+    return @(($rect.Left + 55 * $scale), ($rect.Top + $rect.Height / 2))
+}
+$start = [Diagnostics.ProcessStartInfo]::new((Join-Path $workspace 'native/target/debug/refract-native.exe'))
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.EnvironmentVariables['REFRACT_DATA_DIR'] = $fixture
+$start.EnvironmentVariables['REFRACT_TEX_BIN'] = $fixture
+$oldDpi = [RefractCaptureWindow]::SetThreadDpiAwarenessContext([IntPtr] -4)
+$app = [Diagnostics.Process]::Start($start)
+try {
+    for ($i=0; $i -lt 150; $i++) {
+        $app.Refresh()
+        $window = $app.MainWindowHandle
+        if ($window -ne [IntPtr]::Zero -and [RefractCaptureWindow]::IsWindowVisible($window)) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    $scale = [RefractCaptureWindow]::GetDpiForWindow($window) / 96.0
+    $client = Set-ClientSize $window ([int](900*$scale)) ([int](650*$scale))
+    Click-Control 'Expand Research'
+    Save-Drag '01-project-out-of-folder' 'Open Sample manuscript' @(($client.Left+450*$scale),($client.Top+580*$scale))
+    if ((Get-Content $folderFile -Raw | ConvertFrom-Json).members.$projectId) { throw 'Project did not move to library.' }
+    Save-Drag '02-project-into-collapsed-folder' 'Open Sample manuscript' (Center-Of 'Expand Archive')
+    if ((Get-Content $folderFile -Raw | ConvertFrom-Json).members.$projectId -ne 'beta') { throw 'Project did not move to Archive.' }
+    Click-Control 'Collapse Archive'
+    Save-Drag '03-expanded-folder-into-collapsed-folder' 'Collapse Research' (Center-Of 'Expand Archive')
+    $saved = Get-Content $folderFile -Raw | ConvertFrom-Json
+    if ($saved.parents.alpha -ne 'beta' -or $saved.parents.child -ne 'alpha') { throw 'Folder subtree did not move.' }
+    Save-Drag '04-folder-into-expanded-folder' 'Expand Drafts' (Center-Of 'Collapse Archive')
+    if ((Get-Content $folderFile -Raw | ConvertFrom-Json).parents.child -ne 'beta') { throw 'Drafts did not move to Archive.' }
+    Save-Drag '05-cancel-folder-drop' 'Collapse Research' @(($client.Left+450*$scale),($client.Top+30*$scale))
+    if ((Get-Content $folderFile -Raw | ConvertFrom-Json).parents.alpha -ne 'beta') { throw 'Canceled drop changed folders.' }
 } finally {
-    if ($null -eq $original) { Remove-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -ErrorAction SilentlyContinue }
-    else { Set-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -Value $original }
-    if ($oldDpi -ne [IntPtr]::Zero) { [RefractCaptureWindow]::SetThreadDpiAwarenessContext($oldDpi) | Out-Null }
+    if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+    [RefractCaptureWindow]::SetThreadDpiAwarenessContext($oldDpi) | Out-Null
 }
