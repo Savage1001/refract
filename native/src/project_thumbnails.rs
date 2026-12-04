@@ -83,9 +83,14 @@ impl ProjectThumbnails {
             .map(|thumbnail| thumbnail.image.clone())
     }
 
-    pub(super) fn image(&self, id: &str, grid: bool, palette: Palette) -> Option<impl IntoElement> {
+    pub(super) fn image(
+        &self,
+        id: &str,
+        grid_mix: f32,
+        palette: Palette,
+    ) -> Option<impl IntoElement> {
         let thumbnail = self.entries.get(id)?;
-        let (width, height) = if grid { (44., 60.) } else { (38., 48.) };
+        let (width, height) = (38. + 6. * grid_mix, 48. + 12. * grid_mix);
         let dimensions = thumbnail.image.size(0);
         let aspect = dimensions.height.0 as f32 / dimensions.width.0 as f32;
         let content_height = ((width - 2.) * aspect).min(height - 2.);
