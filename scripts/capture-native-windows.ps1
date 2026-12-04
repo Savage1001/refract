@@ -261,7 +261,7 @@ New-Item -ItemType Directory -Path $project,$OutputDirectory -Force | Out-Null
 @{ id=$projectId; name='Sample manuscript'; rootFile='main.tex' } | ConvertTo-Json | Set-Content "$project/.refract.json" -Encoding Ascii
 Copy-Item 'test/fixtures/parity-document.tex' "$project/main.tex"
 $folderFile = Join-Path $fixture '.refract-native-project-folders.json'
-@{ names=@{ alpha='Research'; beta='Archive'; child='Drafts' }; parents=@{ child='alpha' }; members=@{ $projectId='alpha' }; order=@('alpha','beta','child') } |
+@{ names=@{ alpha='Research'; beta='Archive'; child='Drafts'; notes='Notes' }; parents=@{ child='alpha' }; members=@{ $projectId='alpha' }; order=@('alpha','beta','child','notes') } |
     ConvertTo-Json | Set-Content $folderFile -Encoding Ascii
 function Find-Control($label) {
     $filter = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $label)
@@ -289,6 +289,10 @@ function Save-Drag($name,$label,$target) {
     $y = $source.Top + $source.Height / 2
     Set-Pointer $x $y
     $video = Join-Path $OutputDirectory "$name.mp4"
+    if (!(Get-Command ffmpeg.exe -ErrorAction SilentlyContinue)) {
+        throw 'FFmpeg is unavailable on the runner.'
+    }
+    if (!(Test-ClientVisible $window $client)) { throw 'The capture window is obstructed.' }
     $ffmpeg = (Get-Command ffmpeg.exe).Source
     $width = $client.Width - ($client.Width % 2)
     $height = $client.Height - ($client.Height % 2)
@@ -340,6 +344,12 @@ try {
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).parents.child -ne 'beta') { throw 'Drafts did not move to Archive.' }
     Save-Drag '05-cancel-folder-drop' 'Collapse Research' @(($client.Left+450*$scale),($client.Top+30*$scale))
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).parents.alpha -ne 'beta') { throw 'Canceled drop changed folders.' }
+    Save-Drag '06-reject-folder-cycle' 'Collapse Archive' (Center-Of 'Collapse Research')
+    if ((Get-Content $folderFile -Raw | ConvertFrom-Json).parents.beta) { throw 'Cycle drop changed folders.' }
+    $notes = Find-Control 'Expand Notes'
+    Save-Drag '07-reorder-root-folders' 'Collapse Archive' @(($notes.Left+35*$scale),($notes.Top-4*$scale))
+    $order = (Get-Content $folderFile -Raw | ConvertFrom-Json).order
+    if ([array]::IndexOf($order, 'beta') -lt [array]::IndexOf($order, 'notes')) { throw 'Root folders did not reorder.' }
 } finally {
     if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
     [RefractCaptureWindow]::SetThreadDpiAwarenessContext($oldDpi) | Out-Null

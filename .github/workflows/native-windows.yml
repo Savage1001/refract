@@ -74,7 +74,7 @@ jobs:
         id: desktop-capture
         if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
         working-directory: .
-        shell: pwsh
+        shell: powershell
         timeout-minutes: 5
         run: ./scripts/capture-native-windows.ps1 -OutputDirectory "$env:RUNNER_TEMP/refract-window-captures/desktop"
       - name: Upload desktop captures
