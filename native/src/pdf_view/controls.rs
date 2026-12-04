@@ -95,6 +95,7 @@ fn page_number_width(count: usize) -> f32 {
     (count.max(1).ilog10() + 1) as f32 * 8. + 16.
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PageNumberMotion {
     start: Instant,
     from: f32,
@@ -123,7 +124,10 @@ impl PdfViewport {
             let from = previous
                 .and_then(|motion| motion.width(start))
                 .unwrap_or(from);
-            self.page_number_motion = Some(PageNumberMotion { start, from, to });
+            if from != to {
+                self.page_number_motion
+                    .set(Some(PageNumberMotion { start, from, to }));
+            }
         }
     }
 }
@@ -519,14 +523,17 @@ impl Library {
         };
         let width = view
             .page_number_motion
-            .as_ref()
-            .filter(|_| !cx.reduce_motion() && window.is_visible())
+            .get()
+            .filter(|motion| !cx.reduce_motion() && window.is_visible() && motion.to == target)
             .and_then(|motion| motion.width(cx.background_executor().now()))
             .map(|width| {
                 window.request_animation_frame();
                 width
             })
-            .unwrap_or(target);
+            .unwrap_or_else(|| {
+                view.page_number_motion.set(None);
+                target
+            });
         if let Some(edit) = &view.page_edit {
             return div()
                 .key_context("RefractPdfPage")
@@ -839,6 +846,18 @@ mod tests {
         assert!(editing.size.width > compact.size.width);
         assert!(editing.size.width < px(PAGE_EDIT_WIDTH));
         assert_eq!(cx.debug_bounds("pdf-next").unwrap(), next_button);
+        cx.update(|_, app| app.set_reduce_motion(true));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("pdf-page-edit").unwrap().size.width,
+            px(PAGE_EDIT_WIDTH)
+        );
+        cx.update(|_, app| app.set_reduce_motion(false));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("pdf-page-edit").unwrap().size.width,
+            px(PAGE_EDIT_WIDTH)
+        );
         cx.simulate_input("0");
         cx.simulate_keystrokes("enter");
         cx.update(|_, app| {

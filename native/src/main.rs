@@ -346,7 +346,9 @@ impl Library {
             .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
-                let folder_slide = view.catalog.folder_slide.get_mut().take().is_some();
+                let slides = view.catalog.folder_slides.get_mut();
+                let folder_slide = !slides.is_empty();
+                slides.clear();
                 if view.settle_sidebar_disclosure() || folder_slide {
                     cx.notify();
                 }
@@ -458,7 +460,7 @@ impl Library {
         self.project_list_fade.stop();
         self.project_view_slide.set(None);
         self.project_card_origins.clear();
-        self.catalog.folder_slide.get_mut().take();
+        self.catalog.folder_slides.get_mut().clear();
         self.thumbnails.cancel();
         self.project_menu = None;
         self.entry_menu = None;
@@ -1908,10 +1910,10 @@ impl Library {
                 },
             ))
             .capture_any_mouse_down(cx.listener(|library, event: &gpui::MouseDownEvent, _, _| {
-                if event.button == gpui::MouseButton::Left
-                    && let Some(slide) = library.catalog.folder_slide.get_mut()
-                {
-                    slide.hold();
+                if event.button == gpui::MouseButton::Left {
+                    for slide in library.catalog.folder_slides.get_mut().values_mut() {
+                        slide.hold();
+                    }
                 }
             }))
             .capture_any_mouse_up(cx.listener(|library, event: &gpui::MouseUpEvent, _, cx| {
@@ -2187,6 +2189,11 @@ impl Library {
         } else {
             0.
         };
+        if let Some(slide) = self.project_view_slide.get() {
+            self.project_card_bounds
+                .rendered_mix
+                .set(slide.cards_fraction(cx.background_executor().now()));
+        }
         let offset = position * (PROJECT_VIEW_WIDTH + PROJECT_VIEW_GAP);
         div()
             .p(px(2.))
@@ -2266,13 +2273,11 @@ impl Library {
     }
 
     fn resume_project_folder_slide(&mut self, cx: &mut Context<Self>) {
-        if self
-            .catalog
-            .folder_slide
-            .get_mut()
-            .as_mut()
-            .is_some_and(|slide| slide.resume(cx))
-        {
+        let mut resumed = false;
+        for slide in self.catalog.folder_slides.get_mut().values_mut() {
+            resumed |= slide.resume(cx);
+        }
+        if resumed {
             cx.notify();
         }
     }
@@ -2293,20 +2298,21 @@ impl Library {
 
     fn change_library_view(&mut self, grid: bool, window: &Window, cx: &mut Context<Self>) {
         if self.catalog.is_grid() != grid {
-            self.catalog.folder_slide.get_mut().take();
+            self.catalog.folder_slides.get_mut().clear();
             let slide = if !cx.reduce_motion() && window.is_visible() {
                 let now = cx.background_executor().now();
                 let previous = if grid { 0. } else { 1. };
+                let cards_from = self
+                    .project_view_slide
+                    .get()
+                    .map_or(previous, |_| self.project_card_bounds.rendered_mix.get());
                 let highlight_from = self
                     .project_view_slide_position(window, cx)
                     .unwrap_or(previous);
                 Some(ProjectViewSlide {
                     start: now,
                     highlight_from,
-                    cards_from: self
-                        .project_view_slide
-                        .get()
-                        .map_or(previous, |slide| slide.cards_fraction(now)),
+                    cards_from,
                     grid,
                 })
             } else {
@@ -2337,7 +2343,7 @@ impl Library {
         }
         let key = CardKey::Project(project.id.clone());
         let motion = self
-            .project_card_motion(&key, cx)
+            .project_card_motion(&key)
             .map(|(progress, morph, from)| {
                 (
                     progress,
@@ -2365,11 +2371,10 @@ impl Library {
     fn project_card_motion(
         &self,
         key: &CardKey,
-        cx: &App,
     ) -> Option<(ProjectCardMorph, ProjectCardMorph, Bounds<Pixels>)> {
         let slide = self.project_view_slide.get()?;
         let from = *self.project_card_origins.get(key)?;
-        let mix = slide.cards_fraction(cx.background_executor().now());
+        let mix = self.project_card_bounds.rendered_mix.get();
         let (progress, morph) = ProjectCardMorph::between(slide.cards_from, mix, slide.target());
         Some((progress, morph, from))
     }
