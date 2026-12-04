@@ -136,13 +136,9 @@ impl Pickup {
             1.
         };
         let eased = ease_out(t);
-        let initial = point(
-            (-self.offset.x).max(px(-56.)),
-            (-self.offset.y).max(px(-24.)),
-        );
         let attached = point(px(10.), px(10.));
         let scale = 0.73 + 0.27 * eased;
-        let origin = cursor + initial + (attached - initial) * eased;
+        let origin = cursor + attached * eased;
         let visible_origin = point(
             origin
                 .x
@@ -182,7 +178,7 @@ pub(super) struct ProjectLanding {
     card: DragCard,
     start: Instant,
     from: Point<Pixels>,
-    pub(super) folder: String,
+    pub(super) folder: Option<String>,
     release: Point<Pixels>,
     scale: f32,
     opacity: f32,
@@ -192,7 +188,7 @@ impl ProjectLanding {
     pub(super) fn new(
         drag: &ProjectDrag,
         window: &Window,
-        folder: String,
+        folder: Option<String>,
         now: Instant,
     ) -> Option<Self> {
         let cursor = window.mouse_position();
