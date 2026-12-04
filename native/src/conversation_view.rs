@@ -1435,7 +1435,7 @@ impl Library {
                     let press_y = grab_y.clone();
                     let library = cx.entity().downgrade();
                     button
-                        .cursor_grab()
+                        .cursor(crate::grab_cursor())
                         .on_mouse_down(MouseButton::Left, move |event, _, _| {
                             press_y.set(
                                 event.position.y
@@ -2513,6 +2513,15 @@ mod tests {
         let target = target + point(px(24.), px(0.));
         cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let expected_cursor = if cfg!(windows) {
+            gpui::CursorStyle::PointingHand
+        } else {
+            gpui::CursorStyle::OpenHand
+        };
+        assert_eq!(
+            cx.update(|_, app| app.active_drag_cursor_style()),
+            Some(expected_cursor),
+        );
         let lifted = cx.debug_bounds(row_selector).unwrap();
         assert_eq!(lifted.left(), original.left());
         assert_eq!(lifted.size, original.size);

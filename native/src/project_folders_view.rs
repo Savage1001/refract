@@ -925,7 +925,7 @@ impl Library {
                                 button("Open folder", palette)
                                     .debug_selector(|| "project-folder-toggle".into())
                                     .tab_stop(live)
-                                    .cursor_grab()
+                                    .cursor(crate::grab_cursor())
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(
