@@ -1,5 +1,5 @@
 use super::{
-    Library, Palette, Selection,
+    Library, Palette, Selection, desktop_scrollbar,
     sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarGeometry, disclosure_chevron},
 };
 use crate::math_image::{self, MathImage};
@@ -8,7 +8,10 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Task,
     Window, div, img, point, prelude::*, px, rgb,
 };
-use gpui_component::input::{EditorState, RopeExt};
+use gpui_component::{
+    input::{EditorState, RopeExt},
+    scroll::ScrollbarAxis,
+};
 use katex_native::katex::KatexContext;
 use refract_native::outline::{TitlePart, sections, title_parts};
 use std::{
@@ -405,7 +408,18 @@ impl Library {
                             .child(list),
                     )
                 } else {
-                    panel.child(list)
+                    panel.child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .min_h(px(0.))
+                            .child(list)
+                            .child(
+                                desktop_scrollbar(&outline.scroll, palette)
+                                    .axis(ScrollbarAxis::Vertical),
+                            ),
+                    )
                 }
             })
     }
