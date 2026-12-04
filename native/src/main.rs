@@ -3164,21 +3164,80 @@ impl Library {
             .id("file-tree")
             .track_scroll(&self.outline.file_scroll)
             .flex_1()
-            .min_h(px(48.))
-            .pt(px(10.))
+            .min_h(px(0.))
             .overflow_y_scroll()
             .on_scroll(cx.listener(|view, _, _, cx| {
                 if view.settle_sidebar_disclosure() {
                     cx.notify();
                 }
             }));
-        match &selection.tree {
-            None => tree.child(div().text_color(rgb(palette.muted)).child("Loading files…")),
-            Some(Err(error)) => tree.child(format!("Couldn’t list project files: {error}")),
+        let root = Self::file_tree_drop_target(
+            div()
+                .id("file-tree-root")
+                .debug_selector(|| "file-tree-root".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h(px(31.5))
+                .px_2()
+                .rounded(px(5.))
+                .text_size(px(13.))
+                .text_color(rgb(palette.muted))
+                .child(svg().path("refract/folder.svg").size(px(15.)))
+                .child("Project files"),
+            selection,
+            SharedString::default(),
+            Rc::new(Cell::default()),
+            palette,
+            cx,
+        );
+        let tree = match &selection.tree {
+            None => tree.child(div().text_color(rgb(palette.muted)).child("Loading files?")),
+            Some(Err(error)) => tree.child(format!("Couldn?t list project files: {error}")),
             Some(Ok(entries)) => tree.children(entries.iter().map(|entry| {
                 Self::file_tree_entry(entry, selection, palette, 0, disclosure, true, cx)
             })),
-        }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(48.))
+            .pt(px(10.))
+            .child(root)
+            .child(tree)
+    }
+
+    fn file_tree_drop_target(
+        row: gpui::Stateful<gpui::Div>,
+        selection: &Selection,
+        target: SharedString,
+        bottom: Rc<Cell<Pixels>>,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let project = selection.project.id.clone();
+        let eligible_target = target.clone();
+        row.can_drop(move |value, _, _| {
+            value.downcast_ref::<FileTreeDrag>().is_some_and(|drag| {
+                drag.project == project && drag.destination(&eligible_target).is_some()
+            })
+        })
+        .drag_over::<FileTreeDrag>(move |style, _, _, _| {
+            style.bg(rgb(palette.selection)).shadow(vec![BoxShadow {
+                inset: true,
+                color: rgb(palette.accent).into(),
+                offset: point(px(2.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+            }])
+        })
+        .on_drop(
+            cx.listener(move |library, drag: &FileTreeDrag, window, cx| {
+                library.drop_file_tree_entry(drag, &target, bottom.get(), window, cx);
+            }),
+        )
     }
 
     fn file_tree_entry(
@@ -3305,52 +3364,25 @@ impl Library {
             let drag = FileTreeDrag {
                 project: selection.project.id.clone(),
                 path: path.clone(),
-                name: entry.name.clone(),
+                preview: project_drag::ProjectDrag::for_entry(entry, thumbnail.cloned(), palette),
                 is_folder,
             };
             let row = row
                 .cursor(grab_cursor())
-                .on_drag(drag, |drag, _, _, cx| {
-                    cx.new(|_| project_folders_view::FileDragPreview(drag.name.clone()))
+                .on_drag(drag, |drag, offset, _, cx| {
+                    let now = cx.background_executor().now();
+                    let animate = !cx.reduce_motion();
+                    cx.new(|_| drag.preview.lift(offset, now, animate))
                 })
                 .when(is_folder, |row| {
-                    let target = path.clone();
-                    let drop_bottom = row_bottom.clone();
-                    let drop_target = target.clone();
-                    let target_project = selection.project.id.clone();
-                    row.can_drop(move |value, _, _| {
-                        value.downcast_ref::<FileTreeDrag>().is_some_and(|drag| {
-                            drag.project == target_project
-                                && drag.path != drop_target
-                                && !drop_target
-                                    .strip_prefix(drag.path.as_ref())
-                                    .is_some_and(|suffix| suffix.starts_with('/'))
-                                && !drag
-                                    .path
-                                    .rsplit_once('/')
-                                    .is_some_and(|(parent, _)| parent == drop_target.as_ref())
-                        })
-                    })
-                    .drag_over::<FileTreeDrag>(move |style, _, _, _| {
-                        style.bg(rgb(palette.selection)).shadow(vec![BoxShadow {
-                            inset: true,
-                            color: rgb(palette.accent).into(),
-                            offset: point(px(2.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(0.),
-                        }])
-                    })
-                    .on_drop(cx.listener(
-                        move |library, drag: &FileTreeDrag, window, cx| {
-                            library.drop_file_tree_entry(
-                                drag,
-                                &target,
-                                drop_bottom.get(),
-                                window,
-                                cx,
-                            );
-                        },
-                    ))
+                    Self::file_tree_drop_target(
+                        row,
+                        selection,
+                        path.clone(),
+                        row_bottom.clone(),
+                        palette,
+                        cx,
+                    )
                 })
                 .tab_index(1)
                 .role(gpui::Role::Button)
@@ -3740,12 +3772,31 @@ fn tool_heading(text: &'static str) -> impl gpui::IntoElement {
         .child(tracked_label::tracked_label(text, -0.02))
 }
 
-#[derive(Clone)]
 struct FileTreeDrag {
     project: String,
     path: SharedString,
-    name: String,
+    preview: project_drag::ProjectDrag,
     is_folder: bool,
+}
+
+impl FileTreeDrag {
+    fn destination(&self, target: &str) -> Option<String> {
+        let source = self.path.as_ref();
+        let (parent, name) = source.rsplit_once('/').unwrap_or(("", source));
+        if parent == target
+            || target == source
+            || target
+                .strip_prefix(source)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return None;
+        }
+        Some(if target.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{target}/{name}")
+        })
+    }
 }
 
 fn file_tree_row_height(folder: bool, thumbnail: bool) -> Pixels {

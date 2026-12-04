@@ -541,8 +541,16 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         let source = drag.path.as_ref();
-        let name = source.rsplit('/').next().unwrap_or(source);
-        let destination = format!("{target}/{name}");
+        if !self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.project.id == drag.project)
+        {
+            return;
+        }
+        let Some(destination) = drag.destination(target) else {
+            return;
+        };
         let kind = if drag.is_folder {
             ProjectEntryKind::Folder
         } else {
@@ -773,7 +781,7 @@ mod tests {
     use std::fs;
 
     #[gpui::test]
-    fn dragging_file_tree_entries_moves_them_into_folders(cx: &mut TestAppContext) {
+    fn dragging_file_tree_entries_moves_them_between_folders_and_root(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -824,6 +832,27 @@ mod tests {
         assert!(!folder.join("main.tex").exists());
         assert!(folder.join("archive/sections/main.tex").is_file());
         assert!(cx.debug_bounds("tree/archive/sections/main.tex").is_some());
+
+        for (path, selector) in [
+            (
+                "archive/sections/main.tex",
+                "tree/archive/sections/main.tex",
+            ),
+            ("archive/sections", "tree/archive/sections"),
+        ] {
+            let start = cx.debug_bounds(selector).unwrap().center();
+            let end = cx.debug_bounds("file-tree-root").unwrap().center();
+            cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::none());
+            cx.refresh().unwrap();
+            cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            cx.refresh().unwrap();
+            assert!(!folder.join(path).exists());
+        }
+        assert!(folder.join("main.tex").is_file());
+        assert!(folder.join("sections/intro.tex").is_file());
+        assert_eq!(list_projects(&projects).unwrap()[0].root_file(), "main.tex");
     }
 
     #[gpui::test]
