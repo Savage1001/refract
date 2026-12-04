@@ -300,10 +300,18 @@ function Save-Drag($name,$label,$target) {
     Start-Sleep -Milliseconds 750
     [RefractCaptureWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     try {
-        for ($i=1; $i -le 24; $i++) {
-            $t = $i/24.0
-            Set-Pointer ($x + ($target[0]-$x)*$t) ($y + ($target[1]-$y)*$t)
-            Start-Sleep -Milliseconds 17
+        if ($name -like '01-*') {
+            # Cross the folder rows in one event so their temporary previews
+            # do not cover the blank library area being targeted.
+            Set-Pointer ($x+18*$scale) $y
+            Start-Sleep -Milliseconds 180
+            Set-Pointer $target[0] $target[1]
+        } else {
+            for ($i=1; $i -le 24; $i++) {
+                $t = $i/24.0
+                Set-Pointer ($x + ($target[0]-$x)*$t) ($y + ($target[1]-$y)*$t)
+                Start-Sleep -Milliseconds 17
+            }
         }
         Start-Sleep -Milliseconds 350
     } finally {
@@ -332,7 +340,7 @@ try {
     $scale = [RefractCaptureWindow]::GetDpiForWindow($window) / 96.0
     $client = Set-ClientSize $window ([int](900*$scale)) ([int](650*$scale))
     Click-Control 'Expand Research'
-    Save-Drag '01-project-out-of-folder' 'Open Sample manuscript' @(($client.Left+450*$scale),($client.Top+580*$scale))
+    Save-Drag '01-project-out-of-folder' 'Open Sample manuscript' @(($client.Left+450*$scale),($client.Bottom-8*$scale))
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).members.$projectId) { throw 'Project did not move to library.' }
     Save-Drag '02-project-into-collapsed-folder' 'Open Sample manuscript' (Center-Of 'Expand Archive')
     if ((Get-Content $folderFile -Raw | ConvertFrom-Json).members.$projectId -ne 'beta') { throw 'Project did not move to Archive.' }
