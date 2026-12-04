@@ -2434,7 +2434,7 @@ impl Library {
         .role(gpui::Role::Button)
         .aria_label(format!("Open {}", project.name))
         .track_focus(&self.project_focus[&project.id].open)
-        .cursor_pointer()
+        .cursor(grab_cursor())
         .when(self.keyboard_focus, |row| {
             row.focus(move |style| style.border_color(rgb(palette.focus)))
         })
@@ -3128,7 +3128,7 @@ impl Library {
                 is_folder,
             };
             let row = row
-                .cursor_grab()
+                .cursor(grab_cursor())
                 .on_drag(drag, |drag, _, _, cx| {
                     cx.new(|_| project_folders_view::FileDragPreview(drag.name.clone()))
                 })
@@ -3496,6 +3496,15 @@ impl Library {
                 .pt(px(top_inset))
                 .child(preview),
         )
+    }
+}
+
+fn grab_cursor() -> gpui::CursorStyle {
+    // GPUI's Windows backend falls back to the arrow for OpenHand.
+    if cfg!(windows) {
+        gpui::CursorStyle::PointingHand
+    } else {
+        gpui::CursorStyle::OpenHand
     }
 }
 
