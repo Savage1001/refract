@@ -1,6 +1,9 @@
 use super::{
     Library, Palette,
-    project_drag::{ProjectDrag, ProjectLanding},
+    project_drag::{
+        ProjectDrag, ProjectDropPreview, ProjectDropTarget, ProjectHover, ProjectLanding,
+        ProjectLift,
+    },
     project_management_view::project_menu_item,
     sidebar_disclosure::rotating_chevron,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
@@ -589,78 +592,209 @@ impl Library {
         saved
     }
 
-    fn drop_project(
-        &mut self,
-        drag: &ProjectDrag,
-        folder: Option<String>,
+    fn project_drop_target(
+        &self,
+        lift: &ProjectLift,
+        query: &str,
         window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.move_project_to_folder(&drag.id, folder.clone(), window, cx) && !cx.reduce_motion()
+    ) -> Option<ProjectDropTarget> {
+        let pointer = window.mouse_position();
+        let scroll = self.project_scroll.offset();
+        let mut hover = lift.hover.borrow_mut();
+        let previous = hover.as_ref().filter(|previous| previous.scroll == scroll);
+        let area = self.catalog.project_drop_area.get();
+        let folders = self.catalog.folder_bounds.borrow();
+        let visible = |path: &[&str]| {
+            !query.is_empty()
+                || path
+                    .iter()
+                    .take(path.len().saturating_sub(1))
+                    .all(|ancestor| {
+                        self.catalog.expanded_folders.contains(*ancestor)
+                            && folders
+                                .get(*ancestor)
+                                .is_some_and(|bounds| bounds.contains(&pointer))
+                    })
+        };
+        let target = if pointer.x < area.left()
+            || pointer.x >= area.right()
+            || pointer.y < area.top().max(px(super::WORKSPACE_HEADER_HEIGHT))
+            || pointer.y >= window.viewport_size().height
         {
-            self.catalog.project_landing =
-                ProjectLanding::new(drag, window, folder, cx.background_executor().now());
+            None
+        } else if let Some(previous) = previous
+            && match &previous.target {
+                Some(ProjectDropTarget::Folder(folder)) => {
+                    visible(&self.catalog.folders.folder_path(folder))
+                }
+                _ => true,
+            }
+            && (pointer == previous.pointer
+                || (self.catalog.project_drop_slot.get().is_some_and(|slot| {
+                    (pointer - previous.entry).magnitude() <= 12. || slot.contains(&pointer)
+                })))
+        {
+            // Keep the target through small pointer movements when the source shrinks
+            // and moves the destination away from the original hit.
+            previous.target.clone()
+        } else {
+            Some(
+                folders
+                    .iter()
+                    .filter_map(|(id, bounds)| {
+                        if !bounds.contains(&pointer) {
+                            return None;
+                        }
+                        let path = self.catalog.folders.folder_path(id);
+                        visible(&path).then_some((path.len(), id))
+                    })
+                    .max_by_key(|(depth, _)| *depth)
+                    .map_or(ProjectDropTarget::Library, |(_, id)| {
+                        ProjectDropTarget::Folder(id.clone())
+                    }),
+            )
+        };
+
+        let entry = previous
+            .filter(|previous| previous.target == target)
+            .map_or(pointer, |previous| previous.entry);
+        if hover.as_ref().and_then(|previous| previous.target.as_ref()) != target.as_ref() {
+            self.catalog.project_drop_slot.set(None);
+        }
+        *hover = Some(ProjectHover {
+            pointer,
+            scroll,
+            entry,
+            target: target.clone(),
+        });
+        target
+    }
+
+    fn project_target_changes_membership(&self, id: &str, target: &ProjectDropTarget) -> bool {
+        let current = self.catalog.folders.members.get(id);
+        match target {
+            ProjectDropTarget::Library => current.is_some(),
+            ProjectDropTarget::Folder(folder) => current != Some(folder),
         }
     }
 
-    pub(super) fn project_root_drop_target(
+    pub(super) fn project_drop_preview(
         &self,
+        query: &str,
+        window: &Window,
+        cx: &App,
+    ) -> Option<ProjectDropPreview> {
+        if let Some(landing) = &self.catalog.project_landing {
+            return Some(landing.preview.clone());
+        }
+        let lift = self
+            .catalog
+            .project_lift
+            .upgrade()
+            .filter(|_| cx.has_active_drag())?;
+        let target = self.project_drop_target(&lift, query, window)?;
+        self.project_target_changes_membership(&lift.id, &target)
+            .then(|| ProjectDropPreview {
+                id: lift.id.clone(),
+                target,
+            })
+    }
+
+    pub(super) fn finish_project_drag(
+        &mut self,
+        drag: &ProjectDrag,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lift) = self
+            .catalog
+            .project_lift
+            .upgrade()
+            .filter(|lift| lift.id == drag.id)
+        else {
+            return;
+        };
+        let query = self.project_query.read(cx).value().to_lowercase();
+        let Some(target) = self.project_drop_target(&lift, &query, window) else {
+            return;
+        };
+        let changed = self.project_target_changes_membership(&drag.id, &target);
+        let folder = match &target {
+            ProjectDropTarget::Folder(folder) => Some(folder.clone()),
+            ProjectDropTarget::Library if changed => None,
+            ProjectDropTarget::Library => return,
+        };
+        let preview_expanded = changed
+            && folder.as_ref().is_some_and(|folder| {
+                query.is_empty() && !self.catalog.expanded_folders.contains(folder)
+            });
+        if self.move_project_to_folder(&drag.id, folder, window, cx) && changed {
+            if preview_expanded {
+                // Its body already opened to display the insertion slot.
+                self.catalog.folder_slide.get_mut().take();
+            }
+            if !cx.reduce_motion() {
+                self.catalog.project_landing =
+                    ProjectLanding::new(drag, window, target, cx.background_executor().now());
+            }
+        }
+    }
+
+    pub(super) fn project_scope_rows(
+        &self,
+        projects: &[&Project],
+        folder: Option<&str>,
+        searching: bool,
+        show_date: bool,
+        expanded: Option<bool>,
+        preview: Option<&ProjectDropPreview>,
         palette: Palette,
         cx: &Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let dragging_from_folder = cx.has_active_drag()
-            && self
-                .catalog
-                .project_drag_from_folder
-                .as_ref()
-                .and_then(|preview| preview.upgrade())
-                .is_some();
-        let landing_at_root = self
-            .catalog
-            .project_landing
-            .as_ref()
-            .is_some_and(|landing| landing.folder.is_none());
-        (dragging_from_folder || landing_at_root).then(|| {
-            div()
-                .absolute()
-                .bottom(px(20.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("move-project-out-drop")
-                        .debug_selector(|| "move-project-out-drop".into())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(rgb(palette.input_border))
-                        .bg(rgb(palette.surface))
-                        .shadow_md()
-                        .child(
-                            svg()
-                                .path("refract/folder.svg")
-                                .size(px(16.))
-                                .text_color(rgb(palette.muted)),
-                        )
-                        .child("Move out of folder")
-                        .drag_over::<ProjectDrag>(move |style, _, _, _| {
-                            style
-                                .bg(rgb(palette.selection))
-                                .border_color(rgb(palette.focus))
-                        })
-                        .on_drop(cx.listener(|library, drag: &ProjectDrag, window, cx| {
-                            if library.catalog.folders.members.contains_key(&drag.id) {
-                                library.drop_project(drag, None, window, cx);
-                            }
-                        })),
-                )
-        })
+    ) -> Vec<AnyElement> {
+        let grid = self.catalog.is_grid();
+        let destination = preview.is_some_and(|preview| match &preview.target {
+            ProjectDropTarget::Library => folder.is_none(),
+            ProjectDropTarget::Folder(target) => folder == Some(target.as_str()),
+        });
+        projects
+            .iter()
+            .filter_map(|project| {
+                if preview.is_some_and(|preview| preview.id == project.id) {
+                    return destination.then(|| {
+                        let slot = self.catalog.project_drop_slot.clone();
+                        div()
+                            .debug_selector(|| "project-drop-slot".into())
+                            .relative()
+                            .min_h(super::project_tile_height(grid))
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(palette.accent).opacity(0.55))
+                            .bg(rgb(palette.accent).opacity(0.09))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| slot.set(Some(bounds)),
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .into_any_element()
+                    });
+                }
+                let member = self
+                    .catalog
+                    .folders
+                    .members
+                    .get(&project.id)
+                    .map(String::as_str);
+                (if searching {
+                    folder.is_none()
+                } else {
+                    member == folder
+                })
+                .then(|| self.project_row(project, show_date, expanded, palette, cx))
+            })
+            .collect()
     }
 
     fn reveal_project_folder(&mut self, id: &str, window: &Window, cx: &App) {
@@ -715,6 +849,7 @@ impl Library {
         columns: u16,
         palette: Palette,
         window: &Window,
+        project_preview: Option<&ProjectDropPreview>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let mut active = self.catalog.folder_slide.borrow_mut();
@@ -779,6 +914,7 @@ impl Library {
             slide,
             nesting_target,
             window,
+            project_preview,
             cx,
         );
         if slide.is_none() {
@@ -799,6 +935,7 @@ impl Library {
         slide: Option<(&ProjectFolderSlide, f32)>,
         nesting_target: Option<&str>,
         window: &Window,
+        project_preview: Option<&ProjectDropPreview>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let lift = self.catalog.folder_lift.upgrade();
@@ -866,10 +1003,12 @@ impl Library {
                         .all(|ancestor| self.catalog.expanded_folders.contains(ancestor));
                 let expanded = query.is_empty() && self.catalog.expanded_folders.contains(id);
                 let frame = slide.filter(|(slide, _)| slide.folder == *id);
-                let body_visible = expanded || frame.is_some();
+                let project_hovered = project_preview.is_some_and(|preview| {
+                    matches!(&preview.target, ProjectDropTarget::Folder(folder) if folder == id)
+                });
+                let body_visible = expanded || frame.is_some() || project_hovered;
                 let openness = frame.map_or(if expanded { 1. } else { 0. }, |(_, value)| value);
                 let toggle = id.clone();
-                let drop_folder = id.clone();
                 let bounds = Rc::new(Cell::new(Bounds::default()));
                 let card_bounds = bounds.clone();
                 let measured = self.catalog.folder_bounds.clone();
@@ -970,19 +1109,6 @@ impl Library {
                                             cx.new(|_| FolderDragView { _lift: lift })
                                         }
                                     })
-                                    .drag_over::<ProjectDrag>(move |style, _, _, _| {
-                                        style.bg(rgb(palette.selection))
-                                    })
-                                    .on_drop(cx.listener(
-                                        move |library, drag: &ProjectDrag, window, cx| {
-                                            library.drop_project(
-                                                drag,
-                                                Some(drop_folder.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    ))
                                     .aria_label(if expanded {
                                         format!("Collapse {name}")
                                     } else {
@@ -1089,36 +1215,32 @@ impl Library {
                                                 .pr_3()
                                                 .py_3()
                                         })
-                                        .children(self.project_folder_level(
-                                            Some(id.as_str()),
-                                            folders,
+                                        .when(query.is_empty(), |body| {
+                                            body.children(self.project_folder_level(
+                                                Some(id.as_str()),
+                                                folders,
+                                                projects,
+                                                query,
+                                                show_date,
+                                                columns,
+                                                palette,
+                                                slide,
+                                                nesting_target,
+                                                window,
+                                                project_preview,
+                                                cx,
+                                            ))
+                                        })
+                                        .children(self.project_scope_rows(
                                             projects,
-                                            query,
+                                            Some(id.as_str()),
+                                            !query.is_empty(),
                                             show_date,
-                                            columns,
+                                            Some(live && expanded),
+                                            project_preview,
                                             palette,
-                                            slide,
-                                            nesting_target,
-                                            window,
                                             cx,
-                                        ))
-                                        .children(
-                                            projects
-                                                .iter()
-                                                .filter(|project| {
-                                                    self.catalog.folders.members.get(&project.id)
-                                                        == Some(id)
-                                                })
-                                                .map(|project| {
-                                                    self.project_row(
-                                                        project,
-                                                        show_date,
-                                                        Some(live && expanded),
-                                                        palette,
-                                                        cx,
-                                                    )
-                                                }),
-                                        ),
+                                        )),
                                 ),
                         )
                     });
@@ -1766,11 +1888,13 @@ mod tests {
         let pickup = start + point(px(12.), px(0.));
         let folder =
             cx.update(|_, app| library.read(app).catalog.folder_headers.borrow()["papers"]);
+        let source = cx.debug_bounds("project-folder-card/drafts").unwrap();
+        assert!(cx.debug_bounds("project-folder-body/papers").is_none());
         let target = point(folder.left() + px(90.), folder.center().y);
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(pickup, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
-        assert!(cx.debug_bounds("move-project-out-drop").is_some());
+        assert!(cx.debug_bounds("project-drop-slot").is_none());
         let lifted = cx.debug_bounds("project-drag-card").unwrap();
         assert!(lifted.size.width < px(180.));
         assert!((lifted.origin - pickup).magnitude() < 1.);
@@ -1783,6 +1907,20 @@ mod tests {
         let over_folder = cx.debug_bounds("project-drag-card").unwrap();
         assert!((over_folder.origin - target - point(px(10.), px(10.))).magnitude() < 1.);
 
+        let slot = cx.debug_bounds("project-drop-slot").unwrap();
+        let body = cx.debug_bounds("project-folder-body/papers").unwrap();
+        assert!(body.contains(&slot.center()));
+        assert!(
+            cx.debug_bounds("project-folder-card/drafts")
+                .unwrap()
+                .size
+                .height
+                < source.size.height
+        );
+        assert_eq!(
+            ProjectFolders::read(&projects).members[&project.id],
+            "drafts"
+        );
         cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert_eq!(cx.debug_bounds("project-drag-card"), Some(over_folder));
@@ -1793,14 +1931,13 @@ mod tests {
         advance(cx, Duration::from_millis(90));
         let landing = cx.debug_bounds("project-drag-card").unwrap();
         assert!(landing.size.width < over_folder.size.width);
-        assert!(landing.center().x < over_folder.center().x);
-        let header =
-            cx.update(|_, app| library.read(app).catalog.folder_headers.borrow()["papers"]);
-        assert!(header.center().y < folder.center().y);
-        assert!(landing.center().y < folder.top());
+        assert!(
+            (landing.center() - slot.center()).magnitude()
+                < (over_folder.center() - slot.center()).magnitude()
+        );
         advance(cx, Duration::from_millis(160));
         assert!(cx.debug_bounds("project-drag-card").is_none());
-        assert!(cx.debug_bounds("move-project-out-drop").is_none());
+        assert!(cx.debug_bounds("project-drop-slot").is_none());
 
         let row = cx.update(|window, _| window.find(project.id.clone()).bounds());
         let start = point(row.left() + px(40.), row.center().y);
@@ -1811,10 +1948,24 @@ mod tests {
             Modifiers::none(),
         );
         cx.refresh().unwrap();
-        let root = cx.debug_bounds("move-project-out-drop").unwrap().center();
+        let folder = cx.debug_bounds("project-folder-card/papers").unwrap();
+        let outside = point(folder.left() + px(90.), folder.bottom() + px(20.));
         advance(cx, Duration::from_millis(200));
+        cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let smaller = cx.debug_bounds("project-folder-card/papers").unwrap();
+        let slot = cx.debug_bounds("project-drop-slot").unwrap();
+        assert!(smaller.size.height < folder.size.height);
+        assert!(slot.top() >= smaller.bottom());
+        assert_eq!(
+            ProjectFolders::read(&projects).members[&project.id],
+            "papers"
+        );
+
+        let root = slot.center();
         cx.simulate_mouse_move(root, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("project-drop-slot"), Some(slot));
         let held = cx.debug_bounds("project-drag-card").unwrap();
 
         cx.simulate_mouse_up(root, MouseButton::Left, Modifiers::none());
@@ -1831,7 +1982,64 @@ mod tests {
         assert!((landing.center() - root).magnitude() < (held.center() - root).magnitude());
         advance(cx, Duration::from_millis(160));
         assert!(cx.debug_bounds("project-drag-card").is_none());
-        assert!(cx.debug_bounds("move-project-out-drop").is_none());
+        assert!(cx.debug_bounds("project-drop-slot").is_none());
+    }
+
+    #[gpui::test]
+    fn grid_project_drop_stays_in_the_previewed_folder_after_the_source_shrinks(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let moving = create_project(&projects, "Draft").unwrap();
+        let resident = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Library::new(projects.clone(), window, cx);
+                view.set_library_grid(true, cx);
+                assert!(view.update_project_folders(window, cx, |folders| {
+                    folders.names.insert("drafts".into(), "Drafts".into());
+                    folders.names.insert("papers".into(), "Papers".into());
+                    folders.members.insert(moving.id.clone(), "drafts".into());
+                    folders.members.insert(resident.id.clone(), "papers".into());
+                }));
+                view.catalog
+                    .expanded_folders
+                    .extend(["drafts".into(), "papers".into()]);
+                view
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let row = cx.update(|window, _| window.find(moving.id.clone()).bounds());
+        let papers = cx.debug_bounds("project-folder-card/papers").unwrap();
+        let target = point(papers.left() + px(90.), papers.bottom() - px(20.));
+        cx.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            row.center() + point(px(15.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let folder = cx.debug_bounds("project-folder-card/papers").unwrap();
+        assert!(!folder.contains(&target));
+        let slot = cx.debug_bounds("project-drop-slot").unwrap();
+        assert!(folder.contains(&slot.center()));
+
+        let release = target + point(px(0.), px(4.));
+        cx.simulate_mouse_move(release, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("project-drop-slot"), Some(slot));
+        cx.simulate_mouse_up(release, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(
+            ProjectFolders::read(&projects).members[&moving.id],
+            "papers"
+        );
     }
 
     #[gpui::test]

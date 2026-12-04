@@ -4,7 +4,12 @@ use gpui::{
     Window, div, img, point, prelude::*, px, rgb,
 };
 use refract_native::Project;
-use std::{cell::Cell, sync::Arc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 const WIDTH: f32 = 180.;
 const HEIGHT: f32 = 88.;
@@ -49,8 +54,36 @@ impl ProjectDrag {
         ProjectDragView {
             card: self.card.clone(),
             pickup,
+            lift: Rc::new(ProjectLift {
+                id: self.id.clone(),
+                hover: RefCell::default(),
+            }),
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ProjectDropTarget {
+    Library,
+    Folder(String),
+}
+
+#[derive(Clone)]
+pub(super) struct ProjectDropPreview {
+    pub(super) id: String,
+    pub(super) target: ProjectDropTarget,
+}
+
+pub(super) struct ProjectLift {
+    pub(super) id: String,
+    pub(super) hover: RefCell<Option<ProjectHover>>,
+}
+
+pub(super) struct ProjectHover {
+    pub(super) pointer: Point<Pixels>,
+    pub(super) scroll: Point<Pixels>,
+    pub(super) entry: Point<Pixels>,
+    pub(super) target: Option<ProjectDropTarget>,
 }
 
 #[derive(Clone)]
@@ -152,6 +185,7 @@ impl Pickup {
 }
 
 pub(super) struct ProjectDragView {
+    pub(super) lift: Rc<ProjectLift>,
     card: DragCard,
     pickup: Pickup,
 }
@@ -178,7 +212,7 @@ pub(super) struct ProjectLanding {
     card: DragCard,
     start: Instant,
     from: Point<Pixels>,
-    pub(super) folder: Option<String>,
+    pub(super) preview: ProjectDropPreview,
     release: Point<Pixels>,
     scale: f32,
     opacity: f32,
@@ -188,7 +222,7 @@ impl ProjectLanding {
     pub(super) fn new(
         drag: &ProjectDrag,
         window: &Window,
-        folder: Option<String>,
+        target: ProjectDropTarget,
         now: Instant,
     ) -> Option<Self> {
         let cursor = window.mouse_position();
@@ -200,7 +234,10 @@ impl ProjectLanding {
             card: drag.card.clone(),
             start: now,
             from: cursor + offset,
-            folder,
+            preview: ProjectDropPreview {
+                id: drag.id.clone(),
+                target,
+            },
             release: cursor,
             scale,
             opacity,
@@ -215,7 +252,7 @@ impl ProjectLanding {
         &self,
         window: &Window,
         now: Instant,
-        header: Option<Bounds<Pixels>>,
+        slot: Option<Bounds<Pixels>>,
     ) -> AnyElement {
         let t = progress(self.start, now, LANDING_SECONDS);
         window.request_animation_frame();
@@ -223,12 +260,7 @@ impl ProjectLanding {
         let scale = self.scale * (1. - 0.78 * eased);
         let half_size = point(px(WIDTH * 0.5), px(HEIGHT * 0.5));
         let center = self.from + half_size * self.scale;
-        let target = header.map_or(self.release, |bounds| {
-            point(
-                self.release.x.clamp(bounds.left(), bounds.right()),
-                bounds.center().y,
-            )
-        });
+        let target = slot.map_or(self.release, |bounds| bounds.center());
         let origin = center + (target - center) * eased - half_size * scale;
         let opacity = self.opacity * (1. - t * t);
         self.card.render(origin, scale, opacity).into_any_element()
