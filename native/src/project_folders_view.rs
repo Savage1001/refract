@@ -33,6 +33,10 @@ use std::{
     time::Instant,
 };
 
+const FOLDER_BORDER: f32 = 1.;
+const FOLDER_BODY_INDENT: f32 = 16.;
+const FOLDER_GRID_END_PADDING: f32 = 12.;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct ProjectFolders {
     pub(super) names: BTreeMap<String, String>,
@@ -204,6 +208,7 @@ pub(super) struct FolderLanding {
     pub(super) start: Instant,
     id: String,
     from: Bounds<Pixels>,
+    width_delta: Pixels,
 }
 
 pub(super) struct FolderLift {
@@ -359,19 +364,29 @@ impl Library {
                 start: cx.background_executor().now(),
             }));
         if nested {
-            self.catalog.folder_motion_scope = Some(nesting_target);
             let scroll = self.project_scroll.offset();
             if !cx.reduce_motion()
+                && let Some(target) = nesting_target.as_ref().and_then(|id| lift.bounds.get(id))
                 && let Some(mut from) = lift.bounds.get(&drag.0).copied()
             {
+                // The destination body indents the child inside its border and padding.
+                let grid_padding = if self.catalog.is_grid() {
+                    FOLDER_GRID_END_PADDING
+                } else {
+                    0.
+                };
+                let body_inset = px(FOLDER_BODY_INDENT + grid_padding + 2. * FOLDER_BORDER);
+                let width_delta = from.size.width - (target.size.width - body_inset);
                 from.origin.x -= scroll.x;
                 from.origin.y = top;
                 self.catalog.folder_landing = Some(FolderLanding {
                     start: cx.background_executor().now(),
                     id: drag.0.clone(),
                     from,
+                    width_delta,
                 });
             }
+            self.catalog.folder_motion_scope = Some(nesting_target);
         }
         cx.notify();
     }
@@ -1096,9 +1111,16 @@ impl Library {
                             vertical: progress,
                         },
                         landing.from,
+                        if query.is_empty() {
+                            landing.width_delta * (1. - progress)
+                        } else {
+                            px(0.)
+                        },
                     ))
                 });
+                let width_delta = landing.map_or(px(0.), |(_, _, delta)| delta);
                 let motion = landing
+                    .map(|(progress, from, _)| (progress, from))
                     .or_else(|| {
                         self.project_card_motion(&key)
                             .map(|(progress, _, from)| (progress, from))
@@ -1117,7 +1139,7 @@ impl Library {
                     .debug_selector(|| format!("project-folder-card/{id}"))
                     .relative()
                     .rounded_lg()
-                    .border_1()
+                    .border(px(FOLDER_BORDER))
                     .border_color(border)
                     .bg(rgb(palette.canvas))
                     .when(motion.is_some(), |card| {
@@ -1309,12 +1331,12 @@ impl Library {
                                 .debug_selector(|| format!("project-folder-body/{id}"))
                                 .child(
                                     div()
-                                        .pl(px(16.))
+                                        .pl(px(FOLDER_BODY_INDENT))
                                         .when(grid, |body| {
                                             body.grid()
                                                 .grid_cols(columns)
                                                 .gap(px(16.))
-                                                .pr_3()
+                                                .pr(px(FOLDER_GRID_END_PADDING))
                                                 .py_3()
                                         })
                                         .when(query.is_empty(), |body| {
@@ -1417,7 +1439,7 @@ impl Library {
                         TransitioningCard {
                             key,
                             card: SlidingCard {
-                                card: card.into_any_element(),
+                                card: div().child(card.mr(-width_delta)).into_any_element(),
                                 position,
                                 held_top: None,
                                 scroll: self.project_scroll.clone(),
@@ -1805,10 +1827,13 @@ mod tests {
         )
         .unwrap();
         cx.update(initialize_app);
+        let mut library = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
             Root::new(view, window, cx)
         });
+        let library = library.unwrap();
         cx.run_until_parked();
         let center = |cx: &mut VisualTestContext, id| {
             cx.update(|window, _| window.find(id).bounds().center())
@@ -1870,17 +1895,18 @@ mod tests {
         let landed = cx.debug_bounds("project-folder-card/alpha").unwrap();
         assert!((landed.top() - released.top()).abs() <= px(1.));
         assert!((landed.left() - released.left()).abs() <= px(1.));
+        assert!((landed.right() - released.right()).abs() <= px(1.));
         let folders = ProjectFolders::read(&projects);
         assert_eq!(folders.parents["alpha"], "gamma");
         assert_eq!(folders.parents["child"], "alpha");
         assert!(!folders.can_nest("gamma", "child"));
 
+        advance(cx, LAYOUT_DURATION / 2);
+        let moving = cx.debug_bounds("project-folder-card/alpha").unwrap();
         advance(cx, Duration::from_secs(1));
         let settled = cx.debug_bounds("project-folder-card/alpha").unwrap();
-        assert!(
-            (settled.top() - landed.top()).abs() > px(1.),
-            "{landed:?} to {settled:?}"
-        );
+        assert!(settled.size.width < moving.size.width);
+        assert!(moving.size.width < landed.size.width);
         let destination = cx.debug_bounds("project-folder-card/gamma").unwrap();
         assert!(settled.top() > destination.top());
         assert!(settled.left() > landed.left());
@@ -1896,7 +1922,12 @@ mod tests {
         let returning = cx.debug_bounds("project-folder-card/alpha").unwrap();
         assert!((returning.top() - held.top()).abs() <= px(1.));
         advance(cx, Duration::from_secs(1));
-        assert_eq!(cx.debug_bounds("project-folder-card/alpha"), Some(settled));
+        let restored = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        let slot = cx.update(|_, app| library.read(app).catalog.folder_bounds.borrow()["alpha"]);
+        assert!((restored.top() - returning.top()).abs() > px(1.));
+        assert!((restored.top() - slot.top()).abs() <= px(1.));
+        assert_eq!(restored.left(), settled.left());
+        assert_eq!(restored.size, settled.size);
         assert_eq!(ProjectFolders::read(&projects).parents["alpha"], "gamma");
     }
 
