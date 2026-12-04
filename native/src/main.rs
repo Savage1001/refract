@@ -1892,22 +1892,19 @@ impl Library {
             )
             .child(
                 div()
+                    .text_size(px(28.))
+                    .line_height(px(42.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tracked_label::tracked_label(
+                        "Your projects",
+                        if cfg!(windows) { -0.037 } else { -0.025 },
+                    )),
+            )
+            .child(
+                div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .when(narrow, |header| header.flex_wrap().gap(px(16.)))
-                    .mb(px(32.))
-                    .child(
-                        div()
-                            .text_size(px(28.))
-                            .line_height(px(42.))
-                            .mb(px(19.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tracked_label::tracked_label(
-                                "Your projects",
-                                if cfg!(windows) { -0.037 } else { -0.025 },
-                            )),
-                    )
+                    .justify_end()
+                    .mb(px(11.))
                     .child(self.create_project_button("new-project", "New project", palette, cx)),
             )
             .child(
