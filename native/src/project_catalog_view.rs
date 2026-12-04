@@ -1,7 +1,7 @@
 use super::{
     Library, Palette,
     project_drag::{ProjectLanding, ProjectLift},
-    project_folders_view::{FolderLift, ProjectFolderSlide, ProjectFolders},
+    project_folders_view::{FolderLanding, FolderLift, ProjectFolderSlide, ProjectFolders},
     vertically_lifted_card::CardPosition,
 };
 use gpui::{
@@ -60,6 +60,7 @@ pub(super) struct ProjectCatalogView {
     pub(super) project_lift: Weak<ProjectLift>,
     pub(super) project_drop_area: Rc<Cell<Bounds<Pixels>>>,
     pub(super) project_drop_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) folder_landing: Option<FolderLanding>,
     pub(super) folder_lift: Weak<FolderLift>,
     pub(super) folder_headers: Rc<RefCell<BTreeMap<String, Bounds<Pixels>>>>,
     pub(super) folder_bounds: Rc<RefCell<BTreeMap<String, Bounds<Pixels>>>>,
@@ -127,6 +128,7 @@ impl ProjectCatalogView {
             project_lift: Weak::default(),
             project_drop_area: Default::default(),
             project_drop_slot: Default::default(),
+            folder_landing: None,
             folder_lift: Default::default(),
             folder_headers: Default::default(),
             folder_bounds: Default::default(),

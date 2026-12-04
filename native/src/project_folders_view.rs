@@ -5,7 +5,7 @@ use super::{
         ProjectLift,
     },
     project_management_view::project_menu_item,
-    project_view_transition::{CardKey, MovingCard, TransitioningCard},
+    project_view_transition::{CardKey, MovingCard, ProjectCardMorph, TransitioningCard},
     sidebar_disclosure::rotating_chevron,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
     workspace_motion::layout_progress,
@@ -200,6 +200,12 @@ impl gpui::Render for FolderDragView {
     }
 }
 
+pub(super) struct FolderLanding {
+    pub(super) start: Instant,
+    id: String,
+    from: Bounds<Pixels>,
+}
+
 pub(super) struct FolderLift {
     id: String,
     grab_y: Pixels,
@@ -354,6 +360,18 @@ impl Library {
             }));
         if nested {
             self.catalog.folder_motion_scope = Some(nesting_target);
+            let scroll = self.project_scroll.offset();
+            if !cx.reduce_motion()
+                && let Some(mut from) = lift.bounds.get(&drag.0).copied()
+            {
+                from.origin.x -= scroll.x;
+                from.origin.y = top;
+                self.catalog.folder_landing = Some(FolderLanding {
+                    start: cx.background_executor().now(),
+                    id: drag.0.clone(),
+                    from,
+                });
+            }
         }
         cx.notify();
     }
@@ -784,16 +802,10 @@ impl Library {
                 if preview.is_some_and(|preview| preview.id == project.id) {
                     return destination.then(|| {
                         let slot = self.catalog.project_drop_slot.clone();
-                        let to_library = matches!(
-                            preview.map(|preview| &preview.target),
-                            Some(ProjectDropTarget::Library)
-                        );
-                        let reveal = self
-                            .catalog
-                            .project_landing
-                            .as_ref()
-                            .filter(|_| to_library)
-                            .map_or(0., |landing| landing.reveal(cx.background_executor().now()));
+                        let reveal =
+                            self.catalog.project_landing.as_ref().map_or(0., |landing| {
+                                landing.reveal(cx.background_executor().now())
+                            });
                         div()
                             .debug_selector(|| "project-drop-slot".into())
                             .relative()
@@ -808,15 +820,13 @@ impl Library {
                                     .bg(rgb(palette.accent).opacity(0.09))
                                     .opacity(1. - reveal),
                             )
-                            .when(to_library, |slot| {
-                                slot.child(div().opacity(reveal).child(self.project_row(
-                                    project,
-                                    show_date,
-                                    Some(false),
-                                    palette,
-                                    cx,
-                                )))
-                            })
+                            .child(div().opacity(reveal).child(self.project_row(
+                                project,
+                                show_date,
+                                Some(false),
+                                palette,
+                                cx,
+                            )))
                             .child(
                                 canvas(
                                     move |bounds, _, _| slot.set(Some(bounds)),
@@ -1074,16 +1084,35 @@ impl Library {
                 let highlighted = nesting_target == Some(id.as_str())
                     && lift.is_some_and(|lift| self.catalog.folders.can_nest(&lift.id, id));
                 let key = CardKey::Folder(id.clone());
-                let motion = self.project_card_motion(&key).map(|(progress, _, from)| {
-                    (
-                        progress,
-                        from,
-                        MovingCard::Folder {
-                            background: rgb(palette.canvas).into(),
-                            border,
+                let landing = self.catalog.folder_landing.as_ref().and_then(|landing| {
+                    if landing.id != *id || cx.reduce_motion() {
+                        return None;
+                    }
+                    let progress = layout_progress(landing.start, cx.background_executor().now())?;
+                    window.request_animation_frame();
+                    Some((
+                        ProjectCardMorph {
+                            horizontal: progress,
+                            vertical: progress,
                         },
-                    )
+                        landing.from,
+                    ))
                 });
+                let motion = landing
+                    .or_else(|| {
+                        self.project_card_motion(&key)
+                            .map(|(progress, _, from)| (progress, from))
+                    })
+                    .map(|(progress, from)| {
+                        (
+                            progress,
+                            from,
+                            MovingCard::Folder {
+                                background: rgb(palette.canvas).into(),
+                                border,
+                            },
+                        )
+                    });
                 let card = div()
                     .debug_selector(|| format!("project-folder-card/{id}"))
                     .relative()
@@ -1161,6 +1190,7 @@ impl Library {
                                                         gap_bounds: Cell::default(),
                                                         gap_position: Rc::default(),
                                                     });
+                                                    library.catalog.folder_landing = None;
                                                     library.catalog.folder_motion_scope = Some(
                                                         library
                                                             .catalog
@@ -1334,6 +1364,16 @@ impl Library {
                         .inset_0(),
                     )
                     .child(if let Some(lift) = lift.filter(|lift| lift.id == *id) {
+                        // Remember the painted lift even when mouse-up occurs outside
+                        // the drop surface and its drop handler does not run.
+                        let top = window.mouse_position().y
+                            - lift.grab_y
+                            - self.project_scroll.offset().y;
+                        position.set(Some(CardPosition {
+                            target: top,
+                            from: top,
+                            start: cx.background_executor().now(),
+                        }));
                         div()
                             .relative()
                             .when(show_gap, |gap| {
@@ -1829,6 +1869,7 @@ mod tests {
         cx.refresh().unwrap();
         let landed = cx.debug_bounds("project-folder-card/alpha").unwrap();
         assert!((landed.top() - released.top()).abs() <= px(1.));
+        assert!((landed.left() - released.left()).abs() <= px(1.));
         let folders = ProjectFolders::read(&projects);
         assert_eq!(folders.parents["alpha"], "gamma");
         assert_eq!(folders.parents["child"], "alpha");
@@ -1842,6 +1883,21 @@ mod tests {
         );
         let destination = cx.debug_bounds("project-folder-card/gamma").unwrap();
         assert!(settled.top() > destination.top());
+        assert!(settled.left() > landed.left());
+
+        let start = settled.origin + point(px(30.), px(16.));
+        let outside = point(start.x, px(30.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let held = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let returning = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!((returning.top() - held.top()).abs() <= px(1.));
+        advance(cx, Duration::from_secs(1));
+        assert_eq!(cx.debug_bounds("project-folder-card/alpha"), Some(settled));
+        assert_eq!(ProjectFolders::read(&projects).parents["alpha"], "gamma");
     }
 
     #[gpui::test]
