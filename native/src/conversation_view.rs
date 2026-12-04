@@ -19,7 +19,7 @@ use refract_native::conversation::{
 };
 use refract_native::workspace_layout::Divider;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io,
     rc::{Rc, Weak},
@@ -48,6 +48,8 @@ pub(super) struct ConversationPane {
     history: Option<Conversation>,
     rows: Option<io::Result<Vec<ConversationRow>>>,
     chat_list_scroll: ScrollHandle,
+    chat_card_positions: RefCell<HashMap<ConversationId, Rc<Cell<Option<ChatCardPosition>>>>>,
+    chat_section_motion: Cell<Option<ChatSectionMotion>>,
     chat_grab_y: Rc<Cell<Pixels>>,
     chat_lift: Weak<ChatLift>,
     load_task: Option<Task<()>>,
@@ -103,6 +105,113 @@ impl ChatSection {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChatSectionMotion {
+    visible: bool,
+    from: f32,
+    start: Instant,
+}
+
+impl ChatSectionMotion {
+    fn progress(self, now: Instant) -> f32 {
+        let target = if self.visible { 1. } else { 0. };
+        let progress = super::workspace_motion::layout_progress(self.start, now).unwrap_or(1.);
+        self.from + (target - self.from) * progress
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChatCardPosition {
+    target: Pixels,
+    from: Pixels,
+    start: Instant,
+}
+
+impl ChatCardPosition {
+    fn offset(self, now: Instant) -> Pixels {
+        let progress = super::workspace_motion::layout_progress(self.start, now).unwrap_or(1.);
+        (self.from - self.target) * (1. - progress)
+    }
+}
+
+struct SlidingChatElement {
+    card: gpui::AnyElement,
+    position: Rc<Cell<Option<ChatCardPosition>>>,
+    scroll: ScrollHandle,
+    animate: bool,
+}
+
+impl gpui::Element for SlidingChatElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.card.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let now = cx.background_executor().now();
+        let target = bounds.top() - self.scroll.offset().y;
+        let previous = self.position.get();
+        let position = match previous {
+            Some(previous) if self.animate && previous.target == target => previous,
+            Some(previous) if self.animate => ChatCardPosition {
+                target,
+                from: previous.target + previous.offset(now),
+                start: now,
+            },
+            _ => ChatCardPosition {
+                target,
+                from: target,
+                start: now,
+            },
+        };
+        self.position.set(Some(position));
+        let offset = position.offset(now);
+        if offset != px(0.) {
+            window.request_animation_frame();
+        }
+        window.with_element_offset(point(px(0.), offset), |window| {
+            self.card.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.card.paint(window, cx);
+    }
+}
+
 struct ChatListLayout {
     headers: [Cell<Bounds<Pixels>>; 2],
     rows: [Vec<(ConversationId, Cell<Bounds<Pixels>>)>; 2],
@@ -151,6 +260,7 @@ struct ChatLift {
     scroll_y: Pixels,
     section: Cell<ChatSection>,
     gap: Cell<Option<ChatGap>>,
+    gap_position: Rc<Cell<Option<ChatCardPosition>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -930,6 +1040,35 @@ impl Library {
                     .as_ref()
                     .and_then(|lift| lift.landing(window, &pane.chat_list_scroll));
                 let sections = ChatSection::ALL;
+                let animate = !cx.reduce_motion() && window.is_visible();
+                pane.chat_card_positions
+                    .borrow_mut()
+                    .retain(|id, _| rows.iter().any(|row| &row.summary.id == id));
+                let visible = ChatSection::Pinned.rows(rows).next().is_some();
+                let frame_time = cx.background_executor().now();
+                let target = if visible { 1. } else { 0. };
+                let previous = pane.chat_section_motion.get();
+                let motion = previous
+                    .filter(|motion| motion.visible == visible)
+                    .unwrap_or_else(|| ChatSectionMotion {
+                        visible,
+                        from: previous.map_or(target, |motion| motion.progress(frame_time)),
+                        start: frame_time,
+                    });
+                let progress = if cx.reduce_motion() || !window.is_visible() {
+                    pane.chat_section_motion.set(Some(ChatSectionMotion {
+                        from: target,
+                        ..motion
+                    }));
+                    target
+                } else {
+                    pane.chat_section_motion.set(Some(motion));
+                    let progress = motion.progress(frame_time);
+                    if progress != target {
+                        window.request_animation_frame();
+                    }
+                    progress
+                };
                 let layout = Rc::new(ChatListLayout {
                     headers: Default::default(),
                     drafts: rows
@@ -993,19 +1132,54 @@ impl Library {
                     let mut section_view = div().child(
                         div()
                             .id(label)
-                            .debug_selector(move || format!("chat-section/{label}"))
+                            .when(section == ChatSection::Pinned, |header| {
+                                header.debug_selector(|| "chat-pin-drop-zone".into())
+                            })
                             .relative()
-                            .border_t_1()
-                            .border_color(rgb(palette.accent).opacity(if lift.is_some() {
-                                1.
+                            .h(px(if section == ChatSection::Pinned {
+                                (22. * progress).max(8.)
                             } else {
-                                0.
+                                22. * progress
                             }))
-                            .text_color(rgb(if active { palette.accent } else { palette.text }))
-                            .px_2()
-                            .py_1()
-                            .text_sm()
-                            .child(label)
+                            .overflow_hidden()
+                            .when(
+                                lift.is_some() && (section == ChatSection::Pinned || progress > 0.),
+                                |header| {
+                                    header.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .h(px(1.))
+                                            .bg(rgb(palette.accent)),
+                                    )
+                                },
+                            )
+                            .when(progress > 0., |header| {
+                                header.child(
+                                    div()
+                                        .h_full()
+                                        .overflow_hidden()
+                                        .debug_selector(move || format!("chat-section/{label}"))
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .h(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(if active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.muted
+                                                }))
+                                                .opacity(progress)
+                                                .child(label),
+                                        ),
+                                )
+                            })
                             .child(
                                 canvas(
                                     move |bounds, _, _| {
@@ -1034,26 +1208,39 @@ impl Library {
                                 (section, visible_index),
                                 &pane.chat_list_scroll,
                                 palette,
+                                animate,
                             ));
                         }
-                        section_view = section_view.child(self.conversation_row(
-                            pane,
-                            row,
-                            now,
-                            window,
-                            palette,
-                            if lift.is_some() {
-                                ChatCardMode::Plain
-                            } else {
-                                ChatCardMode::Draggable(ChatDrag {
-                                    project_sequence: self.project_open_sequence,
-                                    layout: layout.clone(),
-                                    section,
-                                    index,
-                                })
-                            },
-                            cx,
-                        ));
+                        section_view = section_view.child(SlidingChatElement {
+                            card: self
+                                .conversation_row(
+                                    pane,
+                                    row,
+                                    now,
+                                    window,
+                                    palette,
+                                    if lift.is_some() {
+                                        ChatCardMode::Plain
+                                    } else {
+                                        ChatCardMode::Draggable(ChatDrag {
+                                            project_sequence: self.project_open_sequence,
+                                            layout: layout.clone(),
+                                            section,
+                                            index,
+                                        })
+                                    },
+                                    cx,
+                                )
+                                .into_any_element(),
+                            position: pane
+                                .chat_card_positions
+                                .borrow_mut()
+                                .entry(row.summary.id.clone())
+                                .or_default()
+                                .clone(),
+                            scroll: pane.chat_list_scroll.clone(),
+                            animate,
+                        });
                         visible_index += 1;
                     }
                     if gap == Some(visible_index) {
@@ -1062,6 +1249,7 @@ impl Library {
                             (section, visible_index),
                             &pane.chat_list_scroll,
                             palette,
+                            animate,
                         ));
                     }
                     section_view
@@ -1153,6 +1341,21 @@ impl Library {
                 .map_or(ChatSidebarAction::PinLast, ChatSidebarAction::PinBefore),
             ChatSection::Recent => ChatSidebarAction::ArrangeRecent(&others, index),
         };
+        let viewport = pane.chat_list_scroll.bounds();
+        let top = (window.mouse_position().y - lift.grab_y).clamp(
+            viewport.top(),
+            (viewport.bottom() - lift.height).max(viewport.top()),
+        );
+        let target = top - pane.chat_list_scroll.offset().y;
+        pane.chat_card_positions
+            .borrow_mut()
+            .entry(drag.id().clone())
+            .or_default()
+            .set(Some(ChatCardPosition {
+                target,
+                from: target,
+                start: cx.background_executor().now(),
+            }));
         self.change_chat_sidebar(drag.id(), action, cx);
     }
 
@@ -1272,7 +1475,7 @@ impl Library {
             }))
             .child(
                 chat_button("open-chat", palette, cx, move |library, window, cx| {
-                    if library.entry_write_task.is_none() {
+                    if !cx.has_active_drag() && library.entry_write_task.is_none() {
                         library.load_chat(open.clone(), true, window, cx);
                     }
                 })
@@ -1309,6 +1512,7 @@ impl Library {
                                         scroll_y: pane.chat_list_scroll.offset().y,
                                         section: Cell::new(drag.section),
                                         gap: Cell::default(),
+                                        gap_position: Rc::default(),
                                     });
                                     pane.chat_lift = Rc::downgrade(&lift);
                                     cx.notify();
@@ -1783,31 +1987,50 @@ fn chat_drop_gap(
     landing: (ChatSection, usize),
     scroll: &ScrollHandle,
     palette: Palette,
+    animate: bool,
 ) -> impl IntoElement {
     let scroll = scroll.clone();
-    div()
-        .debug_selector(|| "chat-drop-gap".into())
-        .relative()
-        .h(lift.height)
-        .mb(px(8.))
-        .rounded(px(12.))
-        .border_1()
-        .border_color(rgb(palette.accent))
-        .bg(rgb(palette.accent).opacity(0.09))
-        .child(
-            canvas(
-                move |bounds, _, _| {
-                    lift.gap.set(Some(ChatGap {
-                        landing,
-                        bounds,
-                        scroll_y: scroll.offset().y,
-                    }));
-                },
-                |_, (), _, _| {},
+    let gap_scroll = scroll.clone();
+    let position = lift.gap_position.clone();
+    SlidingChatElement {
+        card: div()
+            .debug_selector(|| "chat-drop-gap".into())
+            .relative()
+            .h(lift.height)
+            .mb(px(8.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(palette.accent).opacity(0.55))
+            .bg(rgb(palette.accent).opacity(0.09))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(10.))
+                    .w(px(24.))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(rgb(palette.accent)),
             )
-            .absolute()
-            .inset_0(),
-        )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        lift.gap.set(Some(ChatGap {
+                            landing,
+                            bounds,
+                            scroll_y: gap_scroll.offset().y,
+                        }));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element(),
+        position,
+        scroll,
+        animate,
+    }
 }
 
 fn chat_card_title(title: String, palette: Palette, shimmer: Option<Instant>) -> impl IntoElement {
@@ -2184,6 +2407,8 @@ mod tests {
         cx.simulate_click(tabs, Modifiers::none());
         cx.run_until_parked();
         cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-section/Pinned").is_none());
+        assert!(cx.debug_bounds("chat-section/Recent").is_none());
         let row = cx
             .debug_bounds("open-chat/ed02e1d3-c2c1-4bb2-94aa-966d9275ed14")
             .unwrap()
@@ -2307,6 +2532,24 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
 
+        cx.executor().advance_clock(LAYOUT_DURATION / 4);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let heading = cx.debug_bounds("chat-section/Pinned").unwrap();
+        assert!(heading.size.height > px(0.) && heading.size.height < px(22.));
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-section/Pinned").unwrap().size.height,
+            px(22.)
+        );
+        assert!(cx.debug_bounds("chat-section/Recent").is_some());
+
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+
         let row_selector = "open-chat/ed02e1d3-c2c1-4bb2-94aa-966d9275ed14";
         let original = cx.debug_bounds(row_selector).unwrap();
         let source = original.center();
@@ -2339,12 +2582,29 @@ mod tests {
         );
         assert!(cx.debug_bounds("chat-drop-gap").is_none());
 
-        let source = cx.debug_bounds(row_selector).unwrap().center();
-        let target = cx.debug_bounds("chat-section/Recent").unwrap().center();
-        cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
         cx.refresh().unwrap();
-        cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
+
+        let source = cx.debug_bounds(row_selector).unwrap().center();
+        let pinned_target = cx.debug_bounds("chat-section/Pinned").unwrap().center();
+        let recent_target = cx.debug_bounds("chat-section/Recent").unwrap().center();
+        cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(pinned_target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let pinned_gap = cx.debug_bounds("chat-drop-gap").unwrap();
+        cx.simulate_mouse_move(recent_target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("chat-drop-gap").unwrap(), pinned_gap);
+        cx.executor().advance_clock(LAYOUT_DURATION / 4);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let moving_gap = cx.debug_bounds("chat-drop-gap").unwrap();
+        assert!(moving_gap.top() > pinned_gap.top());
+        let release = point(moving_gap.center().x, moving_gap.top() + px(4.));
+        cx.simulate_mouse_move(release, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(release, gpui::MouseButton::Left, Modifiers::none());
         cx.run_until_parked();
         cx.refresh().unwrap();
         assert_eq!(
@@ -2357,6 +2617,11 @@ mod tests {
             None
         );
 
+        let released = cx.debug_bounds(row_selector).unwrap().top();
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_ne!(cx.debug_bounds(row_selector).unwrap().top(), released);
         let source = cx.debug_bounds(row_selector).unwrap().center();
         let target = cx.debug_bounds("chat-section/Pinned").unwrap().center();
         cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
@@ -2389,11 +2654,30 @@ mod tests {
             None
         );
 
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.load_chat(created.clone(), false, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
         let actions = cx.debug_bounds("active-chat-actions").unwrap().center();
         cx.simulate_click(actions, Modifiers::none());
         cx.refresh().unwrap();
         cx.simulate_keystrokes("down down enter");
         cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let draft = pane
+                .draft
+                .as_ref()
+                .expect("rename menu should open the input");
+            assert_eq!(draft.id, created);
+            assert!(draft.input.read(app).focus_handle(app).is_focused(window));
+        });
         cx.simulate_input("Literature review");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
@@ -2417,5 +2701,30 @@ mod tests {
                     .any(|row| row.summary.id == created && row.rename_focus.is_focused(window))
             );
         });
+
+        update_chat_sidebar(&projects, &project, &neighbor, ChatSidebarAction::Unpin).unwrap();
+        cx.update(|_, app| library.update(app, |view, cx| view.refresh_conversation_list(cx)));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-section/Pinned").is_none());
+        assert!(cx.debug_bounds("chat-section/Recent").is_none());
+
+        let source = cx.debug_bounds(row_selector).unwrap().center();
+        let target = cx.debug_bounds("chat-pin-drop-zone").unwrap().center();
+        cx.simulate_mouse_down(source, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("chat-drop-gap").is_some());
+        cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            list_conversations(&projects, &project)
+                .unwrap()
+                .iter()
+                .any(|row| row.id == existing && row.pin_order.is_some())
+        );
     }
 }
