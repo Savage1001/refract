@@ -205,6 +205,7 @@ pub(super) struct FolderLift {
     grab_y: Pixels,
     scroll_y: Pixels,
     bounds: BTreeMap<String, Bounds<Pixels>>,
+    headers: BTreeMap<String, Bounds<Pixels>>,
     target: RefCell<Option<String>>,
     gap_bounds: Cell<Option<Bounds<Pixels>>>,
     gap_position: Rc<Cell<Option<CardPosition>>>,
@@ -212,20 +213,28 @@ pub(super) struct FolderLift {
 
 impl FolderLift {
     fn nesting_target<'a>(
-        &self,
+        &'a self,
         window: &Window,
         scroll: &gpui::ScrollHandle,
         folders: &ProjectFolders,
         headers: &'a BTreeMap<String, Bounds<Pixels>>,
     ) -> Option<&'a str> {
         let pointer = window.mouse_position();
-        if !scroll.bounds().contains(&pointer)
-            || self
-                .gap_bounds
-                .get()
-                .is_some_and(|gap| gap.contains(&pointer))
-        {
+        if !scroll.bounds().contains(&pointer) {
             return None;
+        }
+        if self
+            .gap_bounds
+            .get()
+            .is_some_and(|gap| gap.contains(&pointer))
+        {
+            // A reorder preview may move the header away before the pointer
+            // reaches its center. Keep that header's original drop area usable.
+            let original = pointer - gpui::point(px(0.), scroll.offset().y - self.scroll_y);
+            let target = self.target.borrow();
+            return self.headers.iter().find_map(|(id, bounds)| {
+                (target.as_ref() == Some(id) && bounds.contains(&original)).then_some(id.as_str())
+            });
         }
         headers.iter().find_map(|(id, bounds)| {
             (bounds.contains(&pointer) && !folders.folder_path(id).contains(&self.id.as_str()))
@@ -1143,6 +1152,11 @@ impl Library {
                                                             .folder_bounds
                                                             .borrow()
                                                             .clone(),
+                                                        headers: library
+                                                            .catalog
+                                                            .folder_headers
+                                                            .borrow()
+                                                            .clone(),
                                                         target: RefCell::default(),
                                                         gap_bounds: Cell::default(),
                                                         gap_position: Rc::default(),
@@ -1805,10 +1819,9 @@ mod tests {
         cx.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
         advance(cx, Duration::from_secs(1));
         assert!(cx.debug_bounds("project-folder-drop-gap").is_some());
-        let end = cx
-            .debug_bounds("project-folder-card/gamma")
-            .unwrap()
-            .center();
+        // The reorder gap has displaced Gamma. Continue into the header's
+        // original center, as a pointer traveling towards Gamma would.
+        let end = gamma.center();
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         let released = cx.debug_bounds("project-folder-card/alpha").unwrap();
@@ -1827,7 +1840,8 @@ mod tests {
             (settled.top() - landed.top()).abs() > px(1.),
             "{landed:?} to {settled:?}"
         );
-        assert!(settled.top() > center(cx, "project-folder-gamma").y);
+        let destination = cx.debug_bounds("project-folder-card/gamma").unwrap();
+        assert!(settled.top() > destination.top());
     }
 
     #[gpui::test]
