@@ -1653,6 +1653,10 @@ struct Palette {
     warning_surface: u32,
 }
 
+fn project_tile_height(grid: bool) -> gpui::Pixels {
+    px(if grid { 170. } else { 85. })
+}
+
 const DESKTOP_SCROLLBAR_WIDTH: gpui::Pixels = px(10.);
 
 fn desktop_scrollbar(handle: &(impl ScrollbarHandle + Clone), palette: Palette) -> Scrollbar {
@@ -1765,15 +1769,25 @@ impl Render for Library {
         let root = Self::find_shortcuts(cx)
             .id("library")
             .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(|library, event: &gpui::KeyDownEvent, _, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if !library.keyboard_focus
-                    && !(modifiers.control || modifiers.alt || modifiers.platform)
-                {
-                    library.keyboard_focus = true;
-                    cx.notify();
-                }
-            }))
+            .capture_key_down(
+                cx.listener(|library, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && library.catalog.project_lift.upgrade().is_some()
+                        && cx.stop_active_drag(window)
+                    {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    let modifiers = event.keystroke.modifiers;
+                    if !library.keyboard_focus
+                        && !(modifiers.control || modifiers.alt || modifiers.platform)
+                    {
+                        library.keyboard_focus = true;
+                        cx.notify();
+                    }
+                }),
+            )
             .capture_any_mouse_down(cx.listener(|library, _, _, cx| {
                 if library.keyboard_focus {
                     library.keyboard_focus = false;
@@ -1823,13 +1837,14 @@ impl Library {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let query = self.project_query.read(cx).value().to_lowercase();
+        let preview = self.project_drop_preview(&query, window, cx);
         let landing = self.catalog.project_landing.as_ref().map(|landing| {
-            // Folder rows refresh these measurements during layout.
-            let header = landing
-                .folder
-                .as_ref()
-                .and_then(|folder| self.catalog.folder_headers.borrow().get(folder).copied());
-            landing.render(window, cx.background_executor().now(), header)
+            landing.render(
+                window,
+                cx.background_executor().now(),
+                self.catalog.project_drop_slot.get(),
+            )
         });
         let width = f32::from(window.viewport_size().width);
         let narrow = width <= 800.;
@@ -1850,7 +1865,6 @@ impl Library {
         let columns = (((width - padding * 2. - f32::from(gutter)).min(1120.) + 16.) / 256.)
             .floor()
             .max(1.) as u16;
-        let query = self.project_query.read(cx).value().to_lowercase();
         let page = div()
             .on_children_prepainted({
                 let scroll = scroll.clone();
@@ -1866,6 +1880,14 @@ impl Library {
             .test_support()
             .overflow_y_scroll()
             .track_scroll(scroll)
+            .on_drag_move(cx.listener(
+                |_, _: &gpui::DragMoveEvent<project_drag::ProjectDrag>, _, cx| cx.notify(),
+            ))
+            .on_drop(
+                cx.listener(|library, drag: &project_drag::ProjectDrag, window, cx| {
+                    library.finish_project_drag(drag, window, cx);
+                }),
+            )
             .on_drag_move(cx.listener(
                 |_, _: &gpui::DragMoveEvent<project_folders_view::FolderDrag>, _, cx| cx.notify(),
             ))
@@ -1957,7 +1979,7 @@ impl Library {
                 {
                     let projects = self.catalog.visible_projects(projects, &query);
                     let folders =
-                        self.project_folder_rows(&projects, &query, !narrow, columns, palette, window, cx);
+                        self.project_folder_rows(&projects, &query, !narrow, columns, palette, window, preview.as_ref(), cx);
                     let empty = projects.is_empty() && folders.is_empty();
                     div()
                         .when(empty, |content| {
@@ -2002,6 +2024,16 @@ impl Library {
                                 .child(
                                     div()
                                         .id("project-list")
+                                        .relative()
+                                        .child({
+                                            let bounds = self.catalog.project_drop_area.clone();
+                                            gpui::canvas(
+                                                move |area, _, _| bounds.set(area),
+                                                |_, (), _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0()
+                                        })
                                         .track_focus(&self.project_list_fade.focus)
                                         .when_some(
                                             self.project_list_fade.frame(window, cx),
@@ -2011,21 +2043,16 @@ impl Library {
                                             list.grid().grid_cols(columns).gap(px(16.)).pt(px(16.))
                                         })
                                         .children(folders)
-                                        .children(
-                                            projects
-                                                .into_iter()
-                                                .filter(|project| {
-                                                    !query.is_empty()
-                                                        || !self
-                                                            .catalog
-                                                            .folders
-                                                            .members
-                                                            .contains_key(&project.id)
-                                                })
-                                                .map(|project| {
-                                                    self.project_row(project, !narrow, None, palette, cx)
-                                                }),
-                                        ),
+                                        .children(self.project_scope_rows(
+                                            &projects,
+                                            None,
+                                            !query.is_empty(),
+                                            !narrow,
+                                            None,
+                                            preview.as_ref(),
+                                            palette,
+                                            cx,
+                                        )),
                                 )
                         })
                 }
@@ -2075,7 +2102,6 @@ impl Library {
                 ),
             )
             .child(desktop_scrollbar(scroll, palette).axis(ScrollbarAxis::Vertical))
-            .children(self.project_root_drop_target(palette, cx))
             .children(landing)
     }
 
@@ -2325,9 +2351,9 @@ impl Library {
             .rounded_lg()
             .border_b_1()
             .border_color(rgb(palette.border))
+            .min_h(project_tile_height(grid))
             .when(!grid, |row| {
-                row.min_h(px(85.))
-                    .items_center()
+                row.items_center()
                     .gap(px(16.))
                     .px(px(14.))
                     // Account for the folder panel's right border in the Created column.
@@ -2335,8 +2361,7 @@ impl Library {
                     .py(px(12.))
             })
             .when(grid, |row| {
-                row.min_h(px(170.))
-                    .relative()
+                row.relative()
                     .flex_col()
                     .justify_between()
                     .gap(px(20.))
@@ -2416,14 +2441,11 @@ impl Library {
             project_drag::ProjectDrag::new(project, self.thumbnails.preview(&project.id), palette),
             move |drag, offset, _, cx| {
                 let view = drag.lift(offset, cx.background_executor().now(), !cx.reduce_motion());
+                let lift = std::rc::Rc::downgrade(&view.lift);
                 let preview = cx.new(|_| view);
                 let _ = drag_library.update(cx, |library, cx| {
-                    library.catalog.project_drag_from_folder = library
-                        .catalog
-                        .folders
-                        .members
-                        .contains_key(&drag.id)
-                        .then(|| preview.downgrade());
+                    library.catalog.project_lift = lift;
+                    library.catalog.project_drop_slot.set(None);
                     library.catalog.project_landing = None;
                     cx.notify();
                 });
