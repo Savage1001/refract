@@ -495,6 +495,28 @@ impl Library {
         })
     }
 
+    pub(super) fn move_project_out_of_folder_button(
+        &self,
+        project: &Project,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let id = project.id.clone();
+        self.catalog.folders.members.contains_key(&id).then(|| {
+            project_menu_item(
+                "Move out of folder",
+                "refract/folder.svg",
+                palette,
+                true,
+                cx,
+                move |library, window, cx| {
+                    library.dismiss_project_menu(cx);
+                    library.move_project_to_folder(&id, None, window, cx);
+                },
+            )
+        })
+    }
+
     fn choose_project_folder(
         &mut self,
         project: &str,
@@ -1592,6 +1614,50 @@ mod tests {
                 following.id
             )
         });
+    }
+
+    #[gpui::test]
+    fn project_menu_moves_project_out_of_nested_folder(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut library = Library::new(projects.clone(), window, cx);
+                assert!(library.update_project_folders(window, cx, |folders| {
+                    folders.names.insert("research".into(), "Research".into());
+                    folders.names.insert("drafts".into(), "Drafts".into());
+                    folders.parents.insert("drafts".into(), "research".into());
+                }));
+                assert!(library.move_project_to_folder(
+                    &project.id,
+                    Some("drafts".into()),
+                    window,
+                    cx
+                ));
+                library
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let actions = cx.debug_bounds("project-actions-toggle").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(actions.center(), app));
+        cx.refresh().unwrap();
+        cx.simulate_click(actions.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        let move_out = cx.debug_bounds("Move out of folder").unwrap();
+        cx.simulate_click(move_out.center(), gpui::Modifiers::none());
+        cx.refresh().unwrap();
+
+        let stored = ProjectFolders::read(&projects);
+        assert!(!stored.members.contains_key(&project.id));
+        assert_eq!(stored.parents["drafts"], "research");
+        assert_eq!(list_projects(&projects).unwrap().len(), 1);
     }
 
     #[gpui::test]

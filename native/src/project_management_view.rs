@@ -61,6 +61,7 @@ pub(super) fn project_menu_item(
     let click = activate.clone();
     div()
         .id(label)
+        .debug_selector(|| label.into())
         .role(Role::Button)
         .aria_label(label)
         .tab_index(2)
@@ -382,6 +383,9 @@ impl Library {
                                 .bg(rgb(palette.surface))
                                 .shadow_sm()
                                 .children(self.move_project_folder_button(project, palette, cx))
+                                .children(
+                                    self.move_project_out_of_folder_button(project, palette, cx),
+                                )
                                 .child(project_menu_item(
                                     "Rename",
                                     "refract/pencil.svg",
