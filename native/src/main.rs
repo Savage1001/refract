@@ -1277,6 +1277,7 @@ impl Library {
                     .text_color(rgb(palette.sidebar_muted));
                 let close = if now < toast.exit_at && visibility > 0. {
                     Button::new("dismiss-toast")
+                        .cursor_pointer()
                         .ghost()
                         .with_size(gpui_component::Size::Size(px(20.)))
                         .size(px(20.))
@@ -3506,9 +3507,14 @@ fn dialog_form_footer(
 
     let focus = focus.clone();
     DialogFooter::new()
-        .child(div().child(DialogClose::new().trigger(|button| button.label("Cancel"))))
+        .child(
+            div().child(
+                DialogClose::new().trigger(|button| button.label("Cancel").cursor_pointer()),
+            ),
+        )
         .child(
             Button::new("confirm")
+                .cursor_pointer()
                 .primary()
                 .label(action)
                 .track_focus(&focus)

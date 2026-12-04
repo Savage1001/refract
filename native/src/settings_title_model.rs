@@ -213,6 +213,7 @@ impl Fields {
                     )
                     .child(
                         Button::new("settings-chat-title-model")
+                            .cursor_pointer()
                             .track_focus(&self.focus)
                             .outline()
                             .w(width)

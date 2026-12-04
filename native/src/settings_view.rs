@@ -459,6 +459,7 @@ pub(super) fn settings_select<D: SelectDelegate + 'static>(
         .flex_none()
         .child(
             Select::new(state)
+                .when(!disabled, |select| select.cursor_pointer())
                 .accessibility_label(label)
                 .w(width)
                 .h(px(36.))
@@ -500,9 +501,7 @@ fn settings_action(
                 .focus(move |style| style.border_color(rgb(palette.text)))
                 .when(!enabled, |button| button.opacity(0.45))
                 .when(enabled, |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(rgb(palette.accent_hover)))
+                    button.hover(move |style| style.bg(rgb(palette.accent_hover)))
                 })
         })
 }
@@ -811,6 +810,17 @@ mod tests {
         cx.simulate_click(trigger.center(), Modifiers::none());
         cx.refresh().unwrap();
         let close = cx.debug_bounds("close-settings").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(close.center(), app));
+        assert_eq!(
+            cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone()),
+            serde_json::json!(gpui::CursorStyle::PointingHand),
+        );
+        let check = cx.debug_bounds("check-updates").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(check.center(), app));
+        assert_eq!(
+            cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone()),
+            serde_json::json!(gpui::CursorStyle::PointingHand),
+        );
         cx.update(|window, app| window.simulate_mouse_move(close.center(), app));
         cx.simulate_click(close.center(), Modifiers::none());
         cx.refresh().unwrap();

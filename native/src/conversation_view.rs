@@ -1596,6 +1596,7 @@ impl Library {
             .right(px(8.))
             .child(
                 Button::new("chat-actions")
+                    .cursor_pointer()
                     .track_focus(&row.rename_focus)
                     .ghost()
                     .small()
