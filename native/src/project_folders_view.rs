@@ -5,7 +5,7 @@ use super::{
         ProjectLift,
     },
     project_management_view::project_menu_item,
-    project_view_transition::{CardKey, MovingCard, TransitioningCard},
+    project_view_transition::{CardKey, MovingCard, ProjectCardMorph, TransitioningCard},
     sidebar_disclosure::rotating_chevron,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
     workspace_motion::layout_progress,
@@ -32,6 +32,10 @@ use std::{
     rc::Rc,
     time::Instant,
 };
+
+const FOLDER_BORDER: f32 = 1.;
+const FOLDER_BODY_INDENT: f32 = 16.;
+const FOLDER_GRID_END_PADDING: f32 = 12.;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct ProjectFolders {
@@ -141,6 +145,7 @@ pub(super) struct ProjectFolderSlide {
     start: Instant,
     from: f32,
     expanded: bool,
+    preview: bool,
     extent: Rc<Cell<Option<Pixels>>>,
     frame_time: Instant,
     paused_at: Option<Instant>,
@@ -200,11 +205,19 @@ impl gpui::Render for FolderDragView {
     }
 }
 
+pub(super) struct FolderLanding {
+    pub(super) start: Instant,
+    id: String,
+    from: Bounds<Pixels>,
+    width_delta: Pixels,
+}
+
 pub(super) struct FolderLift {
     id: String,
     grab_y: Pixels,
     scroll_y: Pixels,
     bounds: BTreeMap<String, Bounds<Pixels>>,
+    headers: BTreeMap<String, Bounds<Pixels>>,
     target: RefCell<Option<String>>,
     gap_bounds: Cell<Option<Bounds<Pixels>>>,
     gap_position: Rc<Cell<Option<CardPosition>>>,
@@ -212,20 +225,28 @@ pub(super) struct FolderLift {
 
 impl FolderLift {
     fn nesting_target<'a>(
-        &self,
+        &'a self,
         window: &Window,
         scroll: &gpui::ScrollHandle,
         folders: &ProjectFolders,
         headers: &'a BTreeMap<String, Bounds<Pixels>>,
     ) -> Option<&'a str> {
         let pointer = window.mouse_position();
-        if !scroll.bounds().contains(&pointer)
-            || self
-                .gap_bounds
-                .get()
-                .is_some_and(|gap| gap.contains(&pointer))
-        {
+        if !scroll.bounds().contains(&pointer) {
             return None;
+        }
+        if self
+            .gap_bounds
+            .get()
+            .is_some_and(|gap| gap.contains(&pointer))
+        {
+            // A reorder preview may move the header away before the pointer
+            // reaches its center. Keep that header's original drop area usable.
+            let original = pointer - gpui::point(px(0.), scroll.offset().y - self.scroll_y);
+            let target = self.target.borrow();
+            return self.headers.iter().find_map(|(id, bounds)| {
+                (target.as_ref() == Some(id) && bounds.contains(&original)).then_some(id.as_str())
+            });
         }
         headers.iter().find_map(|(id, bounds)| {
             (bounds.contains(&pointer) && !folders.folder_path(id).contains(&self.id.as_str()))
@@ -312,6 +333,7 @@ impl Library {
                 &self.catalog.folder_headers.borrow(),
             )
             .map(str::to_owned);
+        let mut nested = false;
         if let Some(target) = nesting_target.as_deref() {
             if self.catalog.folders.can_nest(&drag.0, target)
                 && self.update_project_folders(window, cx, |folders| {
@@ -319,6 +341,7 @@ impl Library {
                 })
             {
                 self.reveal_project_folder(target, window, cx);
+                nested = true;
             }
         } else if let Some(target) =
             lift.landing(window, &self.project_scroll, &self.catalog.folders.parents)
@@ -336,6 +359,31 @@ impl Library {
                 from: top,
                 start: cx.background_executor().now(),
             }));
+        if nested {
+            let scroll = self.project_scroll.offset();
+            if !cx.reduce_motion()
+                && let Some(target) = nesting_target.as_ref().and_then(|id| lift.bounds.get(id))
+                && let Some(mut from) = lift.bounds.get(&drag.0).copied()
+            {
+                // The destination body indents the child inside its border and padding.
+                let grid_padding = if self.catalog.is_grid() {
+                    FOLDER_GRID_END_PADDING
+                } else {
+                    0.
+                };
+                let body_inset = px(FOLDER_BODY_INDENT + grid_padding + 2. * FOLDER_BORDER);
+                let width_delta = from.size.width - (target.size.width - body_inset);
+                from.origin.x -= scroll.x;
+                from.origin.y = top;
+                self.catalog.folder_landing = Some(FolderLanding {
+                    start: cx.background_executor().now(),
+                    id: drag.0.clone(),
+                    from,
+                    width_delta,
+                });
+            }
+            self.catalog.folder_motion_scope = Some(nesting_target);
+        }
         cx.notify();
     }
 
@@ -724,18 +772,7 @@ impl Library {
             ProjectDropTarget::Library if changed => None,
             ProjectDropTarget::Library => return,
         };
-        let preview_expanded = changed
-            && self.catalog.project_drop_slot.get().is_some()
-            && folder.as_ref().is_some_and(|folder| {
-                query.is_empty()
-                    && !self.catalog.expanded_folders.contains(folder)
-                    && !self.catalog.folder_slides.get_mut().contains_key(folder)
-            });
         if self.move_project_to_folder(&drag.id, folder, window, cx) && changed {
-            if preview_expanded && let ProjectDropTarget::Folder(folder) = &target {
-                // Its body already opened to display the insertion slot.
-                self.catalog.folder_slides.get_mut().remove(folder);
-            }
             if !cx.reduce_motion() {
                 self.catalog.project_landing =
                     ProjectLanding::new(drag, window, target, cx.background_executor().now());
@@ -765,17 +802,49 @@ impl Library {
                 if preview.is_some_and(|preview| preview.id == project.id) {
                     return destination.then(|| {
                         let slot = self.catalog.project_drop_slot.clone();
+                        let landing = self.catalog.project_landing.clone();
+                        let now = cx.background_executor().now();
+                        let reveal = landing.as_ref().map_or(0., |landing| landing.reveal(now));
                         div()
                             .debug_selector(|| "project-drop-slot".into())
                             .relative()
                             .min_h(super::project_tile_height(grid))
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(palette.accent).opacity(0.55))
-                            .bg(rgb(palette.accent).opacity(0.09))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(palette.accent).opacity(0.55))
+                                    .bg(rgb(palette.accent).opacity(0.09))
+                                    .opacity(1. - reveal),
+                            )
+                            .child(div().opacity(reveal).child(self.project_row(
+                                project,
+                                show_date,
+                                Some(false),
+                                palette,
+                                cx,
+                            )))
                             .child(
                                 canvas(
-                                    move |bounds, _, _| slot.set(Some(bounds)),
+                                    move |bounds, window, cx| {
+                                        slot.set(Some(bounds));
+                                        if let Some(landing) = &landing {
+                                            let mut card = landing.render(window, now, bounds);
+                                            card.layout_as_root(
+                                                window.viewport_size().map(Into::into),
+                                                window,
+                                                cx,
+                                            );
+                                            window.defer_draw(
+                                                card,
+                                                gpui::Point::default(),
+                                                1,
+                                                None,
+                                            );
+                                        }
+                                    },
                                     |_, (), _, _| {},
                                 )
                                 .absolute()
@@ -828,6 +897,13 @@ impl Library {
             active.clear();
             return;
         }
+        if expanded
+            && let Some(slide) = active.get_mut(folder)
+            && slide.preview
+        {
+            slide.preview = false;
+            return;
+        }
         let previous = active.remove(folder);
         let start = cx.background_executor().now();
         let from = previous
@@ -840,6 +916,7 @@ impl Library {
                 start,
                 from,
                 expanded,
+                preview: false,
                 extent: previous.map_or_else(Rc::default, |slide| slide.extent),
                 frame_time: start,
                 paused_at: None,
@@ -860,13 +937,51 @@ impl Library {
     ) -> Vec<AnyElement> {
         let mut slides = self.catalog.folder_slides.borrow_mut();
         let now = cx.background_executor().now();
+        let preview_folder = match project_preview.map(|preview| &preview.target) {
+            Some(ProjectDropTarget::Folder(folder))
+                if !self.catalog.expanded_folders.contains(folder) =>
+            {
+                Some(folder)
+            }
+            _ => None,
+        };
+        if let Some(folder) = preview_folder
+            && query.is_empty()
+            && !cx.reduce_motion()
+            && window.is_visible()
+            && slides.get(folder).is_none_or(|slide| !slide.expanded)
+        {
+            let previous = slides.remove(folder);
+            let from = previous
+                .as_ref()
+                .and_then(|slide| slide.openness(now))
+                .unwrap_or(0.);
+            slides.insert(
+                folder.clone(),
+                ProjectFolderSlide {
+                    start: now,
+                    from,
+                    expanded: true,
+                    preview: true,
+                    extent: previous.map_or_else(Rc::default, |slide| slide.extent),
+                    frame_time: now,
+                    paused_at: None,
+                },
+            );
+        }
         slides.retain(|folder, slide| {
             if !query.is_empty()
                 || !self.catalog.folders.names.contains_key(folder)
                 || cx.reduce_motion()
                 || !window.is_visible()
-                || slide.openness(now).is_none()
             {
+                return false;
+            }
+            if slide.preview {
+                slide.frame_time = now;
+                return preview_folder == Some(folder);
+            }
+            if slide.openness(now).is_none() {
                 return false;
             }
             // Tab is handled by GPUI's root action before raw key listeners run.
@@ -890,7 +1005,10 @@ impl Library {
             slide.frame_time = now;
             !keyboard_focus_in_body
         });
-        if slides.values().any(|slide| slide.paused_at.is_none()) {
+        if slides
+            .values()
+            .any(|slide| slide.paused_at.is_none() && slide.openness(now).is_some())
+        {
             window.request_animation_frame();
         }
         self.catalog.folder_bounds.borrow_mut().clear();
@@ -1012,7 +1130,10 @@ impl Library {
                     matches!(&preview.target, ProjectDropTarget::Folder(folder) if folder == id)
                 });
                 let body_visible = expanded || frame.is_some() || project_hovered;
-                let openness = frame.map_or(if expanded { 1. } else { 0. }, |(_, value)| value);
+                let openness = frame.map_or(
+                    if expanded || project_hovered { 1. } else { 0. },
+                    |(_, value)| value,
+                );
                 let toggle = id.clone();
                 let bounds = Rc::new(Cell::new(Bounds::default()));
                 let card_bounds = bounds.clone();
@@ -1030,24 +1151,54 @@ impl Library {
                 let highlighted = nesting_target == Some(id.as_str())
                     && lift.is_some_and(|lift| self.catalog.folders.can_nest(&lift.id, id));
                 let key = CardKey::Folder(id.clone());
-                let motion = self.project_card_motion(&key).map(|(progress, _, from)| {
-                    (
-                        progress,
-                        from,
-                        MovingCard::Folder {
-                            background: rgb(palette.canvas).into(),
-                            border,
+                let landing = self.catalog.folder_landing.as_ref().and_then(|landing| {
+                    if landing.id != *id || cx.reduce_motion() {
+                        return None;
+                    }
+                    let progress = layout_progress(landing.start, cx.background_executor().now())?;
+                    window.request_animation_frame();
+                    Some((
+                        ProjectCardMorph {
+                            horizontal: progress,
+                            vertical: progress,
                         },
-                    )
+                        landing.from,
+                        if query.is_empty() {
+                            landing.width_delta * (1. - progress)
+                        } else {
+                            px(0.)
+                        },
+                    ))
                 });
+                let width_delta = landing.map_or(px(0.), |(_, _, delta)| delta);
+                let motion = landing
+                    .map(|(progress, from, _)| (progress, from))
+                    .or_else(|| {
+                        self.project_card_motion(&key)
+                            .map(|(progress, _, from)| (progress, from))
+                    })
+                    .map(|(progress, from)| {
+                        (
+                            progress,
+                            from,
+                            if landing.is_some() {
+                                MovingCard::FolderLanding
+                            } else {
+                                MovingCard::Folder {
+                                    background: rgb(palette.canvas).into(),
+                                    border,
+                                }
+                            },
+                        )
+                    });
                 let card = div()
                     .debug_selector(|| format!("project-folder-card/{id}"))
                     .relative()
                     .rounded_lg()
-                    .border_1()
+                    .border(px(FOLDER_BORDER))
                     .border_color(border)
                     .bg(rgb(palette.canvas))
-                    .when(motion.is_some(), |card| {
+                    .when(motion.is_some() && landing.is_none(), |card| {
                         card.border_color(gpui::transparent_black())
                             .bg(gpui::transparent_black())
                     })
@@ -1108,10 +1259,16 @@ impl Library {
                                                             .folder_bounds
                                                             .borrow()
                                                             .clone(),
+                                                        headers: library
+                                                            .catalog
+                                                            .folder_headers
+                                                            .borrow()
+                                                            .clone(),
                                                         target: RefCell::default(),
                                                         gap_bounds: Cell::default(),
                                                         gap_position: Rc::default(),
                                                     });
+                                                    library.catalog.folder_landing = None;
                                                     library.catalog.folder_motion_scope = Some(
                                                         library
                                                             .catalog
@@ -1192,7 +1349,7 @@ impl Library {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.accent))
-                                        .child("Nest here")
+                                        .child("Drop to move inside")
                                         .with_animation(
                                             "nest-here",
                                             Animation::new(
@@ -1212,16 +1369,16 @@ impl Library {
                                     let extent = slide.extent.clone();
                                     body.overflow_hidden()
                                         .when_some(
-                                            extent
-                                                .get()
-                                                .map(|height| height * openness)
-                                                .or_else(|| expanded.then_some(px(0.))),
+                                            extent.get().map(|height| height * openness).or_else(
+                                                || (expanded || project_hovered).then_some(px(0.)),
+                                            ),
                                             |body, height| body.h(height),
                                         )
                                         // Freeze the closing extent so a descendant opening
                                         // inside this clip cannot make it grow again.
                                         .on_children_prepainted(move |children, _, _| {
-                                            if expanded || extent.get().is_none() {
+                                            if expanded || project_hovered || extent.get().is_none()
+                                            {
                                                 extent.set(Some(children[0].size.height));
                                             }
                                         })
@@ -1230,12 +1387,12 @@ impl Library {
                                 .debug_selector(|| format!("project-folder-body/{id}"))
                                 .child(
                                     div()
-                                        .pl(px(16.))
+                                        .pl(px(FOLDER_BODY_INDENT))
                                         .when(grid, |body| {
                                             body.grid()
                                                 .grid_cols(columns)
                                                 .gap(px(16.))
-                                                .pr_3()
+                                                .pr(px(FOLDER_GRID_END_PADDING))
                                                 .py_3()
                                         })
                                         .when(query.is_empty(), |body| {
@@ -1285,6 +1442,16 @@ impl Library {
                         .inset_0(),
                     )
                     .child(if let Some(lift) = lift.filter(|lift| lift.id == *id) {
+                        // Remember the painted lift even when mouse-up occurs outside
+                        // the drop surface and its drop handler does not run.
+                        let top = window.mouse_position().y
+                            - lift.grab_y
+                            - self.project_scroll.offset().y;
+                        position.set(Some(CardPosition {
+                            target: top,
+                            from: top,
+                            start: cx.background_executor().now(),
+                        }));
                         div()
                             .relative()
                             .when(show_gap, |gap| {
@@ -1328,7 +1495,7 @@ impl Library {
                         TransitioningCard {
                             key,
                             card: SlidingCard {
-                                card: card.into_any_element(),
+                                card: div().child(card.mr(-width_delta)).into_any_element(),
                                 position,
                                 held_top: None,
                                 scroll: self.project_scroll.clone(),
@@ -1716,10 +1883,13 @@ mod tests {
         )
         .unwrap();
         cx.update(initialize_app);
+        let mut library = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
             Root::new(view, window, cx)
         });
+        let library = library.unwrap();
         cx.run_until_parked();
         let center = |cx: &mut VisualTestContext, id| {
             cx.update(|window, _| window.find(id).bounds().center())
@@ -1770,18 +1940,57 @@ mod tests {
         cx.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
         advance(cx, Duration::from_secs(1));
         assert!(cx.debug_bounds("project-folder-drop-gap").is_some());
-        let end = cx
-            .debug_bounds("project-folder-card/gamma")
-            .unwrap()
-            .center();
+        // The reorder gap has displaced Gamma. Continue into the header's
+        // original center, as a pointer traveling towards Gamma would.
+        let end = gamma.center();
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let released = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        let collapsed = cx.debug_bounds("project-folder-card/gamma").unwrap();
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let landed = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        let opening = cx.debug_bounds("project-folder-card/gamma").unwrap();
+        assert!((opening.size.height - collapsed.size.height).abs() <= px(1.));
+        assert!((landed.top() - released.top()).abs() <= px(1.));
+        assert!((landed.left() - released.left()).abs() <= px(1.));
+        assert!((landed.right() - released.right()).abs() <= px(1.));
         let folders = ProjectFolders::read(&projects);
         assert_eq!(folders.parents["alpha"], "gamma");
         assert_eq!(folders.parents["child"], "alpha");
         assert!(!folders.can_nest("gamma", "child"));
+
+        advance(cx, LAYOUT_DURATION / 2);
+        let moving = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        let mid_open = cx.debug_bounds("project-folder-card/gamma").unwrap();
+        advance(cx, Duration::from_secs(1));
+        let settled = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!(settled.size.width < moving.size.width);
+        assert!(moving.size.width < landed.size.width);
+        let destination = cx.debug_bounds("project-folder-card/gamma").unwrap();
+        assert!(opening.size.height < mid_open.size.height);
+        assert!(mid_open.size.height < destination.size.height);
+        assert!(settled.top() > destination.top());
+        assert!(settled.left() > landed.left());
+
+        let start = settled.origin + point(px(30.), px(16.));
+        let outside = point(start.x, px(30.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let held = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let returning = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!((returning.top() - held.top()).abs() <= px(1.));
+        advance(cx, Duration::from_secs(1));
+        let restored = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        let slot = cx.update(|_, app| library.read(app).catalog.folder_bounds.borrow()["alpha"]);
+        assert!((restored.top() - returning.top()).abs() > px(1.));
+        assert!((restored.top() - slot.top()).abs() <= px(1.));
+        assert_eq!(restored.left(), settled.left());
+        assert_eq!(restored.size, settled.size);
+        assert_eq!(ProjectFolders::read(&projects).parents["alpha"], "gamma");
     }
 
     #[gpui::test]
@@ -2124,9 +2333,8 @@ mod tests {
         let over_folder = cx.debug_bounds("project-drag-card").unwrap();
         assert!((over_folder.origin - target - (held.origin - pickup)).magnitude() < 1.);
 
-        let slot = cx.debug_bounds("project-drop-slot").unwrap();
         let body = cx.debug_bounds("project-folder-body/papers").unwrap();
-        assert!(body.contains(&slot.center()));
+        assert_eq!(body.size.height, px(0.));
         assert!(
             cx.debug_bounds("project-folder-card/drafts")
                 .unwrap()
@@ -2138,22 +2346,48 @@ mod tests {
             ProjectFolders::read(&projects).members[&project.id],
             "drafts"
         );
-        cx.executor().advance_clock(Duration::from_millis(90));
+        advance(cx, Duration::from_millis(50));
+        let preview_body = cx.debug_bounds("project-folder-body/papers").unwrap();
+        let slot = cx.debug_bounds("project-drop-slot").unwrap();
+        assert!(preview_body.size.height > body.size.height);
+        assert!(preview_body.size.height < slot.size.height);
+        let released = cx.debug_bounds("project-drag-card").unwrap();
         cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
-        assert_eq!(cx.debug_bounds("project-drag-card"), Some(over_folder));
+        let landed = cx.debug_bounds("project-drag-card").unwrap();
+        assert!((landed.origin - released.origin).magnitude() <= 1.);
+        assert_eq!(landed.size, released.size);
+        let opening = cx.debug_bounds("project-folder-body/papers").unwrap();
+        assert!((opening.size.height - preview_body.size.height).abs() <= px(1.));
         assert_eq!(
             ProjectFolders::read(&projects).members[&project.id],
             "papers"
         );
         advance(cx, Duration::from_millis(90));
         let landing = cx.debug_bounds("project-drag-card").unwrap();
-        assert!(landing.size.width < over_folder.size.width);
+        assert!(landing.size.width > released.size.width);
+        assert!(landing.size.width < slot.size.width);
+        assert!(
+            cx.debug_bounds("project-folder-body/papers")
+                .unwrap()
+                .size
+                .height
+                > opening.size.height
+        );
         assert!(
             (landing.center() - slot.center()).magnitude()
-                < (over_folder.center() - slot.center()).magnitude()
+                < (released.center() - slot.center()).magnitude()
         );
-        advance(cx, Duration::from_millis(160));
+        cx.executor().advance_clock(Duration::from_millis(135));
+        cx.simulate_resize(gpui::size(px(1000.), px(900.)));
+        cx.refresh().unwrap();
+        let landing = cx.debug_bounds("project-drag-card").unwrap();
+        let resized_slot = cx.debug_bounds("project-drop-slot").unwrap();
+        assert_ne!(resized_slot.size.width, slot.size.width);
+        assert!((landing.origin - resized_slot.origin).magnitude() < 1.);
+        assert!((landing.size.width - resized_slot.size.width).abs() < px(1.));
+        assert!((landing.size.height - resized_slot.size.height).abs() < px(1.));
+        advance(cx, Duration::from_millis(25));
         assert!(cx.debug_bounds("project-drag-card").is_none());
         assert!(cx.debug_bounds("project-drop-slot").is_none());
 
@@ -2204,11 +2438,57 @@ mod tests {
         );
         advance(cx, Duration::from_millis(90));
         let landing = cx.debug_bounds("project-drag-card").unwrap();
-        assert!(landing.size.width < held.size.width);
+        assert!(landing.size.width > held.size.width);
+        assert!(landing.size.width < slot.size.width);
         assert!((landing.center() - root).magnitude() < (held.center() - root).magnitude());
         advance(cx, Duration::from_millis(160));
         assert!(cx.debug_bounds("project-drag-card").is_none());
         assert!(cx.debug_bounds("project-drop-slot").is_none());
+    }
+
+    #[gpui::test]
+    fn project_hover_reverses_a_closing_folder(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let moving = create_project(&projects, "Draft").unwrap();
+        let resident = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Library::new(projects.clone(), window, cx);
+                assert!(view.update_project_folders(window, cx, |folders| {
+                    folders.names.insert("papers".into(), "Papers".into());
+                    folders.members.insert(resident.id.clone(), "papers".into());
+                }));
+                view.catalog.expanded_folders.insert("papers".into());
+                view
+            });
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+
+        let full = cx.debug_bounds("project-folder-body/papers").unwrap();
+        let header = cx.debug_bounds("project-folder-toggle").unwrap();
+        cx.simulate_click(header.center(), Modifiers::none());
+        advance(cx, LAYOUT_DURATION / 4);
+        let closing = cx.debug_bounds("project-folder-body/papers").unwrap();
+        assert!(closing.size.height > px(0.) && closing.size.height < full.size.height);
+
+        let row = cx.update(|window, _| window.find(moving.id.clone()).bounds());
+        let start = point(row.left() + px(40.), row.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            start + point(px(12.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(header.center(), MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let reversed = cx.debug_bounds("project-folder-body/papers").unwrap();
+        assert!((reversed.size.height - closing.size.height).abs() <= px(1.));
+        advance(cx, LAYOUT_DURATION / 4);
+        let opening = cx.debug_bounds("project-folder-body/papers").unwrap();
+        assert!(opening.size.height > reversed.size.height);
     }
 
     #[gpui::test]
@@ -2260,12 +2540,26 @@ mod tests {
         cx.simulate_mouse_move(release, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
         assert_eq!(cx.debug_bounds("project-drop-slot"), Some(slot));
+        let held = cx.debug_bounds("project-drag-card").unwrap();
         cx.simulate_mouse_up(release, MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
+        let released = cx.debug_bounds("project-drag-card").unwrap();
+        assert!((released.origin - held.origin).magnitude() <= 1.);
+        assert_eq!(released.size, held.size);
         assert_eq!(
             ProjectFolders::read(&projects).members[&moving.id],
             "papers"
         );
+
+        advance(cx, Duration::from_millis(90));
+        let expanding = cx.debug_bounds("project-drag-card").unwrap();
+        assert!(expanding.size.height > held.size.height);
+        assert!(expanding.size.height < slot.size.height);
+        advance(cx, Duration::from_millis(160));
+        assert!(cx.debug_bounds("project-drag-card").is_none());
+        let row = cx.update(|window, _| window.find(moving.id.clone()).bounds());
+        assert!((row.origin - slot.origin).magnitude() <= 1.);
+        assert_eq!(row.size, slot.size);
     }
 
     #[gpui::test]

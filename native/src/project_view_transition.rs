@@ -1,6 +1,7 @@
 use gpui::{
-    AnyElement, App, Bounds, Div, Element, GlobalElementId, Hsla, InspectorElementId, LayoutId,
-    Pixels, Point, ScrollHandle, Styled as _, Window, px, quad, relative,
+    AnyElement, App, Bounds, Div, Element, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement as _, LayoutId, Pixels, Point, ScrollHandle, Styled as _, Window, px, quad,
+    relative,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -147,6 +148,7 @@ impl ProjectCardContent {
 pub(super) enum MovingCard {
     Project(AnyElement),
     Folder { background: Hsla, border: Hsla },
+    FolderLanding,
 }
 
 // Preserve destination layout slots while painting each card at its current bounds.
@@ -207,6 +209,13 @@ impl Element for TransitioningCard {
                 MovingCard::Project(card) => {
                     card.prepaint_as_root(bounds.origin, bounds.size.map(Into::into), window, cx);
                 }
+                MovingCard::FolderLanding => {
+                    // The target body can still be opening. Paint the held folder
+                    // above that clip while its destination slot reserves space.
+                    let offset = bounds.origin - layout_origin;
+                    let card = std::mem::replace(&mut self.card, gpui::div().into_any_element());
+                    window.defer_draw(card, window.element_offset() + offset, 1, None);
+                }
                 MovingCard::Folder { .. } => {
                     let offset = bounds.origin - layout_origin;
                     self.geometry.folder_offset.set(inherited + offset);
@@ -249,6 +258,7 @@ impl Element for TransitioningCard {
                 ));
                 self.card.paint(window, cx);
             }
+            Some((_, _, MovingCard::FolderLanding)) => {}
             None => self.card.paint(window, cx),
         }
     }

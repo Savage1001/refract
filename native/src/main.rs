@@ -1763,6 +1763,18 @@ impl Render for Library {
         {
             self.catalog.project_landing = None;
         }
+        if self.selection.is_some()
+            || self.catalog.folder_landing.as_ref().is_some_and(|landing| {
+                cx.reduce_motion()
+                    || workspace_motion::layout_progress(
+                        landing.start,
+                        cx.background_executor().now(),
+                    )
+                    .is_none()
+            })
+        {
+            self.catalog.folder_landing = None;
+        }
         self.thumbnails.release_replaced(window);
         self.refresh_file_thumbnails(window, cx);
         if !self.pdf_is_visible(window)
@@ -1851,13 +1863,6 @@ impl Library {
     ) -> impl IntoElement {
         let query = self.project_query.read(cx).value().to_lowercase();
         let preview = self.project_drop_preview(&query, window, cx);
-        let landing = self.catalog.project_landing.as_ref().map(|landing| {
-            landing.render(
-                window,
-                cx.background_executor().now(),
-                self.catalog.project_drop_slot.get(),
-            )
-        });
         let width = f32::from(window.viewport_size().width);
         let narrow = width <= 800.;
         let (padding, vertical_padding) = if narrow {
@@ -2115,7 +2120,6 @@ impl Library {
                 ),
             )
             .child(desktop_scrollbar(scroll, palette).axis(ScrollbarAxis::Vertical))
-            .children(landing)
     }
 
     fn project_search_field(&self, palette: Palette) -> impl IntoElement {
