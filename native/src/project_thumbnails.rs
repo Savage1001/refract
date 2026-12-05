@@ -317,3 +317,67 @@ fn save_cache(
     stage.flush()?;
     stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use crate::initialize_app;
+    use gpui::{TestAppContext, size, test::TestWindowExt as _};
+    use gpui_component::Root;
+    use refract_native::create_project;
+
+    #[gpui::test]
+    fn grid_thumbnail_stays_at_the_top_when_a_project_title_wraps(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let short = create_project(&projects, "Short title").unwrap();
+        let long = create_project(
+            &projects,
+            "A long project title that wraps across several lines in the project grid",
+        )
+        .unwrap();
+        let pdf = STANDARD
+            .decode(
+                include_str!("../../test/fixtures/parity-document.pdf.b64")
+                    .lines()
+                    .collect::<String>(),
+            )
+            .unwrap();
+        for project in [&short, &long] {
+            let build = projects.join(&project.id).join(".refract-build");
+            fs::create_dir(&build).unwrap();
+            fs::write(build.join("main.pdf"), &pdf).unwrap();
+        }
+        let entries = load_project_thumbnails(
+            &projects,
+            &[short.clone(), long.clone()],
+            &HashMap::new(),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(entries.len(), 2);
+
+        cx.update(initialize_app);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let library = cx.new(|cx| {
+                let mut library = Library::new(projects, window, cx);
+                library.set_library_grid(true, cx);
+                library.thumbnails.cancel();
+                library.thumbnails.set_entries(entries);
+                library
+            });
+            Root::new(library, window, cx)
+        });
+        cx.simulate_resize(size(px(1100.), px(800.)));
+        cx.refresh().unwrap();
+        cx.update(|window, _| {
+            let [short_icon, long_icon] = [&short, &long]
+                .map(|project| window.find(format!("project-icon/{}", project.id)).bounds());
+            let short_title = window.find(format!("project-title/{}", short.id)).bounds();
+            let long_title = window.find(format!("project-title/{}", long.id)).bounds();
+            assert!(long_title.size.height > short_title.size.height);
+            assert_eq!(short_icon.size, size(px(44.), px(60.)));
+            assert_eq!(short_icon.size, long_icon.size);
+            assert_eq!(short_icon.top(), long_icon.top());
+        });
+    }
+}

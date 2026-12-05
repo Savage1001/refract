@@ -2,10 +2,11 @@
 
 Refract is a desktop LaTeX workspace built around local projects. Projects, editing, and compilation must work offline; the Codex CLI may use the internet. Follow the Windows light/dark theme and use Refract branding.
 
-Task IDs: **RF-001** through **RF-031** have been allocated. Next task ID: **RF-032**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
+Task IDs: **RF-001** through **RF-032** have been allocated. Next task ID: **RF-033**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
 
 ## Workflows and verification
 
+- [x] **RF-032** Align project grid PDF thumbnails when titles wrap.
 - [x] **RF-002** Rebuild the project library, workspace navigation, editor commands, assistant dock, model picker, PDF tools, and dialogs around the standard stable T3 Code palette and typography. Independent GPT-6.1 Sol reviews at high reasoning reached 10/10 in every reviewed area. Headless checks cover keyboard escape, context menus, dialog cancellation, IME handling, draft preservation, focus restoration, selected states, and bundled font loading. All 13 light/dark screenshot pairs are regenerated from identical fixture states.
 - [ ] **RF-003** Exercise the complete workflows against realistic multi-file projects, including restart and offline operation, and resolve observed usability issues. A desktop test compiles a nested paper with an image, edits its included file, and recompiles after restart. Existing desktop checks for project editing, restore, comments, nested uploads, folder moves and deletion passed alongside multi-engine and BibTeX compilation. Networking was enabled during these checks; verify with networking disabled and exercise the remaining end-to-end workflows.
 
