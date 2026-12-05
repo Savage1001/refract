@@ -1,10 +1,9 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, Context, Entity, FocusHandle, FontWeight, KeyBinding,
-    Pixels, RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _,
-    Window, WindowBounds, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb,
-    size, svg,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, Pixels,
+    RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _, Window,
+    WindowBounds, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode,
@@ -176,6 +175,7 @@ struct Library {
     selection: Option<Selection>,
     tree_task: Option<Task<()>>,
     entry_write_task: Option<Task<()>>,
+    pending_file_orders: HashMap<String, file_move_view::FileOrder>,
     entry_draft: Option<EntryDraft>,
     entry_menu: Option<EntryMenu>,
     entry_delete_prompt: Option<Task<()>>,
@@ -222,10 +222,20 @@ struct Library {
 
 struct Selection {
     project: Project,
+    project_directory: PathBuf,
     tree: Option<io::Result<Vec<ProjectEntry>>>,
     file_thumbnails: FileThumbnails,
 
     expanded_folders: HashSet<String>,
+    file_drag_rows: Rc<RefCell<HashMap<SharedString, file_move_view::EntryDropRow>>>,
+    file_drag: Option<file_move_view::EntryDragMotion>,
+    entry_landing: Option<(
+        project_drag::DragLanding,
+        gpui::Bounds<Pixels>,
+        SharedString,
+    )>,
+    file_order: file_move_view::FileOrder,
+    entry_reorder: Option<file_move_view::EntryReorder>,
     sidebar_disclosure: SidebarDisclosure,
     sidebar_fade: LayoutFade,
     sidebar_slide: Cell<Option<SidebarSlide>>,
@@ -257,7 +267,11 @@ struct Selection {
 }
 
 impl Selection {
-    fn set_tree(&mut self, tree: io::Result<Vec<ProjectEntry>>) {
+    fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>) {
+        if let Ok(entries) = &mut tree {
+            self.file_order.apply("", entries);
+        }
+        self.entry_reorder = None;
         self.sidebar_disclosure
             .tree_changed(tree.as_deref().unwrap_or_default());
         self.tree = Some(tree);
@@ -404,6 +418,7 @@ impl Library {
             selection: None,
             tree_task: None,
             entry_write_task: None,
+            pending_file_orders: HashMap::new(),
             entry_draft: None,
             entry_menu: None,
             entry_delete_prompt: None,
@@ -470,12 +485,27 @@ impl Library {
             selection.file_thumbnails.clear(window);
             selection.conversation.clear_thumbnails(window);
         }
+        let file_order = if let Some(pending) = self.pending_file_orders.remove(&project.id) {
+            if pending.retry().is_err() {
+                self.pending_file_orders
+                    .insert(project.id.clone(), pending.clone());
+            }
+            pending
+        } else {
+            file_move_view::FileOrder::load(&self.projects_dir, &project.id)
+        };
         self.selection = Some(Selection {
             project: project.clone(),
+            project_directory: self.projects_dir.join(&project.id),
             tree: None,
             file_thumbnails: FileThumbnails::default(),
 
             expanded_folders: HashSet::new(),
+            file_drag_rows: Rc::default(),
+            file_drag: None,
+            entry_landing: None,
+            file_order,
+            entry_reorder: None,
             sidebar_disclosure: SidebarDisclosure::default(),
             sidebar_fade: LayoutFade::new(cx, 0.8),
             sidebar_slide: Cell::default(),
@@ -1782,21 +1812,57 @@ impl Render for Library {
         {
             selection.build.preview.hide(window);
         }
+        if !cx.has_active_drag() {
+            self.return_file_drag(window, cx);
+        }
         let palette = Palette::for_theme(cx);
+        if let Some(selection) = &mut self.selection
+            && let Some(reorder) = &selection.entry_reorder
+        {
+            if cx.reduce_motion() || reorder.progress(cx.background_executor().now()).is_none() {
+                selection.entry_reorder = None;
+            } else {
+                window.request_animation_frame();
+            }
+        }
         let view = match &self.selection {
             Some(selection) => self
                 .workspace(selection, window, palette, cx)
                 .into_any_element(),
             None => self.projects(window, palette, cx).into_any_element(),
         };
+        let now = cx.background_executor().now();
+        let entry_landing = self
+            .selection
+            .as_mut()
+            .and_then(|selection| {
+                if selection
+                    .entry_landing
+                    .as_ref()
+                    .is_some_and(|(motion, _, _)| cx.reduce_motion() || motion.finished(now))
+                {
+                    selection.entry_landing = None;
+                }
+                selection.entry_landing.as_ref()
+            })
+            .map(|(motion, bounds, _)| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(motion.render(window, now, *bounds))
+            });
         self.settings.refresh_dialog();
         let root = Self::find_shortcuts(cx)
             .id("library")
             .track_focus(&self.focus_handle)
             .capture_key_down(
                 cx.listener(|library, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        library.queue_file_drag_return(window, cx);
+                    }
                     if event.keystroke.key == "escape"
-                        && library.catalog.project_lift.upgrade().is_some()
+                        && (library.selection.is_some()
+                            || library.catalog.project_lift.upgrade().is_some())
                         && cx.stop_active_drag(window)
                     {
                         cx.stop_propagation();
@@ -1809,6 +1875,13 @@ impl Render for Library {
                     {
                         library.keyboard_focus = true;
                         cx.notify();
+                    }
+                }),
+            )
+            .capture_any_mouse_up(
+                cx.listener(|library, event: &gpui::MouseUpEvent, window, cx| {
+                    if event.button == gpui::MouseButton::Left {
+                        library.queue_file_drag_return(window, cx);
                     }
                 }),
             )
@@ -1833,6 +1906,7 @@ impl Render for Library {
             .text_size(px(13.))
             .line_height(gpui::DefiniteLength::Fraction(1.5))
             .child(view)
+            .children(entry_landing)
             .when(!self.toasts.is_empty(), |root| {
                 root.child(self.toast_layer(window, palette, cx))
             })
@@ -3090,6 +3164,7 @@ impl Library {
                                                 selection,
                                                 sidebar_disclosure.as_ref(),
                                                 palette,
+                                                window,
                                                 cx,
                                             ))
                                             .child(self.outline_pane(
@@ -3158,27 +3233,135 @@ impl Library {
         selection: &Selection,
         disclosure: Option<&DisclosureFrame>,
         palette: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        selection.file_drag_rows.borrow_mut().clear();
         let tree = div()
             .id("file-tree")
             .track_scroll(&self.outline.file_scroll)
+            .flex()
+            .flex_col()
             .flex_1()
-            .min_h(px(48.))
-            .pt(px(10.))
+            .min_h(px(0.))
             .overflow_y_scroll()
-            .on_scroll(cx.listener(|view, _, _, cx| {
+            .on_drag_move(cx.listener(
+                |library, event: &gpui::DragMoveEvent<FileTreeDrag>, window, cx| {
+                    let drag = event.drag(cx).clone();
+                    library.preview_file_drop(&drag, window, cx);
+                },
+            ))
+            .on_drop(cx.listener(|library, drag: &FileTreeDrag, window, cx| {
+                library.finish_file_drop(drag, window, cx);
+            }))
+            .on_scroll(cx.listener(|view, _, window, cx| {
                 if view.settle_sidebar_disclosure() {
                     cx.notify();
                 }
+                view.refresh_file_drop(window, cx);
             }));
-        match &selection.tree {
+        let root_names: Rc<[String]> = selection
+            .tree
+            .as_ref()
+            .and_then(|tree| tree.as_ref().ok())
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let background = Self::measure_file_drop_row(
+            div()
+                .id("file-tree-background")
+                .debug_selector(|| "file-tree-background".into())
+                .role(gpui::Role::Group)
+                .aria_label("File list background")
+                .flex_grow(1.)
+                .flex_shrink_0()
+                .min_h(px(48.)),
+            selection,
+            SharedString::default(),
+            Some(true),
+            root_names,
+        );
+        let gap = selection
+            .file_drag
+            .as_ref()
+            .and_then(|drag| drag.gap(&self.outline.file_scroll, window, cx));
+        let outline = gap.map(|(bounds, is_root, opacity)| {
+            div()
+                .id(if is_root {
+                    "file-tree-root-slot"
+                } else {
+                    "file-tree-reorder-gap"
+                })
+                .debug_selector(move || {
+                    if is_root {
+                        "file-tree-root-slot".into()
+                    } else {
+                        "file-tree-reorder-gap".into()
+                    }
+                })
+                .absolute()
+                .left(bounds.left() - self.outline.file_scroll.bounds().left())
+                .top(bounds.top() - self.outline.file_scroll.bounds().top())
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(palette.accent).opacity(0.7))
+                .bg(rgb(palette.accent).opacity(0.09))
+                .opacity(opacity)
+        });
+        let tree = match &selection.tree {
             None => tree.child(div().text_color(rgb(palette.muted)).child("Loading files…")),
             Some(Err(error)) => tree.child(format!("Couldn’t list project files: {error}")),
             Some(Ok(entries)) => tree.children(entries.iter().map(|entry| {
                 Self::file_tree_entry(entry, selection, palette, 0, disclosure, true, cx)
             })),
-        }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(48.))
+            .pt(px(10.))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(tree.child(background))
+                    .children(outline),
+            )
+    }
+
+    fn measure_file_drop_row(
+        row: gpui::Stateful<gpui::Div>,
+        selection: &Selection,
+        target: SharedString,
+        folder_expanded: Option<bool>,
+        child_names: Rc<[String]>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let rows = selection.file_drag_rows.clone();
+        row.relative().child(
+            canvas(
+                move |bounds, _, _| {
+                    rows.borrow_mut().insert(
+                        target.clone(),
+                        file_move_view::EntryDropRow {
+                            bounds,
+                            folder_expanded,
+                            child_names: child_names.clone(),
+                        },
+                    );
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
 
     fn file_tree_entry(
@@ -3288,6 +3471,25 @@ impl Library {
                 )
             })
             .child(div().min_w(px(0.)).truncate().child(entry.name.clone()));
+        let row = row.when_some(
+            selection
+                .file_drag
+                .as_ref()
+                .and_then(|drag| drag.highlight_opacity(&path, cx.background_executor().now())),
+            |row, opacity| {
+                row.child(
+                    div()
+                        .id("file-tree-nesting")
+                        .debug_selector(|| format!("file-tree-nesting/{path}"))
+                        .absolute()
+                        .inset_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(palette.accent).opacity(opacity * 3.))
+                        .bg(rgb(palette.accent).opacity(opacity)),
+                )
+            },
+        );
         let row = if live {
             let row_bottom = Rc::new(Cell::<Pixels>::default());
             let action_path = path.clone();
@@ -3304,83 +3506,65 @@ impl Library {
             let click = activate.clone();
             let drag = FileTreeDrag {
                 project: selection.project.id.clone(),
+                project_directory: selection.project_directory.clone(),
                 path: path.clone(),
-                name: entry.name.clone(),
+                preview: Rc::new(project_drag::ProjectDrag::for_entry(
+                    entry,
+                    thumbnail.cloned(),
+                    palette,
+                )),
                 is_folder,
             };
-            let row = row
-                .cursor(grab_cursor())
-                .on_drag(drag, |drag, _, _, cx| {
-                    cx.new(|_| project_folders_view::FileDragPreview(drag.name.clone()))
-                })
-                .when(is_folder, |row| {
-                    let target = path.clone();
-                    let drop_bottom = row_bottom.clone();
-                    let drop_target = target.clone();
-                    let target_project = selection.project.id.clone();
-                    row.can_drop(move |value, _, _| {
-                        value.downcast_ref::<FileTreeDrag>().is_some_and(|drag| {
-                            drag.project == target_project
-                                && drag.path != drop_target
-                                && !drop_target
-                                    .strip_prefix(drag.path.as_ref())
-                                    .is_some_and(|suffix| suffix.starts_with('/'))
-                                && !drag
-                                    .path
-                                    .rsplit_once('/')
-                                    .is_some_and(|(parent, _)| parent == drop_target.as_ref())
-                        })
-                    })
-                    .drag_over::<FileTreeDrag>(move |style, _, _, _| {
-                        style.bg(rgb(palette.selection)).shadow(vec![BoxShadow {
-                            inset: true,
-                            color: rgb(palette.accent).into(),
-                            offset: point(px(2.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(0.),
-                        }])
-                    })
-                    .on_drop(cx.listener(
-                        move |library, drag: &FileTreeDrag, window, cx| {
-                            library.drop_file_tree_entry(
-                                drag,
-                                &target,
-                                drop_bottom.get(),
-                                window,
-                                cx,
-                            );
-                        },
-                    ))
-                })
-                .tab_index(1)
-                .role(gpui::Role::Button)
-                .hover(move |style| style.bg(rgb(palette.hover)))
-                .focus(move |style| style.text_color(rgb(palette.focus)))
-                .when_some(folder_focus.as_ref(), |row, focus| {
-                    row.track_focus(&focus.trigger)
-                        .aria_label(entry.name.clone())
-                        .aria_expanded(expanded)
-                        .child(
-                            canvas(
-                                move |bounds, _, _| row_bottom.set(bounds.bottom()),
-                                |_, (), _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
+            let owner = cx.weak_entity();
+            let row = Self::measure_file_drop_row(
+                row,
+                selection,
+                path.clone(),
+                is_folder.then_some(expanded),
+                entry
+                    .children
+                    .iter()
+                    .flatten()
+                    .map(|child| child.name.clone())
+                    .collect(),
+            )
+            .cursor(grab_cursor())
+            .on_drag(drag, move |drag, offset, window, cx| {
+                let now = cx.background_executor().now();
+                let animate = !cx.reduce_motion();
+                let preview = cx.new(|_| drag.preview.lift(offset, now, animate));
+                let _ = owner.update(cx, |library, cx| library.begin_file_drag(drag, window, cx));
+                preview
+            })
+            .tab_index(1)
+            .role(gpui::Role::Button)
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .focus(move |style| style.text_color(rgb(palette.focus)))
+            .when_some(folder_focus.as_ref(), |row, focus| {
+                row.track_focus(&focus.trigger)
+                    .aria_label(entry.name.clone())
+                    .aria_expanded(expanded)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| row_bottom.set(bounds.bottom()),
+                            |_, (), _, _| {},
                         )
-                })
-                .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
-                .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
-                .on_key_down(cx.listener(
-                    move |library, event: &gpui::KeyDownEvent, window, cx| {
-                        if !event.keystroke.modifiers.modified()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            window.prevent_default();
-                            activate(library, window, cx);
-                        }
-                    },
-                ));
+                        .absolute()
+                        .inset_0(),
+                    )
+            })
+            .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
+            .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
+            .on_key_down(cx.listener(
+                move |library, event: &gpui::KeyDownEvent, window, cx| {
+                    if !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        window.prevent_default();
+                        activate(library, window, cx);
+                    }
+                },
+            ));
             let actions_focus = selection
                 .entry_action_focus
                 .as_ref()
@@ -3401,6 +3585,33 @@ impl Library {
         };
         let mut node = div()
             .id(SharedString::from(format!("entry/{}", entry.path)))
+            .flex_none()
+            .when_some(
+                selection
+                    .file_drag
+                    .as_ref()
+                    .filter(|drag| drag.source == path),
+                |node, drag| node.opacity(drag.source_opacity(cx.background_executor().now())),
+            )
+            .when_some(
+                selection
+                    .entry_landing
+                    .as_ref()
+                    .filter(|(_, _, target)| target == &path),
+                |node, (motion, _, _)| node.opacity(motion.reveal(cx.background_executor().now())),
+            )
+            .when_some(
+                selection
+                    .file_drag
+                    .as_ref()
+                    .and_then(|drag| drag.offset(&path, cx.background_executor().now()))
+                    .or_else(|| {
+                        selection.entry_reorder.as_ref().and_then(|reorder| {
+                            reorder.offset(&entry.path, cx.background_executor().now())
+                        })
+                    }),
+                |node, offset| node.relative().top(offset),
+            )
             .when(is_folder && live, |node| {
                 node.tab_index(1).tab_stop(false).tab_group()
             })
@@ -3743,9 +3954,90 @@ fn tool_heading(text: &'static str) -> impl gpui::IntoElement {
 #[derive(Clone)]
 struct FileTreeDrag {
     project: String,
+    project_directory: PathBuf,
     path: SharedString,
-    name: String,
+    preview: Rc<project_drag::ProjectDrag>,
     is_folder: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileDropZone {
+    Into,
+    Before,
+    After,
+}
+
+fn entry_parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+impl FileTreeDrag {
+    fn drop_zone(
+        &self,
+        target: &str,
+        folder_expanded: Option<bool>,
+        bounds: gpui::Bounds<Pixels>,
+        pointer: gpui::Point<Pixels>,
+    ) -> Option<FileDropZone> {
+        if !target.is_empty()
+            && target != self.path.as_ref()
+            && entry_parent(target) == entry_parent(&self.path)
+        {
+            let edge = bounds.size.height * 0.25;
+            if folder_expanded.is_none()
+                || (self.is_folder && folder_expanded == Some(false))
+                || pointer.y <= bounds.top() + edge
+                || pointer.y >= bounds.bottom() - edge
+            {
+                return Some(if pointer.y < bounds.center().y {
+                    FileDropZone::Before
+                } else {
+                    FileDropZone::After
+                });
+            }
+        }
+        (folder_expanded.is_some_and(|expanded| expanded || !self.is_folder)
+            && self.destination(target).is_some())
+        .then_some(FileDropZone::Into)
+    }
+
+    fn can_move_into(&self, target: &str, child_names: &[String]) -> bool {
+        let Some(destination) = self.destination(target) else {
+            return false;
+        };
+        let name = destination.rsplit('/').next().unwrap_or(&destination);
+        if child_names.iter().any(|child| child == name) {
+            return false;
+        }
+        let folded = name.to_lowercase();
+        // Consult the filesystem only for differently cased names that might collide.
+        !child_names
+            .iter()
+            .any(|child| child.to_lowercase() == folded)
+            || self
+                .project_directory
+                .join(destination)
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
+
+    fn destination(&self, target: &str) -> Option<String> {
+        let source = self.path.as_ref();
+        let (parent, name) = source.rsplit_once('/').unwrap_or(("", source));
+        if parent == target
+            || target == source
+            || target
+                .strip_prefix(source)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return None;
+        }
+        Some(if target.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{target}/{name}")
+        })
+    }
 }
 
 fn file_tree_row_height(folder: bool, thumbnail: bool) -> Pixels {

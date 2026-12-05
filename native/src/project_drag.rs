@@ -1,9 +1,9 @@
 use super::Palette;
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, ObjectFit, Pixels, Point, Render, RenderImage, Size,
-    Window, div, img, point, prelude::*, px, rgb, size,
+    Window, div, img, point, prelude::*, px, rgb, size, svg,
 };
-use refract_native::Project;
+use refract_native::{Project, ProjectEntry};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -33,6 +33,28 @@ impl ProjectDrag {
             card: DragCard {
                 name: project.name.clone(),
                 thumbnail,
+                icon: None,
+                palette,
+            },
+            pickup: RefCell::default(),
+        }
+    }
+
+    pub(super) fn for_entry(
+        entry: &ProjectEntry,
+        thumbnail: Option<Arc<RenderImage>>,
+        palette: Palette,
+    ) -> Self {
+        Self {
+            id: entry.path.clone(),
+            card: DragCard {
+                name: entry.name.clone(),
+                thumbnail,
+                icon: Some(if entry.children.is_some() {
+                    "refract/folder.svg"
+                } else {
+                    "refract/preview.svg"
+                }),
                 palette,
             },
             pickup: RefCell::default(),
@@ -91,6 +113,7 @@ pub(super) struct ProjectHover {
 struct DragCard {
     name: String,
     thumbnail: Option<Arc<RenderImage>>,
+    icon: Option<&'static str>,
     palette: Palette,
 }
 
@@ -136,7 +159,15 @@ impl DragCard {
                         page.bg(rgb(palette.canvas))
                             .text_color(rgb(palette.muted))
                             .text_size(px(10. * scale))
-                            .child("TEX")
+                            .when_some(self.icon, |page, icon| {
+                                page.child(
+                                    svg()
+                                        .path(icon)
+                                        .size(px(21. * scale))
+                                        .text_color(rgb(palette.muted)),
+                                )
+                            })
+                            .when(self.icon.is_none(), |page| page.child("TEX"))
                     }),
             )
             .child(
@@ -214,12 +245,8 @@ impl Render for ProjectDragView {
 
 #[derive(Clone)]
 pub(super) struct ProjectLanding {
-    card: DragCard,
-    start: Instant,
-    from: Bounds<Pixels>,
     pub(super) preview: ProjectDropPreview,
-    scale: f32,
-    opacity: f32,
+    motion: DragLanding,
 }
 
 impl ProjectLanding {
@@ -229,6 +256,44 @@ impl ProjectLanding {
         target: ProjectDropTarget,
         now: Instant,
     ) -> Option<Self> {
+        Some(Self {
+            preview: ProjectDropPreview {
+                id: drag.id.clone(),
+                target,
+            },
+            motion: DragLanding::new(drag, window, now)?,
+        })
+    }
+
+    pub(super) fn finished(&self, now: Instant) -> bool {
+        self.motion.finished(now)
+    }
+
+    pub(super) fn reveal(&self, now: Instant) -> f32 {
+        self.motion.reveal(now)
+    }
+
+    pub(super) fn render(
+        &self,
+        window: &Window,
+        now: Instant,
+        target: Bounds<Pixels>,
+    ) -> AnyElement {
+        self.motion.render(window, now, target)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DragLanding {
+    card: DragCard,
+    start: Instant,
+    from: Bounds<Pixels>,
+    scale: f32,
+    opacity: f32,
+}
+
+impl DragLanding {
+    pub(super) fn new(drag: &ProjectDrag, window: &Window, now: Instant) -> Option<Self> {
         let cursor = window.mouse_position();
         let pickup = drag.pickup.borrow();
         let pickup = pickup.as_ref()?;
@@ -239,13 +304,13 @@ impl ProjectLanding {
             card: drag.card.clone(),
             start: now,
             from: Bounds::new(cursor + offset, drag_card_size(scale)),
-            preview: ProjectDropPreview {
-                id: drag.id.clone(),
-                target,
-            },
             scale,
             opacity,
         })
+    }
+
+    pub(super) fn restart(&mut self, now: Instant) {
+        self.start = now;
     }
 
     pub(super) fn finished(&self, now: Instant) -> bool {
