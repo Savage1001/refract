@@ -44,6 +44,29 @@ public static class RefractCaptureWindow {
     [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] public static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr order, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    private const uint GetClientAreaAnimation = 0x1042;
+    private const uint SetClientAreaAnimation = 0x1043;
+
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+    private static extern bool ReadSystemParameter(uint action, uint parameter, out int value, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+    private static extern bool WriteSystemParameter(uint action, uint parameter, IntPtr value, uint flags);
+
+    public static bool ReadClientAnimations() {
+        int value;
+        if (!ReadSystemParameter(GetClientAreaAnimation, 0, out value, 0)) {
+            throw new System.ComponentModel.Win32Exception();
+        }
+        return value != 0;
+    }
+
+    public static void SetClientAnimations(bool enabled) {
+        if (!WriteSystemParameter(SetClientAreaAnimation, 0, enabled ? new IntPtr(1) : IntPtr.Zero, 0)) {
+            throw new System.ComponentModel.Win32Exception();
+        }
+    }
+
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extraInfo);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extraInfo);
 }
@@ -412,7 +435,18 @@ $original = Get-ItemPropertyValue -LiteralPath $key -Name AppsUseLightTheme -Err
 if (!(Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
 # Read Win32 client geometry in physical pixels even when the display DPI is not 96.
 $oldDpi = [RefractCaptureWindow]::SetThreadDpiAwarenessContext([IntPtr] -4)
+$originalClientAnimations = $null
 try {
+    if ($CaptureSidebarDrags) {
+        $originalClientAnimations = [RefractCaptureWindow]::ReadClientAnimations()
+        Write-Host "Client-area animations before recording: $originalClientAnimations"
+        if (!$originalClientAnimations) {
+            [RefractCaptureWindow]::SetClientAnimations($true)
+        }
+        if (![RefractCaptureWindow]::ReadClientAnimations()) {
+            throw 'Sidebar recordings require client-area animations on the hosted runner.'
+        }
+    }
     foreach ($theme in @('light', 'dark')) {
         New-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -Value ([int] ($theme -eq 'light')) -PropertyType DWord -Force | Out-Null
         $fixtureProfile = Join-Path $scratch $theme
@@ -435,6 +469,7 @@ try {
         Save-DesktopCaptures (Join-Path $workspace 'native/target/debug/refract-native.exe') $fixtureProfile $theme
     }
 } finally {
+    if ($originalClientAnimations -eq $false) { [RefractCaptureWindow]::SetClientAnimations($false) }
     if ($null -eq $original) { Remove-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -ErrorAction SilentlyContinue }
     else { Set-ItemProperty -LiteralPath $key -Name AppsUseLightTheme -Value $original }
     if ($oldDpi -ne [IntPtr]::Zero) { [RefractCaptureWindow]::SetThreadDpiAwarenessContext($oldDpi) | Out-Null }
