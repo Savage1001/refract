@@ -54,8 +54,9 @@ pub mod versions;
 pub mod workspace_layout;
 pub use project_entries::{
     DeletedEntry, ProjectEntryKind, ProjectEntryMove, create_project_entry, download_project_file,
-    export_project_zip, list_deleted_entries, move_project_entry, restore_deleted_entry,
-    trash_project_entry, upload_project_files, upload_project_folder,
+    export_project_zip, list_deleted_entries, move_project_entry,
+    move_project_entry_with_references, restore_deleted_entry, trash_project_entry,
+    upload_project_files, upload_project_folder,
 };
 pub use project_management::{
     DeletedProject, ProjectArchive, ProjectSetting, create_project, duplicate_project,

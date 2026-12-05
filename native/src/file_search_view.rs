@@ -160,6 +160,12 @@ impl FileSearch {
         self.request = None;
         self.results_fade.stop();
     }
+
+    pub(super) fn invalidate_results(&mut self) {
+        self.suspend();
+        self.results = None;
+        self.pending_hit = None;
+    }
 }
 
 impl Library {
@@ -455,6 +461,8 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
         let chapter = projects.join(&project.id).join("chapter.tex");
+        let archive = chapter.with_file_name("archive");
+        fs::create_dir(&archive).unwrap();
         fs::write(&chapter, "Unrelated line\r\n𐐀 A.b axb\r\n").unwrap();
         cx.update(initialize_app);
         let mut library = None;
@@ -512,6 +520,21 @@ mod tests {
                 );
             });
         });
+        let start = cx.debug_bounds("tree/chapter.tex").unwrap().center();
+        let end = cx.debug_bounds("tree/archive").unwrap().center();
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let search = &library.read(app).selection.as_ref().unwrap().file_search;
+            let hits = search.results.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].file, "archive/chapter.tex");
+        });
+        assert!(!chapter.exists());
         cx.update(focus_query);
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-a"
@@ -536,7 +559,11 @@ mod tests {
             );
         });
 
-        fs::write(chapter, "Test sidebar refresh from saved files").unwrap();
+        fs::write(
+            archive.join("chapter.tex"),
+            "Test sidebar refresh from saved files",
+        )
+        .unwrap();
         let files = cx.debug_bounds("files-tab").unwrap().center();
         cx.simulate_click(files, Modifiers::none());
         cx.run_until_parked();

@@ -7,6 +7,7 @@ use crate::{
 };
 use serde_json::{Map, Value};
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -36,7 +37,11 @@ impl ProjectEntryMove {
             kind,
         };
         if entry.source == entry.destination
-            || kind == ProjectEntryKind::Folder && entry.remap_path(&entry.destination).is_some()
+            || kind == ProjectEntryKind::Folder
+                && entry
+                    .destination
+                    .strip_prefix(&entry.source)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -52,21 +57,39 @@ impl ProjectEntryMove {
 
     pub fn remap_path(&self, path: &str) -> Option<String> {
         let path = path.replace('\\', "/");
-        let mut remaining = path.as_str();
-        for source in self.source.split('/') {
-            let (component, rest) = remaining.split_once('/').unwrap_or((remaining, ""));
-            if component.to_lowercase() != source.to_lowercase() {
-                return None;
-            }
-            remaining = rest;
-        }
+        let remaining = path.strip_prefix(&self.source)?;
         if remaining.is_empty() {
             Some(self.destination.clone())
-        } else if self.kind == ProjectEntryKind::Folder {
-            Some(format!("{}/{remaining}", self.destination))
+        } else if self.kind == ProjectEntryKind::Folder && remaining.starts_with('/') {
+            Some(format!("{}{remaining}", self.destination))
         } else {
             None
         }
+    }
+
+    pub fn remap_existing_path(&self, project_folder: &Path, path: &str) -> Option<String> {
+        if let Some(path) = self.remap_path(path) {
+            return Some(path);
+        }
+        // Older records can use a different spelling on case-insensitive volumes.
+        let path = path.replace('\\', "/");
+        let mut components = path.split('/');
+        let mut prefix_len = 0;
+        for part in self.source.split('/') {
+            let component = components.next()?;
+            if component.to_lowercase() != part.to_lowercase() {
+                return None;
+            }
+            prefix_len += component.len() + 1;
+        }
+        let (prefix, suffix) = path.split_at(prefix_len - 1);
+        let folder = project_folder.canonicalize().ok()?;
+        let source = checked_target(&folder, &self.source).ok()?;
+        let alias = checked_target(&folder, prefix).ok()?;
+        if !same_entry(&source, &alias).ok()? {
+            return None;
+        }
+        self.remap_path(&format!("{}{suffix}", self.source))
     }
 }
 
@@ -75,11 +98,22 @@ pub fn move_project_entry(
     project: &Project,
     entry: &ProjectEntryMove,
 ) -> io::Result<Project> {
+    move_project_entry_with_references(projects_dir, project, entry).map(|(project, _)| project)
+}
+
+/// Move an entry and return the old and new paths of updated root and comment references.
+pub fn move_project_entry_with_references(
+    projects_dir: &Path,
+    project: &Project,
+    entry: &ProjectEntryMove,
+) -> io::Result<(Project, HashMap<String, String>)> {
     let folder = checked_project_directory(projects_dir, project)?;
     let source = checked_target(&folder, &entry.source)?;
     let destination = checked_target(&folder, &entry.destination)?;
     check_entry(&source, entry.kind)?;
+    let canonical_source = source.canonicalize()?;
     match destination.symlink_metadata() {
+        Ok(_) if is_case_rename(&source, &destination) => {}
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -90,6 +124,17 @@ pub fn move_project_entry(
         Err(error) => return Err(error),
     }
     if entry.kind == ProjectEntryKind::Folder {
+        if destination
+            .parent()
+            .ok_or_else(invalid_destination)?
+            .canonicalize()?
+            .starts_with(&canonical_source)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a destination outside the original path",
+            ));
+        }
         check_children(&source)?;
     }
 
@@ -99,7 +144,13 @@ pub fn move_project_entry(
     if current.id != project.id {
         return Err(invalid_destination());
     }
-    let (updated, root_edit) = if let Some(path) = entry.remap_path(current.root_file()) {
+    let mut references = HashMap::new();
+    let mut remap = |path: &str| {
+        let destination = entry.remap_existing_path(&folder, path)?;
+        references.insert(path.replace('\\', "/"), destination.clone());
+        Some(destination)
+    };
+    let (updated, root_edit) = if let Some(path) = remap(current.root_file()) {
         let mut fields: Map<String, Value> = serde_json::from_slice(&metadata)?;
         fields.insert("rootFile".into(), Value::String(path));
         let next = serde_json::to_vec_pretty(&fields)?;
@@ -115,7 +166,7 @@ pub fn move_project_entry(
     };
     let comment_edit = if let Some(comments) = comments::read_comments_file(&folder)? {
         let path = folder.join(".refract-comments.json");
-        comments::remap_files(&comments, |path| entry.remap_path(path))?
+        comments::remap_files(&comments, remap)?
             .map(|next| RecordEdit::prepare(path, comments, next))
             .transpose()?
     } else {
@@ -146,7 +197,7 @@ pub fn move_project_entry(
             };
         }
     }
-    Ok(updated)
+    Ok((updated, references))
 }
 
 struct RecordEdit {
@@ -258,7 +309,78 @@ fn move_checked(
     let source = checked_target(folder, source)?;
     let destination = checked_target(folder, destination)?;
     check_entry(&source, kind)?;
-    rename_without_replacement(&source, &destination)
+    let result = rename_without_replacement(&source, &destination);
+    if !result
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::AlreadyExists)
+        || !is_case_rename(&source, &destination)
+    {
+        return result;
+    }
+    // Some filesystems reject even a case-only change with no-replace enabled.
+    let temporary = tempfile::Builder::new()
+        .prefix(".refract-rename-")
+        .tempdir_in(source.parent().ok_or_else(invalid_destination)?)?;
+    let staged = temporary.path().join("entry");
+    rename_without_replacement(&source, &staged)?;
+    if let Err(error) = rename_without_replacement(&staged, &destination) {
+        if let Err(restore) = rename_without_replacement(&staged, &source) {
+            let recovery = temporary.keep();
+            return Err(io::Error::other(format!(
+                "Could not finish the rename. {error}. Could not restore it. {restore}. Entry saved in {}.",
+                recovery.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn is_case_rename(source: &Path, destination: &Path) -> bool {
+    source
+        .file_name()
+        .zip(destination.file_name())
+        .is_some_and(|(from, to)| {
+            from != to
+                && from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase()
+        })
+        && same_entry(source, destination).unwrap_or(false)
+}
+
+fn same_entry(source: &Path, candidate: &Path) -> io::Result<bool> {
+    let from = source.symlink_metadata()?;
+    let to = candidate.symlink_metadata()?;
+    if is_link(&from) || is_link(&to) {
+        return Ok(false);
+    }
+    if source.canonicalize()? == candidate.canonicalize()? {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if from.dev() == to.dev()
+            && from.ino() == to.ino()
+            && let Some((source_parent, candidate_parent)) = source.parent().zip(candidate.parent())
+        {
+            let from = source_parent.metadata()?;
+            let to = candidate_parent.metadata()?;
+            if from.dev() == to.dev() && from.ino() == to.ino() {
+                if source.file_name() == candidate.file_name() {
+                    return Ok(true);
+                }
+                // realpath can retain the spelling supplied by the caller. Rule out
+                // two distinct directory entries that are hard links to the same file.
+                for entry in fs::read_dir(candidate_parent)? {
+                    if Some(entry?.file_name().as_os_str()) == candidate.file_name() {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(windows)]
@@ -396,8 +518,72 @@ mod tests {
         assert_eq!(fs::read(folder.join("main.tex")).unwrap(), original);
         assert!(!folder.join("paper.tex").exists());
         assert!(
-            ProjectEntryMove::new("chapters", "CHAPTERS/sections", ProjectEntryKind::Folder)
+            ProjectEntryMove::new("chapters", "chapters/sections", ProjectEntryKind::Folder)
                 .is_err()
+        );
+    }
+    #[test]
+    fn renames_file_and_folder_capitalization() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        let entry = ProjectEntryMove::new("main.tex", "Main.tex", ProjectEntryKind::File).unwrap();
+        let project = move_project_entry(root.path(), &project, &entry).unwrap();
+        assert_eq!(project.root_file(), "Main.tex");
+        fs::create_dir(folder.join("sections")).unwrap();
+        fs::write(folder.join("sections/intro.tex"), "Introduction").unwrap();
+        let entry =
+            ProjectEntryMove::new("sections", "Sections", ProjectEntryKind::Folder).unwrap();
+        move_project_entry(root.path(), &project, &entry).unwrap();
+        let names: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.contains(&"Main.tex".into()));
+        assert!(names.contains(&"Sections".into()));
+        assert!(!names.contains(&"main.tex".into()));
+        assert!(!names.contains(&"sections".into()));
+        assert_eq!(
+            fs::read_to_string(folder.join("Sections/intro.tex")).unwrap(),
+            "Introduction"
+        );
+    }
+
+    #[test]
+    fn distinguishes_case_sensitive_sibling_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        fs::create_dir(folder.join("Notes")).unwrap();
+        let entry =
+            ProjectEntryMove::new("Notes", "notes/moved", ProjectEntryKind::Folder).unwrap();
+        assert_eq!(entry.remap_path("notes/other.tex"), None);
+        if folder.join("notes").exists() {
+            assert!(move_project_entry(root.path(), &project, &entry).is_err());
+            return;
+        }
+        fs::create_dir(folder.join("notes")).unwrap();
+        fs::write(folder.join("Notes/paper.tex"), "Moved draft").unwrap();
+        fs::write(folder.join("notes/paper.tex"), "Other draft").unwrap();
+        for file in ["Notes/paper.tex", "notes/paper.tex"] {
+            update_comments(
+                root.path(),
+                &project,
+                CommentUpdate::Create {
+                    file: file.into(),
+                    text: "Review".into(),
+                    selection: None,
+                },
+            )
+            .unwrap();
+        }
+        move_project_entry(root.path(), &project, &entry).unwrap();
+        let comments = read_comments(root.path(), &project).unwrap();
+        assert_eq!(comments[0].file, "notes/moved/paper.tex");
+        assert_eq!(comments[1].file, "notes/paper.tex");
+        assert_eq!(
+            fs::read_to_string(folder.join("notes/paper.tex")).unwrap(),
+            "Other draft"
         );
     }
 }

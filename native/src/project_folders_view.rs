@@ -54,10 +54,27 @@ impl ProjectFolders {
     }
 
     pub(super) fn read(projects: &Path) -> Self {
-        File::open(Self::path(projects))
+        let mut folders: Self = File::open(Self::path(projects))
             .ok()
             .and_then(|file| serde_json::from_reader(file).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        folders
+            .members
+            .retain(|_, folder| folders.names.contains_key(folder));
+        folders.parents.retain(|child, parent| {
+            folders.names.contains_key(child) && folders.names.contains_key(parent)
+        });
+        // Break cycles so every folder remains reachable from the library.
+        for id in folders.names.keys().cloned().collect::<Vec<_>>() {
+            let path = folders.folder_path(&id);
+            let cycle_edge = path
+                .first()
+                .filter(|first| folders.parents.contains_key(**first));
+            if let Some(first) = cycle_edge.map(|id| (*id).to_owned()) {
+                folders.parents.remove(&first);
+            }
+        }
+        folders
     }
 
     fn ordered_folders(&self) -> Vec<(&String, &String)> {
@@ -231,7 +248,17 @@ impl FolderLift {
             .iter()
             .filter_map(|(id, header)| {
                 let path = folders.folder_path(id);
-                if path.contains(&self.id.as_str()) {
+                if path.contains(&self.id.as_str())
+                    || path
+                        .iter()
+                        .take(path.len().saturating_sub(1))
+                        .any(|ancestor| {
+                            !expanded.contains(*ancestor)
+                                || !cards
+                                    .get(*ancestor)
+                                    .is_some_and(|bounds| bounds.contains(&pointer))
+                        })
+                {
                     return None;
                 }
                 let hit_header = if over_gap {
@@ -679,6 +706,20 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if folder
+            .as_ref()
+            .is_some_and(|id| !self.catalog.folders.names.contains_key(id))
+        {
+            self.show_toast("The destination folder no longer exists.", true, window, cx);
+            return false;
+        }
+        if self.catalog.folders.members.get(project) == folder.as_ref() {
+            if let Some(folder) = folder {
+                self.reveal_project_folder(&folder, window, cx);
+                cx.notify();
+            }
+            return true;
+        }
         let saved = self.update_project_folders(window, cx, |folders| {
             if let Some(id) = &folder {
                 folders.members.insert(project.to_owned(), id.clone());
@@ -1030,8 +1071,15 @@ impl Library {
                 return false;
             }
             if slide.preview {
-                slide.frame_time = now;
-                return preview_folder == Some(folder);
+                if preview_folder == Some(folder) {
+                    slide.frame_time = now;
+                    return true;
+                }
+                slide.from = slide.openness(now).unwrap_or(1.);
+                slide.start = now;
+                slide.expanded = false;
+                slide.preview = false;
+                slide.paused_at = None;
             }
             if slide.openness(now).is_none() {
                 return false;
@@ -2011,6 +2059,39 @@ mod tests {
         assert!(!folders.has_promotion_conflict("research"));
     }
 
+    #[test]
+    fn folder_catalog_recovers_unreachable_folders_and_projects() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let folders = ProjectFolders {
+            names: BTreeMap::from([
+                ("a".into(), "Alpha".into()),
+                ("b".into(), "Beta".into()),
+                ("c".into(), "Child".into()),
+                ("d".into(), "Detached".into()),
+            ]),
+            parents: BTreeMap::from([
+                ("a".into(), "b".into()),
+                ("b".into(), "a".into()),
+                ("c".into(), "a".into()),
+                ("d".into(), "missing".into()),
+                ("missing".into(), "a".into()),
+            ]),
+            members: BTreeMap::from([
+                ("visible".into(), "c".into()),
+                ("orphan".into(), "missing".into()),
+            ]),
+            ..Default::default()
+        };
+        save_catalog(&ProjectFolders::path(&projects), &folders).unwrap();
+        let recovered = ProjectFolders::read(&projects);
+        assert_eq!(recovered.display_path("c"), "Beta / Alpha / Child");
+        assert_eq!(recovered.display_path("d"), "Detached");
+        assert_eq!(recovered.members["visible"], "c");
+        assert!(!recovered.members.contains_key("orphan"));
+        assert!(!recovered.parents.contains_key("missing"));
+    }
+
     #[gpui::test]
     fn dragging_expanded_folder_moves_card_and_marks_saved_order(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
@@ -2137,6 +2218,22 @@ mod tests {
         assert!((restored.top() - slot.top()).abs() <= px(1.));
         assert_eq!(restored.left(), settled.left());
         assert_eq!(restored.size, settled.size);
+        assert_eq!(ProjectFolders::read(&projects).parents["alpha"], "gamma");
+
+        let start = restored.origin + point(px(30.), px(16.));
+        let end = start + point(px(0.), px(24.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        let lifted = cx.debug_bounds("project-folder-card/alpha").unwrap();
+        assert!(lifted.top() > restored.top());
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert!(!cx.update(|_, app| app.has_active_drag()));
+        assert_eq!(cx.debug_bounds("project-folder-card/alpha"), Some(lifted));
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        advance(cx, Duration::from_secs(1));
+        assert_eq!(cx.debug_bounds("project-folder-card/alpha"), Some(restored));
         assert_eq!(ProjectFolders::read(&projects).parents["alpha"], "gamma");
 
         let start = restored.origin + point(px(30.), px(16.));
@@ -2706,6 +2803,22 @@ mod tests {
         advance(cx, LAYOUT_DURATION / 4);
         let opening = cx.debug_bounds("project-folder-body/papers").unwrap();
         assert!(opening.size.height > reversed.size.height);
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert!(!cx.update(|_, app| app.has_active_drag()));
+        let returning = cx.debug_bounds("project-folder-body/papers").unwrap();
+        assert!((returning.size.height - opening.size.height).abs() <= px(1.));
+        advance(cx, LAYOUT_DURATION / 4);
+        let closing = cx.debug_bounds("project-folder-body/papers").unwrap();
+        assert!(closing.size.height < returning.size.height);
+        cx.simulate_mouse_up(header.center(), MouseButton::Left, Modifiers::none());
+        advance(cx, Duration::from_secs(1));
+        assert!(cx.debug_bounds("project-folder-body/papers").is_none());
+        assert!(
+            !ProjectFolders::read(&projects)
+                .members
+                .contains_key(&moving.id)
+        );
     }
 
     #[gpui::test]
