@@ -18,6 +18,7 @@ use gpui::{
 use gpui_component::{
     Disableable, Icon, Sizable, WindowExt,
     button::{Button, ButtonVariants},
+    dialog::DialogEntrance,
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     select::{Select, SelectItem, SelectState},
@@ -503,6 +504,9 @@ impl Library {
             let folder = folder.clone();
             let parent = parent.clone();
             dialog
+                .when(folder.is_none() && parent.is_none(), |dialog| {
+                    dialog.entrance(DialogEntrance::Fade)
+                })
                 .title(crate::dialog_title(if folder.is_some() {
                     "Rename folder"
                 } else if parent.is_some() {
