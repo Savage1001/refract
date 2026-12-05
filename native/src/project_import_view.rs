@@ -5,6 +5,7 @@ use gpui::{
 };
 use gpui_component::{
     WindowExt,
+    dialog::DialogEntrance,
     select::{Select, SelectItem, SelectState},
 };
 use refract_native::{ProjectArchive, list_projects};
@@ -185,6 +186,7 @@ impl Library {
             let submit = library.clone();
             let close = library.clone();
             dialog
+                .entrance(DialogEntrance::Fade)
                 .title(crate::dialog_title("Select the main LaTeX document"))
                 .close_button(false)
                 .footer(crate::dialog_form_footer(&confirm_focus, "Import"))

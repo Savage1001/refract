@@ -4,7 +4,7 @@ use gpui::{
     App, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent, TestSupportExt as _,
     WeakEntity, Window, actions, div, prelude::*, px, rgb, svg,
 };
-use gpui_component::{WindowExt, tooltip::Tooltip};
+use gpui_component::{WindowExt, dialog::DialogEntrance, tooltip::Tooltip};
 use refract_native::{
     DeletedProject, list_deleted_projects, list_projects, restore_deleted_project,
 };
@@ -135,6 +135,7 @@ impl Library {
         window.open_dialog(cx, move |dialog, _, app| {
             let close = library.clone();
             dialog
+                .entrance(DialogEntrance::Fade)
                 .title(recovery_title("Deleted projects", Palette::for_theme(app)))
                 .close_button(false)
                 .child(deleted_projects_contents(
