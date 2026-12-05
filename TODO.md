@@ -2,18 +2,19 @@
 
 Refract is a desktop LaTeX workspace built around local projects. Projects, editing, and compilation must work offline; the Codex CLI may use the internet. Follow the Windows light/dark theme and use Refract branding.
 
-Task IDs: **RF-001** through **RF-036** have been allocated. Next task ID: **RF-037**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
+Task IDs: **RF-001** through **RF-037** have been allocated. Next task ID: **RF-038**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
 
-Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audit; each entry is owned by its own PR thread and stays unchecked until that PR lands:
+Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audit; each entry is owned by its own PR thread and stays unchecked until that PR lands. (Originally reserved as RF-032…RF-036, renumbered +1 after #262 landed RF-032 first; scopes unchanged.)
 
-- [ ] **RF-032** Liveness: wall-clock timeouts for LaTeX/biber/bibtex steps and provider turns (Codex `turn/start`, OpenCode run), a visible compile Cancel control, raster cancellation, and a byte cap on the uncancellable `inspect_aux` scan.
-- [ ] **RF-033** Unix credential parity: move Codex account tokens out of plaintext JSON (`0600` only) into the OS keychain/Secret Service like Windows DPAPI, and zeroize MCP/catalog secrets.
-- [ ] **RF-034** Snapshot integrity: verify the version manifest digest and manifest↔ZIP entry-set equality on open/restore before any mutation.
-- [ ] **RF-035** Restore crash windows: journal the comment-persist step in single-file and whole-project restore, make per-project startup recovery non-fatal with a user-visible notice.
-- [ ] **RF-036** Release gating: verify CI-green for the release SHA plus `VERSION`↔tag match in `release-installers.yml`, derive previous-installer fixtures from the latest release instead of hard-coded 0.3.4, and add a PR trigger for the workflow itself.
+- [ ] **RF-033** Liveness: wall-clock timeouts for LaTeX/biber/bibtex steps and provider turns (Codex `turn/start`, OpenCode run), a visible compile Cancel control, raster cancellation, and a byte cap on the uncancellable `inspect_aux` scan.
+- [ ] **RF-034** Unix credential parity: move Codex account tokens out of plaintext JSON (`0600` only) into the OS keychain/Secret Service like Windows DPAPI, and zeroize MCP/catalog secrets.
+- [ ] **RF-035** Snapshot integrity: verify the version manifest digest and manifest↔ZIP entry-set equality on open/restore before any mutation.
+- [ ] **RF-036** Restore crash windows: journal the comment-persist step in single-file and whole-project restore, make per-project startup recovery non-fatal with a user-visible notice.
+- [ ] **RF-037** Release gating: verify CI-green for the release SHA plus `VERSION`↔tag match in `release-installers.yml`, derive previous-installer fixtures from the latest release instead of hard-coded 0.3.4, and add a PR trigger for the workflow itself.
 
 ## Workflows and verification
 
+- [x] **RF-032** Align project grid PDF thumbnails when titles wrap.
 - [x] **RF-002** Rebuild the project library, workspace navigation, editor commands, assistant dock, model picker, PDF tools, and dialogs around the standard stable T3 Code palette and typography. Independent GPT-6.1 Sol reviews at high reasoning reached 10/10 in every reviewed area. Headless checks cover keyboard escape, context menus, dialog cancellation, IME handling, draft preservation, focus restoration, selected states, and bundled font loading. All 13 light/dark screenshot pairs are regenerated from identical fixture states.
 - [ ] **RF-003** Exercise the complete workflows against realistic multi-file projects, including restart and offline operation, and resolve observed usability issues. A desktop test compiles a nested paper with an image, edits its included file, and recompiles after restart. Existing desktop checks for project editing, restore, comments, nested uploads, folder moves and deletion passed alongside multi-engine and BibTeX compilation. Networking was enabled during these checks; verify with networking disabled and exercise the remaining end-to-end workflows.
 
