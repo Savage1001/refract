@@ -2,7 +2,15 @@
 
 Refract is a desktop LaTeX workspace built around local projects. Projects, editing, and compilation must work offline; the Codex CLI may use the internet. Follow the Windows light/dark theme and use Refract branding.
 
-Task IDs: **RF-001** through **RF-031** have been allocated. Next task ID: **RF-032**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
+Task IDs: **RF-001** through **RF-036** have been allocated. Next task ID: **RF-037**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
+
+Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audit; each entry is owned by its own PR thread and stays unchecked until that PR lands:
+
+- [ ] **RF-032** Liveness: wall-clock timeouts for LaTeX/biber/bibtex steps and provider turns (Codex `turn/start`, OpenCode run), a visible compile Cancel control, raster cancellation, and a byte cap on the uncancellable `inspect_aux` scan.
+- [ ] **RF-033** Unix credential parity: move Codex account tokens out of plaintext JSON (`0600` only) into the OS keychain/Secret Service like Windows DPAPI, and zeroize MCP/catalog secrets.
+- [ ] **RF-034** Snapshot integrity: verify the version manifest digest and manifest↔ZIP entry-set equality on open/restore before any mutation.
+- [ ] **RF-035** Restore crash windows: journal the comment-persist step in single-file and whole-project restore, make per-project startup recovery non-fatal with a user-visible notice.
+- [ ] **RF-036** Release gating: verify CI-green for the release SHA plus `VERSION`↔tag match in `release-installers.yml`, derive previous-installer fixtures from the latest release instead of hard-coded 0.3.4, and add a PR trigger for the workflow itself.
 
 ## Workflows and verification
 
