@@ -7,6 +7,7 @@ on:
     paths:
       - native/Cargo.toml
       - native/Cargo.lock
+      - VERSION
       - .github/workflows/native-windows.yml
   pull_request:
     paths:

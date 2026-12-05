@@ -1,6 +1,7 @@
 """Verify Windows installation, update, and removal on a disposable CI runner."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -9,14 +10,16 @@ import sys
 import tempfile
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from release_gate import select_previous_release
+
 APP_ID = "7875f539-aa80-5cd7-83ce-537e5c3f3b8e"
 KEYS = (
     rf"Software\{APP_ID}",
     rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}",
 )
 ROOT = Path(__file__).resolve().parents[2]
-PREVIOUS_NAME = "Refract-Setup-0.3.4.exe"
-PREVIOUS_SHA256 = "bafdf85cb34569296d0ec7e6867e6e885c0a86c17b7d2dfbfdc3960c7f8a20b2"
+REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "Savage1001/refract")
 NOTICES = {
     "LICENSE": "LICENSE",
     "Inter-OFL.txt": "resources/fonts/Inter-OFL.txt",
@@ -47,6 +50,41 @@ def execute(binary, arguments, environment, expected=0, *, silent=True):
 def digest(path, algorithm):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, algorithm)
+
+
+def fetch_previous_installer(current_version):
+    """Derive the previous published installer from the latest stable release.
+
+    Returns (version, asset name, download URL, expected SHA-256) taken
+    from that release's metadata; fails loudly when there is no stable
+    release below the current version carrying the installer asset.
+    """
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    releases = []
+    page = 1
+    while True:
+        url = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100&page={page}"
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=120) as response:
+            batch = json.load(response)
+        assert isinstance(batch, list), type(batch)
+        releases.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    previous = select_previous_release(
+        releases, current_version, ("Refract-Setup-{version}.exe",)
+    )
+    name, expected = next(iter(previous["assets"].items()))
+    url = (
+        f"https://github.com/{REPOSITORY}/releases/download/"
+        f"{previous['tag']}/{name}"
+    )
+    print(f"Previous published installer: {previous['tag']} ({name})", flush=True)
+    return previous["version"], name, url, expected
 
 
 def verify_assets(installer, version):
@@ -171,17 +209,26 @@ def verify_installer(directory, installer, version):
     unrelated.unlink()
 
     print("Checking upgrade from the previous published package", flush=True)
-    previous_installer = directory / PREVIOUS_NAME
-    url = f"https://github.com/Savage1001/refract/releases/download/v0.3.4/{PREVIOUS_NAME}"
-    with urllib.request.urlopen(url, timeout=120) as response, previous_installer.open("wb") as file:
+    previous_version, previous_name, previous_url, previous_sha256 = (
+        fetch_previous_installer(version)
+    )
+    previous_installer = directory / previous_name
+    with urllib.request.urlopen(previous_url, timeout=120) as response, previous_installer.open("wb") as file:
         shutil.copyfileobj(response, file)
-    assert digest(previous_installer, "sha256").hexdigest() == PREVIOUS_SHA256
+    assert digest(previous_installer, "sha256").hexdigest() == previous_sha256
     track = profile / "update-settings.json"
     track.write_text('{"track":"beta"}\n')
     execute(previous_installer, f"/D={folder}", environment)
     assert_registry(True)
+    # Native installers write the version marker; legacy installers carry
+    # their payload under resources/app instead.  Verify whichever layout
+    # the published previous release actually installed (the cleanup
+    # assertion after the upgrade below covers the legacy payload).
     previous_payload = folder / "resources" / "app"
-    assert previous_payload.is_dir()
+    if installed_version.is_file():
+        assert installed_version.read_text().strip() == previous_version
+    else:
+        assert previous_payload.is_dir()
     execute(installer, "--updated", environment)
     assert_registry(True)
     assert installed_version.read_text().strip() == version
