@@ -7,7 +7,7 @@ Task IDs: **RF-001** through **RF-037** have been allocated. Next task ID: **RF-
 Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audit; each entry is owned by its own PR thread and stays unchecked until that PR lands. (Originally reserved as RF-032…RF-036, renumbered +1 after #262 landed RF-032 first; scopes unchanged.)
 
 - [ ] **RF-033** Liveness: wall-clock timeouts for LaTeX/biber/bibtex steps and provider turns (Codex `turn/start`, OpenCode run), a visible compile Cancel control, raster cancellation, and a byte cap on the uncancellable `inspect_aux` scan.
-- [ ] **RF-034** Unix credential parity: move Codex account tokens out of plaintext JSON (`0600` only) into the OS keychain/Secret Service like Windows DPAPI, and zeroize MCP/catalog secrets.
+- [x] **RF-034** Unix credential parity: Codex account tokens are now AES-256-GCM encrypted at rest (`connection.bin`, separate `0600` random key file) with automatic migration/removal of legacy plaintext `connection.json`, and MCP/catalog secrets are zeroized; wrapping the key with the OS keychain/Secret Service remains a documented follow-up.
 - [ ] **RF-035** Snapshot integrity: verify the version manifest digest and manifest↔ZIP entry-set equality on open/restore before any mutation.
 - [ ] **RF-036** Restore crash windows: journal the comment-persist step in single-file and whole-project restore, make per-project startup recovery non-fatal with a user-visible notice.
 - [ ] **RF-037** Release gating: verify CI-green for the release SHA plus `VERSION`↔tag match in `release-installers.yml`, derive previous-installer fixtures from the latest release instead of hard-coded 0.3.4, and add a PR trigger for the workflow itself.
