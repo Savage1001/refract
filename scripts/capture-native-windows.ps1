@@ -271,13 +271,13 @@ function Find-CaptureControl([IntPtr] $Window, [string] $Label) {
 function Save-SidebarDrag(
     [IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale,
     [string] $Clip, [string] $Source, [string] $Destination,
-    [switch] $Before, [switch] $Cancel
+    [switch] $Before, [switch] $Cancel, [switch] $Outside
 ) {
     $sourceRow = Find-CaptureControl $Window $Source
-    $targetRow = Find-CaptureControl $Window $Destination
+    $targetRow = if ($Outside) { $sourceRow } else { Find-CaptureControl $Window $Destination }
     $x = $sourceRow.Left + 55 * $Scale
     $y = $sourceRow.Top + $sourceRow.Height / 2
-    $targetX = $targetRow.Left + 55 * $Scale
+    $targetX = if ($Outside) { $sourceRow.Right + 75 * $Scale } else { $targetRow.Left + 55 * $Scale }
     $targetY = $targetRow.Top + $(if ($Before) { 3 * $Scale } else { $targetRow.Height / 2 })
     [RefractCaptureWindow]::SetCursorPos([int] $x, [int] $y) | Out-Null
     if (!(Test-ClientVisible $Window $Client)) { throw 'The capture window is obstructed.' }
@@ -349,6 +349,8 @@ function Save-SidebarDrags([IntPtr] $Window, [Drawing.Rectangle] $Client, [doubl
     if ((Find-CaptureControl $Window 'sections').Top -ge (Find-CaptureControl $Window 'archive').Top) { throw 'The folder did not reorder.' }
     Save-SidebarDrag $Window $Client $Scale 'sidebar-cancel-drag' 'sections' 'archive' -Cancel
     if (!(Test-Path -LiteralPath (Join-Path $Project 'sections/intro.tex'))) { throw 'Canceling the drag moved the folder.' }
+    Save-SidebarDrag $Window $Client $Scale 'sidebar-return-from-invalid-drop' 'sections' '' -Outside
+    if (!(Test-Path -LiteralPath (Join-Path $Project 'sections/intro.tex'))) { throw 'Dropping outside the file list moved the folder.' }
 }
 
 function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [string] $Theme) {
