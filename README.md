@@ -4,7 +4,7 @@
 
 # Refract
 
-Refract is a desktop workspace for local LaTeX writing, inspired by OpenAI Prism. Projects, editing, compilation, and displayed chat history are local. Connect a ChatGPT account or use a separately installed Codex or OpenCode CLI.
+Refract is a desktop workspace for local LaTeX writing. Projects, editing, compilation, and displayed chat history are local. Connect a ChatGPT account or use a separately installed Codex or OpenCode CLI.
 
 ## Local execution
 
@@ -12,7 +12,7 @@ Projects can compile and use assistants immediately, including imported and dupl
 
 ## Current status
 
-The application is under development and does not yet have full visual or feature parity with Prism. It supports local project creation, file editing, project ZIP import/export, PDF compilation and preview, and saved Codex chats. Project PDFs and SVGs can be previewed, while unsupported binary files are kept out of the text editor. Individual file previews are limited to 32 MiB. ZIP import preserves empty folders and lets you choose a root when an archive contains multiple LaTeX documents. See [TODO.md](TODO.md) for remaining Prism parity and verification work.
+Refract supports local project creation, file editing, project ZIP import/export, PDF compilation and preview, and saved Codex chats. Project PDFs and SVGs can be previewed, while unsupported binary files are kept out of the text editor. Individual file previews are limited to 32 MiB. ZIP import preserves empty folders and lets you choose a root when an archive contains multiple LaTeX documents. See [TODO.md](TODO.md) for planned improvements and verification work.
 
 **ChatGPT account** is the default Codex connection. On the home screen, open **Settings** and choose **Download Codex** to download and verify the runtime. Once the download finishes, choose **Continue with ChatGPT** and approve Refract’s access to your ChatGPT plan in your browser. Refract reuses the installed runtime. ChatGPT manages [plan usage and limits](https://chatgpt.com/settings/usage).
 
