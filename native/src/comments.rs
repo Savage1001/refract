@@ -261,6 +261,10 @@ pub(crate) fn remap_files(
     encode_changed_comments(&records, changed)
 }
 
+pub(crate) fn orphan_file_anchors(metadata: &[u8], file: &str) -> io::Result<Option<Vec<u8>>> {
+    update_anchors(metadata, file, |_, _| Ok(None))
+}
+
 pub(crate) fn commented_files(metadata: &[u8]) -> io::Result<BTreeMap<String, bool>> {
     let comments: Vec<Comment> = serde_json::from_slice(metadata)?;
     let mut files = BTreeMap::new();
@@ -480,6 +484,30 @@ mod tests {
         assert_eq!(
             comment.source_position("😀 comments: item\n"),
             Some((0, 12))
+        );
+    }
+
+    #[test]
+    fn orphan_file_anchors_marks_only_that_files_attached_anchors() {
+        let records = serde_json::json!([
+            {
+                "id": "one", "file": "main.tex", "quote": "item", "text": "First",
+                "anchor": {"start": 0, "end": 4, "prefix": "", "suffix": "", "sourceHash": "", "status": "attached"}
+            },
+            {
+                "id": "two", "file": "other.tex", "quote": "item", "text": "Second",
+                "anchor": {"start": 0, "end": 4, "prefix": "", "suffix": "", "sourceHash": "", "status": "attached"}
+            }
+        ]);
+        let updated =
+            orphan_file_anchors(&serde_json::to_vec(&records).unwrap(), "main.tex").unwrap();
+        let updated: Vec<Comment> = serde_json::from_slice(&updated.unwrap()).unwrap();
+        assert!(updated[0].selection_unavailable());
+        assert!(!updated[1].selection_unavailable());
+        assert!(
+            orphan_file_anchors(&serde_json::to_vec(&records).unwrap(), "missing.tex")
+                .unwrap()
+                .is_none()
         );
     }
 

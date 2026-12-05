@@ -7,7 +7,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -17,7 +17,12 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 mod project_restore;
 mod restore_stage;
-pub use project_restore::{ProjectRestore, recover_project_restore, restore_project_version};
+use project_restore::orphan_live_comment_files;
+pub use project_restore::{
+    ProjectRestore, StartupRecovery, recover_project_restore, recover_startup_projects,
+    restore_project_version,
+};
+use restore_stage::RestoreJournal;
 pub use restore_stage::retry_retained_restore_stages;
 
 const MANIFEST_LIMIT: usize = 4 * 1024 * 1024;
@@ -187,6 +192,7 @@ pub fn restore_version_file(
     let comment_path = folder.join(".refract-comments.json");
     let original_comments = comments::read_comments_file(&folder)?;
     let mut staged_comments = None;
+    let mut staged_comment_bytes = None;
     if let Some(metadata) = &original_comments
         && comments::has_attached_anchors(metadata, &name)?
     {
@@ -198,6 +204,7 @@ pub fn restore_version_file(
         if let Some(updated) =
             comments::plan_edit(metadata, &name, old_text.as_deref(), new_text.as_deref())?
         {
+            staged_comment_bytes = Some(updated.clone());
             staged_comments = Some(stage_file(&comment_path, &updated)?);
         }
     }
@@ -227,11 +234,38 @@ pub fn restore_version_file(
             "The file or comments changed during restore.",
         ));
     }
+    // Journal the comment step before the file persist so a crash between
+    // the two persists is settled on the next open instead of silently
+    // leaving the restored file with stale anchors.
+    let mut journal = None;
+    if let Some(bytes) = &staged_comment_bytes {
+        // Copies first, then one atomic journal write already carrying the
+        // single-file scope: a crash never exposes a whole-project journal
+        // for this restore.
+        let copies = RestoreJournal::write_comment_copies(
+            &folder,
+            original_comments
+                .as_ref()
+                .expect("staged comments imply original comments"),
+            bytes,
+        )?;
+        journal = Some(RestoreJournal::create_with(
+            &folder,
+            recovery.id.clone(),
+            Some((name.clone(), version_id.to_owned())),
+            Some(copies),
+        )?);
+    }
     let result = match before {
         Some(_) => staged.persist(&target),
         None => staged.persist_noclobber(&target),
     };
-    result.map_err(|error| error.error)?;
+    if let Err(error) = result.map_err(|error| error.error) {
+        if let Some(mut journal) = journal {
+            let _ = journal.finish(&folder);
+        }
+        return Err(error);
+    }
     created_folders.keep();
     if let Some(staged_comments) = staged_comments {
         let update = comments::read_comments_file(&folder).and_then(|current| {
@@ -244,16 +278,38 @@ pub fn restore_version_file(
                 .map_err(|error| error.error)
         });
         if let Err(error) = update {
+            let orphaned = orphan_live_comment_file(&folder, &name);
+            let detail = match &orphaned {
+                Ok(()) => ". Anchors for this file were marked unavailable.",
+                Err(_) => ". The journaled recovery will be settled on next open.",
+            };
+            if orphaned.is_ok()
+                && let Some(mut journal) = journal
+            {
+                journal.finish(&folder)?;
+            }
             return Err(io::Error::other(format!(
-                "The file was restored, but comment anchors could not be updated. Recovery version: {}. {error}",
+                "The file was restored, but comment anchors could not be updated{detail} Recovery version: {}. {error}",
                 recovery.id
             )));
         }
     }
-    snapshot_project(projects_dir, project).map_err(|error| io::Error::other(format!(
-        "The file was restored, but the new version could not be saved. Recovery version: {}. {error}", recovery.id
-    )))?;
+    if let Err(error) = snapshot_project(projects_dir, project) {
+        // Leave the journal in place: the next open finishes the comment
+        // settlement and retakes the snapshot.
+        return Err(io::Error::other(format!(
+            "The file was restored, but the new version could not be saved. Recovery version: {}. {error}",
+            recovery.id
+        )));
+    }
+    if let Some(mut journal) = journal {
+        journal.finish(&folder)?;
+    }
     Ok(())
+}
+
+fn orphan_live_comment_file(folder: &Path, file: &str) -> io::Result<()> {
+    orphan_live_comment_files(folder, &BTreeSet::from([file.to_owned()]))
 }
 
 fn open_restore_target(folder: &Path, name: &str) -> io::Result<Option<File>> {
@@ -755,6 +811,122 @@ mod tests {
         let records: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(records[0]["anchor"]["start"], 0);
         assert_eq!(records[0]["anchor"]["status"], "attached");
+    }
+
+    #[test]
+    fn interrupted_single_file_restore_is_settled_on_next_open() {
+        for (persisted, restored_file) in [(false, true), (true, true), (true, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+            let folder = root.path().join(id);
+            fs::create_dir(&folder).unwrap();
+            fs::write(
+                folder.join(".refract.json"),
+                serde_json::json!({"id":id,"name":"Paper"}).to_string(),
+            )
+            .unwrap();
+            fs::write(folder.join("main.tex"), "Check this.\n").unwrap();
+            let project = list_projects(root.path()).unwrap().pop().unwrap();
+            let original = snapshot_project(root.path(), &project).unwrap();
+            fs::write(folder.join("main.tex"), "Draft\nCheck this.\n").unwrap();
+            let original_comments = serde_json::json!([{
+                "id":"read", "file":"main.tex", "quote":"Check", "text":"Clarify", "anchor":{
+                    "start":6,"end":11,"prefix":"Draft\n","suffix":" this.\n","sourceHash":"","status":"attached"
+                }
+            }])
+            .to_string()
+            .into_bytes();
+            let comments_path = folder.join(".refract-comments.json");
+            fs::write(&comments_path, &original_comments).unwrap();
+            let recovery = snapshot_project(root.path(), &project).unwrap();
+            let staged = comments::plan_edit(
+                &original_comments,
+                "main.tex",
+                Some("Draft\nCheck this.\n"),
+                Some("Check this.\n"),
+            )
+            .unwrap()
+            .unwrap();
+            // Crash state: in the restored-file variants the restored file
+            // was already persisted (and in one the remapped comments were
+            // too); in the last variant the interruption came first and the
+            // live file is still the pre-restore content.
+            fs::write(
+                folder.join("main.tex"),
+                if restored_file {
+                    "Check this.\n"
+                } else {
+                    "Draft\nCheck this.\n"
+                },
+            )
+            .unwrap();
+            if persisted {
+                fs::write(&comments_path, &staged).unwrap();
+            }
+            let copies =
+                RestoreJournal::write_comment_copies(&folder, &original_comments, &staged).unwrap();
+            let journal = RestoreJournal::create_with(
+                &folder,
+                recovery.id.clone(),
+                Some(("main.tex".to_owned(), original.id.clone())),
+                Some(copies),
+            )
+            .unwrap();
+            drop(journal);
+
+            let recovered = recover_project_restore(root.path(), &project)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !recovered.rolled_back,
+                "persisted={persisted} restored={restored_file}"
+            );
+            assert_eq!(
+                fs::read_to_string(folder.join("main.tex")).unwrap(),
+                if restored_file {
+                    "Check this.\n"
+                } else {
+                    "Draft\nCheck this.\n"
+                }
+            );
+            let records: serde_json::Value =
+                serde_json::from_slice(&fs::read(&comments_path).unwrap()).unwrap();
+            if restored_file {
+                assert_eq!(records[0]["anchor"]["start"], 0, "persisted={persisted}");
+                let comments = comments::read_comments(root.path(), &project).unwrap();
+                assert_eq!(comments[0].source_position("Check this.\n"), Some((0, 0)));
+                assert_eq!(list_versions(root.path(), &project).unwrap().len(), 3);
+            } else {
+                // Settled back to the original anchors, with no new version
+                // and no whole-project rollback to report.
+                assert_eq!(
+                    fs::read(&comments_path).unwrap(),
+                    original_comments,
+                    "persisted={persisted}"
+                );
+                assert_eq!(list_versions(root.path(), &project).unwrap().len(), 2);
+            }
+            assert_eq!(records[0]["anchor"]["status"], "attached");
+            assert!(
+                !folder.join(".refract-restore-journal.json").exists(),
+                "persisted={persisted}"
+            );
+            assert!(
+                !fs::read_dir(&folder)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".refract-restore-comments-")),
+                "persisted={persisted}"
+            );
+            assert!(
+                recover_project_restore(root.path(), &project)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

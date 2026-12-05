@@ -17,6 +17,9 @@ const STAGE_PREFIX: &str = ".refract-restore-";
 const CLEANUP_PREFIX: &str = ".refract-cleanup-";
 const OWNER_FILE: &str = ".refract-stage-owner";
 const JOURNAL_FILE: &str = ".refract-restore-journal.json";
+const COMMENTS_ORIGINAL_PREFIX: &str = ".refract-restore-comments-original-";
+const COMMENTS_STAGED_PREFIX: &str = ".refract-restore-comments-staged-";
+const COMMENTS_SUFFIX: &str = ".json";
 
 #[derive(Deserialize)]
 struct CleanupRecord {
@@ -39,24 +42,90 @@ pub(super) struct RestoreStage {
 struct RestoreRecord {
     recovery_id: String,
     stages: Option<Vec<serde_json::Value>>,
+    /// Journaled comment copies beside the journal, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comments: Option<JournaledComments>,
+    /// Set only for a single-file restore, whose recovery settles that file
+    /// rather than rolling the whole project back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    single_file: Option<SingleFileRestore>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct JournaledComments {
+    original: String,
+    staged: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SingleFileRestore {
+    file: String,
+    target_id: String,
 }
 
 pub(super) struct RestoreJournal {
     path: PathBuf,
     record: RestoreRecord,
+    finished: bool,
 }
 
 impl RestoreJournal {
     pub(super) fn create(folder: &Path, recovery_id: String) -> io::Result<Self> {
+        Self::create_with(folder, recovery_id, None, None)
+    }
+
+    /// Publish the journal in a single atomic write, already carrying the
+    /// single-file scope and journaled comment copies when present. Callers
+    /// finish all fallible preparation (including writing the copies via
+    /// `write_comment_copies`) first, so no crash window ever exposes a
+    /// whole-project journal for a single-file restore or an armed rollback
+    /// for a restore that never started.
+    pub(super) fn create_with(
+        folder: &Path,
+        recovery_id: String,
+        single_file: Option<(String, String)>,
+        comments: Option<JournaledComments>,
+    ) -> io::Result<Self> {
         let journal = Self {
             path: folder.join(JOURNAL_FILE),
             record: RestoreRecord {
                 recovery_id,
                 stages: Some(Vec::new()),
+                comments,
+                single_file: single_file
+                    .map(|(file, target_id)| SingleFileRestore { file, target_id }),
             },
+            finished: false,
         };
         journal.write(folder, true)?;
         Ok(journal)
+    }
+
+    /// Write the pre-restore and remapped comment copies beside where the
+    /// journal will live, under unique names this journal will own. Copies
+    /// are written before the journal references them; an interruption in
+    /// between leaves ignored dotfiles that no journal points at.
+    pub(super) fn write_comment_copies(
+        folder: &Path,
+        original: &[u8],
+        staged: &[u8],
+    ) -> io::Result<JournaledComments> {
+        let original_name = format!(
+            "{COMMENTS_ORIGINAL_PREFIX}{}{COMMENTS_SUFFIX}",
+            Uuid::new_v4()
+        );
+        let staged_name = format!(
+            "{COMMENTS_STAGED_PREFIX}{}{COMMENTS_SUFFIX}",
+            Uuid::new_v4()
+        );
+        write_sidecar(folder, &original_name, original)?;
+        write_sidecar(folder, &staged_name, staged)?;
+        Ok(JournaledComments {
+            original: original_name,
+            staged: staged_name,
+        })
     }
 
     pub(super) fn read(folder: &Path) -> io::Result<Option<Self>> {
@@ -69,14 +138,47 @@ impl RestoreJournal {
         }
         let record: RestoreRecord =
             serde_json::from_slice(&read_local_file(folder, &path, MANIFEST_LIMIT)?)?;
-        if !is_project_id(&record.recovery_id) {
+        if !is_project_id(&record.recovery_id)
+            || record.single_file.as_ref().is_some_and(|single| {
+                !valid_version_path(&single.file) || !is_project_id(&single.target_id)
+            })
+            || record.comments.as_ref().is_some_and(|comments| {
+                !valid_sidecar_name(&comments.original, COMMENTS_ORIGINAL_PREFIX)
+                    || !valid_sidecar_name(&comments.staged, COMMENTS_STAGED_PREFIX)
+            })
+        {
             return Err(invalid_stage());
         }
-        Ok(Some(Self { path, record }))
+        Ok(Some(Self {
+            path,
+            record,
+            finished: false,
+        }))
     }
 
     pub(super) fn recovery_id(&self) -> &str {
         &self.record.recovery_id
+    }
+
+    pub(super) fn comments_pending(&self) -> bool {
+        self.record.comments.is_some()
+    }
+
+    pub(super) fn single_file(&self) -> Option<(String, String)> {
+        self.record
+            .single_file
+            .as_ref()
+            .map(|single| (single.file.clone(), single.target_id.clone()))
+    }
+
+    pub(super) fn read_comments(&self, folder: &Path) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(comments) = &self.record.comments else {
+            return Ok(None);
+        };
+        Ok(Some((
+            read_local_file(folder, &folder.join(&comments.original), MANIFEST_LIMIT)?,
+            read_local_file(folder, &folder.join(&comments.staged), MANIFEST_LIMIT)?,
+        )))
     }
 
     pub(super) fn stage(
@@ -108,15 +210,28 @@ impl RestoreJournal {
         Ok(path)
     }
 
-    pub(super) fn finish(self, folder: &Path) -> io::Result<usize> {
-        let pending = clean_stages(folder, self.record.stages.unwrap_or_default());
+    pub(super) fn finish(&mut self, folder: &Path) -> io::Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
+        let pending = clean_stages(folder, self.record.stages.take().unwrap_or_default());
+        // Retire the journal before deleting its comment copies: the copies
+        // are only needed while the journal references them, and finish is
+        // only called once the comment step has settled. A crash in between
+        // leaves uniquely named copies this journal owned, which the project
+        // tree ignores as dotfiles.
         if pending == 0 {
-            fs::remove_file(self.path)?;
+            fs::remove_file(&self.path)?;
         } else {
             fs::rename(
-                self.path,
+                &self.path,
                 folder.join(format!("{CLEANUP_PREFIX}{}.json", Uuid::new_v4())),
             )?;
+        }
+        self.finished = true;
+        if let Some(comments) = &self.record.comments {
+            let _ = fs::remove_file(folder.join(&comments.original));
+            let _ = fs::remove_file(folder.join(&comments.staged));
         }
         Ok(pending)
     }
@@ -162,6 +277,24 @@ pub fn retry_retained_restore_stages(projects_dir: &Path, project: &Project) -> 
         }
     }
     Ok(retained)
+}
+
+fn valid_sidecar_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(COMMENTS_SUFFIX))
+        .is_some_and(is_project_id)
+}
+
+fn write_sidecar(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut stage = tempfile::Builder::new()
+        .prefix(".refract-restore-comments-")
+        .tempfile_in(folder)?;
+    stage.write_all(bytes)?;
+    stage.as_file().sync_all()?;
+    stage
+        .persist(folder.join(name))
+        .map(|_| ())
+        .map_err(|error| error.error)
 }
 
 fn record_id<'a>(name: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {

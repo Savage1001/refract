@@ -1,6 +1,6 @@
 use super::{
-    Project, Version, VersionTree, comments, copy_and_hash, open_local_file, open_version,
-    project_directory, read_anchor_text, read_local_file,
+    Project, Version, VersionTree, comments, copy_and_hash, open_local_file, open_restore_target,
+    open_version, project_directory, read_anchor_text, read_local_file,
     restore_stage::{RestoreJournal, checked_info},
     snapshot_project, source_path, stage_file, valid_project_component, valid_version_path,
     version_file,
@@ -20,6 +20,9 @@ pub struct ProjectRestore {
     pub project: Project,
     pub cleanup_pending: usize,
     pub comment_warning: Option<String>,
+    /// True when startup recovery undid an interrupted whole-project
+    /// restore by rolling the live tree back to the recovery version.
+    pub rolled_back: bool,
 }
 
 pub fn restore_project_version(
@@ -32,8 +35,25 @@ pub fn restore_project_version(
     let current = read_metadata(&folder)?.1;
     let before = snapshot_project(projects_dir, &current)?;
     let comments = prepare_comments(&folder, &mut target)?;
-    let journal = RestoreJournal::create(&folder, before.id.clone())?;
-    let mut restored = complete_restore(projects_dir, &folder, &before, target, journal, false)?;
+    // Finish all fallible preparation before publishing the journal, so a
+    // failure here cannot leave a rollback armed for a restore that never
+    // started. Paths whose live (pre-restore) content differs from the
+    // target are the only ones whose anchors can be stale after the
+    // restore, so only they are orphan-marked if the comment persist fails.
+    let mut changed_paths = BTreeSet::new();
+    let mut journaled_comments = None;
+    if let Some((original, staged)) = &comments {
+        let mut bytes = Vec::new();
+        staged.reopen()?.read_to_end(&mut bytes)?;
+        changed_paths = paths_changed_from_version(&folder, &target.version.id)?;
+        journaled_comments = Some(RestoreJournal::write_comment_copies(
+            &folder, original, &bytes,
+        )?);
+    }
+    let mut journal =
+        RestoreJournal::create_with(&folder, before.id.clone(), None, journaled_comments)?;
+    let mut restored =
+        complete_restore(projects_dir, &folder, &before, target, &mut journal, false)?;
     if let Some((original, staged)) = comments {
         let update = comments::read_comments_file(&folder).and_then(|current| {
             if current.as_deref() != Some(original.as_slice()) {
@@ -44,7 +64,25 @@ pub fn restore_project_version(
                 .map(|_| ())
                 .map_err(|error| error.error)
         });
-        restored.comment_warning = update.err().map(|error| error.to_string());
+        match update {
+            Ok(()) => {
+                restored.cleanup_pending = journal.finish(&folder)?;
+            }
+            Err(error) => match orphan_live_comment_files(&folder, &changed_paths) {
+                Ok(()) => {
+                    restored.comment_warning = Some(format!(
+                        "{error}. Anchors for the restored files were marked unavailable."
+                    ));
+                    restored.cleanup_pending = journal.finish(&folder)?;
+                }
+                Err(_) => {
+                    restored.comment_warning = Some(format!(
+                        "{error}. Recovery version {} will be settled on next open.",
+                        journal.recovery_id()
+                    ));
+                }
+            },
+        }
     }
     Ok(restored)
 }
@@ -54,13 +92,74 @@ pub fn recover_project_restore(
     project: &Project,
 ) -> io::Result<Option<ProjectRestore>> {
     let folder = project_directory(projects_dir, project)?;
-    let Some(journal) = RestoreJournal::read(&folder)? else {
+    let Some(mut journal) = RestoreJournal::read(&folder)? else {
         return Ok(None);
+    };
+    if journal.single_file().is_some() {
+        return recover_single_file_restore(projects_dir, &folder, &mut journal).map(Some);
+    }
+    // Settle comments before rolling any files back, so unreadable journaled
+    // copies fail recovery before mutation. Settling is idempotent: if a
+    // later recovery retries, the live comments already match the side
+    // selected here. Only paths the rollback actually changes can make
+    // diverged anchors stale.
+    let comment_warning = if journal.comments_pending() {
+        let affected = paths_changed_from_version(&folder, journal.recovery_id())?;
+        settle_whole_project_comments(&folder, &journal, &affected)?
+    } else {
+        None
     };
     let target = ArchivedProject::open(&folder, journal.recovery_id())?;
     let current = read_metadata(&folder)?.1;
     let before = snapshot_project(projects_dir, &current)?;
-    complete_restore(projects_dir, &folder, &before, target, journal, true).map(Some)
+    let mut restored =
+        complete_restore(projects_dir, &folder, &before, target, &mut journal, true)?;
+    restored.comment_warning = comment_warning;
+    Ok(Some(restored))
+}
+
+pub struct StartupRecovery {
+    pub projects: Vec<Project>,
+    pub warnings: Vec<String>,
+}
+
+/// Settle every project's interrupted restore without letting one bad
+/// journal block the library. Failures and rollbacks are reported as
+/// warnings for the caller to surface.
+pub fn recover_startup_projects(
+    projects_dir: &Path,
+    mut projects: Vec<Project>,
+) -> StartupRecovery {
+    let mut warnings = Vec::new();
+    for project in &mut projects {
+        match recover_project_restore(projects_dir, project) {
+            Ok(Some(recovered)) => {
+                let name = project.name.clone();
+                *project = recovered.project;
+                let mut warning = if recovered.rolled_back {
+                    format!(
+                        "\"{name}\" was rolled back to the recovery version taken before an interrupted restore."
+                    )
+                } else {
+                    format!("An interrupted restore in \"{name}\" was finished during startup.")
+                };
+                if let Some(comment_warning) = recovered.comment_warning {
+                    warning.push(' ');
+                    warning.push_str(&comment_warning);
+                }
+                if recovered.cleanup_pending != 0 {
+                    warning.push_str(" Temporary restore data remains in the project.");
+                }
+                warnings.push(warning);
+            }
+            Ok(None) => {}
+            Err(error) => warnings.push(format!(
+                "Couldn't finish recovering the interrupted restore in \"{}\": {error}",
+                project.name
+            )),
+        }
+    }
+    StartupRecovery { projects, warnings }
 }
 
 fn complete_restore(
@@ -68,22 +167,33 @@ fn complete_restore(
     folder: &Path,
     before: &Version,
     mut target: ArchivedProject,
-    mut journal: RestoreJournal,
+    journal: &mut RestoreJournal,
     recovering: bool,
 ) -> io::Result<ProjectRestore> {
     let mut modified = false;
     let apply = target
-        .apply(folder, before, &mut journal, &mut modified)
+        .apply(folder, before, journal, &mut modified)
         .and_then(|project| {
             snapshot_project(projects_dir, &project)?;
             Ok(project)
         });
     match apply {
-        Ok(project) => Ok(ProjectRestore {
-            project,
-            cleanup_pending: journal.finish(folder)?,
-            comment_warning: None,
-        }),
+        Ok(project) => {
+            // A fresh restore with journaled comments defers finishing the
+            // journal to the caller, after the comments themselves persist,
+            // so a crash in between is recoverable on the next open.
+            let cleanup_pending = if !recovering && journal.comments_pending() {
+                0
+            } else {
+                journal.finish(folder)?
+            };
+            Ok(ProjectRestore {
+                project,
+                cleanup_pending,
+                comment_warning: None,
+                rolled_back: recovering,
+            })
+        }
         Err(error) if recovering => Err(error),
         Err(error) => {
             let recovery_id = journal.recovery_id().to_owned();
@@ -93,8 +203,7 @@ fn complete_restore(
                     let partial = snapshot_project(projects_dir, &current)?;
                     let mut recovery = ArchivedProject::open(folder, &recovery_id)?;
                     let mut rolled_back = false;
-                    let recovered =
-                        recovery.apply(folder, &partial, &mut journal, &mut rolled_back)?;
+                    let recovered = recovery.apply(folder, &partial, journal, &mut rolled_back)?;
                     snapshot_project(projects_dir, &recovered)?;
                     Ok::<_, io::Error>(())
                 })();
@@ -114,6 +223,206 @@ fn complete_restore(
             }
         }
     }
+}
+
+fn settle_whole_project_comments(
+    folder: &Path,
+    journal: &RestoreJournal,
+    orphan_files: &BTreeSet<String>,
+) -> io::Result<Option<String>> {
+    let Some((original, staged)) = journal.read_comments(folder)? else {
+        return Ok(None);
+    };
+    settle_journaled_comments(folder, &original, &staged, false, orphan_files)
+}
+
+/// Project paths whose live content differs from the given version: paths
+/// added, removed, renamed (including case-only), or with changed content.
+/// Both spellings of a renamed path are included.
+fn paths_changed_from_version(folder: &Path, version_id: &str) -> io::Result<BTreeSet<String>> {
+    let (version, mut archive) = open_version(folder, version_id)?;
+    let tree = VersionTree::from_project(folder)?;
+    let mut versioned: HashMap<String, (String, String)> = HashMap::new();
+    for name in &version.files {
+        let normalized = name.replace('\\', "/");
+        if versioned
+            .insert(normalized.to_lowercase(), (normalized, name.clone()))
+            .is_some()
+        {
+            return Err(invalid_layout());
+        }
+    }
+    let mut live: HashMap<String, String> = HashMap::new();
+    for name in &tree.files {
+        live.insert(name.to_lowercase(), name.clone());
+    }
+    let mut affected = BTreeSet::new();
+    for (lower, (name, archive_name)) in &versioned {
+        match live.get(lower) {
+            None => {
+                affected.insert(name.clone());
+            }
+            Some(live_name) if live_name != name => {
+                affected.insert(name.clone());
+                affected.insert(live_name.clone());
+            }
+            Some(live_name) => {
+                let expected = copy_archive_file(&mut archive, archive_name, &mut io::sink())?;
+                let actual = open_restore_target(folder, live_name)?
+                    .map(|target| copy_and_hash(target, &mut io::sink()))
+                    .transpose()?;
+                if actual.as_ref() != Some(&expected) {
+                    affected.insert(name.clone());
+                }
+            }
+        }
+    }
+    for (lower, live_name) in &live {
+        if !versioned.contains_key(lower) {
+            affected.insert(live_name.clone());
+        }
+    }
+    Ok(affected)
+}
+
+/// Bring the live comments file to the side of the journaled pair that
+/// matches the files now on disk: forward to the staged remap when the
+/// restore is being finished, back to the original when it is rolled back.
+/// Live comments matching neither are externally changed, so their anchors
+/// for the affected files are marked unavailable instead of left attached.
+fn settle_journaled_comments(
+    folder: &Path,
+    original: &[u8],
+    staged: &[u8],
+    forward: bool,
+    orphan_files: &BTreeSet<String>,
+) -> io::Result<Option<String>> {
+    let (previous, desired) = if forward {
+        (original, staged)
+    } else {
+        (staged, original)
+    };
+    let Some(live) = comments::read_comments_file(folder)? else {
+        return Ok(None);
+    };
+    if live.as_slice() == desired {
+        return Ok(None);
+    }
+    if live.as_slice() == previous {
+        persist_comment_bytes(folder, Some(&live), desired)?;
+        return Ok(None);
+    }
+    orphan_live_comment_files(folder, orphan_files)?;
+    Ok(Some(
+        "Comment anchors that did not match the recovered files were marked unavailable."
+            .to_owned(),
+    ))
+}
+
+fn persist_comment_bytes(
+    folder: &Path,
+    expected_live: Option<&[u8]>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let comment_path = folder.join(".refract-comments.json");
+    if comments::read_comments_file(folder)?.as_deref() != expected_live {
+        return Err(io::Error::other("Comments changed during restore."));
+    }
+    stage_file(&comment_path, bytes)?
+        .persist(comment_path)
+        .map(|_| ())
+        .map_err(|error| error.error)
+}
+
+pub(super) fn orphan_live_comment_files(folder: &Path, files: &BTreeSet<String>) -> io::Result<()> {
+    let Some(mut current) = comments::read_comments_file(folder)? else {
+        return Ok(());
+    };
+    let original = current.clone();
+    for file in files {
+        if let Some(updated) = comments::orphan_file_anchors(&current, file)? {
+            current = updated;
+        }
+    }
+    if current != original {
+        persist_comment_bytes(folder, Some(&original), &current)?;
+    }
+    Ok(())
+}
+
+fn recover_single_file_restore(
+    projects_dir: &Path,
+    folder: &Path,
+    journal: &mut RestoreJournal,
+) -> io::Result<ProjectRestore> {
+    let (file, target_id) = journal.single_file().expect("single-file journal");
+    let after = version_fingerprint(folder, &target_id, &file)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "File not found in version"))?;
+    let before = version_fingerprint(folder, journal.recovery_id(), &file)?;
+    let live = open_restore_target(folder, &file)?
+        .map(|target| copy_and_hash(target, &mut io::sink()))
+        .transpose()?;
+    let orphan_files = BTreeSet::from([file.clone()]);
+    let (comment_warning, rolled_back) = if live.as_ref() == Some(&after) {
+        let warning = match journal.read_comments(folder)? {
+            Some((original, staged)) => {
+                settle_journaled_comments(folder, &original, &staged, true, &orphan_files)?
+            }
+            None => None,
+        };
+        snapshot_project(projects_dir, &read_metadata(folder)?.1)?;
+        (warning, false)
+    } else if live == before {
+        let warning = match journal.read_comments(folder)? {
+            Some((original, staged)) => {
+                settle_journaled_comments(folder, &original, &staged, false, &orphan_files)?
+            }
+            None => None,
+        };
+        // The file being already in place is a settled interruption, not a
+        // whole-project rollback; `rolled_back` is reserved for the latter.
+        (warning, false)
+    } else {
+        // The file is neither the restored nor the recovered content (for
+        // example it was edited after the interruption). Leave it alone,
+        // but do not leave anchors attached to coordinates from another
+        // version of the file.
+        let warning = match comments::read_comments_file(folder)? {
+            Some(bytes) if comments::has_attached_anchors(&bytes, &file)? => {
+                orphan_live_comment_files(folder, &orphan_files)?;
+                Some("Comment anchors for the interrupted file were marked unavailable.".to_owned())
+            }
+            _ => None,
+        };
+        (warning, false)
+    };
+    Ok(ProjectRestore {
+        project: read_metadata(folder)?.1,
+        cleanup_pending: journal.finish(folder)?,
+        comment_warning,
+        rolled_back,
+    })
+}
+
+fn version_fingerprint(
+    folder: &Path,
+    version_id: &str,
+    file: &str,
+) -> io::Result<Option<(u64, String)>> {
+    let (version, mut archive) = open_version(folder, version_id)?;
+    if !version.files.iter().any(|name| name == file) {
+        return Ok(None);
+    }
+    let entry = version_file(&mut archive, file)?;
+    let size = entry.size();
+    let fingerprint = copy_and_hash(entry.take(size.saturating_add(1)), &mut io::sink())?;
+    if fingerprint.0 != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Version archive entry has an invalid size",
+        ));
+    }
+    Ok(Some(fingerprint))
 }
 
 struct ArchivedProject {
@@ -762,6 +1071,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(recovered.project.root_file(), "paper.tex");
+        assert!(recovered.rolled_back);
         assert_eq!(recovered.cleanup_pending, 0);
         assert_eq!(
             fs::read_to_string(fixture.folder.join("item/part.tex")).unwrap(),
@@ -810,5 +1120,191 @@ mod tests {
         assert_eq!(restored.project.root_file(), "main.tex");
         assert_eq!(restored.cleanup_pending, 0);
         assert!(fixture.folder.join("sections/new").is_dir());
+    }
+
+    #[test]
+    fn interrupted_restore_recovers_files_and_comments_together() {
+        for persisted in [true, false] {
+            let fixture = changed_project();
+            let comments_path = fixture.folder.join(".refract-comments.json");
+            let original = serde_json::json!([{
+                "id": "comment", "file": "main.tex", "quote": "result", "text": "Verify",
+                "anchor": {"start": 10, "end": 16, "prefix": "Draft\nThe ", "suffix": ".\n", "sourceHash": "", "status": "attached"}
+            }])
+            .to_string()
+            .into_bytes();
+            fs::write(&comments_path, &original).unwrap();
+            let before = snapshot_project(fixture.root.path(), &fixture.current).unwrap();
+            let mut target = ArchivedProject::open(&fixture.folder, &fixture.initial.id).unwrap();
+            let (prepared_original, staged) = prepare_comments(&fixture.folder, &mut target)
+                .unwrap()
+                .unwrap();
+            let mut staged_bytes = Vec::new();
+            staged
+                .reopen()
+                .unwrap()
+                .read_to_end(&mut staged_bytes)
+                .unwrap();
+            let copies = RestoreJournal::write_comment_copies(
+                &fixture.folder,
+                &prepared_original,
+                &staged_bytes,
+            )
+            .unwrap();
+            let mut journal =
+                RestoreJournal::create_with(&fixture.folder, before.id.clone(), None, Some(copies))
+                    .unwrap();
+            let mut modified = false;
+            target
+                .apply(&fixture.folder, &before, &mut journal, &mut modified)
+                .unwrap();
+            // Simulate a crash after the file persist: in one variant the
+            // remapped comments were already persisted too, in the other
+            // they were not. Either way the journal remains next open.
+            if persisted {
+                staged.persist(&comments_path).unwrap();
+            }
+            drop(journal);
+            let recovered = recover_project_restore(fixture.root.path(), &fixture.current)
+                .unwrap()
+                .unwrap();
+            assert!(recovered.rolled_back, "persisted={persisted}");
+            assert!(
+                fixture.folder.join("item/part.tex").exists(),
+                "persisted={persisted}: files should roll back"
+            );
+            assert_eq!(
+                fs::read(&comments_path).unwrap(),
+                original,
+                "persisted={persisted}: comments must match rolled-back files"
+            );
+            assert!(
+                !fs::read_dir(&fixture.folder)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".refract-restore-comments-")),
+                "persisted={persisted}: journaled comment copies should be gone"
+            );
+            assert!(
+                recover_project_restore(fixture.root.path(), &recovered.project)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn startup_recovery_keeps_other_projects_when_one_journal_is_corrupt() {
+        let root = tempfile::tempdir().unwrap();
+        let bad = crate::create_project(root.path(), "Alpha").unwrap();
+        crate::create_project(root.path(), "Beta").unwrap();
+        fs::write(
+            root.path()
+                .join(&bad.id)
+                .join(".refract-restore-journal.json"),
+            "not json",
+        )
+        .unwrap();
+        let projects = list_projects(root.path()).unwrap();
+        assert_eq!(projects.len(), 2);
+        let outcome = recover_startup_projects(root.path(), projects);
+        assert_eq!(outcome.projects.len(), 2);
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(
+            outcome.warnings[0].contains("Alpha"),
+            "{}",
+            outcome.warnings[0]
+        );
+        assert!(
+            outcome.warnings[0].contains("Couldn't finish recovering"),
+            "{}",
+            outcome.warnings[0]
+        );
+    }
+
+    #[test]
+    fn diverged_comments_orphan_only_anchors_on_changed_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().canonicalize().unwrap().join(&project.id);
+        fs::write(folder.join("main.tex"), "Alpha result.\n").unwrap();
+        fs::write(folder.join("notes.tex"), "Notes stay.\n").unwrap();
+        let initial = snapshot_project(root.path(), &project).unwrap();
+        fs::write(folder.join("main.tex"), "Draft\nAlpha result.\n").unwrap();
+        let comments_path = folder.join(".refract-comments.json");
+        fs::write(
+            &comments_path,
+            serde_json::json!([
+                {
+                    "id": "changed", "file": "main.tex", "quote": "result", "text": "Verify",
+                    "anchor": {"start": 12, "end": 18, "prefix": "Draft\nAlpha ", "suffix": ".\n", "sourceHash": "", "status": "attached"}
+                },
+                {
+                    "id": "unchanged", "file": "notes.tex", "quote": "stay", "text": "Keep",
+                    "anchor": {"start": 6, "end": 10, "prefix": "Notes ", "suffix": ".\n", "sourceHash": "", "status": "attached"}
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let before = snapshot_project(root.path(), &project).unwrap();
+        let mut target = ArchivedProject::open(&folder, &initial.id).unwrap();
+        let (original, staged) = prepare_comments(&folder, &mut target).unwrap().unwrap();
+        let mut staged_bytes = Vec::new();
+        staged
+            .reopen()
+            .unwrap()
+            .read_to_end(&mut staged_bytes)
+            .unwrap();
+        let copies =
+            RestoreJournal::write_comment_copies(&folder, &original, &staged_bytes).unwrap();
+        let mut journal =
+            RestoreJournal::create_with(&folder, before.id.clone(), None, Some(copies)).unwrap();
+        let mut modified = false;
+        target
+            .apply(&folder, &before, &mut journal, &mut modified)
+            .unwrap();
+        staged.persist(&comments_path).unwrap();
+        drop(journal);
+        // Comments change again before the next open (for example in another
+        // editor): a new anchor on the changed file, and a text edit on the
+        // unchanged file whose anchor is still valid.
+        fs::write(
+            &comments_path,
+            serde_json::json!([
+                {
+                    "id": "changed", "file": "main.tex", "quote": "result", "text": "Verify",
+                    "anchor": {"start": 6, "end": 12, "prefix": "Alpha ", "suffix": ".\n", "sourceHash": "", "status": "attached"}
+                },
+                {
+                    "id": "added", "file": "main.tex", "quote": "Alpha", "text": "New",
+                    "anchor": {"start": 0, "end": 5, "prefix": "", "suffix": " result.\n", "sourceHash": "", "status": "attached"}
+                },
+                {
+                    "id": "unchanged", "file": "notes.tex", "quote": "stay", "text": "Edited externally",
+                    "anchor": {"start": 6, "end": 10, "prefix": "Notes ", "suffix": ".\n", "sourceHash": "", "status": "attached"}
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let recovered = recover_project_restore(root.path(), &project)
+            .unwrap()
+            .unwrap();
+        assert!(recovered.rolled_back);
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Draft\nAlpha result.\n"
+        );
+        assert!(recovered.comment_warning.is_some());
+        let records: Value = serde_json::from_slice(&fs::read(&comments_path).unwrap()).unwrap();
+        assert_eq!(records[0]["anchor"]["status"], "orphaned");
+        assert_eq!(records[1]["anchor"]["status"], "orphaned");
+        assert_eq!(records[2]["anchor"]["status"], "attached");
+        assert_eq!(records[2]["text"], "Edited externally");
     }
 }
