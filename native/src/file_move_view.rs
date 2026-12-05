@@ -10,7 +10,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use refract_native::{
-    Project, ProjectEntryKind, ProjectEntryMove, move_project_entry, project_tree,
+    Project, ProjectEntryKind, ProjectEntryMove, move_project_entry_with_references, project_tree,
     versions::{Version, list_versions},
 };
 use std::{
@@ -133,7 +133,16 @@ impl FileOrder {
         let mut siblings: HashMap<_, _> = self
             .siblings
             .iter()
-            .map(|(parent, order)| {
+            .filter_map(|(parent, order)| {
+                // A deleted folder can leave an order at the incoming path.
+                // The moved subtree's order must win even if the old order has more entries.
+                if parent == entry.destination()
+                    || parent
+                        .strip_prefix(entry.destination())
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                {
+                    return None;
+                }
                 let destination = entry.remap_path(parent).unwrap_or_else(|| parent.clone());
                 let order = order
                     .iter()
@@ -152,7 +161,7 @@ impl FileOrder {
                         }
                     })
                     .collect();
-                (destination, order)
+                Some((destination, order))
             })
             .collect();
         if let Some(order) = root_order {
@@ -408,6 +417,7 @@ struct EntryDrop {
 
 struct MovedEntry {
     project: Project,
+    references: HashMap<String, String>,
     tree: io::Result<Vec<ProjectEntry>>,
     versions: io::Result<Vec<Version>>,
 }
@@ -879,6 +889,13 @@ impl Library {
         else {
             return;
         };
+        if selection
+            .file_drag
+            .as_ref()
+            .is_some_and(|motion| motion.submitted)
+        {
+            return;
+        }
         let rows = selection.file_drag_rows.borrow().clone();
         if !rows.contains_key(&drag.path) {
             return;
@@ -923,8 +940,9 @@ impl Library {
         if let Some(motion) = self
             .selection
             .as_mut()
+            .filter(|selection| selection.project.id == drag.project)
             .and_then(|selection| selection.file_drag.as_mut())
-            .filter(|motion| motion.source == drag.path)
+            .filter(|motion| motion.source == drag.path && !motion.submitted)
         {
             let scroll = &self.outline.file_scroll;
             let pointer = window.mouse_position();
@@ -945,7 +963,9 @@ impl Library {
         let Some(motion) = self
             .selection
             .as_ref()
+            .filter(|selection| selection.project.id == drag.project)
             .and_then(|selection| selection.file_drag.as_ref())
+            .filter(|motion| motion.source == drag.path && !motion.submitted)
         else {
             return;
         };
@@ -1224,13 +1244,18 @@ impl Library {
         let Some(selection) = &self.selection else {
             return Err("Open a project before moving a folder.");
         };
-        let remapped: HashSet<String> = selection
+        let remapped: HashMap<String, String> = selection
             .tabs
             .iter()
-            .filter_map(|tab| entry.remap_path(&tab.path))
+            .filter_map(|tab| {
+                entry
+                    .remap_existing_path(&selection.project_directory, &tab.path)
+                    .map(|path| (tab.path.clone(), path))
+            })
             .collect();
+        let destinations: HashSet<_> = remapped.values().collect();
         let conflicting = selection.tabs.iter().any(|tab| {
-            (entry.remap_path(&tab.path).is_some() || remapped.contains(&tab.path))
+            (remapped.contains_key(&tab.path) || destinations.contains(&tab.path))
                 && tab
                     .editor
                     .as_ref()
@@ -1252,11 +1277,13 @@ impl Library {
         let build_finished = self.prepare_entry_write();
         let operation = cx.background_executor().spawn(async move {
             build_finished.await;
-            let project = move_project_entry(&dir, &project, &move_entry)?;
+            let (project, references) =
+                move_project_entry_with_references(&dir, &project, &move_entry)?;
             Ok::<_, io::Error>(MovedEntry {
                 tree: project_tree(&dir, &project),
                 versions: list_versions(&dir, &project),
                 project,
+                references,
             })
         });
         self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
@@ -1306,7 +1333,7 @@ impl Library {
         &mut self,
         moved: MovedEntry,
         entry: &ProjectEntryMove,
-        remapped: HashSet<String>,
+        mut remapped: HashMap<String, String>,
         (drop, submitted_focus): (Option<EntryDrop>, Option<FocusHandle>),
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1334,6 +1361,7 @@ impl Library {
         }
         selection.project = moved.project;
         selection.file_drag = None;
+        selection.file_search.invalidate_results();
         let root_order = drop
             .as_ref()
             .filter(|_| entry_parent(entry.destination()).is_empty())
@@ -1368,11 +1396,39 @@ impl Library {
         selection.versions = Some(moved.versions);
         selection.clear_comparisons();
         self.tree_task = None;
+        self.comments_task = None;
+        if let Some(Ok(comments)) = &mut selection.comments {
+            for comment in comments {
+                if let Some(path) = moved.references.get(&comment.file.replace('\\', "/")) {
+                    comment.file.clone_from(path);
+                }
+            }
+        }
+        for tab in &selection.tabs {
+            if !remapped.contains_key(&tab.path)
+                && let Some(path) = moved
+                    .references
+                    .get(&tab.path)
+                    .cloned()
+                    .or_else(|| entry.remap_path(&tab.path))
+            {
+                remapped.insert(tab.path.clone(), path);
+            }
+        }
+        remapped.retain(|source, _| selection.tabs.iter().any(|tab| tab.path == *source));
         let source = selection
             .file
-            .as_deref()
-            .and_then(|path| entry.remap_path(path));
-        remap_open_tabs(selection, entry, &remapped, window, cx);
+            .as_ref()
+            .and_then(|path| remapped.get(path))
+            .cloned();
+        let pending_comment = source.as_ref().and_then(|path| {
+            let mut comment = selection.pending_comment.take()?;
+            (remapped.get(&comment.file.replace('\\', "/")) == Some(path)).then(|| {
+                comment.file.clone_from(path);
+                comment
+            })
+        });
+        remap_open_tabs(selection, &remapped, window, cx);
         selection.expanded_folders = selection
             .expanded_folders
             .drain()
@@ -1438,10 +1494,20 @@ impl Library {
         }
         if let Some(path) = source {
             self.open_file(path, window, cx);
+            if let Some(comment) = pending_comment {
+                let editor = self.active_editor();
+                let selection = self.selection.as_mut().unwrap();
+                if let Some(editor) = editor {
+                    selection.comment_status = Self::jump_to_comment(&editor, &comment, window, cx);
+                } else {
+                    selection.pending_comment = Some(comment);
+                }
+            }
         }
         if comments {
             self.load_comments(cx);
         }
+        self.refresh_file_search(window, cx);
         if let Some(error) = order_error {
             self.show_toast(
                 format!("Couldn’t save file order: {error}"),
@@ -1483,17 +1549,25 @@ fn file_row_geometry(
 
 fn remap_open_tabs(
     selection: &mut Selection,
-    entry: &ProjectEntryMove,
-    remapped: &HashSet<String>,
+    remapped: &HashMap<String, String>,
     window: &Window,
     cx: &mut Context<Library>,
 ) {
-    selection
-        .tabs
-        .retain(|tab| !remapped.contains(&tab.path) || entry.remap_path(&tab.path).is_some());
+    let destinations: HashSet<_> = remapped.values().collect();
+    let active = selection.file.as_ref();
+    let active_destination = active.and_then(|path| remapped.get(path));
+    let mut retained = HashSet::new();
+    selection.tabs.retain(|tab| {
+        if let Some(path) = remapped.get(&tab.path) {
+            // The same file can be open under two spellings on case-insensitive volumes.
+            (Some(path) != active_destination || Some(&tab.path) == active) && retained.insert(path)
+        } else {
+            !destinations.contains(&tab.path)
+        }
+    });
     for tab in &mut selection.tabs {
-        if let Some(path) = entry.remap_path(&tab.path) {
-            tab.path = path;
+        if let Some(path) = remapped.get(&tab.path) {
+            tab.path.clone_from(path);
             if tab
                 .editor
                 .as_ref()
@@ -1501,6 +1575,7 @@ fn remap_open_tabs(
                 .is_some_and(|editor| {
                     !refract_native::file_preview::is_text_asset(&tab.path, editor.saved.as_bytes())
                 })
+                || tab.editor.as_ref().is_some_and(Result::is_err)
             {
                 tab.editor = None;
             } else if let Some(Ok(editor)) = &mut tab.editor {
@@ -1518,6 +1593,103 @@ mod tests {
     use gpui_component::{Root, input::Position};
     use refract_native::{create_project, list_projects};
     use std::fs;
+
+    #[test]
+    fn moving_a_folder_keeps_its_order_over_a_deleted_destinations_order() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut order = FileOrder::load(profile.path(), "paper");
+        order.siblings.extend([
+            ("draft".into(), vec!["b.tex".into(), "a.tex".into()]),
+            ("archive/draft".into(), vec!["a.tex".into(), "b.tex".into()]),
+            ("archive/draft/old".into(), vec!["stale.tex".into()]),
+        ]);
+        let entry =
+            ProjectEntryMove::new("draft", "archive/draft", ProjectEntryKind::Folder).unwrap();
+        order.remap(&entry, None).unwrap();
+        let saved = FileOrder::load(profile.path(), "paper");
+        assert_eq!(saved.siblings["archive/draft"], ["b.tex", "a.tex"]);
+        assert!(!saved.siblings.contains_key("archive/draft/old"));
+        assert!(!saved.siblings.contains_key("draft"));
+    }
+
+    #[gpui::test]
+    fn moving_a_file_remaps_a_comment_tab_opened_during_the_move(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        use refract_native::comments::{CommentSelection, CommentUpdate, update_comments};
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let folder = projects.join(&project.id);
+        fs::write(folder.join("notes.tex"), "Move this source").unwrap();
+        fs::create_dir(folder.join("archive")).unwrap();
+        let name = if folder.join("NOTES.tex").is_file() {
+            "NOTES.tex"
+        } else {
+            "notes.tex"
+        };
+        let comments = update_comments(
+            &projects,
+            &project,
+            CommentUpdate::Create {
+                file: name.into(),
+                text: "Review".into(),
+                selection: Some(CommentSelection {
+                    quote: "this".into(),
+                    range: 5..9,
+                }),
+            },
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project, window, cx);
+                view.selection.as_mut().unwrap().comments = Some(Ok(comments.clone()));
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                let entry =
+                    ProjectEntryMove::new("notes.tex", "archive/notes.tex", ProjectEntryKind::File)
+                        .unwrap();
+                let drop = EntryDrop {
+                    bounds: Bounds::default(),
+                    landing: None,
+                };
+                view.start_entry_move(entry, Some(drop), window, cx)
+                    .unwrap();
+                view.open_comment(&comments[0].id, window, cx);
+                assert_eq!(view.selection.as_ref().unwrap().file.as_deref(), Some(name));
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert_eq!(selection.file.as_deref(), Some("archive/notes.tex"));
+            assert_eq!(
+                selection.comments.as_ref().unwrap().as_ref().unwrap()[0].file,
+                "archive/notes.tex"
+            );
+            let editor = selection.tabs[1].editor.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(editor.state.read(app).value().as_ref(), "Move this source");
+            let editor = editor.state.clone();
+            editor.update(app, |editor, cx| {
+                assert_eq!(
+                    editor.selected_text_range(false, window, cx).unwrap().range,
+                    5..5
+                );
+            });
+        });
+    }
 
     #[gpui::test]
     fn dragging_file_tree_entries_moves_them_between_folders_and_root(cx: &mut TestAppContext) {
@@ -1858,8 +2030,17 @@ mod tests {
     fn renames_and_moves_open_files_without_losing_editor_state(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
+        let mut project = create_project(&projects, "Paper").unwrap();
         let folder = projects.join(&project.id);
+        let has_root_alias = folder.join("MAIN.tex").is_file();
+        if has_root_alias {
+            let path = folder.join(".refract.json");
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            metadata["rootFile"] = "MAIN.tex".into();
+            fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+            project = serde_json::from_value(metadata).unwrap();
+        }
         fs::create_dir(folder.join("sections")).unwrap();
         fs::write(folder.join("sections/intro.tex"), "Introduction\n").unwrap();
         cx.update(initialize_app);
@@ -1875,6 +2056,12 @@ mod tests {
         });
         cx.run_until_parked();
         let main_editor = cx.update(|window, app| {
+            if has_root_alias {
+                library.update(app, |view, cx| {
+                    view.open_file("main.tex".into(), window, cx);
+                    view.open_file("MAIN.tex".into(), window, cx);
+                });
+            }
             let editor = library.read(app).selection.as_ref().unwrap().tabs[0]
                 .editor
                 .as_ref()
@@ -1911,6 +2098,7 @@ mod tests {
             let selection = library.read(app).selection.as_ref().unwrap();
             assert_eq!(selection.project.root_file(), "paper.tex");
             assert_eq!(selection.file.as_deref(), Some("paper.tex"));
+            assert_eq!(selection.tabs.len(), 1);
             assert_eq!(
                 selection.tabs[0]
                     .editor

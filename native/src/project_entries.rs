@@ -10,7 +10,7 @@ mod transfer;
 mod trash;
 mod upload;
 pub(crate) use relocate::rename_without_replacement;
-pub use relocate::{ProjectEntryMove, move_project_entry};
+pub use relocate::{ProjectEntryMove, move_project_entry, move_project_entry_with_references};
 pub(crate) use transfer::write_transfer;
 pub use transfer::{download_project_file, export_project_zip};
 pub use trash::{DeletedEntry, list_deleted_entries, restore_deleted_entry, trash_project_entry};

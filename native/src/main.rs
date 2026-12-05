@@ -158,6 +158,7 @@ struct Library {
     project_card_bounds: Rc<ProjectCardBounds>,
     project_card_origins: HashMap<CardKey, Bounds<Pixels>>,
     _project_query_events: Subscription,
+    _drag_keys: Subscription,
     project_open_sequence: u64,
     project_library_task: Option<Task<()>>,
     import_draft: Option<ImportDraft>,
@@ -356,6 +357,27 @@ impl Library {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let owner = cx.weak_entity();
+        let window_id = window.window_handle().window_id();
+        // Cancel the drag before bindings on the focused control handle Escape.
+        let drag_keys = cx.intercept_keystrokes(move |event, window, app| {
+            if event.keystroke.key != "escape" || window.window_handle().window_id() != window_id {
+                return;
+            }
+            let _ = owner.update(app, |library, cx| {
+                if (library.selection.is_some()
+                    || library.catalog.project_lift.upgrade().is_some()
+                    || library.catalog.folder_lift.upgrade().is_some())
+                    && cx.stop_active_drag(window)
+                {
+                    library.queue_file_drag_return(window, cx);
+                    library.resume_project_folder_slide(cx);
+                    library.resume_sidebar_disclosure(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            });
+        });
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
         cx.observe_window_activation(window, |view, window, cx| {
@@ -401,6 +423,7 @@ impl Library {
             project_card_bounds: Default::default(),
             project_card_origins: HashMap::new(),
             _project_query_events: project_query_events,
+            _drag_keys: drag_keys,
             project_open_sequence: 0,
             project_library_task: None,
             import_draft: None,
@@ -661,8 +684,8 @@ impl Library {
                 let has_source_destination = selection.pending_comment.is_some()
                     || selection.pending_source_jump.is_some()
                     || selection.file_search.pending_hit.is_some();
-                if let Some(comment) = selection.pending_comment.take()
-                    && let Some(Ok(editor)) = tab.editor.as_ref()
+                if let Some(Ok(editor)) = tab.editor.as_ref()
+                    && let Some(comment) = selection.pending_comment.take()
                 {
                     selection.comment_status =
                         Self::jump_to_comment(&editor.state, &comment, window, cx);
@@ -1855,29 +1878,15 @@ impl Render for Library {
         let root = Self::find_shortcuts(cx)
             .id("library")
             .track_focus(&self.focus_handle)
-            .capture_key_down(
-                cx.listener(|library, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        library.queue_file_drag_return(window, cx);
-                    }
-                    if event.keystroke.key == "escape"
-                        && (library.selection.is_some()
-                            || library.catalog.project_lift.upgrade().is_some())
-                        && cx.stop_active_drag(window)
-                    {
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    let modifiers = event.keystroke.modifiers;
-                    if !library.keyboard_focus
-                        && !(modifiers.control || modifiers.alt || modifiers.platform)
-                    {
-                        library.keyboard_focus = true;
-                        cx.notify();
-                    }
-                }),
-            )
+            .capture_key_down(cx.listener(|library, event: &gpui::KeyDownEvent, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if !library.keyboard_focus
+                    && !(modifiers.control || modifiers.alt || modifiers.platform)
+                {
+                    library.keyboard_focus = true;
+                    cx.notify();
+                }
+            }))
             .capture_any_mouse_up(
                 cx.listener(|library, event: &gpui::MouseUpEvent, window, cx| {
                     if event.button == gpui::MouseButton::Left {
