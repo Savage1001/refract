@@ -1,9 +1,12 @@
 use super::{Library, Palette, ProjectEntry};
-use crate::deleted_projects_view::recovery_button;
+use crate::deleted_projects_view::{
+    recovery_button, recovery_details, recovery_empty, recovery_footer, recovery_list,
+    recovery_row, recovery_title,
+};
 use chrono::Local;
 use gpui::{
-    App, Context, FocusHandle, KeyBinding, KeyDownEvent, SharedString, WeakEntity, Window, actions,
-    div, prelude::*, px, rgb, svg,
+    App, Context, FocusHandle, KeyBinding, KeyDownEvent, WeakEntity, Window, actions, div,
+    prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::{
@@ -268,7 +271,7 @@ impl Library {
         window.open_dialog(cx, move |dialog, _, app| {
             let close = library.clone();
             dialog
-                .title(crate::dialog_title("Deleted files"))
+                .title(recovery_title("Deleted files", Palette::for_theme(app)))
                 .close_button(false)
                 .keyboard(!content.borrow().busy)
                 .child(deleted_files_contents(
@@ -467,69 +470,57 @@ fn deleted_files_contents(
     let close = library.clone();
     let state = state.borrow();
     let busy = state.busy;
-    let list = div()
-        .id("deleted-file-list")
-        .max_h(px(320.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_2();
-    let list =
-        if state.rows.is_empty() && state.error.is_none() {
-            if busy {
-                list.child("Loading deleted files…")
-            } else {
-                list.child("No deleted files")
-                    .child(div().text_color(rgb(palette.muted)).child(
-                        "Files and folders deleted from this project appear here for restoration.",
-                    ))
-            }
+    let list = recovery_list("deleted-file-list", palette);
+    let list = if state.rows.is_empty() && state.error.is_none() {
+        if busy {
+            list.child("Loading deleted files…")
         } else {
-            list.children(
-                state
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (record, focus))| {
-                        let library = library.clone();
-                        let (name, kind) = match record.kind() {
-                            ProjectEntryKind::File => (record.path.clone(), "File"),
-                            ProjectEntryKind::Folder => (format!("{}/", record.path), "Folder"),
-                        };
-                        let detail = match record.deleted_at() {
-                            Some(date) => format!(
-                                "{kind} · Deleted {}",
-                                date.with_timezone(&Local).format("%x %X")
-                            ),
-                            None => kind.to_owned(),
-                        };
-                        div()
-                            .id(SharedString::from(record.id.clone()))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .border_b_1()
-                            .border_color(rgb(palette.border))
-                            .p_2()
-                            .child(div().min_w(px(0.)).child(name).child(
-                                div().text_xs().text_color(rgb(palette.muted)).child(detail),
-                            ))
-                            .child(recovery_button(
-                                "restore",
-                                "Restore",
-                                focus,
-                                palette,
-                                !busy,
-                                move |window, app| {
-                                    let _ = library.update(app, |library, cx| {
-                                        library.restore_trashed_entry(index, window, cx)
-                                    });
-                                },
-                            ))
-                    }),
-            )
-        };
+            list.child(recovery_empty(
+                "No deleted files",
+                "Deleted files and folders from this project appear here.",
+                palette,
+            ))
+        }
+    } else {
+        list.children(
+            state
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(index, (record, focus))| {
+                    let library = library.clone();
+                    let (name, kind) = match record.kind() {
+                        ProjectEntryKind::File => (record.path.clone(), "File"),
+                        ProjectEntryKind::Folder => (format!("{}/", record.path), "Folder"),
+                    };
+                    let detail = match record.deleted_at() {
+                        Some(date) => format!(
+                            "{kind} · Deleted {}",
+                            date.with_timezone(&Local).format("%x %X")
+                        ),
+                        None => kind.to_owned(),
+                    };
+                    let icon = match record.kind() {
+                        ProjectEntryKind::File => "refract/preview.svg",
+                        ProjectEntryKind::Folder => "refract/folder.svg",
+                    };
+                    recovery_row(record.id.clone(), icon, palette)
+                        .child(recovery_details(name, detail, None, palette))
+                        .child(recovery_button(
+                            "restore",
+                            "Restore",
+                            focus,
+                            palette,
+                            !busy,
+                            move |window, app| {
+                                let _ = library.update(app, |library, cx| {
+                                    library.restore_trashed_entry(index, window, cx)
+                                });
+                            },
+                        ))
+                }),
+        )
+    };
     div()
         .id("deleted-files-dialog")
         .key_context("DeletedFilesDialog")
@@ -550,7 +541,7 @@ fn deleted_files_contents(
                 .map(|error| div().text_color(rgb(palette.warning)).child(error)),
         )
         .children(state.notice.clone())
-        .child(div().flex().justify_end().child(recovery_button(
+        .child(recovery_footer(palette).child(recovery_button(
             "close",
             "Close",
             &state.close_focus,

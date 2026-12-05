@@ -135,7 +135,7 @@ impl Library {
         window.open_dialog(cx, move |dialog, _, app| {
             let close = library.clone();
             dialog
-                .title(crate::dialog_title("Deleted projects"))
+                .title(recovery_title("Deleted projects", Palette::for_theme(app)))
                 .close_button(false)
                 .child(deleted_projects_contents(
                     &state,
@@ -247,24 +247,15 @@ fn deleted_projects_contents(
     let data = state.borrow();
     let next = state.clone();
     let previous = state.clone();
-    let contents = div()
-        .id("deleted-projects-list")
-        .max_h(px(440.))
-        .overflow_y_scroll();
+    let contents = recovery_list("deleted-projects-list", palette);
     let contents = match &data.items {
         None => contents.child("Loading deleted projects…"),
         Some(Err(error)) => contents.child(format!("Couldn’t load deleted projects. {error}")),
-        Some(Ok(items)) if items.is_empty() => contents
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("No deleted projects"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(palette.muted))
-                    .child("Projects you delete appear here for up to 30 days."),
-            ),
+        Some(Ok(items)) if items.is_empty() => contents.child(recovery_empty(
+            "No deleted projects",
+            "Projects you delete appear here for up to 30 days.",
+            palette,
+        )),
         Some(Ok(items)) => {
             let now = Utc::now();
             contents.children(items.iter().map(|record| {
@@ -282,34 +273,13 @@ fn deleted_projects_contents(
                     .map(|days| format!("{days} days remaining"));
                 let restore = library.clone();
                 let token = record.id.clone();
-                div()
-                    .id(gpui::SharedString::from(record.id.clone()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(rgb(palette.border))
-                    .py_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(record.name.clone())
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.muted))
-                                    .child(date),
-                            )
-                            .children(remaining.map(|label| {
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.muted))
-                                    .child(label)
-                            })),
-                    )
+                recovery_row(record.id.clone(), "refract/folder.svg", palette)
+                    .child(recovery_details(
+                        record.name.clone(),
+                        date,
+                        remaining,
+                        palette,
+                    ))
                     .child(recovery_button(
                         "restore",
                         "Restore",
@@ -336,7 +306,7 @@ fn deleted_projects_contents(
         })
         .children(data.notice.clone())
         .child(contents)
-        .child(div().flex().justify_end().child(recovery_button(
+        .child(recovery_footer(palette).child(recovery_button(
             "close",
             "Close",
             &data.close_focus,
@@ -350,6 +320,124 @@ fn deleted_projects_contents(
                 });
             },
         )))
+}
+
+pub(super) fn recovery_title(title: &'static str, palette: Palette) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .size(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(rgb(palette.selection))
+                .child(recovery_icon("refract/trash.svg", palette)),
+        )
+        .child(crate::dialog_title(title))
+}
+
+pub(super) fn recovery_list(id: &'static str, palette: Palette) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .min_h(px(96.))
+        .max_h(px(320.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_t_1()
+        .border_color(rgb(palette.input_border))
+        .pt_3()
+}
+
+pub(super) fn recovery_empty(
+    title: &'static str,
+    description: &'static str,
+    palette: Palette,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(palette.input_border))
+        .p_3()
+        .text_center()
+        .text_sm()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.sidebar_muted))
+                .child(description),
+        )
+}
+
+pub(super) fn recovery_row(
+    id: String,
+    icon: &'static str,
+    palette: Palette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(gpui::SharedString::from(id))
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(palette.input_border))
+        .bg(rgb(palette.message))
+        .p_2()
+        .flex_shrink_0()
+        .child(recovery_icon(icon, palette))
+}
+
+fn recovery_icon(path: &'static str, palette: Palette) -> gpui::Svg {
+    svg()
+        .path(path)
+        .size(px(16.))
+        .flex_shrink_0()
+        .text_color(rgb(palette.sidebar_muted))
+}
+
+pub(super) fn recovery_details(
+    name: String,
+    detail: String,
+    remaining: Option<String>,
+    palette: Palette,
+) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(name),
+        )
+        .children(std::iter::once(detail).chain(remaining).map(|label| {
+            div()
+                .text_xs()
+                .text_color(rgb(palette.sidebar_muted))
+                .child(label)
+        }))
+}
+
+pub(super) fn recovery_footer(palette: Palette) -> gpui::Div {
+    div()
+        .flex()
+        .justify_end()
+        .border_t_1()
+        .border_color(rgb(palette.input_border))
+        .pt_2()
 }
 
 pub(super) fn recovery_button(
@@ -372,8 +460,35 @@ pub(super) fn recovery_button(
         .border_color(rgb(palette.border))
         .px_3()
         .py_1()
+        .when(id == "restore", |button| {
+            button.flex().items_center().gap_1().child(
+                svg()
+                    .path("refract/restore.svg")
+                    .size(px(14.))
+                    .text_color(rgb(if enabled { 0xffffff } else { palette.muted })),
+            )
+        })
         .child(label)
-        .focus(move |style| style.bg(rgb(palette.selection)))
+        .when(matches!(id, "restore" | "close"), |button| {
+            button
+                .flex_shrink_0()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(id == "close", |button| button.bg(rgb(palette.selection)))
+        .when(id == "restore" && enabled, |button| {
+            button
+                .bg(rgb(palette.accent))
+                .text_color(rgb(0xffffff))
+                .hover(move |style| style.bg(rgb(palette.accent_hover)))
+        })
+        .focus(move |style| {
+            if matches!(id, "restore" | "close") {
+                style.border_color(rgb(palette.focus))
+            } else {
+                style.bg(rgb(palette.selection))
+            }
+        })
         .when(enabled, |button| button.cursor_pointer())
         .when(!enabled, |button| button.text_color(rgb(palette.muted)))
         .on_click(move |_, window, app| {
