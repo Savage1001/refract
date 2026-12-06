@@ -1,7 +1,9 @@
 use super::{
     ReleaseAsset, RuntimeProgress, VERSION, complete, directory, executable_in, runtime_directory,
 };
-use crate::{project_management::is_link, tex::process::configure_process};
+use crate::{
+    http_client::https_builder, project_management::is_link, tex::process::configure_process,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -101,10 +103,7 @@ fn download(
     cancel: &AtomicBool,
     progress: &mut impl FnMut(RuntimeProgress),
 ) -> io::Result<()> {
-    let client = zed_reqwest::blocking::Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(15 * 60))
+    let client = https_builder(Duration::from_secs(20), Duration::from_secs(15 * 60))
         .build()
         .map_err(io::Error::other)?;
     let url = format!(

@@ -1,10 +1,12 @@
 use crate::{
+    assistant_launch::CodexCli,
     assistant_protocol::{
         CodexEvent, CodexEventKind, CodexItemKind, CodexMessage, CodexMessages, CodexRequest,
-        CodexResult, CodexServerRequest, CodexThreadOptions,
+        CodexResult, CodexServerRequest, CodexThreadOptions, ToolConnection,
     },
-    tex::process::{ProcessTree, configure_process},
+    tex::process::ManagedProcess,
 };
+use std::path::Path;
 
 pub mod codex_catalog;
 pub mod opencode;
@@ -12,7 +14,7 @@ use std::{
     fmt,
     io::{self, BufReader, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -67,54 +69,195 @@ impl Default for TurnDeadline {
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 const OUTGOING_LIMIT: usize = 8 * 1024 * 1024;
 const CANCELLED: &str = "Assistant operation cancelled.";
+/// Shared cap on a retained assistant reply, whichever provider produced it.
+pub(super) const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 
 const INITIALIZE_REQUEST: u64 = 1;
 const THREAD_REQUEST: u64 = 2;
 const TURN_REQUEST: u64 = 3;
 const INTERRUPT_REQUEST: u64 = 4;
-const UNSUBSCRIBE_REQUEST: u64 = 5;
 
-pub struct CodexTurnRequest<'a> {
+/// One turn request for either provider. `effort` is the Codex reasoning
+/// effort or the OpenCode model variant. `account_connection` is derived by
+/// each provider implementation (callers pass `false`). `fast_mode` and
+/// `developer_instructions` are Codex-only and ignored by OpenCode.
+pub struct TurnRequest<'a> {
     pub account_connection: bool,
+    pub title_only: bool,
+    pub cwd: &'a Path,
     pub session_id: Option<&'a str>,
     pub prompt: &'a str,
     pub images: &'a [PathBuf],
-    pub options: CodexThreadOptions<'a>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub fast_mode: Option<bool>,
+    pub developer_instructions: Option<&'a str>,
+    pub tools: Option<ToolConnection<'a>>,
 }
 
-pub enum CodexUpdate<'a> {
+pub enum ProviderUpdate<'a> {
     Session(&'a str),
     Progress(&'static str),
 }
 
 #[derive(Debug)]
-pub struct CodexTurnReply {
-    pub session_id: String,
+pub struct TurnReply {
+    pub session_id: Option<String>,
     pub text: String,
 }
 
 #[derive(Debug)]
-pub struct CodexRunError {
+pub struct RunError {
     pub session_id: Option<String>,
     pub message: String,
 }
 
-impl fmt::Display for CodexRunError {
+impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for CodexRunError {}
+impl std::error::Error for RunError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogEffort {
+    pub effort: String,
+    pub description: String,
+}
+
+/// One catalog entry from either provider. `canonical_id` is the Codex
+/// `model` field (with `id` kept as the listing id) or the OpenCode id.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogModel {
+    pub id: String,
+    pub canonical_id: String,
+    pub display_name: String,
+    pub description: String,
+    pub efforts: Vec<CatalogEffort>,
+    pub default_effort: Option<String>,
+    pub is_default: bool,
+}
+
+impl CatalogModel {
+    fn text_bytes(&self) -> usize {
+        self.id.len()
+            + self.canonical_id.len()
+            + self.display_name.len()
+            + self.description.len()
+            + self.default_effort.as_ref().map_or(0, String::len)
+            + self
+                .efforts
+                .iter()
+                .map(|effort| effort.effort.len() + effort.description.len())
+                .sum::<usize>()
+    }
+}
+
+/// The one provider surface used for turns, titles, and model catalogs.
+/// Implementations run on a worker thread; `update` reports session and
+/// progress notices and must not be retained by the implementation.
+pub trait AssistantProvider {
+    fn account_key(&self) -> Option<&str> {
+        None
+    }
+
+    fn run_turn(
+        &self,
+        request: TurnRequest<'_>,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(ProviderUpdate<'_>),
+    ) -> Result<TurnReply, RunError>;
+
+    fn discover_models(
+        &self,
+        workspace: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CatalogModel>, String>;
+}
+
+impl AssistantProvider for CodexCli {
+    fn run_turn(
+        &self,
+        mut request: TurnRequest<'_>,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(ProviderUpdate<'_>),
+    ) -> Result<TurnReply, RunError> {
+        request.account_connection = false;
+        let command = self.app_server_command(request.cwd);
+        run_codex(command, request, cancel, update)
+    }
+
+    fn discover_models(
+        &self,
+        workspace: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CatalogModel>, String> {
+        codex_catalog::discover_codex_models(self.app_server_command(workspace), false, cancel)
+    }
+}
+
+#[cfg(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    feature = "codex-account"
+))]
+impl AssistantProvider for crate::codex_account::CodexConnection {
+    fn account_key(&self) -> Option<&str> {
+        Some(self.account_key())
+    }
+
+    fn run_turn(
+        &self,
+        mut request: TurnRequest<'_>,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(ProviderUpdate<'_>),
+    ) -> Result<TurnReply, RunError> {
+        request.account_connection = true;
+        let session_id = request.session_id.map(str::to_owned);
+        let command = self
+            .app_server_command(request.cwd)
+            .map_err(|error| RunError {
+                session_id,
+                message: error.to_string(),
+            })?;
+        run_codex(command, request, cancel, update)
+    }
+
+    fn discover_models(
+        &self,
+        workspace: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<CatalogModel>, String> {
+        let command = self
+            .app_server_command(workspace)
+            .map_err(|error| error.to_string())?;
+        codex_catalog::discover_codex_models(command, true, cancel)
+    }
+}
+
+/// The shared cancellation check for provider code: load once (Acquire, so
+/// the check orders consistently against the UI thread's AcqRel store) and
+/// fail before doing further work.
+pub(super) fn cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Acquire)
+}
+
+pub(super) fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancelled(cancel) {
+        Err(CANCELLED.into())
+    } else {
+        Ok(())
+    }
+}
 
 /// Run one turn with a configured Codex app-server command. Call on a worker
 /// thread. The command must use the project as its working directory.
-pub fn run_codex(
+fn run_codex(
     command: Command,
-    request: CodexTurnRequest<'_>,
+    request: TurnRequest<'_>,
     cancel: &AtomicBool,
-    mut update: impl FnMut(CodexUpdate<'_>),
-) -> Result<CodexTurnReply, CodexRunError> {
+    mut update: &mut dyn FnMut(ProviderUpdate<'_>),
+) -> Result<TurnReply, RunError> {
     let mut session_id = request.session_id.map(str::to_owned);
     let result = with_connection(command, cancel, |connection, cwd| {
         run_connection(
@@ -127,11 +270,11 @@ pub fn run_codex(
         )
     });
     match result {
-        Ok(text) => Ok(CodexTurnReply {
-            session_id: session_id.expect("completed Codex turns have a session"),
+        Ok(text) => Ok(TurnReply {
+            session_id: Some(session_id.expect("completed Codex turns have a session")),
             text,
         }),
-        Err(message) => Err(CodexRunError {
+        Err(message) => Err(RunError {
             session_id,
             message,
         }),
@@ -157,19 +300,9 @@ fn with_connection<T>(
         .stdout(Stdio::piped())
         // Stderr can include request data and credentials from the provider.
         .stderr(Stdio::null());
-    configure_process(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|_| "Could not start Codex app server")?;
-    let tree = match ProcessTree::attach(&child) {
-        Ok(tree) => tree,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Could not manage the Codex app-server process".into());
-        }
-    };
-    let process = AssistantProcess { child, tree };
+    // ManagedProcess configures, spawns, and supervises the tree; dropping it
+    // at scope exit stops the per-turn process and reaps the child.
+    let process = ManagedProcess::spawn(command).map_err(|_| "Could not start Codex app server")?;
     thread::scope(move |scope| {
         // The process must be stopped before the scope tries to join workers
         // that may still be waiting on its pipes.
@@ -198,18 +331,6 @@ fn with_connection<T>(
         let connection = Connection { incoming, outgoing };
         run(&connection, &cwd)
     })
-}
-
-struct AssistantProcess {
-    child: Child,
-    tree: ProcessTree,
-}
-
-impl Drop for AssistantProcess {
-    fn drop(&mut self) {
-        self.tree.stop(&mut self.child);
-        let _ = self.child.wait();
-    }
 }
 
 enum Incoming {
@@ -343,10 +464,10 @@ impl Connection {
 fn run_connection(
     connection: &Connection,
     cwd: &str,
-    request: CodexTurnRequest<'_>,
+    request: TurnRequest<'_>,
     cancel: &AtomicBool,
     session_id: &mut Option<String>,
-    update: &mut impl FnMut(CodexUpdate<'_>),
+    update: &mut dyn FnMut(ProviderUpdate<'_>),
 ) -> Result<String, String> {
     run_connection_with_deadline(
         connection,
@@ -362,12 +483,13 @@ fn run_connection(
 fn run_connection_with_deadline(
     connection: &Connection,
     cwd: &str,
-    request: CodexTurnRequest<'_>,
+    request: TurnRequest<'_>,
     cancel: &AtomicBool,
     session_id: &mut Option<String>,
-    update: &mut impl FnMut(CodexUpdate<'_>),
+    update: &mut dyn FnMut(ProviderUpdate<'_>),
     deadline: TurnDeadline,
 ) -> Result<String, String> {
+    let account_connection = request.account_connection;
     let images = request
         .images
         .iter()
@@ -377,9 +499,17 @@ fn run_connection_with_deadline(
                 .ok_or("Codex requires UTF-8 attachment paths")
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let options = CodexThreadOptions {
+        title_only: request.title_only,
+        model: request.model,
+        reasoning_effort: request.effort,
+        fast_mode: request.fast_mode,
+        developer_instructions: request.developer_instructions,
+        tools: request.tools,
+    };
     connection.request(CodexRequest::initialize(
         INITIALIZE_REQUEST,
-        request.account_connection,
+        account_connection,
     ))?;
     connection.reply(INITIALIZE_REQUEST, "initialize", cancel)?;
     connection.request(CodexRequest::initialized())?;
@@ -387,8 +517,8 @@ fn run_connection_with_deadline(
         THREAD_REQUEST,
         cwd,
         request.session_id,
-        &request.options,
-        request.account_connection,
+        &options,
+        account_connection,
     ))?;
     let thread = connection
         .reply(THREAD_REQUEST, "thread", cancel)?
@@ -397,9 +527,8 @@ fn run_connection_with_deadline(
         .filter(|id| !id.is_empty())
         .ok_or("Codex returned no thread ID")?;
     *session_id = Some(thread.clone());
-    update(CodexUpdate::Session(&thread));
+    update(ProviderUpdate::Session(&thread));
     if cancelled(cancel) {
-        unsubscribe(connection, &thread);
         return Err(CANCELLED.into());
     }
 
@@ -409,38 +538,61 @@ fn run_connection_with_deadline(
         &thread,
         request.prompt,
         &images,
-        request.options.reasoning_effort,
+        options.reasoning_effort,
     ))?;
     let mut turn = TurnState::default();
-    let result = run_turn_with_deadline(connection, &thread, &mut turn, cancel, update, deadline);
-    if turn.outcome.is_some() {
-        unsubscribe(connection, &thread);
-    }
-    result
+    // No thread/unsubscribe handshake follows a completed turn: the
+    // app-server process is spawned per turn in `with_connection` and killed
+    // when it drops, so waiting up to STOP_TIMEOUT for it to confirm the
+    // unload only added latency. The persisted session id still resumes on
+    // the next turn's fresh process.
+    run_turn_with_deadline(connection, &thread, &mut turn, cancel, update, deadline)
 }
 
-#[derive(Default)]
 struct TurnState {
     id: Option<String>,
     text: String,
     outcome: Option<Result<(), String>>,
+    reply_limit: usize,
+}
+
+impl Default for TurnState {
+    fn default() -> Self {
+        Self {
+            id: None,
+            text: String::new(),
+            outcome: None,
+            reply_limit: REPLY_LIMIT,
+        }
+    }
 }
 
 impl TurnState {
-    fn observe(&mut self, event: CodexEvent, update: &mut impl FnMut(CodexUpdate<'_>)) {
+    fn observe(&mut self, event: CodexEvent, update: &mut dyn FnMut(ProviderUpdate<'_>)) {
         if self.outcome.is_some() {
             return;
         }
         if let Some(progress) = event.progress() {
-            update(CodexUpdate::Progress(progress));
+            update(ProviderUpdate::Progress(progress));
         }
         match event.kind {
             CodexEventKind::TurnStarted(Some(turn)) => self.id = Some(turn.id),
+            // Codex emits complete agentMessage items: a later completed
+            // message replaces (does not append to) the retained reply, so
+            // the reply is the last agent message of the turn, capped at
+            // the shared REPLY_LIMIT. The cap is defensive: the 8 MiB
+            // CODEX_FRAME_LIMIT already bounds a single frame below it, so
+            // this guards the retained reply if framing limits ever change.
             CodexEventKind::ItemCompleted(Some(item))
                 if matches!(item.kind, CodexItemKind::AgentMessage) =>
             {
                 if let Some(text) = item.text {
-                    self.text = text;
+                    if text.len() > self.reply_limit {
+                        self.outcome =
+                            Some(Err("Codex response exceeds the chat history limit".into()));
+                    } else {
+                        self.text = text;
+                    }
                 }
             }
             CodexEventKind::TurnCompleted(turn) => {
@@ -463,7 +615,7 @@ fn run_turn_with_deadline(
     thread_id: &str,
     turn: &mut TurnState,
     cancel: &AtomicBool,
-    update: &mut impl FnMut(CodexUpdate<'_>),
+    update: &mut dyn FnMut(ProviderUpdate<'_>),
     mut deadline: TurnDeadline,
 ) -> Result<String, String> {
     let startup_deadline = Instant::now() + RPC_TIMEOUT;
@@ -543,50 +695,6 @@ fn run_turn_with_deadline(
     }
 }
 
-fn unsubscribe(connection: &Connection, thread_id: &str) {
-    if connection
-        .request(CodexRequest::unsubscribe(UNSUBSCRIBE_REQUEST, thread_id))
-        .is_err()
-    {
-        return;
-    }
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    let mut closed = false;
-    let mut replied = false;
-    while Instant::now() < deadline && !(closed && replied) {
-        match connection.poll(Some(deadline)) {
-            Ok((
-                _,
-                Some(CodexMessage::Reply {
-                    id: UNSUBSCRIBE_REQUEST,
-                    result: Ok(result),
-                }),
-            )) => {
-                replied = true;
-                closed |= result.status.as_deref() == Some("notLoaded");
-            }
-            Ok((_, Some(CodexMessage::Notification(event))))
-                if event.thread_id.as_deref() == Some(thread_id) =>
-            {
-                closed |= matches!(event.kind, CodexEventKind::ThreadClosed);
-            }
-            Ok((
-                _,
-                Some(CodexMessage::Reply {
-                    id: UNSUBSCRIBE_REQUEST,
-                    result: Err(_),
-                }),
-            ))
-            | Err(_) => return,
-            _ => {}
-        }
-    }
-}
-
-fn cancelled(cancel: &AtomicBool) -> bool {
-    cancel.load(Ordering::Relaxed)
-}
-
 fn protocol_path(path: &std::path::Path) -> Option<&str> {
     #[cfg(windows)]
     let path = dunce::simplified(path);
@@ -596,6 +704,7 @@ fn protocol_path(path: &std::path::Path) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant_protocol::CodexItem;
     use serde_json::Value;
 
     fn fixture(wire: &str) -> (Connection, Receiver<Outgoing>) {
@@ -676,13 +785,19 @@ mod tests {
         .unwrap();
     }
 
-    fn request() -> CodexTurnRequest<'static> {
-        CodexTurnRequest {
+    fn request() -> TurnRequest<'static> {
+        TurnRequest {
             account_connection: false,
+            title_only: false,
+            cwd: Path::new("test-project"),
             session_id: None,
             prompt: "Improve the introduction",
             images: &[],
-            options: CodexThreadOptions::default(),
+            model: None,
+            effort: None,
+            fast_mode: None,
+            developer_instructions: None,
+            tools: None,
         }
     }
 
@@ -725,8 +840,8 @@ mod tests {
             &mut session,
             &mut |update| {
                 updates.push(match update {
-                    CodexUpdate::Session(id) => id.to_owned(),
-                    CodexUpdate::Progress(status) => status.to_owned(),
+                    ProviderUpdate::Session(id) => id.to_owned(),
+                    ProviderUpdate::Progress(status) => status.to_owned(),
                 })
             },
         )
@@ -734,6 +849,7 @@ mod tests {
         assert_eq!(session.as_deref(), Some("thread-1"));
         assert_eq!(text, "The introduction is ready.");
         assert_eq!(updates, ["thread-1", "Thinking…"]);
+        // No thread/unsubscribe: the per-turn process is killed on drop.
         assert_eq!(
             methods(requests),
             [
@@ -741,8 +857,7 @@ mod tests {
                 "initialized",
                 "thread/start",
                 "turn/start",
-                "deny",
-                "thread/unsubscribe"
+                "deny"
             ]
         );
     }
@@ -767,7 +882,7 @@ mod tests {
             &cancel,
             &mut session,
             &mut |update| {
-                if matches!(update, CodexUpdate::Progress("Thinking…")) {
+                if matches!(update, ProviderUpdate::Progress("Thinking…")) {
                     cancel.store(true, Ordering::Relaxed);
                 }
             },
@@ -845,14 +960,61 @@ mod tests {
     fn pre_cancelled_run_does_not_start_the_provider() {
         let mut request = request();
         request.session_id = Some("saved-session");
+        let mut update = |_: ProviderUpdate<'_>| panic!("no provider updates expected");
         let error = run_codex(
             Command::new("missing-test-assistant"),
             request,
             &AtomicBool::new(true),
-            |_| panic!("no provider updates expected"),
+            &mut update,
         )
         .unwrap_err();
         assert_eq!(error.session_id.as_deref(), Some("saved-session"));
         assert_eq!(error.message, CANCELLED);
+    }
+
+    fn agent_message(text: &str) -> CodexEvent {
+        CodexEvent {
+            thread_id: Some("thread-1".into()),
+            kind: CodexEventKind::ItemCompleted(Some(CodexItem {
+                id: None,
+                kind: CodexItemKind::AgentMessage,
+                text: Some(text.into()),
+            })),
+        }
+    }
+
+    #[test]
+    fn last_completed_agent_message_wins() {
+        let mut turn = TurnState::default();
+        turn.observe(agent_message("first draft"), &mut |_| {});
+        turn.observe(agent_message("final answer"), &mut |_| {});
+        assert_eq!(turn.text, "final answer");
+        assert!(turn.outcome.is_none());
+    }
+
+    #[test]
+    fn oversized_agent_message_fails_the_turn_at_the_shared_cap() {
+        let mut turn = TurnState {
+            reply_limit: 5,
+            ..TurnState::default()
+        };
+        turn.observe(agent_message("123456"), &mut |_| {});
+        assert_eq!(
+            turn.outcome,
+            Some(Err("Codex response exceeds the chat history limit".into()))
+        );
+        assert!(turn.text.is_empty());
+        // A later completion cannot overwrite the oversized failure.
+        turn.observe(agent_message("ok"), &mut |_| {});
+        assert_eq!(turn.text, "");
+    }
+
+    #[test]
+    fn provider_trait_is_object_safe_for_turn_and_catalog_dispatch() {
+        // Compile-level dispatch proof: every provider can be used through
+        // the one trait object the three call sites share.
+        fn assert_provider<T: AssistantProvider>() {}
+        assert_provider::<CodexCli>();
+        assert_provider::<crate::assistant_launch::OpenCodeCli>();
     }
 }

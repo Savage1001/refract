@@ -1,4 +1,3 @@
-use super::assistant::PreparedProvider;
 use super::{
     Change, InstalledProvider, Library,
     models::{ModelPicker, ModelSelection},
@@ -7,12 +6,7 @@ use gpui::{App, Context, Entity, Task, Window};
 use refract_native::{
     Project,
     assistant_preferences::{AssistantConnection, load_assistant_preferences},
-    assistant_protocol::CodexThreadOptions,
-    assistant_runtime::{
-        CodexTurnRequest,
-        opencode::{OpenCodeTurnRequest, run_opencode},
-        run_codex,
-    },
+    assistant_runtime::{AssistantProvider, TurnRequest},
     conversation::{ConversationId, Message, Provider, load_conversation, rename_conversation},
 };
 use std::{
@@ -310,45 +304,28 @@ fn generate(
                 timeout_cancel.store(true, Ordering::Release);
             }
         });
-        let result = (|| match backend.prepare(cancel)? {
-            PreparedProvider::Codex(codex) => run_codex(
-                codex.command(workspace.path())?,
-                CodexTurnRequest {
-                    account_connection: codex.key().is_some(),
-                    session_id: None,
-                    prompt: &prompt,
-                    images: &[],
-                    options: CodexThreadOptions {
+        let result = (|| -> io::Result<String> {
+            let prepared = backend.prepare(cancel)?;
+            prepared
+                .run_turn(
+                    TurnRequest {
+                        account_connection: false,
+                        title_only: true,
+                        cwd: workspace.path(),
+                        session_id: None,
+                        prompt: &prompt,
+                        images: &[],
                         model: Some(&model.model),
-                        reasoning_effort: model.effort.as_deref(),
+                        effort: model.effort.as_deref(),
                         fast_mode: None,
                         developer_instructions: Some(instructions),
                         tools: None,
-                        title_only: true,
                     },
-                },
-                cancel,
-                |_| {},
-            )
-            .map(|reply| reply.text)
-            .map_err(io::Error::other),
-            PreparedProvider::OpenCode(cli) => run_opencode(
-                cli,
-                OpenCodeTurnRequest {
-                    cwd: workspace.path(),
-                    session_id: None,
-                    prompt: &prompt,
-                    images: &[],
-                    model: Some(&model.model),
-                    variant: model.effort.as_deref(),
-                    tools: None,
-                    title_only: true,
-                },
-                cancel,
-                |_| {},
-            )
-            .map(|reply| reply.text)
-            .map_err(io::Error::other),
+                    cancel,
+                    &mut |_| {},
+                )
+                .map(|reply| reply.text)
+                .map_err(|error| io::Error::other(error.message))
         })();
         let _ = finished.send(());
         result

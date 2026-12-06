@@ -1,7 +1,4 @@
-use super::{
-    Library,
-    assistant::{InstalledProvider, PreparedProvider},
-};
+use super::{Library, assistant::InstalledProvider};
 use gpui::{AppContext, Context, Task, WeakEntity, Window};
 use icu_collator::{
     Collator, CollatorBorrowed, CollatorPreferences,
@@ -14,10 +11,7 @@ use refract_native::{
         AssistantConnection, AssistantPreferences, load_assistant_preferences,
         save_assistant_preferences, valid_codex_effort,
     },
-    assistant_runtime::{
-        codex_catalog::{CodexCatalogModel, discover_codex_models},
-        opencode::catalog::{OpenCodeCatalogModel, discover_opencode_models},
-    },
+    assistant_runtime::{AssistantProvider, CatalogModel},
     codex_connection::CodexMode,
     conversation::Provider,
 };
@@ -531,49 +525,53 @@ pub(super) fn load_models(
     project: &Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<Model>, DiscoveryError> {
-    match provider
+    let prepared = provider
         .prepare(cancel)
-        .map_err(|error| DiscoveryError::Connection(error.to_string()))?
-    {
-        PreparedProvider::Codex(codex) => {
-            let command = codex
-                .command(project)
-                .map_err(|error| DiscoveryError::Connection(error.to_string()))?;
-            discover_codex_models(command, codex.key().is_some(), cancel)
-                .map_err(DiscoveryError::Catalog)
-                .map(|models| {
-                    let mut models = codex_models(models);
-                    distinguish_names(&mut models);
-                    models
-                })
+        .map_err(|error| DiscoveryError::Connection(error.to_string()))?;
+    let catalog = prepared
+        .discover_models(project, cancel)
+        .map_err(DiscoveryError::Catalog)?;
+    Ok(match provider.kind() {
+        Provider::Codex => {
+            let mut models = codex_models(catalog);
+            distinguish_names(&mut models);
+            models
         }
-        PreparedProvider::OpenCode(cli) => discover_opencode_models(cli, project, cancel)
-            .map_err(DiscoveryError::Catalog)
-            .map(open_code_models),
-    }
+        Provider::OpenCode => open_code_models(catalog),
+    })
 }
 
-fn codex_models(catalog: Vec<CodexCatalogModel>) -> Vec<Model> {
+fn codex_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
     let mut positions = HashMap::new();
     let mut models: Vec<Model> = Vec::new();
     for model in catalog {
-        let legacy_id = (model.id != model.model).then_some(model.id);
-        if let Some(&position) = positions.get(&model.model) {
+        let legacy_id = (model.id != model.canonical_id).then_some(model.id);
+        if let Some(&position) = positions.get(&model.canonical_id) {
             let existing: &mut Model = &mut models[position];
             existing.legacy_ids.extend(legacy_id);
             existing.is_default |= model.is_default;
             continue;
         }
-        positions.insert(model.model.clone(), models.len());
-        let efforts: Vec<_> = model
-            .supported_reasoning_efforts
+        positions.insert(model.canonical_id.clone(), models.len());
+        let advertised: Vec<String> = model
+            .efforts
             .into_iter()
             .map(|effort| effort.effort)
-            .filter(|effort| valid_codex_effort(effort))
             .collect();
-        let default_effort = preferred_effort(&efforts, model.default_reasoning_effort.as_deref());
+        let efforts: Vec<_> = advertised
+            .iter()
+            .filter(|effort| valid_codex_effort(effort))
+            .cloned()
+            .collect();
+        if !advertised.is_empty() && efforts.is_empty() {
+            eprintln!(
+                "Codex model {} advertises reasoning efforts {advertised:?}, but none are in the supported allowlist; presenting no efforts.",
+                model.canonical_id
+            );
+        }
+        let default_effort = preferred_effort(&efforts, model.default_effort.as_deref());
         models.push(Model {
-            id: model.model,
+            id: model.canonical_id,
             name: format_model_name(&model.display_name),
             source: None,
             disambiguator: None,
@@ -606,19 +604,26 @@ fn open_code_source(id: &str) -> String {
     .to_owned()
 }
 
-fn open_code_models(catalog: Vec<OpenCodeCatalogModel>) -> Vec<Model> {
+fn open_code_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
     let mut models: Vec<_> = catalog
         .into_iter()
-        .map(|model| Model {
-            name: format_model_name(&model.name),
-            source: Some(open_code_source(&model.id)),
-            disambiguator: None,
-            legacy_ids: Vec::new(),
-            id: model.id,
-            description: String::new(),
-            default_effort: preferred_effort(&model.variants, None),
-            efforts: model.variants,
-            is_default: false,
+        .map(|model| {
+            let variants: Vec<String> = model
+                .efforts
+                .into_iter()
+                .map(|effort| effort.effort)
+                .collect();
+            Model {
+                name: format_model_name(&model.display_name),
+                source: Some(open_code_source(&model.id)),
+                disambiguator: None,
+                legacy_ids: Vec::new(),
+                id: model.id,
+                description: String::new(),
+                default_effort: preferred_effort(&variants, None),
+                efforts: variants,
+                is_default: false,
+            }
         })
         .collect();
     let locale = sys_locale::get_locale()
@@ -811,10 +816,23 @@ mod tests {
 
     #[test]
     fn open_code_catalog_orders_labels_and_prefers_the_highest_advertised_version() {
-        let record = |id: &str, name: &str| OpenCodeCatalogModel {
+        let record = |id: &str, name: &str| CatalogModel {
             id: id.into(),
-            name: name.into(),
-            variants: vec!["high".into(), "low".into()],
+            canonical_id: id.into(),
+            display_name: name.into(),
+            description: String::new(),
+            efforts: vec![
+                refract_native::assistant_runtime::CatalogEffort {
+                    effort: "high".into(),
+                    description: String::new(),
+                },
+                refract_native::assistant_runtime::CatalogEffort {
+                    effort: "low".into(),
+                    description: String::new(),
+                },
+            ],
+            default_effort: None,
+            is_default: false,
         };
         let models = open_code_models(vec![
             record("openrouter/example-4.9", "Example-4.9"),
@@ -918,19 +936,40 @@ mod tests {
     }
 
     #[test]
-    fn uses_the_same_canonical_codex_ids_as_saved_preferences() {
-        use refract_native::assistant_runtime::codex_catalog::CodexCatalogEffort;
+    fn codex_model_with_only_unsupported_efforts_presents_no_efforts() {
+        use refract_native::assistant_runtime::CatalogEffort;
 
-        let record = |id: &str, canonical_id: &str| CodexCatalogModel {
+        let models = codex_models(vec![CatalogModel {
+            id: "gpt-example".into(),
+            canonical_id: "gpt-example".into(),
+            display_name: "GPT Example".into(),
+            description: String::new(),
+            efforts: vec![CatalogEffort {
+                effort: "deep".into(),
+                description: String::new(),
+            }],
+            default_effort: Some("deep".into()),
+            is_default: true,
+        }]);
+        assert_eq!(models.len(), 1);
+        assert!(models[0].efforts.is_empty());
+        assert_eq!(models[0].default_effort, None);
+    }
+
+    #[test]
+    fn uses_the_same_canonical_codex_ids_as_saved_preferences() {
+        use refract_native::assistant_runtime::CatalogEffort;
+
+        let record = |id: &str, canonical_id: &str| CatalogModel {
             id: id.into(),
-            model: canonical_id.into(),
+            canonical_id: canonical_id.into(),
             display_name: canonical_id.into(),
             description: String::new(),
-            supported_reasoning_efforts: vec![CodexCatalogEffort {
+            efforts: vec![CatalogEffort {
                 effort: "high".into(),
                 description: String::new(),
             }],
-            default_reasoning_effort: Some("high".into()),
+            default_effort: Some("high".into()),
             is_default: false,
         };
         let models = codex_models(vec![

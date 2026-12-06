@@ -1,7 +1,9 @@
-use super::{CANCEL_POLL, CANCELLED, ManagedProcess, check_cancelled};
+use super::super::{CatalogEffort, CatalogModel};
+use super::{CANCEL_POLL, CANCELLED, check_cancelled, spawn_process};
 use crate::{
     assistant_launch::OpenCodeCli,
     assistant_preferences::{valid_model_id, valid_opencode_variant},
+    http_client::loopback_builder,
 };
 use serde_json::Value;
 use std::{
@@ -26,18 +28,11 @@ const MAX_MODELS: usize = 2000;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const PLUGIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OpenCodeCatalogModel {
-    pub id: String,
-    pub name: String,
-    pub variants: Vec<String>,
-}
-
 pub fn discover_opencode_models(
     cli: &OpenCodeCli,
     workspace: &Path,
     cancel: &AtomicBool,
-) -> Result<Vec<OpenCodeCatalogModel>, String> {
+) -> Result<Vec<CatalogModel>, String> {
     check_cancelled(cancel)?;
     let mut secret = Zeroizing::new([0_u8; 32]);
     getrandom::fill(&mut *secret).map_err(|_| "Could not authenticate OpenCode model discovery")?;
@@ -54,8 +49,8 @@ pub fn discover_opencode_models(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let process = ManagedProcess::spawn(command, cancel)
-        .map_err(|_| "Could not start OpenCode model discovery")?;
+    let process =
+        spawn_process(command, cancel).map_err(|_| "Could not start OpenCode model discovery")?;
     thread::scope(move |scope| {
         let mut process = process;
         let output = process
@@ -133,14 +128,11 @@ fn request_catalog(
     workspace: &Path,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<Vec<OpenCodeCatalogModel>, String> {
+) -> Result<Vec<CatalogModel>, String> {
     let directory = workspace
         .to_str()
         .ok_or("OpenCode requires a Unicode project path")?;
-    let client = zed_reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(zed_reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3))
+    let client = loopback_builder(Duration::from_secs(3))
         .build()
         .map_err(|_| "Could not start the OpenCode catalog client")?;
     let get = |path, deadline: Instant| {
@@ -194,7 +186,7 @@ fn read_response(response: zed_reqwest::blocking::Response) -> Result<Value, Str
     serde_json::from_slice(&bytes).map_err(|_| "Invalid OpenCode model catalog".into())
 }
 
-fn parse_models(catalog: &Value) -> Result<Vec<OpenCodeCatalogModel>, &'static str> {
+fn parse_models(catalog: &Value) -> Result<Vec<CatalogModel>, &'static str> {
     let data = catalog["data"]
         .as_array()
         .ok_or("Invalid OpenCode model catalog")?;
@@ -230,16 +222,26 @@ fn parse_models(catalog: &Value) -> Result<Vec<OpenCodeCatalogModel>, &'static s
             .filter(|name| !name.is_empty())
             .unwrap_or(model);
         let mut seen = HashSet::new();
-        let variants = variants
+        let variants: Vec<String> = variants
             .iter()
             .filter_map(|variant| variant["id"].as_str())
             .filter(|candidate| valid_opencode_variant(candidate) && seen.insert(*candidate))
             .map(str::to_owned)
             .collect();
-        models.push(OpenCodeCatalogModel {
+        models.push(CatalogModel {
+            canonical_id: id.clone(),
             id,
-            name: name.into(),
-            variants,
+            display_name: name.into(),
+            description: String::new(),
+            efforts: variants
+                .into_iter()
+                .map(|effort| CatalogEffort {
+                    effort,
+                    description: String::new(),
+                })
+                .collect(),
+            default_effort: None,
+            is_default: false,
         });
     }
     Ok(models)
@@ -314,7 +316,14 @@ mod tests {
         .unwrap();
         server.join().unwrap();
         assert_eq!(models[0].id, "local/model");
-        assert_eq!(models[0].variants, ["high"]);
+        assert_eq!(
+            models[0]
+                .efforts
+                .iter()
+                .map(|effort| effort.effort.as_str())
+                .collect::<Vec<_>>(),
+            ["high"]
+        );
     }
 
     #[test]
@@ -327,12 +336,25 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(
             models[0],
-            OpenCodeCatalogModel {
+            CatalogModel {
                 id: "local/family/model".into(),
-                name: "Research".into(),
-                variants: vec!["low".into(), "high".into()]
+                canonical_id: "local/family/model".into(),
+                display_name: "Research".into(),
+                description: String::new(),
+                efforts: vec![
+                    CatalogEffort {
+                        effort: "low".into(),
+                        description: String::new()
+                    },
+                    CatalogEffort {
+                        effort: "high".into(),
+                        description: String::new()
+                    }
+                ],
+                default_effort: None,
+                is_default: false,
             }
         );
-        assert_eq!(models[1].name, "second");
+        assert_eq!(models[1].display_name, "second");
     }
 }

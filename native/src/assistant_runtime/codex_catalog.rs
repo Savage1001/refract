@@ -1,4 +1,4 @@
-use super::{CANCELLED, Connection, cancelled, with_connection};
+use super::{CANCELLED, CatalogEffort, CatalogModel, Connection, cancelled, with_connection};
 use crate::{
     assistant_preferences::valid_model_id,
     assistant_protocol::{CodexMessage, CodexRequest, CodexResult},
@@ -22,29 +22,12 @@ const MAX_CURSOR_BYTES: usize = 4096;
 const MAX_EFFORTS_PER_MODEL: usize = 64;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CodexCatalogEffort {
-    pub effort: String,
-    pub description: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CodexCatalogModel {
-    pub id: String,
-    pub model: String,
-    pub display_name: String,
-    pub description: String,
-    pub supported_reasoning_efforts: Vec<CodexCatalogEffort>,
-    pub default_reasoning_effort: Option<String>,
-    pub is_default: bool,
-}
-
 /// Query the installed Codex app server from a worker thread.
 pub fn discover_codex_models(
     command: Command,
     account_connection: bool,
     cancel: &AtomicBool,
-) -> Result<Vec<CodexCatalogModel>, String> {
+) -> Result<Vec<CatalogModel>, String> {
     with_connection(command, cancel, |connection, _| {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
         connection.request(CodexRequest::initialize(
@@ -95,7 +78,7 @@ fn discovery_reply(
 
 #[derive(Default)]
 struct Catalog {
-    models: Vec<CodexCatalogModel>,
+    models: Vec<CatalogModel>,
     ids: HashSet<String>,
     cursors: HashSet<String>,
     records: usize,
@@ -131,25 +114,7 @@ impl Catalog {
     }
 }
 
-impl CodexCatalogModel {
-    fn text_bytes(&self) -> usize {
-        self.id.len()
-            + self.model.len()
-            + self.display_name.len()
-            + self.description.len()
-            + self
-                .default_reasoning_effort
-                .as_ref()
-                .map_or(0, String::len)
-            + self
-                .supported_reasoning_efforts
-                .iter()
-                .map(|effort| effort.effort.len() + effort.description.len())
-                .sum::<usize>()
-    }
-}
-
-fn parse_model(value: &Value) -> Result<Option<CodexCatalogModel>, &'static str> {
+fn parse_model(value: &Value) -> Result<Option<CatalogModel>, &'static str> {
     let id = required_string(value, "id")?;
     let model = required_string(value, "model")?;
     let display_name = required_string(value, "displayName")?;
@@ -158,40 +123,40 @@ fn parse_model(value: &Value) -> Result<Option<CodexCatalogModel>, &'static str>
         .and_then(Value::as_array)
         .filter(|efforts| efforts.len() <= MAX_EFFORTS_PER_MODEL)
         .ok_or(INVALID_CATALOG)?;
-    let supported_reasoning_efforts = efforts
-        .iter()
-        .map(|option| {
-            let effort = option
-                .get("reasoningEffort")
-                .filter(|effort| !effort.is_null())
-                .or_else(|| option.get("effort"))
-                .and_then(Value::as_str)
-                .ok_or(INVALID_CATALOG)?;
-            Ok(CodexCatalogEffort {
-                effort: effort.into(),
-                description: required_string(option, "description")?.into(),
-            })
-        })
-        .collect::<Result<Vec<_>, &'static str>>()?;
+    // Malformed effort entries are skipped, not fatal: one bad entry must
+    // not fail the whole catalog when the model itself is usable.
+    let supported_reasoning_efforts = efforts.iter().filter_map(parse_effort).collect();
     if !valid_model_id(id) || !valid_model_id(model) {
         return Ok(None);
     }
-    Ok(Some(CodexCatalogModel {
+    Ok(Some(CatalogModel {
         id: id.into(),
-        model: model.into(),
+        canonical_id: model.into(),
         display_name: display_name.into(),
         description: value
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .into(),
-        supported_reasoning_efforts,
-        default_reasoning_effort: value
+        efforts: supported_reasoning_efforts,
+        default_effort: value
             .get("defaultReasoningEffort")
             .and_then(Value::as_str)
             .map(str::to_owned),
         is_default: value.get("isDefault").and_then(Value::as_bool) == Some(true),
     }))
+}
+
+fn parse_effort(option: &Value) -> Option<CatalogEffort> {
+    let effort = option
+        .get("reasoningEffort")
+        .filter(|effort| !effort.is_null())
+        .or_else(|| option.get("effort"))?
+        .as_str()?;
+    Some(CatalogEffort {
+        effort: effort.into(),
+        description: required_string(option, "description").ok()?.into(),
+    })
 }
 
 fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str, &'static str> {
@@ -248,11 +213,11 @@ mod tests {
         assert_eq!(model.id, "--vendor/model with space");
         assert_eq!(model.display_name, "Model label");
         assert_eq!(model.description, "Model description");
-        assert_eq!(model.default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(model.default_effort.as_deref(), Some("high"));
         assert!(model.is_default);
         assert_eq!(
             model
-                .supported_reasoning_efforts
+                .efforts
                 .iter()
                 .map(|effort| (effort.effort.as_str(), effort.description.as_str()))
                 .collect::<Vec<_>>(),
@@ -295,13 +260,28 @@ mod tests {
 
     #[test]
     fn rejects_malformed_required_fields_and_defaults_invalid_optional_fields() {
-        assert!(parse_model(&model("ok", json!([{"effort": "high"}]))).is_err());
-        assert!(
-            parse_model(&model(
-                "ok",
-                json!([{"reasoningEffort": false, "effort": "high", "description": ""}])
-            ))
-            .is_err()
+        // Malformed effort entries are skipped; the model survives with the
+        // remaining (here: no) efforts instead of failing the catalog.
+        let missing_description = parse_model(&model("ok", json!([{"effort": "high"}])))
+            .unwrap()
+            .unwrap();
+        assert!(missing_description.efforts.is_empty());
+        let non_string_effort = parse_model(&model(
+            "ok",
+            json!([
+                {"reasoningEffort": false, "effort": "high", "description": ""},
+                {"effort": "low", "description": "Kept"}
+            ]),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            non_string_effort
+                .efforts
+                .iter()
+                .map(|effort| effort.effort.as_str())
+                .collect::<Vec<_>>(),
+            ["low"]
         );
         let mut row = model("ok", json!([]));
         row["description"] = json!(null);
@@ -309,7 +289,7 @@ mod tests {
         row["isDefault"] = json!("true");
         let row = parse_model(&row).unwrap().unwrap();
         assert!(row.description.is_empty());
-        assert_eq!(row.default_reasoning_effort, None);
+        assert_eq!(row.default_effort, None);
         assert!(!row.is_default);
         assert_eq!(
             Catalog::default().add_page(CodexResult::default()),

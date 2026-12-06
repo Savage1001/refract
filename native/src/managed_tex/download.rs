@@ -1,5 +1,5 @@
 use super::{Archive, MAC, Platform, WINDOWS, current_platform, dependency_root, install};
-use crate::tex::process::configure_process;
+use crate::{http_client::https_builder, tex::process::configure_process};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -17,10 +17,7 @@ pub fn setup() -> io::Result<PathBuf> {
         Platform::Windows => &WINDOWS,
         Platform::Mac => &MAC,
     };
-    let client = zed_reqwest::blocking::Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(600))
+    let client = https_builder(Duration::from_secs(30), Duration::from_secs(600))
         .build()
         .map_err(io::Error::other)?;
     install(

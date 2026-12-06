@@ -1,4 +1,5 @@
 use super::{Registration, Session};
+use crate::http_client::https_builder;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -238,11 +239,8 @@ pub fn revoke(existing: &Session, cancel: &AtomicBool) -> bool {
 }
 
 fn client_builder(timeout: Duration) -> Result<Client, Error> {
-    Client::builder()
-        .https_only(true)
+    https_builder(timeout, timeout)
         .redirect(redirect::Policy::none())
-        .connect_timeout(timeout)
-        .timeout(timeout)
         .build()
         .map_err(|_| EXCHANGE_FAILED)
 }

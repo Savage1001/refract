@@ -8,12 +8,8 @@ use refract_native::{
     Project, ProjectEntry,
     assistant_launch::{CodexCli, OpenCodeCli, discover_codex_cli, discover_opencode_cli},
     assistant_preferences::AssistantConnection,
-    assistant_protocol::{CodexThreadOptions, CodexToolConnection},
-    assistant_runtime::{
-        CodexTurnRequest, CodexUpdate,
-        opencode::{OpenCodeToolConnection, OpenCodeTurnRequest, run_opencode},
-        run_codex,
-    },
+    assistant_protocol::ToolConnection,
+    assistant_runtime::{AssistantProvider, ProviderUpdate, RunError, TurnReply, TurnRequest},
     assistant_tools::{AssistantToolServer, AssistantTools, claims_successful_build},
     codex_connection::CodexMode,
     conversation::{
@@ -26,7 +22,6 @@ use refract_native::{
 use std::{
     io,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -54,8 +49,8 @@ pub(super) enum CodexBackend<'a> {
     Account(refract_native::codex_account::CodexConnection),
 }
 
-impl CodexBackend<'_> {
-    pub(super) fn key(&self) -> Option<&str> {
+impl AssistantProvider for CodexBackend<'_> {
+    fn account_key(&self) -> Option<&str> {
         match self {
             Self::Cli(_) => None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -63,11 +58,60 @@ impl CodexBackend<'_> {
         }
     }
 
-    pub(super) fn command(&self, cwd: &Path) -> io::Result<Command> {
+    fn run_turn(
+        &self,
+        request: TurnRequest<'_>,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(ProviderUpdate<'_>),
+    ) -> Result<TurnReply, RunError> {
         match self {
-            Self::Cli(cli) => Ok(cli.app_server_command(cwd)),
+            Self::Cli(cli) => cli.run_turn(request, cancel, update),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            Self::Account(connection) => connection.app_server_command(cwd),
+            Self::Account(connection) => connection.run_turn(request, cancel, update),
+        }
+    }
+
+    fn discover_models(
+        &self,
+        workspace: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<refract_native::assistant_runtime::CatalogModel>, String> {
+        match self {
+            Self::Cli(cli) => cli.discover_models(workspace, cancel),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::Account(connection) => connection.discover_models(workspace, cancel),
+        }
+    }
+}
+
+impl AssistantProvider for PreparedProvider<'_> {
+    fn account_key(&self) -> Option<&str> {
+        match self {
+            Self::Codex(codex) => codex.account_key(),
+            Self::OpenCode(_) => None,
+        }
+    }
+
+    fn run_turn(
+        &self,
+        request: TurnRequest<'_>,
+        cancel: &AtomicBool,
+        update: &mut dyn FnMut(ProviderUpdate<'_>),
+    ) -> Result<TurnReply, RunError> {
+        match self {
+            Self::Codex(codex) => codex.run_turn(request, cancel, update),
+            Self::OpenCode(cli) => cli.run_turn(request, cancel, update),
+        }
+    }
+
+    fn discover_models(
+        &self,
+        workspace: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<refract_native::assistant_runtime::CatalogModel>, String> {
+        match self {
+            Self::Codex(codex) => codex.discover_models(workspace, cancel),
+            Self::OpenCode(cli) => cli.discover_models(workspace, cancel),
         }
     }
 }
@@ -248,10 +292,7 @@ fn run_turn(
     check_turn_cancellation(cancel)?;
     let prepared = work.provider.prepare(cancel)?;
     check_turn_cancellation(cancel)?;
-    let account_key = match &prepared {
-        PreparedProvider::Codex(codex) => codex.key(),
-        PreparedProvider::OpenCode(_) => None,
-    };
+    let account_key = prepared.account_key();
     snapshot_project(&work.projects, &work.project)?;
     check_turn_cancellation(cancel)?;
     let tools = AssistantTools::new(
@@ -279,69 +320,37 @@ fn run_turn(
     )?;
     let _ = notices.try_send(TurnNotice::Saved);
     let mut checkpoint_error = None;
-    let mut update = |update: CodexUpdate<'_>| match update {
-        CodexUpdate::Session(session) => {
+    let mut update = |update: ProviderUpdate<'_>| match update {
+        ProviderUpdate::Session(session) => {
             checkpoint_error = turn.checkpoint_session(session).err();
         }
-        CodexUpdate::Progress(progress) => {
+        ProviderUpdate::Progress(progress) => {
             let _ = notices.try_send(TurnNotice::Progress(progress));
         }
     };
-    let mut execute = |prompt: &str, session_id: Option<&str>, images: &[PathBuf]| match &prepared {
-        PreparedProvider::Codex(codex) => {
-            let command = match codex.command(&context.workspace) {
-                Ok(command) => command,
-                Err(error) => return (Err(error.to_string()), None),
-            };
-            match run_codex(
-                command,
-                CodexTurnRequest {
-                    account_connection: account_key.is_some(),
-                    session_id,
-                    prompt,
-                    images,
-                    options: CodexThreadOptions {
-                        title_only: false,
-                        model: Some(work.model_selection.model.as_str()),
-                        reasoning_effort: work.model_selection.effort.as_deref(),
-                        fast_mode: work.model_selection.fast_mode,
-                        developer_instructions: Some(&engine_instructions),
-                        tools: Some(CodexToolConnection {
-                            url: server.url(),
-                            token: server.token(),
-                        }),
-                    },
-                },
-                cancel,
-                &mut update,
-            ) {
-                Ok(reply) => (Ok(reply.text), Some(reply.session_id)),
-                Err(error) => (Err(error.message), error.session_id),
-            }
-        }
-        PreparedProvider::OpenCode(cli) => {
-            match run_opencode(
-                cli,
-                OpenCodeTurnRequest {
-                    title_only: false,
-                    cwd: &context.workspace,
-                    session_id,
-                    prompt,
-                    images,
-                    model: Some(work.model_selection.model.as_str()),
-                    variant: work.model_selection.effort.as_deref(),
-                    tools: Some(OpenCodeToolConnection {
-                        url: server.url(),
-                        token: server.token(),
-                    }),
-                },
-                cancel,
-                &mut update,
-            ) {
-                Ok(reply) => (Ok(reply.text), reply.session_id),
-                Err(error) => (Err(error.message), error.session_id),
-            }
-        }
+    let mut execute = |prompt: &str, session_id: Option<&str>, images: &[PathBuf]| match prepared
+        .run_turn(
+            TurnRequest {
+                account_connection: false,
+                title_only: false,
+                cwd: &context.workspace,
+                session_id,
+                prompt,
+                images,
+                model: Some(work.model_selection.model.as_str()),
+                effort: work.model_selection.effort.as_deref(),
+                fast_mode: work.model_selection.fast_mode,
+                developer_instructions: Some(&engine_instructions),
+                tools: Some(ToolConnection {
+                    url: server.url(),
+                    token: server.token(),
+                }),
+            },
+            cancel,
+            &mut update,
+        ) {
+        Ok(reply) => (Ok(reply.text), reply.session_id),
+        Err(error) => (Err(error.message), error.session_id),
     };
     let (mut result, mut session) = execute(
         &context.prompt,
