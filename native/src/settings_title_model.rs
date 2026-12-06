@@ -68,7 +68,16 @@ impl Controls {
             ))
         });
         let load = cx.spawn_in(window, async move |library, cx| {
-            let result = worker.await.unwrap_or_default();
+            let (result, load_error) = match worker.await {
+                Ok(models) => (models, None),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!(
+                        "Couldn’t check model availability ({:?}).",
+                        error.kind()
+                    )),
+                ),
+            };
             let _ = library.update_in(cx, |library, _, cx| {
                 let Some(controls) = &mut library.settings.title_controls else {
                     return;
@@ -88,10 +97,12 @@ impl Controls {
                         (provider, picker)
                     })
                     .collect();
-                controls.fields.message = controls
-                    .sources
-                    .is_empty()
-                    .then(|| "No connected models were found.".into());
+                controls.fields.message = load_error.or_else(|| {
+                    controls
+                        .sources
+                        .is_empty()
+                        .then(|| "No connected models were found.".into())
+                });
                 controls.refresh_label(cx);
                 if let Some(menu) = &controls.menu {
                     menu.update(cx, |_, cx| cx.notify());

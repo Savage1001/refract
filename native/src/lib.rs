@@ -48,6 +48,7 @@ pub mod project_catalog;
 mod project_entries;
 mod project_management;
 pub mod project_search;
+pub mod provider_error;
 pub mod tex;
 pub mod updates;
 pub mod versions;
@@ -385,7 +386,7 @@ fn read_local_file(folder: &Path, path: &Path, limit: usize) -> io::Result<Vec<u
     Ok(bytes)
 }
 
-fn open_local_file(folder: &Path, path: &Path) -> io::Result<File> {
+pub fn open_local_file(folder: &Path, path: &Path) -> io::Result<File> {
     let folder = folder.canonicalize()?;
     let path = path.canonicalize()?;
     if !path.starts_with(&folder) || !fs::metadata(&path)?.is_file() {

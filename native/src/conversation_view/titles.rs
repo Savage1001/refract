@@ -14,11 +14,14 @@ use refract_native::{
         run_codex,
     },
     conversation::{ConversationId, Message, Provider, load_conversation, rename_conversation},
+    open_local_file,
+    provider_error::ProviderError,
 };
 use std::{
     borrow::Cow,
     collections::HashMap,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::Path,
     sync::{
         Arc,
@@ -37,15 +40,35 @@ pub(crate) struct TitleSettings {
     pub(crate) effort: Option<String>,
 }
 
+/// Same bound AssistantPreferences applies to its profile files.
+const MAX_TITLE_SETTINGS_BYTES: u64 = 1024 * 1024;
+
 impl TitleSettings {
     pub(crate) fn load(profile: &Path) -> Option<Self> {
-        serde_json::from_slice(&fs::read(profile.join("chat-title-model.json")).ok()?).ok()
+        let path = profile.join("chat-title-model.json");
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.len() > MAX_TITLE_SETTINGS_BYTES
+        {
+            return None;
+        }
+        let file = open_local_file(profile, &path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_TITLE_SETTINGS_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_TITLE_SETTINGS_BYTES {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
     }
 
     pub(crate) fn save(&self, profile: &Path) -> io::Result<()> {
         fs::create_dir_all(profile)?;
         let file = tempfile::NamedTempFile::new_in(profile)?;
         serde_json::to_writer(file.as_file(), self)?;
+        file.as_file().sync_all()?;
         file.persist(profile.join("chat-title-model.json"))
             .map_err(|error| error.error)?;
         Ok(())
@@ -310,7 +333,10 @@ fn generate(
                 timeout_cancel.store(true, Ordering::Release);
             }
         });
-        let result = (|| match backend.prepare(cancel)? {
+        let result = (|| match backend
+            .prepare(cancel)
+            .map_err(ProviderError::into_io_error)?
+        {
             PreparedProvider::Codex(codex) => run_codex(
                 codex.command(workspace.path())?,
                 CodexTurnRequest {
@@ -331,7 +357,7 @@ fn generate(
                 |_| {},
             )
             .map(|reply| reply.text)
-            .map_err(io::Error::other),
+            .map_err(ProviderError::into_io_error),
             PreparedProvider::OpenCode(cli) => run_opencode(
                 cli,
                 OpenCodeTurnRequest {
@@ -348,7 +374,7 @@ fn generate(
                 |_| {},
             )
             .map(|reply| reply.text)
-            .map_err(io::Error::other),
+            .map_err(ProviderError::into_io_error),
         })();
         let _ = finished.send(());
         result
@@ -533,6 +559,7 @@ mod tests {
         conversation::{load_conversation, rename_conversation},
         create_project,
     };
+    use std::fs;
 
     #[test]
     fn regeneration_retains_the_opening_request_and_recent_context_within_budget() {
@@ -576,6 +603,24 @@ mod tests {
             validated_title("Fix TeX compilation").unwrap(),
             "Fix TeX compilation"
         );
+    }
+
+    #[test]
+    fn oversized_title_settings_are_ignored() {
+        let profile = tempfile::tempdir().unwrap();
+        let oversized = vec![b'x'; (super::MAX_TITLE_SETTINGS_BYTES + 1) as usize];
+        fs::write(profile.path().join("chat-title-model.json"), oversized).unwrap();
+        assert_eq!(TitleSettings::load(profile.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_title_settings_are_ignored() {
+        let profile = tempfile::tempdir().unwrap();
+        let target = profile.path().join("elsewhere.json");
+        fs::write(&target, r#"{"provider":"codex","model":"gpt"} "#).unwrap();
+        std::os::unix::fs::symlink(&target, profile.path().join("chat-title-model.json")).unwrap();
+        assert_eq!(TitleSettings::load(profile.path()), None);
     }
 
     #[test]
