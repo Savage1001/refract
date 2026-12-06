@@ -1,9 +1,9 @@
 use super::{
-    Project, Version, VersionTree, comments, copy_and_hash, open_local_file, open_restore_target,
-    open_version, project_directory, read_anchor_text, read_local_file,
+    Project, Version, VersionTree, comments, copy_and_hash, lock_version_writes, open_local_file,
+    open_restore_target, open_version, project_directory, read_anchor_text, read_local_file,
     restore_stage::{RestoreJournal, checked_info},
-    snapshot_project, snapshot_restore_backup, source_path, stage_file, valid_project_component,
-    valid_version_path, version_file,
+    snapshot_restore_backup, source_path, stage_file, valid_project_component, valid_version_path,
+    version_file,
 };
 use crate::METADATA_LIMIT;
 use serde_json::Value;
@@ -30,6 +30,7 @@ pub fn restore_project_version(
     project: &Project,
     version_id: &str,
 ) -> io::Result<ProjectRestore> {
+    let _write = lock_version_writes()?;
     let folder = project_directory(projects_dir, project)?;
     let mut target = ArchivedProject::open(&folder, version_id)?;
     let current = read_metadata(&folder)?.1;
@@ -91,6 +92,7 @@ pub fn recover_project_restore(
     projects_dir: &Path,
     project: &Project,
 ) -> io::Result<Option<ProjectRestore>> {
+    let _write = lock_version_writes()?;
     let folder = project_directory(projects_dir, project)?;
     let Some(mut journal) = RestoreJournal::read(&folder)? else {
         return Ok(None);
@@ -180,7 +182,7 @@ fn complete_restore(
     let apply = target
         .apply(folder, before, journal, &mut modified)
         .and_then(|project| {
-            snapshot_project(projects_dir, &project)?;
+            snapshot_restore_backup(projects_dir, &project)?;
             Ok(project)
         });
     match apply {
@@ -208,7 +210,7 @@ fn complete_restore(
                     let mut recovery = ArchivedProject::open(folder, &recovery_id)?;
                     let mut rolled_back = false;
                     let recovered = recovery.apply(folder, &partial, journal, &mut rolled_back)?;
-                    snapshot_project(projects_dir, &recovered)?;
+                    snapshot_restore_backup(projects_dir, &recovered)?;
                     Ok::<_, io::Error>(())
                 })();
                 if let Err(rollback) = rollback {
@@ -363,7 +365,7 @@ fn recover_single_file_restore(
             }
             None => None,
         };
-        snapshot_project(projects_dir, &read_metadata(folder)?.1)?;
+        snapshot_restore_backup(projects_dir, &read_metadata(folder)?.1)?;
         (warning, false)
     } else if live == before {
         let warning = match journal.read_comments(folder)? {
@@ -867,6 +869,7 @@ fn restore_conflict() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::versions::snapshot_project;
     use crate::{list_projects, versions::list_versions};
     use std::path::PathBuf;
 

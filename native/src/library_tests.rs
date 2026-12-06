@@ -503,7 +503,7 @@ fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
     let source = folder.join("main.tex");
     fs::write(&source, "Original\n").unwrap();
     let project = list_projects(projects.path()).unwrap().pop().unwrap();
-    let version = snapshot_project(projects.path(), &project).unwrap();
+    let version = refract_native::versions::snapshot_project(projects.path(), &project).unwrap();
     fs::write(&source, "Current\n").unwrap();
     let notes = folder.join("notes.tex");
     fs::write(&notes, "Later notes").unwrap();

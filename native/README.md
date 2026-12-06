@@ -8,7 +8,7 @@ The library shows a first-page thumbnail after a project compiles. It reuses cac
 
 Use **+** in Files to open **Add to project**. Choose a destination, select **File** or **Folder**, and enter a name. A folder's **Add items** menu preselects that destination.
 
-Right-click a file or folder or focus its row and press `Shift+F10` to open its actions. Open tabs, the root document, and comment references follow a renamed or moved path. Use **Deleted files** in the sidebar to restore files and folders to their original paths.
+Right-click a file or folder or focus its row and press `Shift+F10` to open its actions. Open tabs, the root document, and comment references follow a renamed or moved path. Use **Deleted files** in the sidebar to restore files and folders to their original paths. Deleted files and folders are removed permanently after 30 days, like deleted projects; the view shows how many expired and how long each item remains.
 
 Use **Search files** above the project tree to search saved files. Select a result to open the file and select the matching text. Press Escape in the search field to clear it.
 
@@ -34,7 +34,7 @@ An import can extract up to 1,000 MiB and 20,000 archive entries, including shar
 
 Open Comments to search discussions, add a file comment or comment on selected source, write replies, and resolve or reopen threads. Selecting a reference opens the file and moves the caret to the quoted source when the anchor can be located.
 
-Versions lists existing and newly captured snapshots. Refract captures a snapshot when you open a project and after saved edits settle, using the existing manifest and ZIP format. Compare with current shows file, folder, and root document changes. Open a changed file to see its previous and current lines side by side. Restore file replaces the active file. Restore project restores files, folders, and the root document. Both save the current project as a snapshot first. An interrupted project restore recovers the previous version on startup.
+Versions lists existing and newly captured snapshots. Refract captures a snapshot when you open a project and after saved edits settle, using the existing manifest and ZIP format. Each project keeps its newest 50 versions: when a new snapshot is saved, older versions are pruned, except the latest version and any version an interrupted restore still references; pruning pauses while a restore is in progress, and the Versions view reports what retention removed. Snapshot archives left without a manifest by an interrupted save are cleaned up once they are older than the newest manifest. Compare with current shows file, folder, and root document changes. Open a changed file to see its previous and current lines side by side. Restore file replaces the active file. Restore project restores files, folders, and the root document. Both save the current project as a snapshot first. An interrupted project restore recovers the previous version on startup.
 
 When opening a project, the preview retries cleanup of temporary restore data recorded by earlier releases. It shows a notice if a stage still contains data that could not be verified or removed.
 
