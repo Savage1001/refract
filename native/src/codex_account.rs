@@ -16,6 +16,10 @@ use std::{
 use zeroize::Zeroize;
 
 pub mod oauth;
+// Compiled on Unix for production use; on Windows it is compiled only for
+// tests so the fake-backend migration proofs run there too (RF-046).
+#[cfg(any(unix, test))]
+mod key_wrap;
 #[cfg_attr(unix, path = "codex_account/unix_storage.rs")]
 mod storage;
 
