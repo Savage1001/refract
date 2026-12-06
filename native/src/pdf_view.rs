@@ -115,17 +115,32 @@ impl Library {
     ) {
         if let Some(selection) = &mut self.selection {
             let preview = &mut selection.build.preview;
-            preview.document_generation = preview.document_generation.wrapping_add(1);
             match result {
                 Ok(document) => {
-                    preview.pending_document = Some(Arc::new(document));
-                    preview.loading_document = true;
-                    preview.error = None;
+                    // An unchanged PDF (a cache hit, or output the edit did
+                    // not affect) keeps the parsed layout, links, and
+                    // rendered pages instead of a full reparse.
+                    let unchanged = preview.error.is_none()
+                        && !preview.loading_document
+                        && preview.pending_document.is_none()
+                        && preview
+                            .document
+                            .as_deref()
+                            .is_some_and(|current| document.same_content(current));
+                    if unchanged {
+                        preview.loading_document = false;
+                    } else {
+                        preview.document_generation = preview.document_generation.wrapping_add(1);
+                        preview.pending_document = Some(Arc::new(document));
+                        preview.loading_document = true;
+                        preview.error = None;
+                    }
                     if preview.page_focus.is_none() {
                         preview.page_focus = Some(cx.focus_handle().tab_index(5).tab_stop(true));
                     }
                 }
                 Err(error) => {
+                    preview.document_generation = preview.document_generation.wrapping_add(1);
                     preview.pending_document = None;
                     preview.loading_document = false;
                     preview.error = Some(error.to_string());
@@ -1087,6 +1102,9 @@ mod tests {
             library.update(app, |view, cx| {
                 assert!(view.selection.as_ref().unwrap().build.pdf().is_some());
                 // Exercise the disk-backed path with a fixture small enough for UI tests.
+                // Clear the committed document first: loading identical bytes
+                // would otherwise keep it instead of switching variants.
+                view.selection.as_mut().unwrap().build.preview.document = None;
                 view.load_built_pdf(disk_pdf_fixture(&two_page_pdf()), window, cx);
             });
         });

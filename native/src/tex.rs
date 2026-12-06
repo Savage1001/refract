@@ -42,6 +42,12 @@ const BUILD_LOG_LIMIT: usize = 250_000;
 const AUX_SCAN_LIMIT: usize = 8 * 1024 * 1024;
 const THUMBNAIL_PDF_LIMIT: u64 = 64 * 1024 * 1024;
 const IN_MEMORY_PDF_LIMIT: u64 = 128 * 1024 * 1024;
+/// Snapshots larger than this are refused instead of being copied into a
+/// preview file; the build output itself stays on disk for download.
+const MAX_SNAPSHOT_PDF_BYTES: u64 = 512 * 1024 * 1024;
+/// Hard bound on retained LaTeX passes in one build, including the first.
+/// The loop stops earlier when rerun warnings clear or outputs stabilize.
+const MAX_LATEX_PASSES: usize = 5;
 const PASS_OUTPUTS: [&str; 3] = ["main.pdf", "main.log", "main.fls"];
 const CONTENT_LISTS: [&str; 3] = ["main.toc", "main.lof", "main.lot"];
 
@@ -141,6 +147,16 @@ fn compile_with_output(
 }
 
 pub fn save_compiled_pdf(source: &Path, destination: &Path) -> io::Result<()> {
+    // A compiled PDF lives in the project's build directory, which a running
+    // build holds exclusively. Take the same lock before reading the live
+    // file so a rebuild cannot replace it halfway through the copy. A
+    // source outside a build directory is not a live build output.
+    let _lock = match source.parent().and_then(|parent| parent.file_name()) {
+        Some(name) if name == ".refract-build" => {
+            Some(lock_build_directory(source.parent().unwrap())?)
+        }
+        _ => None,
+    };
     let mut pdf = build_file(source)?;
     let mut header = [0; 5];
     if pdf.read_exact(&mut header).is_err() || &header != b"%PDF-" {
@@ -176,11 +192,32 @@ impl RetainedPdf {
     }
 }
 
+impl RetainedPdf {
+    /// Whether two snapshots hold exactly the same bytes. Lets the preview
+    /// keep its parsed layout and rendered pages when a rebuild (for
+    /// example a cache hit) produces an unchanged PDF. File snapshots
+    /// compare the digest taken while copying instead of rereading them.
+    #[doc(hidden)]
+    pub fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bytes(left), Self::Bytes(right)) => left.as_slice() == right.as_slice(),
+            (Self::File(left), Self::File(right)) => {
+                left.len == right.len && left.digest == right.digest
+            }
+            (Self::Bytes(bytes), Self::File(file)) | (Self::File(file), Self::Bytes(bytes)) => {
+                bytes.len() as u64 == file.len && *blake3::hash(bytes).as_bytes() == file.digest
+            }
+        }
+    }
+}
+
 /// An app-owned snapshot of a PDF that is too large to keep in the heap.
 #[derive(Debug)]
 pub struct PreviewFile {
     // Drop the handle before TempPath attempts to remove the Windows snapshot.
     file: File,
+    len: u64,
+    digest: [u8; 32],
     #[cfg(windows)]
     path: tempfile::TempPath,
 }
@@ -239,6 +276,9 @@ fn retain_pdf_at(path: &Path, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
 fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
     check_preview_cancel(cancel)?;
     let length = file.metadata()?.len();
+    if length > MAX_SNAPSHOT_PDF_BYTES {
+        return Err(invalid("The compiled PDF is too large to preview"));
+    }
     let mut header = [0; 5];
     if file.read_exact(&mut header).is_err() || &header != b"%PDF-" {
         return Err(invalid("Invalid PDF data"));
@@ -246,15 +286,21 @@ fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::R
     let remaining = length
         .checked_sub(header.len() as u64)
         .ok_or_else(|| invalid("Invalid PDF data"))?;
-    let mut copy = |snapshot: &mut dyn Write| -> io::Result<()> {
-        snapshot.write_all(&header)?;
-        copy_pdf_bytes(&mut file, snapshot, remaining, cancel)?;
+    // Hash while copying so file-backed snapshots carry a content digest
+    // for same-content comparisons without a second read.
+    let mut copy = |snapshot: &mut dyn Write| -> io::Result<[u8; 32]> {
+        let mut digest = DigestWriter {
+            inner: snapshot,
+            hasher: blake3::Hasher::new(),
+        };
+        digest.write_all(&header)?;
+        copy_pdf_bytes(&mut file, &mut digest, remaining, cancel)?;
         if file.metadata()?.len() != length {
             return Err(invalid(
                 "The compiled PDF changed before the preview was ready",
             ));
         }
-        Ok(())
+        Ok(*digest.hasher.finalize().as_bytes())
     };
     if length <= memory_limit {
         let mut bytes = Vec::with_capacity(length as usize);
@@ -270,20 +316,43 @@ fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::R
             .prefix("refract-pdf-")
             .suffix(".pdf")
             .tempfile()?;
-        copy(&mut snapshot)?;
+        let digest = copy(&mut snapshot)?;
         let path = snapshot.into_temp_path();
         PreviewFile {
             file: open_preview_read_only(&path)?,
+            len: length,
+            digest,
             path,
         }
     };
     #[cfg(not(windows))]
     let snapshot = {
         let mut file = tempfile::tempfile()?;
-        copy(&mut file)?;
-        PreviewFile { file }
+        let digest = copy(&mut file)?;
+        PreviewFile {
+            file,
+            len: length,
+            digest,
+        }
     };
     Ok(RetainedPdf::File(Arc::new(snapshot)))
+}
+
+struct DigestWriter<'a> {
+    inner: &'a mut dyn Write,
+    hasher: blake3::Hasher,
+}
+
+impl Write for DigestWriter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let count = self.inner.write(buffer)?;
+        self.hasher.update(&buffer[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 #[cfg(windows)]
@@ -357,6 +426,10 @@ pub fn compiled_pdf_for_thumbnail(
     if !info.is_dir() || is_link(&info) {
         return Err(invalid("Invalid compilation directory"));
     }
+    // Hold the build lock while reading so the thumbnail never captures a
+    // PDF a running build is replacing. Callers fall back to any existing
+    // thumbnail when the lock is unavailable.
+    let _lock = lock_build_directory(&directory)?;
     let file = match build_file(&directory.join("main.pdf")) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -458,7 +531,12 @@ fn execute_build(
     previous_aux: Option<ReferenceFiles>,
     runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
 ) -> io::Result<BuildResult> {
-    let input = if settings.draft_mode {
+    // The draft wrapper reads the root path back through \input, where
+    // TeX-special characters in a file name (%{}#) would be tokenized
+    // instead of naming the file. Fall back to a plain build for such
+    // names rather than escaping paths \readline cannot represent.
+    let draft_mode = settings.draft_mode && draft_root_is_safe(root);
+    let input = if draft_mode {
         write_draft_wrapper(output, root)?;
         "./.refract-build/refract-internal/draft.tex".to_owned()
     } else {
@@ -494,6 +572,8 @@ fn execute_build(
             cached: false,
             cancelled: false,
         },
+        last_step_log: String::new(),
+        last_latex_log: String::new(),
     };
     let first_pass_ok = build.latex(dir, settings.engine)?;
     let warm = previous_aux.and_then(|previous| {
@@ -534,14 +614,46 @@ fn execute_build(
     } else if aux.bibliography && !build.step("bibtex", output, ["main"])? {
         return Ok(build.result);
     }
+    if settings.draft_mode && !draft_mode {
+        build.result.log.push_str(
+            "Draft mode is unavailable for a root file name containing TeX-special \
+             characters; compiling without draft mode.\n",
+        );
+    }
     let bibliography = bcf || aux.bibliography;
+    // The existing fast paths decide the *minimum* number of additional
+    // passes: a bibliography needs two passes after its tool, everything
+    // else that is not provably complete after one pass needs one more.
+    // Beyond that minimum, keep passing while the last pass still asks for
+    // a rerun, up to MAX_LATEX_PASSES retained passes in total. A pass
+    // whose reference files are unchanged from the pass before it has
+    // reached a fixed point, so persistent warnings (for example a
+    // permanently undefined reference) stop there instead of at the cap.
     let second_pass = bibliography
         || !(aux.single_pass_candidate || warm.is_some())
         || !first_pass_complete(dir, output, settings.engine, &build.result.log, warm);
-    for _ in 0..usize::from(second_pass) + usize::from(bibliography) {
+    let minimum_additional = usize::from(second_pass) + usize::from(bibliography);
+    let mut previous_digest = reference_digest(dir, output, settings.engine);
+    let mut stable = false;
+    let mut additional_passes = 0usize;
+    let mut latex_passes = 1usize;
+    while latex_passes < MAX_LATEX_PASSES {
+        if additional_passes >= minimum_additional && !needs_rerun(&build.last_latex_log) {
+            break;
+        }
+        if additional_passes >= minimum_additional && stable {
+            break;
+        }
         remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
         if !build.latex(dir, settings.engine)? {
             return Ok(build.result);
+        }
+        additional_passes += 1;
+        latex_passes += 1;
+        let current_digest = reference_digest(dir, output, settings.engine);
+        stable = current_digest.is_some() && current_digest == previous_digest;
+        if current_digest.is_some() {
+            previous_digest = current_digest;
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -573,6 +685,8 @@ struct BuildExecution<'a, R> {
     cancel: &'a AtomicBool,
     runner: R,
     result: BuildResult,
+    last_step_log: String,
+    last_latex_log: String,
 }
 
 impl<R> BuildExecution<'_, R>
@@ -581,7 +695,9 @@ where
 {
     fn latex(&mut self, dir: &Path, engine: LatexEngine) -> io::Result<bool> {
         let arguments = self.result.arguments.clone();
-        self.step(engine.name(), dir, arguments)
+        let passed = self.step(engine.name(), dir, arguments)?;
+        self.last_latex_log = self.last_step_log.clone();
+        Ok(passed)
     }
 
     fn step(
@@ -595,6 +711,7 @@ where
         command.current_dir(tool_path(dir)).args(args);
         self.environment.apply(&mut command);
         let output = (self.runner)(command, self.cancel)?;
+        self.last_step_log = output.log.clone();
         self.result.exit_code = output.code;
         if self.cancel.load(Ordering::Relaxed) && output.code.is_none() {
             self.result.cancelled = true;
@@ -812,6 +929,15 @@ fn build_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn draft_root_is_safe(root: &Path) -> bool {
+    // The wrapper path reaches \input through a \readline token, so any
+    // character TeX tokenizes specially in a file name breaks it. Such
+    // names compile without draft mode instead.
+    tool_path(root)
+        .to_str()
+        .is_some_and(|source| !source.contains(['%', '{', '}', '#', '\r', '\n']))
+}
+
 fn write_draft_wrapper(output: &Path, root: &Path) -> io::Result<()> {
     let folder = output.join("refract-internal");
     fs::create_dir_all(&folder)?;
@@ -988,6 +1114,12 @@ impl ReferenceFiles {
             digest: hasher.finalize(),
         })
     }
+}
+
+fn reference_digest(dir: &Path, output: &Path, engine: LatexEngine) -> Option<blake3::Hash> {
+    recorded_pass(dir, output, engine)
+        .and_then(|pass| ReferenceFiles::read(output, pass.lists))
+        .map(|reference| reference.digest)
 }
 
 fn first_pass_complete(
