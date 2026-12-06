@@ -88,7 +88,8 @@ impl Drop for EditScan {
 
 impl ProjectCatalogView {
     pub(super) fn new(projects_dir: &Path, window: &mut Window, cx: &mut Context<Library>) -> Self {
-        let path = projects_dir.with_file_name(".refract-native-library.json");
+        let path = refract_native::profile_path::Profile::from_projects_dir(projects_dir)
+            .library_preferences_file();
         let preferences = LibraryPreferences::read(&path);
         let choices = [
             ProjectSort::Newest,

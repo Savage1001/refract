@@ -43,17 +43,13 @@ impl Library {
     fn save_panes(&self, previous: PaneVisibility) {
         let current = self.workspace_layout.panes;
         if current != previous
-            && let Err(error) = current.save(
-                &self
-                    .projects_dir
-                    .with_file_name(".refract-native-workspace.json"),
-            )
+            && let Err(error) = current.save(&self.profile.workspace_layout_file())
         {
             eprintln!("Couldn’t save the visible workspace panes. {error}");
         }
     }
 
-    fn toggle_workspace_pane(&mut self, pane: Pane, window: &Window, cx: &mut Context<Self>) {
+    fn toggle_workspace_pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = &self.selection else {
             return;
         };
@@ -63,6 +59,7 @@ impl Library {
         self.close_workspace_tools(cx);
         self.workspace_layout.toggle(pane, width, displayed);
         self.save_panes(previous);
+        self.sync_pdf_visibility(window);
         cx.notify();
     }
 
@@ -82,6 +79,7 @@ impl Library {
             self.close_workspace_tools(cx);
             self.workspace_layout.reveal(pane, width);
             self.save_panes(previous);
+            self.sync_pdf_visibility(window);
             if pane == Pane::Preview && WorkspaceLayout::compact(width) {
                 window.focus(&self.preview_pane_focus, cx);
             }
@@ -89,7 +87,12 @@ impl Library {
         }
     }
 
-    pub(super) fn expand_workspace_chat(&mut self, expanded: bool, cx: &mut Context<Self>) {
+    pub(super) fn expand_workspace_chat(
+        &mut self,
+        expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(selection) = &self.selection {
             selection
                 .workspace_motion
@@ -99,6 +102,7 @@ impl Library {
         self.close_workspace_tools(cx);
         self.workspace_layout.expand_chat(expanded);
         self.save_panes(previous);
+        self.sync_pdf_visibility(window);
         cx.notify();
     }
 
@@ -248,6 +252,9 @@ impl Library {
                     cx,
                 )));
             }
+        }
+        if !collapsed {
+            self.refresh_file_thumbnails(window, cx);
         }
         if collapsed {
             self.settle_sidebar_disclosure();

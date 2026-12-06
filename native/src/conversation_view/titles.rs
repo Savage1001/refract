@@ -1,6 +1,6 @@
 use super::assistant::PreparedProvider;
 use super::{
-    Change, InstalledProvider, Library,
+    Change, InstalledProvider, Library, WriteLane,
     models::{ModelPicker, ModelSelection},
 };
 use gpui::{App, Context, Entity, Task, Window};
@@ -121,7 +121,8 @@ pub(super) fn selection(
     app: &App,
     chat_models: &HashMap<Provider, Entity<ModelPicker>>,
 ) -> Option<TitleModel> {
-    let root = projects.parent()?;
+    let profile = refract_native::profile_path::Profile::from_projects_dir(projects);
+    let root = profile.dir();
     let configured = TitleSettings::load(root);
     let kind = match &configured {
         Some(settings) => Provider::parse(&settings.provider).ok()?,
@@ -243,8 +244,8 @@ impl Library {
                     });
                     if matches!(result, Some(Ok(Some(_))))
                         && (renaming
-                            || library.navigation_after_save.is_some()
-                            || !library.project_writes_ready())
+                            || library.has_pending_navigation()
+                            || library.busy(WriteLane::PROJECT_READY))
                     {
                         return true;
                     }

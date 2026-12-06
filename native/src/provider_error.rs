@@ -1,10 +1,11 @@
 use std::{
     collections::VecDeque,
     fmt,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::Path,
     process::ExitStatus,
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,6 +16,7 @@ const MAX_ENTRY_DIAGNOSTICS: usize = 8 * 1024;
 const MAX_ENTRY_MESSAGE: usize = 8 * 1024;
 const MAX_ENTRY_SESSION: usize = 256;
 const LOG_FILE: &str = "provider-diagnostics.log";
+static LOG_WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderErrorKind {
@@ -214,13 +216,12 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
 }
 
 fn redact_bearer_tokens(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut result = String::with_capacity(text.len());
     let mut cursor = 0;
     let mut index = 0;
-    while index + 6 <= lower.len() {
-        if &lower[index..index + 6] == "bearer" {
+    while index + 6 <= bytes.len() {
+        if bytes[index..index + 6].eq_ignore_ascii_case(b"bearer") {
             let mut token_start = index + 6;
             if token_start < bytes.len() && matches!(bytes[token_start], b' ' | b'\t') {
                 while token_start < bytes.len() && matches!(bytes[token_start], b' ' | b'\t') {
@@ -315,10 +316,13 @@ fn append_provider_diagnostic_with_limit(
     max_bytes: u64,
 ) -> io::Result<()> {
     let entry = format_entry(provider, error);
+    let _write = LOG_WRITE
+        .lock()
+        .map_err(|_| io::Error::other("Diagnostics log is unavailable"))?;
     fs::create_dir_all(profile)?;
     let path = profile.join(LOG_FILE);
     match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        Ok(metadata) if crate::project_management::is_link(&metadata) || !metadata.is_file() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Unsafe provider diagnostics log",
@@ -331,9 +335,50 @@ fn append_provider_diagnostic_with_limit(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut file = open_log(&path)?;
     file.write_all(entry.as_bytes())?;
     file.sync_all()
+}
+
+fn open_log(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Provider diagnostics log is not private",
+            ));
+        }
+    }
+    if !metadata.is_file()
+        || crate::project_management::is_link(&metadata)
+        || !crate::project_management::has_one_link(&file)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unsafe provider diagnostics log",
+        ));
+    }
+    Ok(file)
 }
 
 /// Keep the head of a log field, on a char boundary, so one entry can
@@ -440,6 +485,10 @@ mod tests {
             redact_secrets("plain bears herring", &[]),
             "plain bears herring"
         );
+        assert_eq!(
+            redact_secrets("error \u{00e9} Bearer token", &[]),
+            "error \u{00e9} Bearer [redacted]"
+        );
     }
 
     #[test]
@@ -483,6 +532,17 @@ mod tests {
         }
         assert!(profile.path().join("provider-diagnostics.log.1").is_file());
         assert!(fs::metadata(&log).unwrap().len() <= 512 + 256);
+    }
+
+    #[test]
+    fn refuses_to_append_to_a_hard_link() {
+        let profile = tempfile::tempdir().unwrap();
+        let unrelated = profile.path().join("unrelated");
+        fs::write(&unrelated, "original").unwrap();
+        fs::hard_link(&unrelated, profile.path().join(LOG_FILE)).unwrap();
+        let error = ProviderError::other("failure");
+        assert!(append_provider_diagnostic(profile.path(), "codex", &error).is_err());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "original");
     }
 
     #[test]

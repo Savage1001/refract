@@ -50,7 +50,7 @@ pub(super) struct ProjectFolders {
 
 impl ProjectFolders {
     fn path(projects: &Path) -> PathBuf {
-        projects.with_file_name(".refract-native-project-folders.json")
+        refract_native::profile_path::Profile::from_projects_dir(projects).project_folders_file()
     }
 
     pub(super) fn read(projects: &Path) -> Self {
@@ -368,7 +368,7 @@ impl Library {
     pub(super) fn finish_folder_drag(
         &mut self,
         drag: &FolderDrag,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(lift) = self
@@ -457,6 +457,7 @@ impl Library {
                     from,
                     width_delta,
                 });
+                self.schedule_landing_expiry(window, cx);
             }
             self.catalog.folder_motion_scope = Some(scope);
         }
@@ -844,7 +845,7 @@ impl Library {
     pub(super) fn finish_project_drag(
         &mut self,
         drag: &ProjectDrag,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(lift) = self
@@ -869,6 +870,7 @@ impl Library {
             if !cx.reduce_motion() {
                 self.catalog.project_landing =
                     ProjectLanding::new(drag, window, target, cx.background_executor().now());
+                self.schedule_landing_expiry(window, cx);
             }
         }
     }

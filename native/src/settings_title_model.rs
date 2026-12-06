@@ -82,7 +82,7 @@ impl Controls {
                 let Some(controls) = &mut library.settings.title_controls else {
                     return;
                 };
-                let profile = &library.settings.profile;
+                let profile = library.settings.profile.dir();
                 controls.sources = result
                     .into_iter()
                     .map(|(provider, mode, models)| {
@@ -107,7 +107,6 @@ impl Controls {
                 if let Some(menu) = &controls.menu {
                     menu.update(cx, |_, cx| cx.notify());
                 }
-                library.settings.refresh_dialog();
                 cx.notify();
             });
         });
@@ -301,7 +300,7 @@ impl Library {
         let Some(controls) = &mut self.settings.title_controls else {
             return;
         };
-        let profile = &self.settings.profile;
+        let profile = self.settings.profile.dir();
         let result = match &selected {
             Some(settings) => settings.save(profile),
             None => TitleSettings::reset(profile),
@@ -321,7 +320,6 @@ impl Library {
                 controls.fields.message = Some(format!("Couldn’t save the title model. {error}"))
             }
         }
-        self.settings.refresh_dialog();
         cx.notify();
     }
 }

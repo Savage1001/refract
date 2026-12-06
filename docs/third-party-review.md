@@ -8,7 +8,7 @@ Refract release assets do not embed TinyTeX, TeX Live, or a replacement SyncTeX 
 
 The installer inputs are the built Refract executable, the dependency helper where applicable, and explicit icons and license notices. Review staged inputs and newly built assets before redistribution.
 
-This is a removal decision, **not a finding that corresponding source was recovered**. The ignored candidate archives and manifest below remain historical audit evidence, not an offer of complete corresponding source. `verify:tex-sources` remains a historical cache verification utility requiring the old pinned catalogue; the new setup does not provision that catalogue. A passing archive check is not permission to re-enable binary bundling.
+This is a removal decision, **not a finding that corresponding source was recovered**. The ignored candidate archives and manifest below remain historical audit evidence, not an offer of complete corresponding source. There is no `verify:tex-sources` command in this repository — `scripts/` contains no such utility — and the new setup does not provision the old pinned catalogue. A passing archive check is not permission to re-enable binary bundling.
 
 ## Authoritative basis
 
