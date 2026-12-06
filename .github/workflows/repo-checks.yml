@@ -1,0 +1,76 @@
+name: Repo checks
+
+on:
+  # RF-047: invariants that used to be AGENTS.md prose (RF- id allocation,
+  # secrets/private data in changes, VERSION/release-notes naming, docs
+  # links, the AGENTS.md size budget) run here instead of being trusted
+  # to prose. scripts/test_repo_checks.py covers the logic offline.
+  # No path filters: the diff scan must see every PR/push, including
+  # Rust-only changes, or a secret-shaped file could skip it entirely.
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PR runs for a branch may cancel when superseded. Push runs get a
+  # unique group per run so a queued push can never displace (and
+  # silently skip scanning) an earlier still-pending push on main.
+  group: ${{ format('repo-checks-{0}-{1}-{2}', github.event_name, github.ref, github.event_name == 'push' && github.run_id || 'shared') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repo-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Unit-test the checkers
+        run: |
+          python3 -m py_compile scripts/repo_checks.py scripts/test_repo_checks.py
+          python3 scripts/test_repo_checks.py
+      - name: Scan the change diff for secrets and private data
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -o pipefail
+          base="$PR_BASE"
+          if [ -z "$base" ]; then base="$PUSH_BEFORE"; fi
+          case "$base" in
+            ""|0000000000000000000000000000000000000000)
+              echo "No base revision to diff against; skipping the scan."
+              exit 0
+              ;;
+          esac
+          # PRs diff against the merge base; pushes diff directly so a
+          # force-push cannot hide restored additions from the scan.
+          if [ "$EVENT_NAME" = "push" ]; then
+            git diff "$base" HEAD | python3 scripts/repo_checks.py diff-scan
+          else
+            git diff "$base...HEAD" | python3 scripts/repo_checks.py diff-scan
+          fi
+      - name: Run every repo invariant
+        if: always()
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base="$PR_BASE"
+          if [ -z "$base" ]; then base="$PUSH_BEFORE"; fi
+          case "$base" in
+            ""|0000000000000000000000000000000000000000)
+              python3 scripts/repo_checks.py all
+              ;;
+            *)
+              python3 scripts/repo_checks.py all --base-rev "$base"
+              ;;
+          esac

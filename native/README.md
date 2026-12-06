@@ -87,4 +87,4 @@ The Windows CI job also exercises keyboard navigation through GPUI's simulated p
 cargo test --locked --bin refract-native --features ui-tests --manifest-path native/Cargo.toml
 ```
 
-CI also lints every feature set above with Clippy (`-D warnings`; see `../.github/workflows/native-windows.yml`) and checks the crate graph with the pinned `cargo-deny`/`cargo-about` tools in `../.github/workflows/supply-chain.yml`. Regenerate `licenses/THIRD-PARTY-NOTICES.txt` with the command in its header whenever `Cargo.lock` changes.
+CI also lints every feature set above with Clippy (`-D warnings`; see `../.github/workflows/native-windows.yml`) and checks the crate graph with the pinned `cargo-deny`/`cargo-about` tools in `../.github/workflows/supply-chain.yml`. Regenerate `licenses/THIRD-PARTY-NOTICES.txt` with the command in its header whenever `Cargo.lock` changes. Repo invariants (RF- id allocation, diff secret scan, docs links, `AGENTS.md` budget) run locally and in CI via `../scripts/repo_checks.py` (see `../.github/workflows/repo-checks.yml`).
