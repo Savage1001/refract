@@ -20,6 +20,7 @@ use refract_native::{
     },
     codex_connection::CodexMode,
     conversation::Provider,
+    provider_error::{ProviderError, append_provider_diagnostic},
 };
 use regex::Regex;
 use std::{
@@ -78,15 +79,21 @@ struct Catalog {
 }
 
 pub(super) enum DiscoveryError {
-    Connection(String),
-    Catalog(String),
+    Connection(ProviderError),
+    Catalog(ProviderError),
 }
 
 impl DiscoveryError {
     fn message(&self) -> &str {
         match self {
-            Self::Connection(message) | Self::Catalog(message) => message,
+            Self::Connection(error) | Self::Catalog(error) => error.message(),
         }
+    }
+
+    /// Setup failures arrive as typed auth-required connection errors, so
+    /// the sign-in prompt never depends on message wording.
+    fn is_auth_required(&self) -> bool {
+        matches!(self, Self::Connection(error) if error.is_auth_required())
     }
 }
 
@@ -302,6 +309,7 @@ impl ModelPicker {
         let project = self.project.clone();
         let profile = self.profile.clone();
         let preferences = self.catalog().map(|catalog| catalog.preferences.clone());
+        let provider_name = self.kind.as_str();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
         let checkout = cx.background_executor().spawn(async move {
@@ -310,12 +318,17 @@ impl ModelPicker {
                 .map_err(|error| format!("Couldn’t load model preferences. {error}"))?;
             let options = provider.as_ref().map_or_else(
                 || {
-                    Err(DiscoveryError::Connection(
-                        "Install and authenticate this provider to use it.".into(),
-                    ))
+                    Err(DiscoveryError::Connection(ProviderError::other(
+                        "Install and authenticate this provider to use it.",
+                    )))
                 },
                 |provider| load_models(provider, &project, &job_cancel),
             );
+            if let Err(DiscoveryError::Catalog(error)) = &options
+                && error.diagnostics().is_some()
+            {
+                let _ = append_provider_diagnostic(&profile, provider_name, error);
+            }
             Ok(Catalog {
                 options,
                 preferences,
@@ -490,16 +503,11 @@ impl ModelPicker {
     fn account_setup_required(&self) -> bool {
         self.catalog()
             .and_then(|catalog| catalog.options.as_ref().err())
-            .is_some_and(|error| self.needs_account_setup(error.message()))
+            .is_some_and(|error| Self::needs_account_setup(self.mode, error))
     }
 
-    fn needs_account_setup(&self, error: &str) -> bool {
-        self.mode == AssistantConnection::CodexAccount
-            && (error.starts_with("Download the Codex runtime")
-                || error.starts_with("Sign in with ChatGPT")
-                || error.starts_with("Your ChatGPT session ended.")
-                || error.starts_with("ChatGPT plan usage was not granted.")
-                || error == refract_native::managed_codex::UNSUPPORTED_PLATFORM)
+    fn needs_account_setup(mode: AssistantConnection, error: &DiscoveryError) -> bool {
+        mode == AssistantConnection::CodexAccount && error.is_auth_required()
     }
 
     pub(super) fn send_issue(&self) -> Option<&'static str> {
@@ -533,12 +541,12 @@ pub(super) fn load_models(
 ) -> Result<Vec<Model>, DiscoveryError> {
     match provider
         .prepare(cancel)
-        .map_err(|error| DiscoveryError::Connection(error.to_string()))?
+        .map_err(DiscoveryError::Connection)?
     {
         PreparedProvider::Codex(codex) => {
             let command = codex
                 .command(project)
-                .map_err(|error| DiscoveryError::Connection(error.to_string()))?;
+                .map_err(|error| DiscoveryError::Connection(ProviderError::from_setup_io(error)))?;
             discover_codex_models(command, codex.key().is_some(), cancel)
                 .map_err(DiscoveryError::Catalog)
                 .map(|models| {
@@ -893,7 +901,9 @@ mod tests {
     #[test]
     fn allows_saved_codex_selections_only_on_catalog_discovery_failure() {
         let mut catalog = catalog(Some("gpt-example"), Some("high"));
-        catalog.options = Err(DiscoveryError::Catalog("Discovery failed".into()));
+        catalog.options = Err(DiscoveryError::Catalog(ProviderError::protocol(
+            "Discovery failed",
+        )));
         assert_eq!(catalog.send_issue(Provider::Codex, false), None);
         let selection = catalog.selection(Provider::Codex).unwrap();
         assert_eq!(selection.model, "gpt-example");
@@ -902,17 +912,57 @@ mod tests {
             catalog.send_issue(Provider::OpenCode, false),
             Some("Retry loading OpenCode models")
         );
-        catalog.options = Err(DiscoveryError::Connection("Account setup failed".into()));
+        catalog.options = Err(DiscoveryError::Connection(ProviderError::other(
+            "Account setup failed",
+        )));
         assert_eq!(
             catalog.send_issue(Provider::Codex, false),
             Some("Retry loading Codex models")
         );
-        catalog.options = Err(DiscoveryError::Catalog("Discovery failed".into()));
+        catalog.options = Err(DiscoveryError::Catalog(ProviderError::protocol(
+            "Discovery failed",
+        )));
         catalog.preferences.model = None;
         assert_eq!(
             catalog.send_issue(Provider::Codex, false),
             Some("Retry loading Codex models")
         );
+    }
+
+    #[test]
+    fn account_setup_cta_is_driven_by_error_kind_not_message_text() {
+        // A reworded setup message is still detected through its typed kind.
+        let reworded = DiscoveryError::Connection(ProviderError::auth_required(
+            "Completely reworded setup problem",
+        ));
+        assert!(ModelPicker::needs_account_setup(
+            AssistantConnection::CodexAccount,
+            &reworded
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::CodexCli,
+            &reworded
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::OpenCode,
+            &reworded
+        ));
+        // The old sign-in wording on a non-auth error no longer triggers it.
+        let old_text = DiscoveryError::Connection(ProviderError::protocol(
+            "Sign in with ChatGPT in Refract Settings.",
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::CodexAccount,
+            &old_text
+        ));
+        // Catalog failures are not setup prompts, whatever their kind.
+        let catalog = DiscoveryError::Catalog(ProviderError::auth_required(
+            "Sign in with ChatGPT in Refract Settings.",
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::CodexAccount,
+            &catalog
+        ));
     }
 
     #[test]

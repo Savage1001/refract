@@ -142,10 +142,22 @@ impl AccountWorkspace {
         ]);
         #[cfg(unix)]
         {
-            let account = self.home.join("../..").canonicalize()?;
-            if cwd.canonicalize()?.starts_with(&account) {
+            // Path resolution failures are project errors, not sign-in
+            // problems; keep their kind out of the AuthRequired class.
+            let invalid_path =
+                |error: io::Error| io::Error::new(io::ErrorKind::InvalidInput, error);
+            let account = self
+                .home
+                .join("../..")
+                .canonicalize()
+                .map_err(invalid_path)?;
+            if cwd
+                .canonicalize()
+                .map_err(invalid_path)?
+                .starts_with(&account)
+            {
                 return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::InvalidInput,
                     "The project directory overlaps ChatGPT account data.",
                 ));
             }
