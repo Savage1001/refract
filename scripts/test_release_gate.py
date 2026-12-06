@@ -22,7 +22,7 @@ from release_gate import (  # noqa: E402
     ReleaseGateError,
     evaluate_check_runs,
     select_previous_release,
-    verify_commit_on_main,
+    resolve_ref,
     verify_tag_matches_version,
 )
 
@@ -433,6 +433,20 @@ class PreviousReleaseTests(unittest.TestCase):
         with self.assertRaises(ReleaseGateError):
             select_previous_release([], "0.4.0")
 
+    @mock.patch("release_gate._run_gh")
+    def test_previous_release_can_come_from_an_earlier_page(self, run_gh):
+        run_gh.return_value = [
+            [release("v0.4.0-pre-release-3", prerelease=True)],
+            [release("v0.3.4", assets=[("Refract-Setup-0.3.4.exe", DIGEST_A)])],
+        ]
+        selected = release_gate.fetch_previous_release(
+            "owner/repo", "0.4.0", ("Refract-Setup-{version}.exe",)
+        )
+        self.assertEqual(selected["assets"], {"Refract-Setup-0.3.4.exe": DIGEST_A})
+        run_gh.assert_called_once_with(
+            ["api", "--paginate", "--slurp", "repos/owner/repo/releases?per_page=100"]
+        )
+
     def test_missing_asset_fails_instead_of_substituting(self):
         releases = [
             release("v0.3.4"),  # no assets at all in this fake
@@ -448,22 +462,29 @@ class PreviousReleaseTests(unittest.TestCase):
             select_previous_release([broken], "0.4.0", ("Refract-Setup-{version}.exe",))
 
 
-class TagOnMainTests(unittest.TestCase):
-    def test_ancestor_and_equal_pass(self):
-        verify_commit_on_main({"status": "ahead", "behind_by": 0}, "a" * 40, "b" * 40)
-        verify_commit_on_main({"status": "identical", "behind_by": 0}, "a" * 40, "a" * 40)
+class ReleaseRefTests(unittest.TestCase):
+    def test_current_main_sha_passes(self):
+        sha = "a" * 40
+        self.assertEqual(resolve_ref(sha, sha, "0.4.0", "owner/repo"), (sha, "0.4.0", "main"))
 
-    def test_unmerged_tag_fails(self):
-        for compare in (
-            {"status": "behind", "behind_by": 1},
-            {"status": "diverged", "behind_by": 1},
-            {"status": "ahead", "behind_by": 2},
-            {"status": "ahead"},  # behind_by missing
-            {},
-            None,
-        ):
-            with self.assertRaises(ReleaseGateError, msg=repr(compare)):
-                verify_commit_on_main(compare, "a" * 40, "b" * 40)
+    @mock.patch("release_gate.resolve_tag_to_sha")
+    def test_matching_tag_must_point_to_current_main(self, resolve_tag):
+        main_sha = "a" * 40
+        version = "0.4.0-pre-release-1"
+        tag = f"v{version}"
+        resolve_tag.return_value = main_sha
+        self.assertEqual(
+            resolve_ref(tag, main_sha, version, "owner/repo"), (main_sha, version, "tag")
+        )
+        resolve_tag.return_value = "b" * 40
+        with self.assertRaisesRegex(ReleaseGateError, "current main HEAD"):
+            resolve_ref(tag, main_sha, version, "owner/repo")
+
+    @mock.patch("release_gate.resolve_tag_to_sha")
+    def test_mismatched_tag_is_rejected_before_the_lookup(self, resolve_tag):
+        with self.assertRaisesRegex(ReleaseGateError, "does not match"):
+            resolve_ref("v0.3.4", "a" * 40, "0.4.0", "owner/repo")
+        resolve_tag.assert_not_called()
 
 
 if __name__ == "__main__":

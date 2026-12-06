@@ -138,16 +138,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gate_script=scripts/release_gate.py
-          if [[ ! -f "$gate_script" ]]; then
-            # Supplemental rebuilds of tags predating the gate script resolve
-            # the previous release with main's script; the fixture itself
-            # still comes from the published release metadata.
-            gate_script="$RUNNER_TEMP/release_gate.py"
-            gh api "repos/$GITHUB_REPOSITORY/contents/scripts/release_gate.py?ref=main" --jq '.content' \
-              | base64 -d > "$gate_script"
-          fi
-          python3 "$gate_script" previous \
+          python3 scripts/release_gate.py previous \
             --repo "$GITHUB_REPOSITORY" \
             --current-version "$(cat VERSION)" \
             --asset 'deb=Refract-{version}-linux-amd64.deb' \

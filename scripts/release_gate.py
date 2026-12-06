@@ -7,10 +7,9 @@ with fake API payloads (``scripts/test_release_gate.py``).
 
 Rules implemented here:
 
-* A release may be built only from the current ``main`` HEAD SHA or from a
-  release tag whose version equals the ``VERSION`` file at that tag and
-  whose commit is reachable from that main HEAD.  A ``-pre-release-N``
-  suffix is part of the version on both sides.
+* A release may be built only from current main. A supplied release tag
+  must point to that commit and match its VERSION, including any
+  -pre-release-N suffix.
 * That commit must have the explicitly required CI suite (see
   ``REQUIRED_RELEASE_CHECKS``) run on the exact SHA by the direct
   workflows on ``main``: the newest push/dispatch run per workflow, its
@@ -27,7 +26,6 @@ Rules implemented here:
   skipped), with the asset name and SHA-256 digest taken from that release.
 """
 import argparse
-import base64
 import json
 import re
 import subprocess
@@ -361,23 +359,6 @@ def evaluate_check_runs(
     }
 
 
-def verify_commit_on_main(compare, sha, main_sha):
-    """Require a tag's commit to be reachable from the main HEAD.
-
-    ``compare`` is the GitHub compare object for ``<sha>...<main_sha>``:
-    an ancestor (or equal) commit gives status ``ahead``/``identical``
-    with ``behind_by`` 0; anything else means the tag was never merged.
-    """
-    status = compare.get("status") if isinstance(compare, dict) else None
-    behind_by = compare.get("behind_by") if isinstance(compare, dict) else None
-    if status not in ("ahead", "identical") or behind_by != 0:
-        raise ReleaseGateError(
-            f"Tag commit {sha} is not reachable from main HEAD {main_sha} "
-            f"(compare status {status!r}, behind_by {behind_by!r}); "
-            "refusing to release a commit that was never merged to main."
-        )
-
-
 def _run_gh(args):
     try:
         result = subprocess.run(
@@ -508,20 +489,13 @@ def fetch_required_checks(repo, sha, exclude_run_id=None):
 
 
 def fetch_previous_release(repo, current_version, required_asset_templates=()):
-    releases = _run_gh(
-        [
-            "release", "list", "--repo", repo, "--limit", "200",
-            "--json", "tagName,isPrerelease,isDraft",
-        ]
+    pages = _run_gh(
+        ["api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"]
     )
-    stub = select_previous_release(releases, current_version)
-    view = _run_gh(
-        [
-            "release", "view", stub["tag"], "--repo", repo,
-            "--json", "tagName,isPrerelease,isDraft,assets",
-        ]
-    )
-    return select_previous_release([view], current_version, required_asset_templates)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise ReleaseGateError("GitHub did not return a paginated release list.")
+    releases = (release for page in pages for release in page)
+    return select_previous_release(releases, current_version, required_asset_templates)
 
 
 def _gh_api(repo, path):
@@ -540,35 +514,27 @@ def resolve_tag_to_sha(repo, tag):
     return obj["sha"]
 
 
-def fetch_version_at_sha(repo, sha):
-    payload = _gh_api(repo, f"contents/VERSION?ref={sha}") or {}
-    content = payload.get("content")
-    if payload.get("encoding") != "base64" or not content:
-        raise ReleaseGateError(
-            f"Could not read VERSION at {sha} from {repo} to verify the tag."
-        )
-    return base64.b64decode(content).decode("utf-8").strip()
-
-
 def resolve_ref(requested, main_sha, main_version, repo):
     """Resolve a dispatch ref to (sha, version, mode), failing closed."""
     requested = requested.strip()
     if not SHA_RE.match(main_sha or ""):
         raise ReleaseGateError(f"Invalid main HEAD SHA {main_sha!r}.")
+    main_version = main_version.strip()
+    parse_version(main_version)
     if requested.lower() == main_sha.lower():
-        parse_version(main_version)
-        return requested.lower(), main_version.strip(), "main"
+        return main_sha.lower(), main_version, "main"
     if version_from_tag(requested) is not None:
+        verify_tag_matches_version(requested, main_version)
         sha = resolve_tag_to_sha(repo, requested)
-        version = fetch_version_at_sha(repo, sha)
-        verify_tag_matches_version(requested, version)
-        compare = _gh_api(repo, f"compare/{sha}...{main_sha}") or {}
-        verify_commit_on_main(compare, sha, main_sha)
-        return sha, version, "tag"
+        if sha.lower() != main_sha.lower():
+            raise ReleaseGateError(
+                f"Tag {requested} points to {sha}; release installers must use "
+                f"the current main HEAD ({main_sha})."
+            )
+        return main_sha.lower(), main_version, "tag"
     raise ReleaseGateError(
         f"Ref {requested!r} is neither the current main HEAD SHA ({main_sha}) "
-        "nor a release tag (v<version>); refusing to build an unvetted ref. "
-        "Pass the latest main SHA, or the exact tag name whose VERSION matches."
+        "nor its matching release tag. Pass the latest main SHA or its release tag."
     )
 
 

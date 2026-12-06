@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Latest main commit SHA or a matching release tag (v<version>)
+        description: Latest main commit SHA or its matching release tag (v<version>)
         required: true
         type: string
       platform:
@@ -68,6 +68,10 @@ jobs:
           REQUESTED: ${{ inputs.ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Dispatch the release installer workflow from main.' >&2
+            exit 1
+          fi
           main_sha=$(git rev-parse HEAD)
           python3 scripts/release_gate.py resolve-ref \
             --requested "$REQUESTED" \
