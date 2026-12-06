@@ -614,7 +614,7 @@ impl ModelMenu {
             Some(Ok(Catalog {
                 options: Err(error),
                 ..
-            })) if picker.needs_account_setup(error.message()) => {
+            })) if ModelPicker::needs_account_setup(picker.mode, error) => {
                 let owner = self.owner.clone();
                 let busy = owner
                     .read_with(cx, |library, _| library.settings.account.busy())

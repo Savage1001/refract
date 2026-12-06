@@ -1,6 +1,7 @@
 use super::{
-    BuildResult, BuildSettings, ReferenceFiles, build_file, check_preview_cancel, invalid,
-    recorded_pass, recorder_path, uses_previous_page_count, write_transfer,
+    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, MAX_SNAPSHOT_PDF_BYTES,
+    ReferenceFiles, build_file, check_preview_cancel, invalid, recorded_pass, recorder_path,
+    uses_previous_page_count, write_transfer,
 };
 use crate::{ProjectEntry, read_project_entries, source_path};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,17 @@ pub(super) struct BuildKey {
     files: BTreeMap<String, (FileStamp, [u8; 32])>,
 }
 
-type Dependencies = BTreeMap<PathBuf, (PathBuf, FileStamp)>;
+type Dependencies = BTreeMap<PathBuf, Dependency>;
+
+#[derive(Serialize)]
+struct Dependency {
+    resolved: PathBuf,
+    stamp: FileStamp,
+    /// Streaming BLAKE3 of the PDF itself. A stamp alone can be preserved
+    /// by a same-size replacement that restores timestamps; the PDF
+    /// contents cannot. Other outputs rely on their stamps.
+    content_hash: Option<[u8; 32]>,
+}
 
 pub(super) struct CachedBuild {
     key: BuildKey,
@@ -64,9 +75,9 @@ impl CachedBuild {
         {
             return None;
         }
-        let (path, stamp) = self.dependencies.get(&key.executable)?;
-        if key.executable.canonicalize().ok()?.as_path() != path
-            || &file_stamp(&build_file(path).ok()?).ok()? != stamp
+        let dependency = self.dependencies.get(&key.executable)?;
+        if key.executable.canonicalize().ok()?.as_path() != dependency.resolved
+            || &file_stamp(&build_file(&dependency.resolved).ok()?).ok()? != &dependency.stamp
         {
             return None;
         }
@@ -144,7 +155,10 @@ pub(super) fn record(
     let Ok(dependencies) = dependencies(dir, output, &key.executable, cancel) else {
         return;
     };
-    if build_key(dir, settings, &key.executable, cancel).as_ref() != Some(&key) {
+    // Verify inputs by stamp instead of rehashing the whole project: the
+    // reuse check recomputes content hashes before trusting this record,
+    // so a stamp-preserving edit during the build still misses there.
+    if !sources_unchanged(dir, &key) {
         return;
     }
     if let Some(fingerprint) = fingerprint(&key, &dependencies) {
@@ -178,26 +192,7 @@ pub(super) fn build_key(
     executable: &Path,
     cancel: &AtomicBool,
 ) -> Option<BuildKey> {
-    let mut environment: Vec<_> = env::vars_os()
-        .filter(|(name, _)| {
-            let name = name.to_string_lossy().to_ascii_uppercase();
-            [
-                "PATH",
-                "BIBINPUTS",
-                "BSTINPUTS",
-                "TEX",
-                "LUAINPUTS",
-                "OSFONTDIR",
-                "FONTCONFIG",
-                "SOURCE_DATE_EPOCH",
-                "FORCE_SOURCE_DATE",
-                "TZ",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        })
-        .collect();
-    environment.sort_unstable();
+    let environment = tracked_environment(env::vars_os());
     let entries = read_project_entries(dir, &crate::ProjectFilePath::ROOT).ok()?;
     let mut files = BTreeMap::new();
     let mut remaining = MAX_SOURCE_BYTES;
@@ -207,6 +202,48 @@ pub(super) fn build_key(
         settings: settings.clone(),
         environment,
         files,
+    })
+}
+
+fn tracked_environment_name(name: &str) -> bool {
+    [
+        "PATH",
+        "BIBINPUTS",
+        "BSTINPUTS",
+        "TEX",
+        "LUAINPUTS",
+        "OSFONTDIR",
+        "FONTCONFIG",
+        "SOURCE_DATE_EPOCH",
+        "FORCE_SOURCE_DATE",
+        "TZ",
+        "WINDIR",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LANGUAGE",
+        "LC_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+fn tracked_environment(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let mut environment: Vec<_> = variables
+        .into_iter()
+        .filter(|(name, _)| tracked_environment_name(&name.to_string_lossy().to_ascii_uppercase()))
+        .collect();
+    environment.sort_unstable();
+    environment
+}
+
+fn sources_unchanged(dir: &Path, key: &BuildKey) -> bool {
+    key.files.iter().all(|(path, (stamp, _))| {
+        source_path(dir, path).is_ok_and(|source| {
+            build_file(&source).is_ok_and(|file| file_stamp(&file).is_ok_and(|s| &s == stamp))
+        })
     })
 }
 
@@ -262,13 +299,6 @@ fn dependencies(
     executable: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<Dependencies> {
-    // TeX does not record all inputs read by BibTeX or Biber.
-    for name in ["main.bbl", "main.bcf"] {
-        match output.join(name).symlink_metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(invalid("Bibliography dependencies cannot be verified")),
-        }
-    }
     let recorder = output.join("main.fls");
     let mut text = String::new();
     build_file(&recorder)?
@@ -277,13 +307,44 @@ fn dependencies(
     if text.len() as u64 > MAX_RECORDER_BYTES {
         return Err(invalid("The compiler dependency record is too large"));
     }
+    let pdf = output.join("main.pdf");
     let mut paths = BTreeSet::from([
         executable.to_owned(),
         recorder,
-        output.join("main.pdf"),
+        pdf.clone(),
         output.join("main.log"),
         output.join("main.synctex.gz"),
     ]);
+    // Reference outputs are stamped unconditionally (when present) instead
+    // of only when a later pass happens to record them as inputs: a toc
+    // tampered with between builds must miss, and a toc deleted after the
+    // record changes the dependency set either way. The PDF additionally
+    // carries a content hash (see Dependency).
+    let hashed = BTreeSet::from([pdf]);
+    let present = |paths: &mut BTreeSet<PathBuf>, name: &str| -> io::Result<bool> {
+        let path = output.join(name);
+        match path.symlink_metadata() {
+            Ok(_) => {
+                paths.insert(path);
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    };
+    present(&mut paths, "main.aux")?;
+    for name in CONTENT_LISTS {
+        present(&mut paths, name)?;
+    }
+    let has_bbl = present(&mut paths, "main.bbl")?;
+    let has_bcf = present(&mut paths, "main.bcf")?;
+    // TeX's recorder does not cover the inputs BibTeX or Biber read, so a
+    // bibliography build is only cacheable when every .bib/.bst input can
+    // be named from the aux/bcf and resolved to one regular file. Any
+    // doubt fails here and the build simply runs again.
+    if has_bcf || has_bbl {
+        bibliography_dependencies(dir, output, executable, has_bcf, &mut paths)?;
+    }
     let mut saw_input = false;
     for line in text.lines().filter_map(|line| line.strip_prefix("INPUT ")) {
         check_preview_cancel(cancel)?;
@@ -303,10 +364,269 @@ fn dependencies(
             // System TeX distributions can use symlinks for engines and fonts.
             // Include the target path in the stamp so a retargeted link misses.
             let resolved = path.canonicalize()?;
-            let stamp = file_stamp(&build_file(&resolved)?)?;
-            Ok((path, (resolved, stamp)))
+            let mut file = build_file(&resolved)?;
+            let stamp = file_stamp(&file)?;
+            let content_hash = hashed
+                .contains(&path)
+                .then(|| content_hash(&mut file, cancel))
+                .transpose()?;
+            Ok((
+                path,
+                Dependency {
+                    resolved,
+                    stamp,
+                    content_hash,
+                },
+            ))
         })
         .collect()
+}
+
+fn content_hash(file: &mut File, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
+    let mut remaining = MAX_SNAPSHOT_PDF_BYTES;
+    let mut hash = blake3::Hasher::new();
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        check_preview_cancel(cancel)?;
+        let bytes = file.read(&mut chunk)?;
+        if bytes == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(bytes as u64)
+            .ok_or_else(|| invalid("The compiled PDF is too large to cache"))?;
+        hash.update(&chunk[..bytes]);
+    }
+    Ok(*hash.finalize().as_bytes())
+}
+
+fn bibliography_dependencies(
+    dir: &Path,
+    output: &Path,
+    executable: &Path,
+    has_bcf: bool,
+    paths: &mut BTreeSet<PathBuf>,
+) -> io::Result<()> {
+    let unverifiable = || invalid("Bibliography dependencies cannot be verified");
+    if has_bcf {
+        // Biber: the .bcf names its datasources. The .bcf itself is
+        // already stamped as a build output above.
+        let bcf = read_bounded_text(&output.join("main.bcf"), AUX_SCAN_LIMIT as u64)?;
+        let names = bcf_datasources(&bcf);
+        if names.is_empty() {
+            return Err(unverifiable());
+        }
+        for name in &names {
+            let resolved =
+                resolve_bibliography_input(dir, output, executable, name, &[".bib"], false)
+                    .ok_or_else(unverifiable)?;
+            paths.insert(resolved);
+        }
+        return Ok(());
+    }
+    // BibTeX: the aux names \bibdata files and the \bibstyle style.
+    let aux = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
+    // BibTeX recursively reads included aux files. The top-level file is
+    // insufficient to verify the complete bibliography input set.
+    if aux.contains(r"\@input") {
+        return Err(unverifiable());
+    }
+    let mut names = Vec::new();
+    for value in braced_values(&aux, "bibdata") {
+        names.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(ToOwned::to_owned),
+        );
+    }
+    if names.is_empty() {
+        return Err(unverifiable());
+    }
+    names.sort_unstable();
+    names.dedup();
+    for name in &names {
+        let resolved = resolve_bibliography_input(dir, output, executable, name, &[".bib"], false)
+            .ok_or_else(unverifiable)?;
+        paths.insert(resolved);
+    }
+    let styles = braced_values(&aux, "bibstyle");
+    if styles.len() != 1 || env::var_os("BSTINPUTS").is_some_and(|value| !value.is_empty()) {
+        return Err(unverifiable());
+    }
+    for style in styles {
+        let resolved = resolve_bibliography_input(dir, output, executable, &style, &[".bst"], true)
+            .ok_or_else(unverifiable)?;
+        paths.insert(resolved);
+    }
+    Ok(())
+}
+
+fn read_bounded_text(path: &Path, limit: u64) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    build_file(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid("Bibliography dependencies cannot be verified"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn braced_values(text: &str, command: &str) -> Vec<String> {
+    let needle = format!("\\{command}{{");
+    let mut values = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&needle) {
+        rest = &rest[start + needle.len()..];
+        let Some(end) = rest.find('}') else {
+            break;
+        };
+        values.push(rest[..end].trim().to_owned());
+        rest = &rest[end + 1..];
+    }
+    values
+}
+
+fn bcf_datasources(bcf: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = bcf;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[1..close];
+        let name = tag
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        let element = name.rsplit(':').next().unwrap_or_default();
+        if element == "datasource" && !tag.ends_with('/') {
+            let after = &rest[close + 1..];
+            if let Some(end) = after.find('<') {
+                let value = after[..end].trim();
+                if !value.is_empty() {
+                    names.push(value.to_owned());
+                }
+            }
+        }
+        rest = &rest[close + 1..];
+    }
+    names
+}
+
+fn resolve_bibliography_input(
+    dir: &Path,
+    output: &Path,
+    executable: &Path,
+    name: &str,
+    extensions: &[&str],
+    style: bool,
+) -> Option<PathBuf> {
+    let name = name.trim().trim_matches('"').replace('\\', "/");
+    if name.is_empty() {
+        return None;
+    }
+    let mut variants = vec![name.clone()];
+    if !name.rsplit('/').next().unwrap_or_default().contains('.') {
+        for extension in extensions {
+            variants.push(format!("{name}{extension}"));
+        }
+    }
+    // BibTeX runs in the output directory and searches BSTINPUTS (`.`
+    // first) for styles; only BIBINPUTS gets the project directory, so a
+    // project-root .bst is never the file BibTeX read and must not be
+    // stamped in its place. Styles resolve from the output directory or
+    // the distribution roots below, else they stay unverifiable.
+    let bases: Vec<PathBuf> = if Path::new(&name).is_absolute() {
+        vec![PathBuf::new()]
+    } else if style {
+        vec![output.to_path_buf()]
+    } else {
+        vec![dir.to_path_buf(), output.to_path_buf()]
+    };
+    let mut direct = bases
+        .iter()
+        .flat_map(|base| variants.iter().map(move |variant| base.join(variant)))
+        .filter(|candidate| candidate.is_file());
+    if let Some(candidate) = direct.next() {
+        return direct.next().is_none().then_some(candidate);
+    }
+    // BIBINPUTS includes the project directory recursively (dir//), so a
+    // bare name may live in a nested folder. Accept only a unique match.
+    // Styles skip this search: the project directory is not in BSTINPUTS.
+    if !style && !Path::new(&name).is_absolute() {
+        let mut leaves = Vec::new();
+        if let Ok(entries) = read_project_entries(dir, &crate::ProjectFilePath::ROOT) {
+            collect_project_leaves(&entries, &mut leaves);
+        }
+        let mut matches = Vec::new();
+        for leaf in &leaves {
+            for variant in &variants {
+                if leaf == variant || leaf.ends_with(&format!("/{variant}")) {
+                    if let Ok(path) = source_path(dir, leaf) {
+                        matches.push(path);
+                    }
+                    break;
+                }
+            }
+        }
+        if matches.len() == 1 {
+            return matches.pop();
+        }
+        if matches.len() > 1 {
+            return None;
+        }
+    }
+    if !style {
+        return None;
+    }
+    // Styles usually come from the TeX distribution beside the engine or
+    // from a per-user texmf tree; search those roots directly.
+    for variant in &variants {
+        let file_name = variant.rsplit('/').next()?;
+        for ancestor in executable.ancestors() {
+            for candidate in [
+                ancestor.join("bibtex/bst").join(file_name),
+                ancestor.join("bibtex/bst/base").join(file_name),
+                ancestor.join("texmf-dist/bibtex/bst/base").join(file_name),
+                ancestor
+                    .join("share/texmf-dist/bibtex/bst/base")
+                    .join(file_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for home in ["HOME", "USERPROFILE"] {
+            if let Some(root) = env::var_os(home).filter(|value| !value.is_empty()) {
+                for candidate in [
+                    PathBuf::from(&root)
+                        .join("texmf/bibtex/bst")
+                        .join(file_name),
+                    PathBuf::from(&root)
+                        .join(".texmf/bibtex/bst")
+                        .join(file_name),
+                ] {
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_project_leaves(entries: &[ProjectEntry], leaves: &mut Vec<String>) {
+    for entry in entries {
+        match &entry.children {
+            Some(children) => collect_project_leaves(children, leaves),
+            None => leaves.push(entry.path.to_string()),
+        }
+    }
 }
 
 #[derive(Eq, PartialEq, Serialize)]
@@ -373,4 +693,103 @@ fn file_stamp(file: &File) -> io::Result<FileStamp> {
         ),
         times: [basic.CreationTime, basic.LastWriteTime, basic.ChangeTime],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tex::LatexEngine;
+    use std::fs;
+
+    #[test]
+    fn tracks_windir_home_and_locale_variables() {
+        let variables = [
+            ("PATH", "/bin"),
+            ("WINDIR", r"C:\Windows"),
+            ("HOME", "/home/paper"),
+            ("USERPROFILE", r"C:\Users\paper"),
+            ("LANG", "en_US.UTF-8"),
+            ("LC_TIME", "de_DE.UTF-8"),
+            ("LANGUAGE", "de"),
+            ("UNRELATED", "ignored"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect::<Vec<_>>();
+        let tracked = tracked_environment(variables);
+        let names: Vec<String> = tracked
+            .iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for expected in [
+            "PATH",
+            "WINDIR",
+            "HOME",
+            "USERPROFILE",
+            "LANG",
+            "LC_TIME",
+            "LANGUAGE",
+        ] {
+            assert!(names.iter().any(|name| name == expected), "{expected}");
+        }
+        assert!(!names.iter().any(|name| name == "UNRELATED"));
+    }
+
+    #[test]
+    fn a_windir_change_changes_the_cache_fingerprint() {
+        let key = |windir: &str| BuildKey {
+            executable: PathBuf::from("pdflatex"),
+            settings: BuildSettings {
+                root_file: "main.tex".into(),
+                engine: LatexEngine::PdfLatex,
+                draft_mode: false,
+            },
+            environment: vec![(OsString::from("WINDIR"), OsString::from(windir))],
+            files: BTreeMap::new(),
+        };
+        let dependencies = Dependencies::new();
+        let before = fingerprint(&key(r"C:\Windows"), &dependencies).unwrap();
+        let same = fingerprint(&key(r"C:\Windows"), &dependencies).unwrap();
+        let changed = fingerprint(&key(r"D:\WinNT"), &dependencies).unwrap();
+        assert_eq!(before, same);
+        assert_ne!(before, changed);
+    }
+
+    #[test]
+    fn refuses_to_cache_a_partial_bibtex_input_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("build");
+        fs::create_dir(&output).unwrap();
+        fs::write(dir.path().join("references.bib"), "").unwrap();
+        fs::write(output.join("plain.bst"), "").unwrap();
+        fs::write(
+            output.join("main.aux"),
+            r"\bibdata{references}\bibstyle{plain}\@input{chapter.aux}",
+        )
+        .unwrap();
+        assert!(
+            bibliography_dependencies(
+                dir.path(),
+                &output,
+                Path::new("pdflatex"),
+                false,
+                &mut BTreeSet::new(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_bibliography_inputs_from_aux_and_bcf() {
+        let aux = "\\relax\n\\bibdata{references, extra}\n\\bibstyle{plain}\n";
+        let data: Vec<String> = braced_values(aux, "bibdata")
+            .iter()
+            .flat_map(|value| value.split(',').map(|part| part.trim().to_owned()))
+            .collect();
+        assert_eq!(data, ["references", "extra"]);
+        assert_eq!(braced_values(aux, "bibstyle"), ["plain"]);
+        let bcf = "<bcf:controlfile><bcf:section><bcf:datasource type=\"bibdata\" \
+                   datatype=\"bibtex\">refs.bib</bcf:datasource></bcf:section></bcf:controlfile>";
+        assert_eq!(bcf_datasources(bcf), ["refs.bib"]);
+    }
 }

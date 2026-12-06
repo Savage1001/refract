@@ -1,7 +1,7 @@
 use super::{PageRequest, RasterizedPage, io};
 use crate::asset_image;
 use refract_native::{
-    pdf_raster::{PageSize, page_layout},
+    pdf_raster::{MAX_PDF_PAGES, PageSize, page_layout},
     tex::RetainedPdf,
 };
 use std::{path::Path, thread};
@@ -23,8 +23,15 @@ pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize
 }
 
 fn page_sizes(pdf: &PdfDocument) -> io::Result<Vec<PageSize>> {
+    let count = pdf.PageCount().map_err(io::Error::other)?;
+    if count as usize > MAX_PDF_PAGES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The PDF has too many pages to preview.",
+        ));
+    }
     let read = || -> windows::core::Result<Vec<PageSize>> {
-        (0..pdf.PageCount()?)
+        (0..count)
             .map(|index| {
                 let size = pdf.GetPage(index)?.Size()?;
                 Ok(PageSize {

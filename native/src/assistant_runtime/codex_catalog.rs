@@ -1,4 +1,4 @@
-use super::{CANCELLED, Connection, cancelled, with_connection};
+use super::{Connection, ProviderError, cancelled, with_connection};
 use crate::{
     assistant_preferences::valid_model_id,
     assistant_protocol::{CodexMessage, CodexRequest, CodexResult},
@@ -44,7 +44,7 @@ pub fn discover_codex_models(
     command: Command,
     account_connection: bool,
     cancel: &AtomicBool,
-) -> Result<Vec<CodexCatalogModel>, String> {
+) -> Result<Vec<CodexCatalogModel>, ProviderError> {
     with_connection(command, cancel, |connection, _| {
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
         connection.request(CodexRequest::initialize(
@@ -58,19 +58,19 @@ pub fn discover_codex_models(
         let mut cursor = None;
         for _ in 0..MAX_PAGES {
             if cancelled(cancel) {
-                return Err(CANCELLED.into());
+                return Err(ProviderError::cancelled());
             }
             connection.request(CodexRequest::model_list(
                 MODEL_LIST_REQUEST,
                 cursor.as_deref(),
             ))?;
             let result = discovery_reply(connection, MODEL_LIST_REQUEST, deadline, cancel)?;
-            cursor = catalog.add_page(result)?;
+            cursor = catalog.add_page(result).map_err(ProviderError::protocol)?;
             if cursor.is_none() {
                 return Ok(catalog.models);
             }
         }
-        Err(INVALID_PAGINATION.into())
+        Err(ProviderError::protocol(INVALID_PAGINATION))
     })
 }
 
@@ -79,18 +79,19 @@ fn discovery_reply(
     request: u64,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<CodexResult, String> {
+) -> Result<CodexResult, ProviderError> {
     while Instant::now() < deadline {
         if cancelled(cancel) {
-            return Err(CANCELLED.into());
+            return Err(ProviderError::cancelled());
         }
         if let Some(CodexMessage::Reply { id, result }) = connection.poll(Some(deadline))?.1
             && id == request
         {
-            return result.map_err(|_| "Codex model discovery request failed".into());
+            return result
+                .map_err(|_| ProviderError::protocol("Codex model discovery request failed"));
         }
     }
-    Err("Codex model discovery timed out".into())
+    Err(ProviderError::timeout("Codex model discovery timed out"))
 }
 
 #[derive(Default)]
