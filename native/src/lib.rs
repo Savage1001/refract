@@ -55,6 +55,7 @@ pub mod project_catalog;
 mod project_entries;
 mod project_management;
 pub mod project_search;
+pub mod provider_error;
 pub mod tex;
 pub mod updates;
 pub mod versions;
@@ -67,8 +68,8 @@ pub use project_entries::{
 };
 pub use project_management::{
     DeletedProject, ProjectArchive, ProjectSetting, create_project, duplicate_project,
-    list_deleted_projects, migrate_legacy_projects, rename_project, restore_deleted_project,
-    trash_project, update_project_setting,
+    has_one_link, list_deleted_projects, migrate_legacy_projects, rename_project,
+    restore_deleted_project, trash_project, update_project_setting,
 };
 
 const METADATA_LIMIT: usize = 64 * 1024;
@@ -392,7 +393,7 @@ fn read_local_file(folder: &Path, path: &Path, limit: usize) -> io::Result<Vec<u
     Ok(bytes)
 }
 
-fn open_local_file(folder: &Path, path: &Path) -> io::Result<File> {
+pub fn open_local_file(folder: &Path, path: &Path) -> io::Result<File> {
     let folder = folder.canonicalize()?;
     let path = path.canonicalize()?;
     if !path.starts_with(&folder) || !fs::metadata(&path)?.is_file() {

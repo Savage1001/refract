@@ -101,6 +101,7 @@ impl Library {
     pub(super) fn set_projects(
         &mut self,
         projects: io::Result<Vec<Project>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Ok(projects) = &projects {
@@ -120,7 +121,7 @@ impl Library {
         }
         self.projects = Some(projects);
         self.refresh_project_edits(cx);
-        self.refresh_project_thumbnails(cx);
+        self.refresh_project_thumbnails(window, cx);
     }
 
     pub(super) fn can_create_project(&self) -> bool {
@@ -181,7 +182,7 @@ impl Library {
                 let source = library.project_action_source.take();
                 match result {
                     Ok((project, projects)) => {
-                        library.set_projects(projects, cx);
+                        library.set_projects(projects, window, cx);
                         if library.selection.is_none()
                             && library.project_open_sequence == sequence
                             && !library.preparing_exit()
@@ -680,7 +681,7 @@ impl Library {
                         {
                             selection.project = project;
                         }
-                        library.set_projects(projects, cx);
+                        library.set_projects(projects, window, cx);
                     }
                     Err(error) => library.show_toast(
                         format!("Couldn’t rename project. {error}"),

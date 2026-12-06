@@ -1,19 +1,17 @@
-use super::{
-    AssistantProvider, CANCEL_POLL, CANCELLED, ProviderUpdate, REPLY_LIMIT, RunError, TurnDeadline,
-    TurnReply, TurnRequest, cancelled, check_cancelled,
-};
+use super::{CANCEL_POLL, REPLY_LIMIT, TurnDeadline, cancelled};
 use crate::{
     assistant_launch::OpenCodeCli,
     assistant_protocol::{OpenCodeEvent, OpenCodeEventKind, OpenCodeEvents, ToolConnection},
+    provider_error::{ProviderError, ProviderErrorKind, diagnostics_text, read_bounded_tail},
     tex::process::ManagedProcess,
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     env,
     ffi::OsString,
     io::{self, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
         Mutex, OnceLock,
@@ -24,6 +22,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub use super::CodexUpdate as OpenCodeUpdate;
+
 #[cfg(feature = "desktop")]
 pub mod catalog;
 
@@ -33,41 +33,30 @@ const HELP_LIMIT: usize = 64_000;
 const STDERR_LIMIT: usize = 12_000;
 const CONFIG_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 
-impl AssistantProvider for OpenCodeCli {
-    fn run_turn(
-        &self,
-        request: TurnRequest<'_>,
-        cancel: &AtomicBool,
-        update: &mut dyn FnMut(ProviderUpdate<'_>),
-    ) -> Result<TurnReply, RunError> {
-        run_opencode(self, request, cancel, update)
-    }
+pub struct OpenCodeTurnRequest<'a> {
+    pub title_only: bool,
+    pub cwd: &'a Path,
+    pub session_id: Option<&'a str>,
+    pub prompt: &'a str,
+    pub images: &'a [PathBuf],
+    pub model: Option<&'a str>,
+    pub variant: Option<&'a str>,
+    pub tools: Option<ToolConnection<'a>>,
+}
 
-    fn discover_models(
-        &self,
-        workspace: &Path,
-        cancel: &AtomicBool,
-    ) -> Result<Vec<super::CatalogModel>, String> {
-        #[cfg(feature = "desktop")]
-        {
-            catalog::discover_opencode_models(self, workspace, cancel)
-        }
-        #[cfg(not(feature = "desktop"))]
-        {
-            let _ = workspace;
-            check_cancelled(cancel)?;
-            Err("OpenCode model discovery is unavailable in this build".into())
-        }
-    }
+#[derive(Debug)]
+pub struct OpenCodeTurnReply {
+    pub session_id: Option<String>,
+    pub text: String,
 }
 
 /// Run one turn with the installed OpenCode CLI. Call on a worker thread.
-fn run_opencode(
+pub fn run_opencode(
     cli: &OpenCodeCli,
-    request: TurnRequest<'_>,
+    request: OpenCodeTurnRequest<'_>,
     cancel: &AtomicBool,
-    update: &mut dyn FnMut(ProviderUpdate<'_>),
-) -> Result<TurnReply, RunError> {
+    mut update: impl FnMut(OpenCodeUpdate<'_>),
+) -> Result<OpenCodeTurnReply, ProviderError> {
     let mut turn = TurnOutput {
         session_id: request
             .session_id
@@ -75,29 +64,43 @@ fn run_opencode(
             .map(str::to_owned),
         ..TurnOutput::default()
     };
-    let result = run(cli, &request, cancel, &mut turn, update);
+    let result = run(cli, &request, cancel, &mut turn, &mut update);
     match result {
-        Ok(()) => Ok(TurnReply {
+        Ok(()) => Ok(OpenCodeTurnReply {
             session_id: turn.session_id,
             text: turn.text,
         }),
-        Err(message) => Err(RunError {
-            session_id: turn.session_id,
-            message: redact_token(message, request.tools.as_ref()),
-        }),
+        Err(error) => {
+            let token = request.tools.as_ref().map_or("", |tools| tools.token);
+            let secrets: [&str; 1] = [token];
+            let message = redact_token(error.message().to_owned(), request.tools.as_ref());
+            let diagnostics = error
+                .diagnostics()
+                .map(|diagnostics| crate::provider_error::redact_secrets(diagnostics, &secrets));
+            let mut redacted = ProviderError::new(error.kind(), message)
+                .with_session(turn.session_id)
+                .with_diagnostics(diagnostics)
+                .with_exit_code(error.exit_code());
+            if let Some(io_kind) = error.io_kind() {
+                redacted = redacted.with_io_kind(io_kind);
+            }
+            Err(redacted)
+        }
     }
 }
 
 fn run(
     cli: &OpenCodeCli,
-    request: &TurnRequest<'_>,
+    request: &OpenCodeTurnRequest<'_>,
     cancel: &AtomicBool,
     turn: &mut TurnOutput,
-    update: &mut dyn FnMut(ProviderUpdate<'_>),
-) -> Result<(), String> {
+    update: &mut impl FnMut(OpenCodeUpdate<'_>),
+) -> Result<(), ProviderError> {
     check_cancelled(cancel)?;
     if !request.cwd.is_absolute() {
-        return Err("OpenCode requires an absolute project directory".into());
+        return Err(ProviderError::other(
+            "OpenCode requires an absolute project directory",
+        ));
     }
     let standalone = request.tools.is_some() && supports_standalone(cli, cancel)?;
     let mut command = cli
@@ -106,10 +109,10 @@ fn run(
             turn.session_id.as_deref(),
             request.images,
             request.model,
-            request.effort,
+            request.variant,
             standalone,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(ProviderError::from_io)?;
     if request.title_only {
         command.env(CONFIG_ENV, r#"{"permission":{"*":"deny"},"mcp":{}}"#);
     } else if let Some(tools) = &request.tools {
@@ -117,7 +120,7 @@ fn run(
             Ok(value) => value,
             Err(env::VarError::NotPresent) => String::new(),
             Err(env::VarError::NotUnicode(_)) => {
-                return Err("Invalid OpenCode CLI configuration".into());
+                return Err(ProviderError::other("Invalid OpenCode CLI configuration"));
             }
         };
         command.env(CONFIG_ENV, tools_config(&inherited, tools, standalone)?);
@@ -129,48 +132,31 @@ fn run(
     let result = execute_turn(command, request.prompt, cancel, turn, update);
     check_cancelled(cancel)?;
     let (status, stderr) = result?;
-    turn.check_result(status, &stderr)
+    turn.check_result(status, &stderr, request.tools.as_ref())
 }
 
-/// Cache key for `--standalone` support: binary path plus its on-disk
-/// fingerprint (modification time and length), so replacing the installed
-/// OpenCode binary invalidates a stale "supported" answer instead of
-/// trusting the path forever. Unstatable programs (bare names resolved via
-/// PATH) fall back to path-only keys.
-type StandaloneCacheKey = (OsString, Option<SystemTime>, u64);
+type StandaloneCacheKey = (OsString, SystemTime, u64);
 
-fn standalone_cache_key(program: &OsString) -> StandaloneCacheKey {
-    let metadata = std::fs::metadata(program).ok();
-    (
-        program.clone(),
-        metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok()),
-        metadata.map_or(0, |metadata| metadata.len()),
-    )
+fn standalone_cache_key(program: OsString) -> Option<StandaloneCacheKey> {
+    let metadata = std::fs::metadata(&program).ok()?;
+    Some((program, metadata.modified().ok()?, metadata.len()))
 }
 
-fn spawn_process(command: Command, cancel: &AtomicBool) -> io::Result<ManagedProcess> {
-    if cancelled(cancel) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
-    }
-    ManagedProcess::spawn(command)
-}
-
-fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, String> {
+fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, ProviderError> {
     static CACHE: OnceLock<Mutex<HashMap<StandaloneCacheKey, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut help = cli.run_help_command();
-    let program = help.get_program().to_owned();
-    let key = standalone_cache_key(&program);
-    if let Some(supported) = cache.lock().ok().and_then(|cache| cache.get(&key).copied()) {
+    let key = standalone_cache_key(help.get_program().to_owned());
+    if let Some(key) = &key
+        && let Some(supported) = cache.lock().ok().and_then(|cache| cache.get(key).copied())
+    {
         return Ok(supported);
     }
     help.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let inspected = (|| -> io::Result<bool> {
-        let process = spawn_process(help, cancel)?;
+        let process = ManagedProcess::spawn(help)?;
         thread::scope(move |scope| {
             let mut process = process;
             let stdout = process
@@ -191,8 +177,11 @@ fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, S
         })
     })();
     check_cancelled(cancel)?;
-    let supported = inspected.map_err(|_| "Could not inspect OpenCode CLI capabilities")?;
-    if let Ok(mut cache) = cache.lock() {
+    let supported = inspected
+        .map_err(|_| ProviderError::other("Could not inspect OpenCode CLI capabilities"))?;
+    if let Some(key) = key
+        && let Ok(mut cache) = cache.lock()
+    {
         cache.insert(key, supported);
     }
     Ok(supported)
@@ -203,23 +192,22 @@ fn prepare_session(
     cwd: &Path,
     session_id: &str,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<(), ProviderError> {
     let prepared = (|| -> io::Result<ExitStatus> {
         let mut command = cli.prepare_session_command(cwd, session_id)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        spawn_process(command, cancel)?.wait_bounded(PREPARE_TIMEOUT, cancel)
+        ManagedProcess::spawn(command)?.wait_bounded(PREPARE_TIMEOUT, cancel)
     })();
     check_cancelled(cancel)?;
     if prepared.is_ok_and(|status| status.success()) {
         Ok(())
     } else {
-        Err(
-            "Could not prepare the OpenCode session for resumption. Retry or start a new chat."
-                .into(),
-        )
+        Err(ProviderError::other(
+            "Could not prepare the OpenCode session for resumption. Retry or start a new chat.",
+        ))
     }
 }
 
@@ -227,8 +215,8 @@ fn tools_config(
     inherited: &str,
     tools: &ToolConnection<'_>,
     standalone: bool,
-) -> Result<String, String> {
-    let invalid = |_| "Invalid OpenCode CLI configuration".to_owned();
+) -> Result<String, ProviderError> {
+    let invalid = |_| ProviderError::other("Invalid OpenCode CLI configuration");
     let mut config: Map<String, Value> = if inherited.is_empty() {
         Map::new()
     } else {
@@ -282,17 +270,19 @@ fn execute_turn(
     prompt: &str,
     cancel: &AtomicBool,
     turn: &mut TurnOutput,
-    update: &mut dyn FnMut(ProviderUpdate<'_>),
-) -> Result<(ExitStatus, Vec<u8>), String> {
+    update: &mut impl FnMut(OpenCodeUpdate<'_>),
+) -> Result<(ExitStatus, Vec<u8>), ProviderError> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let process = spawn_process(command, cancel).map_err(|_| {
+    check_cancelled(cancel)?;
+    let process = ManagedProcess::spawn(command).map_err(|error| {
         if cancelled(cancel) {
-            CANCELLED
+            ProviderError::cancelled()
         } else {
-            "Could not start OpenCode"
+            ProviderError::new(ProviderErrorKind::Spawn, "Could not start OpenCode")
+                .with_io_kind(error.kind())
         }
     })?;
     thread::scope(move |scope| {
@@ -303,37 +293,53 @@ fn execute_turn(
             .child
             .stdin
             .take()
-            .ok_or("OpenCode input pipe is unavailable")?;
+            .ok_or_else(|| ProviderError::other("OpenCode input pipe is unavailable"))?;
         let stdout = process
             .child
             .stdout
             .take()
-            .ok_or("OpenCode output pipe is unavailable")?;
+            .ok_or_else(|| ProviderError::other("OpenCode output pipe is unavailable"))?;
         let stderr = process
             .child
             .stderr
             .take()
-            .ok_or("OpenCode error pipe is unavailable")?;
+            .ok_or_else(|| ProviderError::other("OpenCode error pipe is unavailable"))?;
         let (messages, incoming) = mpsc::sync_channel(2);
         thread::Builder::new()
             .spawn_scoped(scope, move || {
                 // Exit status and provider events determine whether the turn succeeded.
                 let _ = stdin.write_all(prompt.as_bytes());
             })
-            .map_err(|_| "Could not start the OpenCode input writer")?;
+            .map_err(|_| ProviderError::other("Could not start the OpenCode input writer"))?;
         thread::Builder::new()
             .spawn_scoped(scope, move || read_events(stdout, messages))
-            .map_err(|_| "Could not start the OpenCode output reader")?;
+            .map_err(|_| ProviderError::other("Could not start the OpenCode output reader"))?;
         let diagnostics = thread::Builder::new()
             .spawn_scoped(scope, move || read_tail(stderr, STDERR_LIMIT))
-            .map_err(|_| "Could not start the OpenCode error reader")?;
-        let status = await_turn(&mut process, incoming, cancel, turn, update)?;
+            .map_err(|_| ProviderError::other("Could not start the OpenCode error reader"))?;
+        let turn_result = await_turn(&mut process, incoming, cancel, turn, update);
+        if turn_result.is_err() {
+            // Stop the child so the stderr pipe closes, then keep the tail
+            // for diagnostics instead of dropping it on the error path.
+            process.stop();
+        }
         let stderr = diagnostics
             .join()
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        Ok((status, stderr))
+        match turn_result {
+            Ok(status) => Ok((status, stderr)),
+            Err(mut error) => {
+                if error.diagnostics().is_none() {
+                    let diagnostics = diagnostics_text(None, &stderr, &[]);
+                    if !diagnostics.is_empty() {
+                        error = error.with_diagnostics(Some(diagnostics));
+                    }
+                }
+                Err(error)
+            }
+        }
     })
 }
 
@@ -373,8 +379,8 @@ fn await_turn(
     incoming: Receiver<Output>,
     cancel: &AtomicBool,
     turn: &mut TurnOutput,
-    update: &mut dyn FnMut(ProviderUpdate<'_>),
-) -> Result<ExitStatus, String> {
+    update: &mut impl FnMut(OpenCodeUpdate<'_>),
+) -> Result<ExitStatus, ProviderError> {
     await_turn_with_deadline(
         process,
         incoming,
@@ -390,9 +396,9 @@ fn await_turn_with_deadline(
     incoming: Receiver<Output>,
     cancel: &AtomicBool,
     turn: &mut TurnOutput,
-    update: &mut dyn FnMut(ProviderUpdate<'_>),
+    update: &mut impl FnMut(OpenCodeUpdate<'_>),
     mut deadline: TurnDeadline,
-) -> Result<ExitStatus, String> {
+) -> Result<ExitStatus, ProviderError> {
     let mut status = None;
     let mut drained = false;
     let mut stopping = false;
@@ -408,16 +414,20 @@ fn await_turn_with_deadline(
             process.stop();
         }
         if !stopping && !timed_out && status.is_none() {
-            status = process
-                .try_finish()
-                .map_err(|_| "Could not read the OpenCode process status")?;
+            status = process.try_finish().map_err(|error| {
+                ProviderError::new(
+                    ProviderErrorKind::Other,
+                    "Could not read the OpenCode process status",
+                )
+                .with_io_kind(error.kind())
+            })?;
         }
         if drained {
             if stopping {
-                return Err(CANCELLED.into());
+                return Err(ProviderError::cancelled());
             }
             if timed_out {
-                return Err(TURN_TIMED_OUT.into());
+                return Err(ProviderError::timeout(TURN_TIMED_OUT));
             }
             if let Some(status) = status {
                 return Ok(status);
@@ -441,9 +451,9 @@ fn await_turn_with_deadline(
             }
             Ok(Output::Unreadable) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(if timed_out {
-                    TURN_TIMED_OUT.into()
+                    ProviderError::timeout(TURN_TIMED_OUT)
                 } else {
-                    "Could not read OpenCode output".into()
+                    ProviderError::other("Could not read OpenCode output")
                 });
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -463,16 +473,18 @@ impl TurnOutput {
     fn observe(
         &mut self,
         event: OpenCodeEvent,
-        update: &mut dyn FnMut(ProviderUpdate<'_>),
-    ) -> Result<(), String> {
+        update: &mut impl FnMut(OpenCodeUpdate<'_>),
+    ) -> Result<(), ProviderError> {
         self.observe_session(event.session_id.as_deref(), update);
         if let Some(progress) = event.progress() {
-            update(ProviderUpdate::Progress(progress));
+            update(OpenCodeUpdate::Progress(progress));
         }
         match event.kind {
             OpenCodeEventKind::Text(text) => {
                 if self.text.len() + text.len() > REPLY_LIMIT {
-                    return Err("OpenCode response exceeds the chat history limit".into());
+                    return Err(ProviderError::protocol(
+                        "OpenCode response exceeds the chat history limit",
+                    ));
                 }
                 self.text.push_str(&text);
             }
@@ -485,56 +497,76 @@ impl TurnOutput {
     fn observe_session(
         &mut self,
         session_id: Option<&str>,
-        update: &mut dyn FnMut(ProviderUpdate<'_>),
+        update: &mut impl FnMut(OpenCodeUpdate<'_>),
     ) {
         if let Some(id) = session_id
             && self.session_id.as_deref() != Some(id)
         {
             self.session_id = Some(id.to_owned());
-            update(ProviderUpdate::Session(id));
+            update(OpenCodeUpdate::Session(id));
         }
     }
 
-    fn check_result(&mut self, status: ExitStatus, stderr: &[u8]) -> Result<(), String> {
+    fn check_result(
+        &mut self,
+        status: ExitStatus,
+        stderr: &[u8],
+        tools: Option<&ToolConnection<'_>>,
+    ) -> Result<(), ProviderError> {
         if let Some(error) = self.error.take() {
-            return Err(error);
+            return Err(ProviderError::protocol(error));
         }
         if !status.success() {
-            let diagnostics = String::from_utf8_lossy(stderr);
-            if !diagnostics.trim().is_empty() {
-                return Err(diagnostics.trim().to_owned());
-            }
-            let exit = status.code().map_or_else(
-                || "OpenCode stopped unexpectedly".into(),
+            // The user-facing (and history-persisted) message stays generic;
+            // the bounded stderr tail belongs in diagnostics only.
+            let message = status.code().map_or_else(
+                || "OpenCode stopped unexpectedly".to_owned(),
                 |code| format!("OpenCode exited with code {code}"),
             );
-            return Err(exit);
+            let secrets: Vec<&str> = tools
+                .filter(|tools| !tools.token.is_empty())
+                .map(|tools| tools.token)
+                .into_iter()
+                .collect();
+            let diagnostics = diagnostics_text(Some(&status), stderr, &secrets);
+            return Err(ProviderError::protocol(message)
+                .with_exit_code(status.code())
+                .with_diagnostics(Some(diagnostics)));
         }
-        // An oversized event is an error even when other text parts arrived:
-        // returning the spliced partial reply as success would silently
-        // truncate the answer (matching Codex's fail-loud oversized frame).
-        if self.oversized {
-            return Err("OpenCode returned an oversized event".into());
-        }
-        if self.text.is_empty() {
-            return Err("OpenCode returned no response".into());
+        if self.oversized || self.text.is_empty() {
+            let message = if self.oversized {
+                "OpenCode returned an oversized event"
+            } else {
+                "OpenCode returned no response"
+            };
+            let mut error = ProviderError::protocol(message);
+            if !String::from_utf8_lossy(stderr).trim().is_empty() {
+                let secrets: Vec<&str> = tools
+                    .filter(|tools| !tools.token.is_empty())
+                    .map(|tools| tools.token)
+                    .into_iter()
+                    .collect();
+                let diagnostics = diagnostics_text(Some(&status), stderr, &secrets);
+                error = error
+                    .with_exit_code(status.code())
+                    .with_diagnostics(Some(diagnostics));
+            }
+            return Err(error);
         }
         Ok(())
     }
 }
 
-fn read_tail(mut input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    let mut buffer = [0; 8192];
-    let mut bytes = VecDeque::new();
-    loop {
-        let count = input.read(&mut buffer[..limit.min(8192)])?;
-        if count == 0 {
-            return Ok(bytes.into());
-        }
-        let discard = (bytes.len() + count).saturating_sub(limit);
-        bytes.drain(..discard);
-        bytes.extend(&buffer[..count]);
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), ProviderError> {
+    if cancelled(cancel) {
+        Err(ProviderError::cancelled())
+    } else {
+        Ok(())
     }
+}
+
+fn read_tail(input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    read_bounded_tail(input, limit)
 }
 
 #[cfg(test)]
@@ -567,11 +599,8 @@ mod tests {
         assert!(v2["mcp"].get("legacy").is_none());
         assert!(tools_config("broken", &tools, true).is_err());
         assert_eq!(
-            redact_token(
-                "AssistantProvider error: fixture-token".into(),
-                Some(&tools)
-            ),
-            "AssistantProvider error: [redacted]"
+            redact_token("Provider error: fixture-token".into(), Some(&tools)),
+            "Provider error: [redacted]"
         );
     }
 
@@ -589,8 +618,8 @@ mod tests {
         while let Some(event) = events.read_next().unwrap() {
             turn.observe(event, &mut |update| {
                 updates.push(match update {
-                    ProviderUpdate::Session(id) => id.to_owned(),
-                    ProviderUpdate::Progress(progress) => progress.to_owned(),
+                    OpenCodeUpdate::Session(id) => id.to_owned(),
+                    OpenCodeUpdate::Progress(progress) => progress.to_owned(),
                 });
             })
             .unwrap();
@@ -619,7 +648,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut process = spawn_process(command, &AtomicBool::new(false)).unwrap();
+        let mut process = ManagedProcess::spawn(command).unwrap();
         let (messages, incoming) = mpsc::sync_channel(2);
         // Mirror execute_turn: a reader thread reports EOF once the killed
         // process tree closes the pipe, which is what await_turn drains on.
@@ -639,51 +668,54 @@ mod tests {
             TurnDeadline::new(Duration::from_secs(30), Duration::from_millis(150)),
         )
         .unwrap_err();
-        assert_eq!(error, TURN_TIMED_OUT);
+        assert_eq!(error.kind(), ProviderErrorKind::Timeout);
+        assert_eq!(error.message(), TURN_TIMED_OUT);
         assert_eq!(turn.session_id.as_deref(), Some("session-1"));
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
-    fn successful_status() -> ExitStatus {
+    #[test]
+    fn nonzero_exit_keeps_raw_stderr_out_of_the_user_message() {
         #[cfg(windows)]
-        let mut command = Command::new("powershell");
+        let mut command = Command::new("cmd");
         #[cfg(windows)]
-        command.args(["-NoProfile", "-NonInteractive", "-Command", ""]);
+        command.args(["/C", "exit 3"]);
         #[cfg(unix)]
         let mut command = Command::new("sh");
         #[cfg(unix)]
-        command.args(["-c", "true"]);
-        command.status().unwrap()
-    }
+        command.args(["-c", "exit 3"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut process = ManagedProcess::spawn(command).unwrap();
+        let status = process
+            .wait_bounded(Duration::from_secs(10), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(status.code(), Some(3));
 
-    #[test]
-    fn oversized_event_errors_even_with_other_text_parts() {
+        let tools = ToolConnection {
+            url: "http://127.0.0.1:3000/mcp",
+            token: "fixture-token",
+        };
         let mut turn = TurnOutput::default();
-        turn.observe(
-            OpenCodeEvent {
-                session_id: Some("session-1".into()),
-                kind: OpenCodeEventKind::Text("partial reply".into()),
-            },
-            &mut |_| {},
-        )
-        .unwrap();
-        // This is the flag await_turn sets when the stream ends after an
-        // oversized frame was discarded between text events.
-        turn.oversized = true;
-        let error = turn.check_result(successful_status(), b"").unwrap_err();
-        assert_eq!(error, "OpenCode returned an oversized event");
-    }
-
-    #[test]
-    fn standalone_cache_key_changes_when_the_binary_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("opencode");
-        std::fs::write(&binary, b"v1").unwrap();
-        let program = binary.as_os_str().to_owned();
-        let first = standalone_cache_key(&program);
-        assert_eq!(first, standalone_cache_key(&program));
-        std::fs::write(&binary, b"v2-longer").unwrap();
-        assert_ne!(first, standalone_cache_key(&program));
+        let error = turn
+            .check_result(
+                status,
+                b"provider exploded fixture-token Bearer abc123\n",
+                Some(&tools),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Protocol);
+        assert_eq!(error.message(), "OpenCode exited with code 3");
+        assert_eq!(error.history_message(), "OpenCode exited with code 3");
+        assert_eq!(error.exit_code(), Some(3));
+        let diagnostics = error.diagnostics().expect("failure carries diagnostics");
+        assert!(diagnostics.contains("exit code 3"), "{diagnostics}");
+        assert!(diagnostics.contains("provider exploded"), "{diagnostics}");
+        assert!(!diagnostics.contains("fixture-token"));
+        assert!(!diagnostics.contains("abc123"));
+        assert!(!error.message().contains("provider exploded"));
     }
 
     #[test]

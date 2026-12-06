@@ -319,13 +319,16 @@ mod tests {
         });
 
         fs::write(folder.join("diagram.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="blue"/></svg>"#).unwrap();
-        cx.update(|_, app| {
+        cx.update(|window, app| {
             library.update(app, |view, cx| {
-                let selection = view.selection.as_mut().unwrap();
-                selection.set_tree(refract_native::project_tree(
-                    &view.projects_dir,
-                    &selection.project,
-                ));
+                {
+                    let selection = view.selection.as_mut().unwrap();
+                    selection.set_tree(refract_native::project_tree(
+                        &view.projects_dir.clone(),
+                        &selection.project.clone(),
+                    ));
+                }
+                view.refresh_file_thumbnails(window, cx);
                 cx.notify();
             });
         });

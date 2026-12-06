@@ -493,6 +493,44 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_turn_persists_only_the_generic_history_message() {
+        use crate::provider_error::ProviderError;
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let path = projects.join(&project.id).join(".refract-chat.json");
+        let (turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::OpenCode,
+                prompt: "Check the abstract",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+        // Diagnostics (raw stderr tail, tokens) live on the typed error;
+        // only the generic history message may enter the chat file.
+        let error = ProviderError::protocol("OpenCode exited with code 3")
+            .with_exit_code(Some(3))
+            .with_diagnostics(Some(
+                "exit status: exit code: 3\nstderr tail:\nraw provider output fixture-token".into(),
+            ));
+        let history_message = error.history_message();
+        turn.finish(Err(&history_message), None).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("OpenCode exited with code 3"), "{saved}");
+        assert!(!saved.contains("raw provider output"), "{saved}");
+        assert!(!saved.contains("fixture-token"), "{saved}");
+        assert!(!saved.contains("stderr tail"), "{saved}");
+    }
+
+    #[test]
     fn a_turn_cannot_overwrite_a_changed_conversation_record() {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path();

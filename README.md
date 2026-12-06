@@ -76,7 +76,7 @@ Refract packages contain no TeX distribution or replacement SyncTeX binary. Comp
 
 Download the x64 installer from [GitHub Releases](https://github.com/Savage1001/refract/releases). The installer is unsigned, so Windows may show a security warning. Close Refract before installing or upgrading. Setup refuses to proceed while any process named `Refract.exe` is running and leaves it alone.
 
-Projects and settings are stored under `%APPDATA%\Refract` by default. Uninstall preserves them and the managed TeX installation. Set `REFRACT_DATA_DIR` at launch to use a different profile. See [Windows updates](docs/updates/README.md) for update tracks and release assets.
+Projects and settings are stored under `%APPDATA%\Refract` by default. Uninstall preserves them and the managed TeX installation. Set `REFRACT_DATA_DIR` at launch to use a different profile. See [application updates](docs/updates/README.md) for Windows and macOS update tracks and release assets.
 
 ### Assistant LaTeX diagnosis
 

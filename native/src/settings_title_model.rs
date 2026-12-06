@@ -68,12 +68,21 @@ impl Controls {
             ))
         });
         let load = cx.spawn_in(window, async move |library, cx| {
-            let result = worker.await.unwrap_or_default();
+            let (result, load_error) = match worker.await {
+                Ok(models) => (models, None),
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!(
+                        "Couldn’t check model availability ({:?}).",
+                        error.kind()
+                    )),
+                ),
+            };
             let _ = library.update_in(cx, |library, _, cx| {
                 let Some(controls) = &mut library.settings.title_controls else {
                     return;
                 };
-                let profile = &library.settings.profile;
+                let profile = library.settings.profile.dir();
                 controls.sources = result
                     .into_iter()
                     .map(|(provider, mode, models)| {
@@ -88,15 +97,16 @@ impl Controls {
                         (provider, picker)
                     })
                     .collect();
-                controls.fields.message = controls
-                    .sources
-                    .is_empty()
-                    .then(|| "No connected models were found.".into());
+                controls.fields.message = load_error.or_else(|| {
+                    controls
+                        .sources
+                        .is_empty()
+                        .then(|| "No connected models were found.".into())
+                });
                 controls.refresh_label(cx);
                 if let Some(menu) = &controls.menu {
                     menu.update(cx, |_, cx| cx.notify());
                 }
-                library.settings.refresh_dialog();
                 cx.notify();
             });
         });
@@ -290,7 +300,7 @@ impl Library {
         let Some(controls) = &mut self.settings.title_controls else {
             return;
         };
-        let profile = &self.settings.profile;
+        let profile = self.settings.profile.dir();
         let result = match &selected {
             Some(settings) => settings.save(profile),
             None => TitleSettings::reset(profile),
@@ -310,7 +320,6 @@ impl Library {
                 controls.fields.message = Some(format!("Couldn’t save the title model. {error}"))
             }
         }
-        self.settings.refresh_dialog();
         cx.notify();
     }
 }

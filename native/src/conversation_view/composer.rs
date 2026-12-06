@@ -1,4 +1,6 @@
-use super::{AttachmentPreviews, ConversationPane, Library, Palette, Provider, chat_button};
+use super::{
+    AttachmentPreviews, ConversationPane, Library, Palette, Provider, WriteLane, chat_button,
+};
 use gpui::{
     App, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable, ImageFormat,
     KeyBinding, PathPromptOptions, SharedString, Subscription, Task, TestSupportExt as _, Window,
@@ -170,7 +172,7 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.project_writes_ready() || self.navigation_after_save.is_some() {
+        if self.busy(WriteLane::PROJECT_READY) || self.has_pending_navigation() {
             return;
         }
         let Some(selection) = &mut self.selection else {

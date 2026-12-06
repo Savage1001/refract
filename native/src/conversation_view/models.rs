@@ -11,9 +11,10 @@ use refract_native::{
         AssistantConnection, AssistantPreferences, load_assistant_preferences,
         save_assistant_preferences, valid_codex_effort,
     },
-    assistant_runtime::{AssistantProvider, CatalogModel},
+    assistant_runtime::{CatalogError as DiscoveryError, CatalogModel},
     codex_connection::CodexMode,
     conversation::Provider,
+    provider_error::{ProviderError, append_provider_diagnostic},
 };
 use regex::Regex;
 use std::{
@@ -69,19 +70,6 @@ impl Model {
 struct Catalog {
     options: Result<Vec<Model>, DiscoveryError>,
     preferences: AssistantPreferences,
-}
-
-pub(super) enum DiscoveryError {
-    Connection(String),
-    Catalog(String),
-}
-
-impl DiscoveryError {
-    fn message(&self) -> &str {
-        match self {
-            Self::Connection(message) | Self::Catalog(message) => message,
-        }
-    }
 }
 
 impl Catalog {
@@ -263,7 +251,7 @@ impl ModelPicker {
             provider,
             mode,
             PathBuf::new(),
-            profile.to_owned(),
+            profile.to_path_buf(),
             cx.weak_entity(),
         );
         picker.catalog = Some(Ok(Catalog {
@@ -296,6 +284,7 @@ impl ModelPicker {
         let project = self.project.clone();
         let profile = self.profile.clone();
         let preferences = self.catalog().map(|catalog| catalog.preferences.clone());
+        let provider_name = self.kind.as_str();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
         let checkout = cx.background_executor().spawn(async move {
@@ -304,12 +293,17 @@ impl ModelPicker {
                 .map_err(|error| format!("Couldn’t load model preferences. {error}"))?;
             let options = provider.as_ref().map_or_else(
                 || {
-                    Err(DiscoveryError::Connection(
-                        "Install and authenticate this provider to use it.".into(),
-                    ))
+                    Err(DiscoveryError::Connection(ProviderError::other(
+                        "Install and authenticate this provider to use it.",
+                    )))
                 },
                 |provider| load_models(provider, &project, &job_cancel),
             );
+            if let Err(DiscoveryError::Catalog(error)) = &options
+                && error.diagnostics().is_some()
+            {
+                let _ = append_provider_diagnostic(&profile, provider_name, error);
+            }
             Ok(Catalog {
                 options,
                 preferences,
@@ -484,16 +478,11 @@ impl ModelPicker {
     fn account_setup_required(&self) -> bool {
         self.catalog()
             .and_then(|catalog| catalog.options.as_ref().err())
-            .is_some_and(|error| self.needs_account_setup(error.message()))
+            .is_some_and(|error| Self::needs_account_setup(self.mode, error))
     }
 
-    fn needs_account_setup(&self, error: &str) -> bool {
-        self.mode == AssistantConnection::CodexAccount
-            && (error.starts_with("Download the Codex runtime")
-                || error.starts_with("Sign in with ChatGPT")
-                || error.starts_with("Your ChatGPT session ended.")
-                || error.starts_with("ChatGPT plan usage was not granted.")
-                || error == refract_native::managed_codex::UNSUPPORTED_PLATFORM)
+    fn needs_account_setup(mode: AssistantConnection, error: &DiscoveryError) -> bool {
+        mode == AssistantConnection::CodexAccount && error.is_auth_required()
     }
 
     pub(super) fn send_issue(&self) -> Option<&'static str> {
@@ -527,10 +516,8 @@ pub(super) fn load_models(
 ) -> Result<Vec<Model>, DiscoveryError> {
     let prepared = provider
         .prepare(cancel)
-        .map_err(|error| DiscoveryError::Connection(error.to_string()))?;
-    let catalog = prepared
-        .discover_models(project, cancel)
-        .map_err(DiscoveryError::Catalog)?;
+        .map_err(DiscoveryError::Connection)?;
+    let catalog = prepared.runtime().discover_models(project, cancel)?;
     Ok(match provider.kind() {
         Provider::Codex => {
             let mut models = codex_models(catalog);
@@ -553,22 +540,11 @@ fn codex_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
             continue;
         }
         positions.insert(model.canonical_id.clone(), models.len());
-        let advertised: Vec<String> = model
+        let efforts: Vec<_> = model
             .efforts
             .into_iter()
-            .map(|effort| effort.effort)
-            .collect();
-        let efforts: Vec<_> = advertised
-            .iter()
             .filter(|effort| valid_codex_effort(effort))
-            .cloned()
             .collect();
-        if !advertised.is_empty() && efforts.is_empty() {
-            eprintln!(
-                "Codex model {} advertises reasoning efforts {advertised:?}, but none are in the supported allowlist; presenting no efforts.",
-                model.canonical_id
-            );
-        }
         let default_effort = preferred_effort(&efforts, model.default_effort.as_deref());
         models.push(Model {
             id: model.canonical_id,
@@ -607,23 +583,16 @@ fn open_code_source(id: &str) -> String {
 fn open_code_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
     let mut models: Vec<_> = catalog
         .into_iter()
-        .map(|model| {
-            let variants: Vec<String> = model
-                .efforts
-                .into_iter()
-                .map(|effort| effort.effort)
-                .collect();
-            Model {
-                name: format_model_name(&model.display_name),
-                source: Some(open_code_source(&model.id)),
-                disambiguator: None,
-                legacy_ids: Vec::new(),
-                id: model.id,
-                description: String::new(),
-                default_effort: preferred_effort(&variants, None),
-                efforts: variants,
-                is_default: false,
-            }
+        .map(|model| Model {
+            name: format_model_name(&model.display_name),
+            source: Some(open_code_source(&model.id)),
+            disambiguator: None,
+            legacy_ids: Vec::new(),
+            id: model.id,
+            description: String::new(),
+            default_effort: preferred_effort(&model.efforts, None),
+            efforts: model.efforts,
+            is_default: false,
         })
         .collect();
     let locale = sys_locale::get_locale()
@@ -738,23 +707,21 @@ impl Library {
             .iter()
             .find(|provider| provider.kind() == kind)
             .cloned();
-        let Some(profile) = self.projects_dir.parent() else {
-            return;
-        };
+        let profile = self.profile.dir().to_path_buf();
         let workspace = self.projects_dir.join(&selection.project.id);
         let parent = cx.weak_entity();
         let mode = provider.as_ref().map_or_else(
             || match kind {
                 Provider::OpenCode => AssistantConnection::OpenCode,
-                Provider::Codex if CodexMode::load(profile) == CodexMode::Account => {
+                Provider::Codex if CodexMode::load(&profile) == CodexMode::Account => {
                     AssistantConnection::CodexAccount
                 }
                 Provider::Codex => AssistantConnection::CodexCli,
             },
             InstalledProvider::mode,
         );
-        let picker = cx
-            .new(|_| ModelPicker::new(provider, kind, mode, workspace, profile.to_owned(), parent));
+        let picker =
+            cx.new(|_| ModelPicker::new(provider, kind, mode, workspace, profile.clone(), parent));
         pane.models.insert(kind, picker.clone());
         picker.update(cx, |picker, cx| picker.load(cx));
         cx.notify();
@@ -820,17 +787,8 @@ mod tests {
             id: id.into(),
             canonical_id: id.into(),
             display_name: name.into(),
+            efforts: vec!["high".into(), "low".into()],
             description: String::new(),
-            efforts: vec![
-                refract_native::assistant_runtime::CatalogEffort {
-                    effort: "high".into(),
-                    description: String::new(),
-                },
-                refract_native::assistant_runtime::CatalogEffort {
-                    effort: "low".into(),
-                    description: String::new(),
-                },
-            ],
             default_effort: None,
             is_default: false,
         };
@@ -913,7 +871,9 @@ mod tests {
     #[test]
     fn allows_saved_codex_selections_only_on_catalog_discovery_failure() {
         let mut catalog = catalog(Some("gpt-example"), Some("high"));
-        catalog.options = Err(DiscoveryError::Catalog("Discovery failed".into()));
+        catalog.options = Err(DiscoveryError::Catalog(ProviderError::protocol(
+            "Discovery failed",
+        )));
         assert_eq!(catalog.send_issue(Provider::Codex, false), None);
         let selection = catalog.selection(Provider::Codex).unwrap();
         assert_eq!(selection.model, "gpt-example");
@@ -922,12 +882,16 @@ mod tests {
             catalog.send_issue(Provider::OpenCode, false),
             Some("Retry loading OpenCode models")
         );
-        catalog.options = Err(DiscoveryError::Connection("Account setup failed".into()));
+        catalog.options = Err(DiscoveryError::Connection(ProviderError::other(
+            "Account setup failed",
+        )));
         assert_eq!(
             catalog.send_issue(Provider::Codex, false),
             Some("Retry loading Codex models")
         );
-        catalog.options = Err(DiscoveryError::Catalog("Discovery failed".into()));
+        catalog.options = Err(DiscoveryError::Catalog(ProviderError::protocol(
+            "Discovery failed",
+        )));
         catalog.preferences.model = None;
         assert_eq!(
             catalog.send_issue(Provider::Codex, false),
@@ -936,39 +900,49 @@ mod tests {
     }
 
     #[test]
-    fn codex_model_with_only_unsupported_efforts_presents_no_efforts() {
-        use refract_native::assistant_runtime::CatalogEffort;
-
-        let models = codex_models(vec![CatalogModel {
-            id: "gpt-example".into(),
-            canonical_id: "gpt-example".into(),
-            display_name: "GPT Example".into(),
-            description: String::new(),
-            efforts: vec![CatalogEffort {
-                effort: "deep".into(),
-                description: String::new(),
-            }],
-            default_effort: Some("deep".into()),
-            is_default: true,
-        }]);
-        assert_eq!(models.len(), 1);
-        assert!(models[0].efforts.is_empty());
-        assert_eq!(models[0].default_effort, None);
+    fn account_setup_cta_is_driven_by_error_kind_not_message_text() {
+        // A reworded setup message is still detected through its typed kind.
+        let reworded = DiscoveryError::Connection(ProviderError::auth_required(
+            "Completely reworded setup problem",
+        ));
+        assert!(ModelPicker::needs_account_setup(
+            AssistantConnection::CodexAccount,
+            &reworded
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::CodexCli,
+            &reworded
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::OpenCode,
+            &reworded
+        ));
+        // The old sign-in wording on a non-auth error no longer triggers it.
+        let old_text = DiscoveryError::Connection(ProviderError::protocol(
+            "Sign in with ChatGPT in Refract Settings.",
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::CodexAccount,
+            &old_text
+        ));
+        // Catalog failures are not setup prompts, whatever their kind.
+        let catalog = DiscoveryError::Catalog(ProviderError::auth_required(
+            "Sign in with ChatGPT in Refract Settings.",
+        ));
+        assert!(!ModelPicker::needs_account_setup(
+            AssistantConnection::CodexAccount,
+            &catalog
+        ));
     }
 
     #[test]
     fn uses_the_same_canonical_codex_ids_as_saved_preferences() {
-        use refract_native::assistant_runtime::CatalogEffort;
-
         let record = |id: &str, canonical_id: &str| CatalogModel {
             id: id.into(),
             canonical_id: canonical_id.into(),
             display_name: canonical_id.into(),
             description: String::new(),
-            efforts: vec![CatalogEffort {
-                effort: "high".into(),
-                description: String::new(),
-            }],
+            efforts: vec!["high".into()],
             default_effort: Some("high".into()),
             is_default: false,
         };
