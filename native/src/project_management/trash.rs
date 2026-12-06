@@ -15,7 +15,8 @@ use std::{
 use uuid::Uuid;
 
 const TRASH_DIR: &str = ".refract-project-trash";
-const RETENTION: TimeDelta = TimeDelta::days(30);
+/// Shared with deleted files: see `crate::retention`.
+const RETENTION: TimeDelta = crate::retention::DELETED_RETENTION;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
