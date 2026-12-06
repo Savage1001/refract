@@ -64,7 +64,7 @@ url = { version = "=2.5.9", optional = true }
 uuid = { version = "1", features = ["v4"] }
 zed-reqwest = { version = "=0.12.15-zed", default-features = false, features = ["blocking"], optional = true }
 zeroize = "=1.9.2"
-zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
