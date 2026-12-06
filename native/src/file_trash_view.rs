@@ -10,8 +10,8 @@ use gpui::{
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::{
-    DeletedEntry, ProjectEntryKind, ProjectFilePath, list_deleted_entries, list_deleted_entries_with_expiry,
-    project_tree, restore_deleted_entry, trash_project_entry,
+    DeletedEntry, ProjectEntryKind, ProjectFilePath, list_deleted_entries,
+    list_deleted_entries_with_expiry, project_tree, restore_deleted_entry, trash_project_entry,
 };
 use std::{cell::RefCell, io, rc::Rc};
 
