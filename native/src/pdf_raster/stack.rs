@@ -1,4 +1,4 @@
-use super::{PageRequest, PageSize, page_layout};
+use super::{MAX_PDF_PAGES, PageRequest, PageSize, page_layout};
 use std::{io, ops::Range};
 
 pub const INSET: f32 = 24.;
@@ -28,6 +28,12 @@ impl PageSlot {
 
 impl PageStack {
     pub fn new(sizes: &[PageSize], width: f32, request: PageRequest) -> io::Result<Self> {
+        if sizes.len() > MAX_PDF_PAGES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The PDF has too many pages to preview.",
+            ));
+        }
         let mut top = INSET;
         let mut longest = width;
         let mut shortest_page = f32::INFINITY;
@@ -43,6 +49,12 @@ impl PageStack {
                 top,
             });
             top += layout.height + PAGE_GAP;
+            if !top.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The PDF layout is too large to preview.",
+                ));
+            }
         }
         Ok(Self {
             pages,
@@ -120,6 +132,35 @@ mod tests {
         assert_eq!(stack.nearest(top + 311.), Some(2501));
         assert_eq!(stack.visible(top, 0.), 0..0);
         assert_eq!(stack.width, 248.);
+    }
+
+    #[test]
+    fn refuses_page_counts_and_layouts_beyond_the_caps() {
+        let request = PageRequest {
+            index: 0,
+            width: Some(200.),
+            height: None,
+            display_scale: 1.,
+            pixel_budget: MAX_RASTER_PIXELS,
+        };
+        let too_many = vec![
+            PageSize {
+                width: 200.,
+                height: 300.
+            };
+            MAX_PDF_PAGES + 1
+        ];
+        let error = PageStack::new(&too_many, 248., request).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // Each page is finite on its own, but the summed offsets overflow f32.
+        let huge = vec![
+            PageSize {
+                width: 1.,
+                height: 1e35
+            };
+            20
+        ];
+        assert!(PageStack::new(&huge, 248., request).is_err());
     }
 
     #[test]

@@ -1,7 +1,8 @@
-use super::{CANCEL_POLL, CANCELLED, ManagedProcess, check_cancelled};
+use super::{CANCEL_POLL, ManagedProcess, check_cancelled};
 use crate::{
     assistant_launch::OpenCodeCli,
     assistant_preferences::{valid_model_id, valid_opencode_variant},
+    provider_error::{ProviderError, ProviderErrorKind},
 };
 use serde_json::Value;
 use std::{
@@ -37,10 +38,11 @@ pub fn discover_opencode_models(
     cli: &OpenCodeCli,
     workspace: &Path,
     cancel: &AtomicBool,
-) -> Result<Vec<OpenCodeCatalogModel>, String> {
+) -> Result<Vec<OpenCodeCatalogModel>, ProviderError> {
     check_cancelled(cancel)?;
     let mut secret = Zeroizing::new([0_u8; 32]);
-    getrandom::fill(&mut *secret).map_err(|_| "Could not authenticate OpenCode model discovery")?;
+    getrandom::fill(&mut *secret)
+        .map_err(|_| ProviderError::other("Could not authenticate OpenCode model discovery"))?;
     let mut password = String::with_capacity(64);
     for byte in secret.iter() {
         write!(password, "{byte:02x}").expect("string writes succeed");
@@ -48,21 +50,32 @@ pub fn discover_opencode_models(
     let password = Zeroizing::new(password);
     let mut command = cli
         .catalog_server_command(Some(workspace), &password)
-        .map_err(|_| "Could not configure OpenCode model discovery")?;
+        .map_err(|error| {
+            ProviderError::new(
+                ProviderErrorKind::Other,
+                "Could not configure OpenCode model discovery",
+            )
+            .with_io_kind(error.kind())
+        })?;
     command
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let process = ManagedProcess::spawn(command, cancel)
-        .map_err(|_| "Could not start OpenCode model discovery")?;
+    let process = ManagedProcess::spawn(command, cancel).map_err(|error| {
+        ProviderError::new(
+            ProviderErrorKind::Spawn,
+            "Could not start OpenCode model discovery",
+        )
+        .with_io_kind(error.kind())
+    })?;
     thread::scope(move |scope| {
         let mut process = process;
         let output = process
             .child
             .stdout
             .take()
-            .ok_or("Missing OpenCode catalog server output")?;
+            .ok_or_else(|| ProviderError::other("Missing OpenCode catalog server output"))?;
         let (ready, address) = mpsc::sync_channel(1);
         thread::Builder::new()
             .spawn_scoped(scope, move || {
@@ -71,27 +84,29 @@ pub fn discover_opencode_models(
                 let _ = ready.send(address);
                 let _ = io::copy(&mut output, &mut io::sink());
             })
-            .map_err(|_| "Could not read OpenCode model discovery")?;
+            .map_err(|_| ProviderError::other("Could not read OpenCode model discovery"))?;
         let deadline = Instant::now() + TIMEOUT;
         let result = loop {
             check_cancelled(cancel)?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                break Err("OpenCode model discovery timed out".into());
+                break Err(ProviderError::timeout("OpenCode model discovery timed out"));
             }
             match address.recv_timeout(remaining.min(CANCEL_POLL)) {
                 Ok(Ok(address)) => {
                     break request_catalog(address, &password, workspace, deadline, cancel);
                 }
-                Ok(Err(error)) => break Err(error.into()),
+                Ok(Err(error)) => break Err(ProviderError::protocol(error)),
                 Err(RecvTimeoutError::Disconnected) => {
-                    break Err("OpenCode model discovery stopped unexpectedly".into());
+                    break Err(ProviderError::protocol(
+                        "OpenCode model discovery stopped unexpectedly",
+                    ));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         };
         drop(process);
-        check_cancelled(cancel).map_err(|_| CANCELLED.to_owned())?;
+        check_cancelled(cancel)?;
         result
     })
 }
@@ -133,20 +148,20 @@ fn request_catalog(
     workspace: &Path,
     deadline: Instant,
     cancel: &AtomicBool,
-) -> Result<Vec<OpenCodeCatalogModel>, String> {
+) -> Result<Vec<OpenCodeCatalogModel>, ProviderError> {
     let directory = workspace
         .to_str()
-        .ok_or("OpenCode requires a Unicode project path")?;
+        .ok_or_else(|| ProviderError::other("OpenCode requires a Unicode project path"))?;
     let client = zed_reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(zed_reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .build()
-        .map_err(|_| "Could not start the OpenCode catalog client")?;
+        .map_err(|_| ProviderError::other("Could not start the OpenCode catalog client"))?;
     let get = |path, deadline: Instant| {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("OpenCode model discovery timed out".into());
+            return Err(ProviderError::timeout("OpenCode model discovery timed out"));
         }
         let mut url = url::Url::parse(&format!("http://{address}{path}"))
             .expect("loopback address and static API path form a URL");
@@ -157,7 +172,7 @@ fn request_catalog(
             .basic_auth("opencode", Some(password))
             .timeout(remaining)
             .send()
-            .map_err(|_| "Could not load OpenCode model catalog")?;
+            .map_err(|_| ProviderError::other("Could not load OpenCode model catalog"))?;
         read_response(response)
     };
 
@@ -176,22 +191,33 @@ fn request_catalog(
 
     check_cancelled(cancel)?;
     let catalog = get("/api/model", deadline)?;
-    parse_models(&catalog).map_err(str::to_owned)
+    parse_models(&catalog).map_err(ProviderError::protocol)
 }
 
-fn read_response(response: zed_reqwest::blocking::Response) -> Result<Value, String> {
+fn read_response(response: zed_reqwest::blocking::Response) -> Result<Value, ProviderError> {
     if !response.status().is_success() {
-        return Err("Could not load OpenCode model catalog".into());
+        return Err(ProviderError::protocol(
+            "Could not load OpenCode model catalog",
+        ));
     }
     let mut bytes = Vec::new();
     response
         .take(MAX_CATALOG_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read OpenCode model catalog")?;
+        .map_err(|error| {
+            ProviderError::new(
+                ProviderErrorKind::Other,
+                "Could not read OpenCode model catalog",
+            )
+            .with_io_kind(error.kind())
+        })?;
     if bytes.len() as u64 > MAX_CATALOG_BYTES {
-        return Err("OpenCode model catalog is too large".into());
+        return Err(ProviderError::protocol(
+            "OpenCode model catalog is too large",
+        ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| "Invalid OpenCode model catalog".into())
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ProviderError::protocol("Invalid OpenCode model catalog"))
 }
 
 fn parse_models(catalog: &Value) -> Result<Vec<OpenCodeCatalogModel>, &'static str> {

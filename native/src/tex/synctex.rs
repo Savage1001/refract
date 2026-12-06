@@ -16,6 +16,29 @@ use std::{
 };
 
 const NO_MATCH: &str = "No matching source or PDF position";
+
+/// Why a SyncTeX query produced no fields. The unicode-source fallback in
+/// `forward` keys off `NoMatch` itself, never off an error message.
+#[derive(Debug)]
+enum QueryError {
+    NoMatch,
+    Failure(io::Error),
+}
+
+impl From<io::Error> for QueryError {
+    fn from(error: io::Error) -> Self {
+        Self::Failure(error)
+    }
+}
+
+impl QueryError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::NoMatch => io::Error::new(io::ErrorKind::NotFound, NO_MATCH),
+            Self::Failure(error) => error,
+        }
+    }
+}
 const MAX_SYNC_BYTES: u64 = 64 * 1024 * 1024;
 const UNICODE_ALIAS: &str = "refract-sync-source.tex";
 
@@ -53,14 +76,11 @@ pub fn forward(
     let _lock = lock_build_directory(&output)?;
     let pdf = sync_output(&output)?;
     let selection = match forward_query(toolchain, &dir, &file, line, &pdf, cancel) {
-        Err(error)
-            if !file.is_ascii()
-                && error.kind() == io::ErrorKind::NotFound
-                && error.to_string() == NO_MATCH =>
-        {
+        Ok(fields) => fields,
+        Err(QueryError::NoMatch) if !file.is_ascii() => {
             unicode_forward(toolchain, &dir, &file, line, &pdf, cancel)?
         }
-        result => result?,
+        Err(error) => return Err(error.into_io()),
     };
     pdf_position(&selection)
 }
@@ -89,7 +109,8 @@ pub fn reverse(
         &dir,
         ["edit".into(), "-o".into(), argument],
         cancel,
-    )?;
+    )
+    .map_err(QueryError::into_io)?;
     source_position(&dir, &fields)
 }
 
@@ -108,7 +129,7 @@ fn forward_query(
     line: u32,
     pdf: &Path,
     cancel: &AtomicBool,
-) -> io::Result<HashMap<String, String>> {
+) -> Result<HashMap<String, String>, QueryError> {
     query(
         toolchain,
         dir,
@@ -128,7 +149,7 @@ fn query(
     dir: &Path,
     arguments: impl IntoIterator<Item = OsString>,
     cancel: &AtomicBool,
-) -> io::Result<HashMap<String, String>> {
+) -> Result<HashMap<String, String>, QueryError> {
     let executable = toolchain.sync_executable();
     let mut command = Command::new(tool_path(&executable));
     command.current_dir(tool_path(dir)).args(arguments);
@@ -136,7 +157,7 @@ fn query(
     fields(&output)
 }
 
-fn fields(output: &[u8]) -> io::Result<HashMap<String, String>> {
+fn fields(output: &[u8]) -> Result<HashMap<String, String>, QueryError> {
     let mut found = false;
     let mut result = HashMap::new();
     for bytes in output.split(|byte| *byte == b'\n') {
@@ -156,7 +177,7 @@ fn fields(output: &[u8]) -> io::Result<HashMap<String, String>> {
             }
         }
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, NO_MATCH))
+    Err(QueryError::NoMatch)
 }
 
 fn pdf_position(fields: &HashMap<String, String>) -> io::Result<PdfPosition> {
@@ -239,6 +260,7 @@ fn unicode_forward(
     File::create_new(&pdf_path)?;
     let canonical_pdf = pdf_path.canonicalize()?;
     forward_query(toolchain, dir, UNICODE_ALIAS, line, &canonical_pdf, cancel)
+        .map_err(QueryError::into_io)
 }
 
 fn rewrite_unicode_source(
@@ -353,10 +375,12 @@ mod tests {
                 y: 34.
             }
         );
+        assert!(matches!(
+            fields(b"SyncTeX result begin\nPage:1\n").unwrap_err(),
+            QueryError::NoMatch
+        ));
         assert_eq!(
-            fields(b"SyncTeX result begin\nPage:1\n")
-                .unwrap_err()
-                .kind(),
+            QueryError::NoMatch.into_io().kind(),
             io::ErrorKind::NotFound
         );
         let bad = fields(b"SyncTeX result begin\nPage:1\nx:NaN\ny:32\nSyncTeX result end").unwrap();
