@@ -254,7 +254,7 @@ impl EntryDragMotion {
             .rows
             .iter()
             .filter_map(|(path, row)| {
-                if path == &self.source
+                if path == self.source
                     || path
                         .strip_prefix(&self.source)
                         .is_some_and(|rest| !rest.is_root())
@@ -1576,7 +1576,7 @@ fn file_row_geometry(
     let mut top = px(0.);
     loop {
         let index = rows.iter().position(|row| {
-            path == &row.path
+            path == row.path
                 || path
                     .strip_prefix(&row.path)
                     .is_some_and(|rest| !rest.is_root())
@@ -1587,7 +1587,7 @@ fn file_row_geometry(
             row.children.is_some(),
             selection.file_thumbnails.get(row).is_some(),
         ));
-        if path == &row.path {
+        if path == row.path {
             return Some((top, height));
         }
         top += height;

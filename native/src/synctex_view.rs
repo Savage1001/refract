@@ -86,7 +86,7 @@ impl Library {
         let Some(Ok(editor)) = selection
             .tabs
             .iter()
-            .find(|tab| &tab.path == file)
+            .find(|tab| tab.path == file)
             .and_then(|tab| tab.editor.as_ref())
         else {
             return;

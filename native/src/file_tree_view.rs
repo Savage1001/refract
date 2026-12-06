@@ -370,7 +370,7 @@ impl Library {
                 selection
                     .entry_landing
                     .as_ref()
-                    .filter(|(_, _, target)| target == &entry.path),
+                    .filter(|(_, _, target)| target == entry.path),
                 |node, (motion, _, _)| node.opacity(motion.reveal(cx.background_executor().now())),
             )
             .when_some(
@@ -582,7 +582,7 @@ impl Library {
         let editor = selection
             .tabs
             .iter()
-            .find(|tab| &tab.path == path)
+            .find(|tab| tab.path == path)
             .and_then(|tab| tab.editor.as_ref());
         let compact_header = viewport_width <= 800.;
         let action_padding = px(if compact_header { 6. } else { 8. });
@@ -688,9 +688,7 @@ impl FileTreeDrag {
         bounds: gpui::Bounds<Pixels>,
         pointer: gpui::Point<Pixels>,
     ) -> Option<FileDropZone> {
-        if !target.is_root()
-            && target != &self.path
-            && target.parent_str() == self.path.parent_str()
+        if !target.is_root() && target != self.path && target.parent_str() == self.path.parent_str()
         {
             let edge = bounds.size.height * 0.25;
             if folder_expanded.is_none()

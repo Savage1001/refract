@@ -1744,10 +1744,10 @@ impl Library {
                 return;
             }
         }
-        if navigation.exits() {
-            if let Err(error) = save_window_maximized(&self.profile, window.is_maximized()) {
-                eprintln!("Couldn't save the Refract window state: {error}");
-            }
+        if navigation.exits()
+            && let Err(error) = save_window_maximized(&self.profile, window.is_maximized())
+        {
+            eprintln!("Couldn't save the Refract window state: {error}");
         }
         match navigation {
             Navigation::CloseFile(file) => self.close_file(&file, window, cx),
