@@ -16,7 +16,7 @@ use refract_native::profile_path::Profile;
 use refract_native::project_catalog::matches_query;
 use refract_native::versions::{
     Version, list_versions, recover_startup_projects, restore_project_version,
-    restore_version_file, retry_retained_restore_stages, snapshot_project,
+    restore_version_file, retry_retained_restore_stages, snapshot_project_with_retention,
 };
 use refract_native::workspace_layout::{
     Divider, Pane, PaneVisibility, WORKSPACE_HEADER_HEIGHT, WorkspaceLayout,
@@ -271,6 +271,8 @@ struct Selection {
     build_logs: Option<BuildLogView>,
     focus_source_on_load: bool,
     versions: Option<io::Result<Vec<Version>>>,
+    pruned_versions: usize,
+    removed_orphan_archives: usize,
     restore_error: Option<String>,
     retained_restore_stages: bool,
     comparisons: HashMap<String, Comparison>,
@@ -591,6 +593,8 @@ impl Library {
             build_logs: None,
             focus_source_on_load: false,
             versions: None,
+            pruned_versions: 0,
+            removed_orphan_archives: 0,
             restore_error: None,
             retained_restore_stages: false,
             comparisons: HashMap::new(),
@@ -1464,15 +1468,23 @@ impl Library {
         self.snapshot_needed = false;
         self.snapshot_timer = None;
         let snapshot = cx.background_executor().spawn(async move {
-            snapshot_project(&path, &project)?;
-            list_versions(&path, &project)
+            let outcome = snapshot_project_with_retention(&path, &project)?.1;
+            let versions = list_versions(&path, &project)?;
+            Ok::<_, io::Error>((versions, outcome))
         });
         self.snapshot_task = Some(cx.spawn_in(window, async move |library, cx| {
             let result = snapshot.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.snapshot_task = None;
                 if let Some(selection) = &mut library.selection {
-                    selection.versions = Some(result);
+                    match result {
+                        Ok((versions, outcome)) => {
+                            selection.pruned_versions += outcome.pruned_versions;
+                            selection.removed_orphan_archives += outcome.removed_orphan_archives;
+                            selection.versions = Some(Ok(versions));
+                        }
+                        Err(error) => selection.versions = Some(Err(error)),
+                    }
                 }
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {

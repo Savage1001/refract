@@ -17,7 +17,7 @@ use zip::ZipArchive;
 const STAGE_PREFIX: &str = ".refract-restore-";
 const CLEANUP_PREFIX: &str = ".refract-cleanup-";
 const OWNER_FILE: &str = ".refract-stage-owner";
-const JOURNAL_FILE: &str = ".refract-restore-journal.json";
+pub(super) const JOURNAL_FILE: &str = ".refract-restore-journal.json";
 const COMMENTS_ORIGINAL_PREFIX: &str = ".refract-restore-comments-original-";
 const COMMENTS_STAGED_PREFIX: &str = ".refract-restore-comments-staged-";
 const COMMENTS_SUFFIX: &str = ".json";
@@ -168,6 +168,26 @@ impl RestoreJournal {
         &self.record.recovery_id
     }
 
+    /// Every version this journal still needs: the recovery version, a
+    /// single-file restore's target, and each recorded stage's target and
+    /// pre-restore versions. Retention pruning must never remove these.
+    pub(super) fn referenced_version_ids(&self) -> io::Result<BTreeSet<String>> {
+        let mut ids = BTreeSet::from([self.record.recovery_id.clone()]);
+        if let Some(single) = &self.record.single_file {
+            ids.insert(single.target_id.clone());
+        }
+        for stage in self.record.stages.iter().flatten() {
+            let stage: RestoreStage =
+                serde_json::from_value(stage.clone()).map_err(|_| invalid_stage())?;
+            if !is_project_id(&stage.target_id) || !is_project_id(&stage.before_id) {
+                return Err(invalid_stage());
+            }
+            ids.insert(stage.target_id);
+            ids.insert(stage.before_id);
+        }
+        Ok(ids)
+    }
+
     pub(super) fn comments_pending(&self) -> bool {
         self.record.comments.is_some()
     }
@@ -277,6 +297,7 @@ impl RestoreJournal {
 }
 
 pub fn retry_retained_restore_stages(projects_dir: &Path, project: &Project) -> io::Result<usize> {
+    let _write = super::lock_version_writes()?;
     let folder = project_directory(projects_dir, project)?;
     for entry in fs::read_dir(&folder)? {
         let entry = entry?;
@@ -298,6 +319,45 @@ pub fn retry_retained_restore_stages(projects_dir: &Path, project: &Project) -> 
         }
     }
     Ok(retained)
+}
+
+/// Version IDs referenced by the active restore journal (when readable)
+/// and by every retained cleanup record, for retention pruning (RF-043).
+/// Any unreadable or unverifiable journal/cleanup record is an error so
+/// the caller preserves everything instead of guessing.
+pub(super) fn restore_referenced_version_ids(folder: &Path) -> io::Result<BTreeSet<String>> {
+    let mut ids = RestoreJournal::read(folder)?
+        .map(|journal| journal.referenced_version_ids())
+        .transpose()?
+        .unwrap_or_default();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        if record_id(
+            &entry.file_name().to_string_lossy(),
+            CLEANUP_PREFIX,
+            ".json",
+        )
+        .is_none()
+        {
+            continue;
+        }
+        let info = checked_info(&path)?;
+        if !info.is_file() {
+            return Err(invalid_stage());
+        }
+        let record: CleanupRecord =
+            serde_json::from_slice(&read_local_file(folder, &path, MANIFEST_LIMIT)?)?;
+        for stage in record.stages {
+            let stage: RestoreStage = serde_json::from_value(stage).map_err(|_| invalid_stage())?;
+            if !is_project_id(&stage.target_id) || !is_project_id(&stage.before_id) {
+                return Err(invalid_stage());
+            }
+            ids.insert(stage.target_id);
+            ids.insert(stage.before_id);
+        }
+    }
+    Ok(ids)
 }
 
 fn valid_sidecar_name(name: &str, prefix: &str) -> bool {
@@ -534,7 +594,7 @@ pub(super) fn checked_info(path: &Path) -> io::Result<Metadata> {
     Ok(info)
 }
 
-fn same_entry(left: &Metadata, right: &Metadata) -> bool {
+pub(super) fn same_entry(left: &Metadata, right: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
