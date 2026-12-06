@@ -253,8 +253,10 @@ impl KeyFiles for UnixKeyFiles<'_> {
     }
 }
 
-/// Overwrite the standalone key file with zeros before unlinking it, the
-/// same treatment `remove_legacy` gives plaintext `connection.json`.
+/// Remove the standalone key file, then overwrite its (now unlinked) inode
+/// with zeros through the still-open fd. Unlike `remove_legacy`, the order
+/// matters here: a zeroed-but-present key file would later be mistaken for
+/// the authoritative key.
 fn wipe_key_file(directory: &Path) -> io::Result<()> {
     let path = directory.join(KEY_FILE);
     if !private_file(&path)? {
@@ -274,10 +276,14 @@ fn wipe_key_file(directory: &Path) -> io::Result<()> {
     if len != KEY_BYTES as u64 {
         return Err(unavailable());
     }
+    // Unlink before zeroing, while the validated fd is still open: a crash
+    // in between then leaves either the intact file or no file, never a
+    // zeroed key file beside the wrapped copy (which the next load could
+    // mistake for the authoritative key and re-wrap over the good entry).
+    fs::remove_file(path)?;
     file.write_all(&vec![0_u8; len as usize])?;
     file.sync_all()?;
     drop(file);
-    fs::remove_file(path)?;
     sync_directory(directory)
 }
 
@@ -622,8 +628,11 @@ mod linux_secret_service {
 
     pub(super) fn store(id: &str, key: &[u8]) -> Result<(), BackendUnavailable> {
         let service = connect()?;
+        // Only the default collection: `get_any_collection` may fall back
+        // to session-scoped storage that does not outlive this bus session.
+        // A missing default maps to unavailable -> RF-034 file fallback.
         let collection = service
-            .get_any_collection()
+            .get_default_collection()
             .map_err(|_| BackendUnavailable)?;
         if collection.is_locked().map_err(|_| BackendUnavailable)? {
             collection.unlock().map_err(|_| BackendUnavailable)?;
@@ -894,6 +903,30 @@ mod tests {
             !directory.join(KEY_FILE).exists(),
             "refusal must not mint a replacement key file"
         );
+    }
+
+    #[test]
+    fn a_zeroed_key_file_residue_never_overwrites_the_wrapped_key() {
+        let (profile, directory) = profile_with_account();
+        let backend = FakeBackend::available();
+        save_with(profile.path(), &fixture(), &backend).unwrap();
+        assert!(!directory.join(KEY_FILE).exists());
+        // Simulate the residue an interrupted wipe could leave: a present,
+        // zero-filled key file next to the verified wrapped copy.
+        let residue = directory.join(KEY_FILE);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&residue)
+            .unwrap()
+            .write_all(&[0_u8; KEY_BYTES])
+            .unwrap();
+        let loaded = load_with(profile.path(), &backend).unwrap().unwrap();
+        assert_eq!(loaded.session.unwrap().refresh_token, "fixture-refresh");
+        assert!(!residue.exists(), "residue removed, wrapped key kept");
+        let loaded = load_with(profile.path(), &backend).unwrap().unwrap();
+        assert_eq!(loaded.session.unwrap().access_token, "fixture-access");
     }
 
     #[test]

@@ -139,6 +139,13 @@ fn migrate<F: KeyFiles + ?Sized, B: OsKeyBackend + ?Sized>(
     Ok(files.remove_file_key().is_ok())
 }
 
+/// A generated key is 32 random bytes, so an all-zero file can only be the
+/// residue of an interrupted wipe (or external tampering), never a key this
+/// code minted.
+fn is_zeroed_key(key: &[u8]) -> bool {
+    !key.is_empty() && key.iter().all(|byte| *byte == 0)
+}
+
 fn fresh_id() -> Result<String, ResolveError> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| ResolveError::Unavailable)?;
@@ -172,7 +179,13 @@ pub(super) fn load_existing_key<F: KeyFiles + ?Sized, B: OsKeyBackend + ?Sized>(
                     // The wrapped entry holds a different key. While the
                     // file copy exists it is authoritative for this
                     // connection: re-wrap it (overwriting the stray entry),
-                    // then use the file key either way.
+                    // then use the file key either way — unless the file is
+                    // all zeros, the residue of an interrupted wipe, which
+                    // must never overwrite the verified wrapped copy.
+                    Some(file_key) if is_zeroed_key(file_key) => {
+                        let _ = files.remove_file_key();
+                        Ok(wrapped)
+                    }
                     Some(file_key) => {
                         let _ = migrate(files, backend, &wrapped_ref.id, file_key);
                         Ok(file_key.clone())
@@ -462,6 +475,21 @@ pub(crate) mod tests {
         assert_eq!(&*resolved, &key(17));
         assert!(files.file_key.is_none());
         assert_eq!(backend.entry("id-1").unwrap(), key(17));
+    }
+
+    #[test]
+    fn zeroed_file_key_never_overwrites_the_verified_wrapped_entry() {
+        // Regression (sol-loop S1): an interrupted wipe can leave an
+        // all-zero key file beside the verified wrapped copy. Re-wrapping
+        // it would orphan the ciphertext, so the wrapped key wins.
+        let backend = FakeBackend::available();
+        backend.seed("id-1", &key(29));
+        let mut files = FakeFiles::with_file_key(key(0));
+        files.wrapped_ref = Some(WrappedKeyRef::new("fake-os-store", "id-1".into()));
+        let resolved = load_existing_key(&mut files, &backend).unwrap();
+        assert_eq!(&*resolved, &key(29));
+        assert!(files.file_key.is_none(), "zeroed residue must be removed");
+        assert_eq!(backend.entry("id-1").unwrap(), key(29));
     }
 
     #[test]
