@@ -20,7 +20,7 @@ use refract_native::{
     },
     codex_connection::CodexMode,
     conversation::Provider,
-    provider_error::ProviderError,
+    provider_error::{ProviderError, append_provider_diagnostic},
 };
 use regex::Regex;
 use std::{
@@ -309,6 +309,7 @@ impl ModelPicker {
         let project = self.project.clone();
         let profile = self.profile.clone();
         let preferences = self.catalog().map(|catalog| catalog.preferences.clone());
+        let provider_name = self.kind.as_str();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
         let checkout = cx.background_executor().spawn(async move {
@@ -323,6 +324,11 @@ impl ModelPicker {
                 },
                 |provider| load_models(provider, &project, &job_cancel),
             );
+            if let Err(DiscoveryError::Catalog(error)) = &options
+                && error.diagnostics().is_some()
+            {
+                let _ = append_provider_diagnostic(&profile, provider_name, error);
+            }
             Ok(Catalog {
                 options,
                 preferences,

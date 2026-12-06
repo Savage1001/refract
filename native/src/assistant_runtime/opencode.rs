@@ -315,13 +315,29 @@ fn execute_turn(
         let diagnostics = thread::Builder::new()
             .spawn_scoped(scope, move || read_tail(stderr, STDERR_LIMIT))
             .map_err(|_| ProviderError::other("Could not start the OpenCode error reader"))?;
-        let status = await_turn(&mut process, incoming, cancel, turn, update)?;
+        let turn_result = await_turn(&mut process, incoming, cancel, turn, update);
+        if turn_result.is_err() {
+            // Stop the child so the stderr pipe closes, then keep the tail
+            // for diagnostics instead of dropping it on the error path.
+            process.stop();
+        }
         let stderr = diagnostics
             .join()
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-        Ok((status, stderr))
+        match turn_result {
+            Ok(status) => Ok((status, stderr)),
+            Err(mut error) => {
+                if error.diagnostics().is_none() {
+                    let diagnostics = diagnostics_text(None, &stderr, &[]);
+                    if !diagnostics.is_empty() {
+                        error = error.with_diagnostics(Some(diagnostics));
+                    }
+                }
+                Err(error)
+            }
+        }
     })
 }
 
@@ -521,7 +537,19 @@ impl TurnOutput {
             } else {
                 "OpenCode returned no response"
             };
-            return Err(ProviderError::protocol(message));
+            let mut error = ProviderError::protocol(message);
+            if !String::from_utf8_lossy(stderr).trim().is_empty() {
+                let secrets: Vec<&str> = tools
+                    .filter(|tools| !tools.token.is_empty())
+                    .map(|tools| tools.token)
+                    .into_iter()
+                    .collect();
+                let diagnostics = diagnostics_text(Some(&status), stderr, &secrets);
+                error = error
+                    .with_exit_code(status.code())
+                    .with_diagnostics(Some(diagnostics));
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -720,9 +748,9 @@ mod tests {
     #[test]
     fn nonzero_exit_keeps_raw_stderr_out_of_the_user_message() {
         #[cfg(windows)]
-        let mut command = Command::new("powershell");
+        let mut command = Command::new("cmd");
         #[cfg(windows)]
-        command.args(["-NoProfile", "-NonInteractive", "-Command", "exit 3"]);
+        command.args(["/C", "exit 3"]);
         #[cfg(unix)]
         let mut command = Command::new("sh");
         #[cfg(unix)]

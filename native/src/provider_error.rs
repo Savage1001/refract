@@ -12,6 +12,8 @@ use std::{
 pub(crate) const DIAGNOSTICS_LIMIT: usize = 12 * 1024;
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 const MAX_ENTRY_DIAGNOSTICS: usize = 8 * 1024;
+const MAX_ENTRY_MESSAGE: usize = 8 * 1024;
+const MAX_ENTRY_SESSION: usize = 256;
 const LOG_FILE: &str = "provider-diagnostics.log";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,7 +275,7 @@ pub(crate) fn bounded_tail_text(bytes: &[u8], limit: usize) -> String {
 fn exit_label(status: &ExitStatus) -> String {
     match status.code() {
         Some(code) => format!("exit code {code}"),
-        None => format!("exit status: {status}"),
+        None => format!("{status}"),
     }
 }
 
@@ -334,6 +336,19 @@ fn append_provider_diagnostic_with_limit(
     file.sync_all()
 }
 
+/// Keep the head of a log field, on a char boundary, so one entry can
+/// never grow the log file past its cap by itself.
+fn bound_head(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 fn rotate_log(path: &Path) -> io::Result<()> {
     let backup = path.with_extension("log.1");
     let _ = fs::remove_file(&backup);
@@ -346,18 +361,19 @@ fn format_entry(provider: &str, error: &ProviderError) -> String {
         .map_or(0, |duration| duration.as_secs());
     let provider: String = provider.chars().filter(|c| !c.is_control()).collect();
     let session = error.session_id().map_or_else(String::new, |session| {
-        session
+        let session: String = session
             .chars()
             .map(|c| if c.is_control() { '-' } else { c })
-            .collect()
+            .collect();
+        bound_head(&session, MAX_ENTRY_SESSION)
     });
     let exit = error
         .exit_code()
         .map_or_else(|| "-".to_owned(), |code| code.to_string());
+    let message = bound_head(&redact_secrets(error.message(), &[]), MAX_ENTRY_MESSAGE);
     let mut entry = format!(
-        "[{timestamp}] provider={provider} kind={} exit={exit} session={session}\n{}\n",
+        "[{timestamp}] provider={provider} kind={} exit={exit} session={session}\n{message}\n",
         error.kind().as_str(),
-        redact_secrets(error.message(), &[]),
     );
     if let Some(diagnostics) = error.diagnostics() {
         let bounded = if diagnostics.len() > MAX_ENTRY_DIAGNOSTICS {
