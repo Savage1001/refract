@@ -1,4 +1,4 @@
-use super::{CANCEL_POLL, CANCELLED, cancelled};
+use super::{CANCEL_POLL, CANCELLED, TurnDeadline, cancelled};
 use crate::{
     assistant_launch::OpenCodeCli,
     assistant_protocol::{OpenCodeEvent, OpenCodeEventKind, OpenCodeEvents},
@@ -353,6 +353,8 @@ fn read_events(input: impl Read, messages: SyncSender<Output>) {
     }
 }
 
+const TURN_TIMED_OUT: &str = "OpenCode turn timed out";
+
 fn await_turn(
     process: &mut ManagedProcess,
     incoming: Receiver<Output>,
@@ -360,16 +362,39 @@ fn await_turn(
     turn: &mut TurnOutput,
     update: &mut impl FnMut(OpenCodeUpdate<'_>),
 ) -> Result<ExitStatus, String> {
+    await_turn_with_deadline(
+        process,
+        incoming,
+        cancel,
+        turn,
+        update,
+        TurnDeadline::default(),
+    )
+}
+
+fn await_turn_with_deadline(
+    process: &mut ManagedProcess,
+    incoming: Receiver<Output>,
+    cancel: &AtomicBool,
+    turn: &mut TurnOutput,
+    update: &mut impl FnMut(OpenCodeUpdate<'_>),
+    mut deadline: TurnDeadline,
+) -> Result<ExitStatus, String> {
     let mut status = None;
     let mut drained = false;
     let mut stopping = false;
+    let mut timed_out = false;
     loop {
-        if !stopping && cancelled(cancel) {
+        if !stopping && !timed_out && cancelled(cancel) {
             stopping = true;
             // Read any already buffered session event after stopping the child.
             process.stop();
         }
-        if !stopping && status.is_none() {
+        if !stopping && !timed_out && deadline.expired(Instant::now()) {
+            timed_out = true;
+            process.stop();
+        }
+        if !stopping && !timed_out && status.is_none() {
             status = process
                 .try_finish()
                 .map_err(|_| "Could not read the OpenCode process status")?;
@@ -378,6 +403,9 @@ fn await_turn(
             if stopping {
                 return Err(CANCELLED.into());
             }
+            if timed_out {
+                return Err(TURN_TIMED_OUT.into());
+            }
             if let Some(status) = status {
                 return Ok(status);
             }
@@ -385,16 +413,25 @@ fn await_turn(
             continue;
         }
         match incoming.recv_timeout(CANCEL_POLL) {
-            Ok(Output::Event(event)) if stopping => {
+            Ok(Output::Event(event)) if stopping || timed_out => {
+                deadline.observe();
                 turn.observe_session(event.session_id.as_deref(), update);
             }
-            Ok(Output::Event(event)) => turn.observe(event, update)?,
+            Ok(Output::Event(event)) => {
+                deadline.observe();
+                turn.observe(event, update)?;
+            }
             Ok(Output::End { oversized }) => {
+                deadline.observe();
                 turn.oversized = oversized;
                 drained = true;
             }
             Ok(Output::Unreadable) | Err(RecvTimeoutError::Disconnected) => {
-                return Err("Could not read OpenCode output".into());
+                return Err(if timed_out {
+                    TURN_TIMED_OUT.into()
+                } else {
+                    "Could not read OpenCode output".into()
+                });
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -619,6 +656,50 @@ mod tests {
         assert_eq!(turn.text, "The figure is ready.");
         assert_eq!(turn.session_id.as_deref(), Some("session-1"));
         assert_eq!(updates, ["session-1", "Thinking…", "Using a tool…"]);
+    }
+
+    #[test]
+    fn a_hung_turn_times_out_and_stops_the_process() {
+        #[cfg(windows)]
+        let mut command = Command::new("powershell");
+        #[cfg(windows)]
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        #[cfg(unix)]
+        let mut command = Command::new("sh");
+        #[cfg(unix)]
+        command.args(["-c", "sleep 30"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process = ManagedProcess::spawn(command, &AtomicBool::new(false)).unwrap();
+        let (messages, incoming) = mpsc::sync_channel(2);
+        // Mirror execute_turn: a reader thread reports EOF once the killed
+        // process tree closes the pipe, which is what await_turn drains on.
+        let stdout = process.child.stdout.take().unwrap();
+        thread::spawn(move || read_events(stdout, messages));
+        let mut turn = TurnOutput {
+            session_id: Some("session-1".into()),
+            ..TurnOutput::default()
+        };
+        let start = Instant::now();
+        let error = await_turn_with_deadline(
+            &mut process,
+            incoming,
+            &AtomicBool::new(false),
+            &mut turn,
+            &mut |_| {},
+            TurnDeadline::new(Duration::from_secs(30), Duration::from_millis(150)),
+        )
+        .unwrap_err();
+        assert_eq!(error, TURN_TIMED_OUT);
+        assert_eq!(turn.session_id.as_deref(), Some("session-1"));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

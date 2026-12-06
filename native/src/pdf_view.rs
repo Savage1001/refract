@@ -980,6 +980,7 @@ mod tests {
             }
             .into(),
             pdf: (!broken).then_some(pdf),
+            cancelled: false,
         })
     }
 

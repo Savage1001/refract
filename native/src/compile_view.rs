@@ -226,6 +226,11 @@ impl Library {
         }
     }
 
+    fn cancel_build(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_build();
+        cx.notify();
+    }
+
     fn request_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.build_task.is_none()
             && let Some(selection) = &mut self.selection
@@ -249,13 +254,17 @@ impl Library {
         let build = &selection.build;
         let compiling = self.build_task.is_some();
         let retained = build.preview.has_content();
-        let failure =
-            !compiling && !build.queued && build.outcome.is_some() && build.pdf().is_none();
+        let cancelled = matches!(&build.outcome, Some(Ok(result)) if result.cancelled);
+        let failure = !compiling
+            && !cancelled
+            && !build.queued
+            && build.outcome.is_some()
+            && build.pdf().is_none();
         let compile_label = if compiling {
             "Compiling…"
         } else if build.pdf().is_some() {
             "Compiled"
-        } else if build.outcome.is_some() {
+        } else if build.outcome.is_some() && !cancelled {
             "Errors"
         } else {
             "Compile"
@@ -368,6 +377,17 @@ impl Library {
                             )
                             .child(compile_label),
                     )
+                    .when(compiling, |toolbar| {
+                        toolbar.child(
+                            preview_button("cancel-compile", true, palette, cx, Self::cancel_build)
+                                .px(px(10.))
+                                .text_size(px(12.))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Cancel compilation").build(window, cx)
+                                })
+                                .child("Cancel"),
+                        )
+                    })
                     .children(
                         self.pdf_controls(
                             &build.preview,
@@ -613,6 +633,7 @@ mod tests {
             exit_code: Some(0),
             log: "Fixture build output".into(),
             pdf: Some(pdf),
+            cancelled: false,
         })
     }
 
@@ -683,5 +704,48 @@ mod tests {
                 .unwrap()
                 .contains("New draft")
         );
+    }
+
+    #[gpui::test]
+    fn cancel_control_stops_a_running_build(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let (cancel, release) = cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                let held = view.hold_test_build(cx);
+                cx.notify();
+                held
+            })
+        });
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("cancel-compile")
+            .expect("a Cancel control should be visible while compiling");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cancel.load(Ordering::Relaxed));
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                view.build_task = None;
+                release.close();
+            })
+        });
+        cx.run_until_parked();
     }
 }

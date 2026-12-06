@@ -23,6 +23,47 @@ use std::{
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Total bound on one provider turn, and the longest silence (no provider
+/// messages or events) tolerated within it. Both are generous backstops
+/// against a hung CLI; user cancellation is checked first and unchanged.
+const TURN_TOTAL_TIMEOUT: Duration = Duration::from_secs(3600);
+const TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Wall-clock deadline for a provider turn: expires after `total`, or after
+/// `idle` without observed activity, whichever comes first.
+pub(super) struct TurnDeadline {
+    started: Instant,
+    last_activity: Instant,
+    total: Duration,
+    idle: Duration,
+}
+
+impl TurnDeadline {
+    pub(super) fn new(total: Duration, idle: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_activity: now,
+            total,
+            idle,
+        }
+    }
+
+    pub(super) fn observe(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    pub(super) fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= self.total
+            || now.saturating_duration_since(self.last_activity) >= self.idle
+    }
+}
+
+impl Default for TurnDeadline {
+    fn default() -> Self {
+        Self::new(TURN_TOTAL_TIMEOUT, TURN_IDLE_TIMEOUT)
+    }
+}
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 const OUTGOING_LIMIT: usize = 8 * 1024 * 1024;
 const CANCELLED: &str = "Assistant operation cancelled.";
@@ -257,18 +298,21 @@ impl Connection {
         self.send(Outgoing::Request(request))
     }
 
-    fn poll(&self, deadline: Option<Instant>) -> Result<Option<CodexMessage>, String> {
+    /// Poll once. The bool reports any provider activity, including a server
+    /// request that was denied here and therefore surfaces as no message, so
+    /// turn idle deadlines are not tripped by ongoing protocol exchanges.
+    fn poll(&self, deadline: Option<Instant>) -> Result<(bool, Option<CodexMessage>), String> {
         let wait = deadline.map_or(CANCEL_POLL, |deadline| {
             CANCEL_POLL.min(deadline.saturating_duration_since(Instant::now()))
         });
         match self.incoming.recv_timeout(wait) {
             Ok(Incoming::Message(CodexMessage::ServerRequest(request))) => {
                 self.send(Outgoing::Denial(request))?;
-                Ok(None)
+                Ok((true, None))
             }
-            Ok(Incoming::Message(message)) => Ok(Some(message)),
+            Ok(Incoming::Message(message)) => Ok((true, Some(message))),
             Ok(Incoming::Invalid(error)) => Err(error),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Timeout) => Ok((false, None)),
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
                 Err("Codex app server stopped".into())
             }
@@ -286,7 +330,7 @@ impl Connection {
             if cancelled(cancel) {
                 return Err(CANCELLED.into());
             }
-            if let Some(CodexMessage::Reply { id, result }) = self.poll(Some(deadline))?
+            if let Some(CodexMessage::Reply { id, result }) = self.poll(Some(deadline))?.1
                 && id == request_id
             {
                 return result.map_err(|error| error.message);
@@ -303,6 +347,26 @@ fn run_connection(
     cancel: &AtomicBool,
     session_id: &mut Option<String>,
     update: &mut impl FnMut(CodexUpdate<'_>),
+) -> Result<String, String> {
+    run_connection_with_deadline(
+        connection,
+        cwd,
+        request,
+        cancel,
+        session_id,
+        update,
+        TurnDeadline::default(),
+    )
+}
+
+fn run_connection_with_deadline(
+    connection: &Connection,
+    cwd: &str,
+    request: CodexTurnRequest<'_>,
+    cancel: &AtomicBool,
+    session_id: &mut Option<String>,
+    update: &mut impl FnMut(CodexUpdate<'_>),
+    deadline: TurnDeadline,
 ) -> Result<String, String> {
     let images = request
         .images
@@ -348,7 +412,7 @@ fn run_connection(
         request.options.reasoning_effort,
     ))?;
     let mut turn = TurnState::default();
-    let result = run_turn(connection, &thread, &mut turn, cancel, update);
+    let result = run_turn_with_deadline(connection, &thread, &mut turn, cancel, update, deadline);
     if turn.outcome.is_some() {
         unsubscribe(connection, &thread);
     }
@@ -394,12 +458,13 @@ impl TurnState {
     }
 }
 
-fn run_turn(
+fn run_turn_with_deadline(
     connection: &Connection,
     thread_id: &str,
     turn: &mut TurnState,
     cancel: &AtomicBool,
     update: &mut impl FnMut(CodexUpdate<'_>),
+    mut deadline: TurnDeadline,
 ) -> Result<String, String> {
     let startup_deadline = Instant::now() + RPC_TIMEOUT;
     let mut stop_deadline = None;
@@ -431,15 +496,20 @@ fn run_turn(
             };
         } else if !started && Instant::now() >= startup_deadline {
             return Err("Codex turn/start timed out".into());
+        } else if deadline.expired(Instant::now()) {
+            return Err("Codex turn timed out".into());
         }
-        let deadline = stop_deadline.or((!started).then_some(startup_deadline));
-        let message = connection.poll(deadline).map_err(|error| {
+        let poll_deadline = stop_deadline.or((!started).then_some(startup_deadline));
+        let (active, message) = connection.poll(poll_deadline).map_err(|error| {
             if stopping || cancelled(cancel) {
                 CANCELLED.into()
             } else {
                 error
             }
         })?;
+        if active {
+            deadline.observe();
+        }
         match message {
             Some(CodexMessage::Reply {
                 id: TURN_REQUEST,
@@ -485,22 +555,28 @@ fn unsubscribe(connection: &Connection, thread_id: &str) {
     let mut replied = false;
     while Instant::now() < deadline && !(closed && replied) {
         match connection.poll(Some(deadline)) {
-            Ok(Some(CodexMessage::Reply {
-                id: UNSUBSCRIBE_REQUEST,
-                result: Ok(result),
-            })) => {
+            Ok((
+                _,
+                Some(CodexMessage::Reply {
+                    id: UNSUBSCRIBE_REQUEST,
+                    result: Ok(result),
+                }),
+            )) => {
                 replied = true;
                 closed |= result.status.as_deref() == Some("notLoaded");
             }
-            Ok(Some(CodexMessage::Notification(event)))
+            Ok((_, Some(CodexMessage::Notification(event))))
                 if event.thread_id.as_deref() == Some(thread_id) =>
             {
                 closed |= matches!(event.kind, CodexEventKind::ThreadClosed);
             }
-            Ok(Some(CodexMessage::Reply {
-                id: UNSUBSCRIBE_REQUEST,
-                result: Err(_),
-            }))
+            Ok((
+                _,
+                Some(CodexMessage::Reply {
+                    id: UNSUBSCRIBE_REQUEST,
+                    result: Err(_),
+                }),
+            ))
             | Err(_) => return,
             _ => {}
         }
@@ -700,6 +776,69 @@ mod tests {
         assert_eq!(session.as_deref(), Some("thread-1"));
         assert_eq!(error, CANCELLED);
         assert!(methods(requests).contains(&"turn/interrupt".to_owned()));
+    }
+
+    #[test]
+    fn a_handled_server_request_counts_as_activity_and_is_denied() {
+        let (connection, requests) =
+            fixture("{\"id\":\"approval\",\"method\":\"item/requestApproval\"}\n");
+        let (active, message) = connection.poll(None).unwrap();
+        assert!(active);
+        assert!(message.is_none());
+        assert_eq!(methods(requests), ["deny"]);
+    }
+
+    #[test]
+    fn turn_deadline_expires_on_total_or_idle_and_resets_on_activity() {
+        let now = Instant::now();
+        let mut by_idle = TurnDeadline::new(Duration::from_secs(3600), Duration::from_millis(50));
+        by_idle.last_activity = now - Duration::from_millis(100);
+        assert!(by_idle.expired(now));
+        let mut by_total = TurnDeadline::new(Duration::from_millis(50), Duration::from_secs(3600));
+        by_total.started = now - Duration::from_millis(100);
+        assert!(by_total.expired(now));
+        let mut fresh = TurnDeadline::new(Duration::from_secs(3600), Duration::from_secs(600));
+        assert!(!fresh.expired(Instant::now()));
+        fresh.last_activity = Instant::now() - Duration::from_secs(601);
+        fresh.observe();
+        assert!(!fresh.expired(Instant::now()));
+    }
+
+    #[test]
+    fn a_hung_turn_times_out_and_keeps_its_session() {
+        let (events, incoming) = mpsc::sync_channel(16);
+        let (outgoing, requests) = mpsc::sync_channel(16);
+        let connection = Connection { incoming, outgoing };
+        // Keep the sender alive so the channel stays open and silent, like a
+        // hung CLI that acknowledged the turn and then produced nothing.
+        let _held_open = &events;
+        for wire in [
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+        ] {
+            let mut messages = CodexMessages::new(wire.as_bytes());
+            while let Some(message) = messages.read_next().unwrap() {
+                events.send(Incoming::Message(message)).unwrap();
+            }
+        }
+        let mut session = None;
+        let start = Instant::now();
+        let error = run_connection_with_deadline(
+            &connection,
+            "test-project",
+            request(),
+            &AtomicBool::new(false),
+            &mut session,
+            &mut |_| {},
+            TurnDeadline::new(Duration::from_secs(30), Duration::from_millis(150)),
+        )
+        .unwrap_err();
+        assert_eq!(error, "Codex turn timed out");
+        assert_eq!(session.as_deref(), Some("thread-1"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(methods(requests).contains(&"turn/start".to_owned()));
     }
 
     #[test]

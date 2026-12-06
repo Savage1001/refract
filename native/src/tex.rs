@@ -37,6 +37,9 @@ const SYNC_FILES: [&str; 4] = [
     "main.synctex.gz(busy)",
 ];
 const BUILD_LOG_LIMIT: usize = 250_000;
+/// Upper bound on bytes scanned for `\bibdata` in an aux file, matching the
+/// 8 MiB recorder limit: a larger aux is not simple, and the scan stops there.
+const AUX_SCAN_LIMIT: usize = 8 * 1024 * 1024;
 const THUMBNAIL_PDF_LIMIT: u64 = 64 * 1024 * 1024;
 const IN_MEMORY_PDF_LIMIT: u64 = 128 * 1024 * 1024;
 const PASS_OUTPUTS: [&str; 3] = ["main.pdf", "main.log", "main.fls"];
@@ -67,6 +70,7 @@ pub struct BuildResult {
     pub log: String,
     pub pdf: Option<PathBuf>,
     pub cached: bool,
+    pub cancelled: bool,
 }
 
 impl Project {
@@ -433,6 +437,11 @@ fn build(
         if let (Some(key), Ok(build)) = (key, result.as_ref()) {
             build_cache::record(dir, &output, settings, key, build, cancel);
         }
+    } else if result.is_err() {
+        // Cleanup after a failed step is best-effort: a partial PDF another
+        // process holds open must not mask the original error (for example a
+        // step timeout) with a sharing violation.
+        let _ = remove_outputs(&output, SYNC_FILES.into_iter().chain(["main.pdf"]));
     } else {
         remove_outputs(&output, SYNC_FILES.into_iter().chain(["main.pdf"]))?;
     }
@@ -483,6 +492,7 @@ fn execute_build(
             log: String::new(),
             pdf: None,
             cached: false,
+            cancelled: false,
         },
     };
     let first_pass_ok = build.latex(dir, settings.engine)?;
@@ -536,6 +546,7 @@ fn execute_build(
     }
     if cancel.load(Ordering::Relaxed) {
         build.result.exit_code = None;
+        build.result.cancelled = true;
         build.result.log.push_str("\nCompilation cancelled.");
         return Ok(build.result);
     }
@@ -585,6 +596,9 @@ where
         self.environment.apply(&mut command);
         let output = (self.runner)(command, self.cancel)?;
         self.result.exit_code = output.code;
+        if self.cancel.load(Ordering::Relaxed) && output.code.is_none() {
+            self.result.cancelled = true;
+        }
         self.result.log.push('\n');
         self.result.log.push_str(&output.log);
         let mut trim = self.result.log.len().saturating_sub(BUILD_LOG_LIMIT);
@@ -852,12 +866,19 @@ fn inspect_aux(path: &Path) -> io::Result<AuxInfo> {
     let mut sample = Vec::new();
     let mut buffer = [0u8; 8192];
     let mut carry = 0;
+    let mut scanned = 0usize;
     let mut bibliography = false;
     loop {
-        let read = file.read(&mut buffer[carry..])?;
+        let budget = AUX_SCAN_LIMIT - scanned;
+        if budget == 0 {
+            break;
+        }
+        let chunk = budget.min(buffer.len() - carry);
+        let read = file.read(&mut buffer[carry..carry + chunk])?;
         if read == 0 {
             break;
         }
+        scanned += read;
         let keep = read.min(AUX_LIMIT + 1 - sample.len());
         sample.extend_from_slice(&buffer[carry..carry + keep]);
         let end = carry + read;
@@ -1135,6 +1156,7 @@ fn cancelled_build() -> BuildResult {
         log: "Compilation cancelled.".into(),
         pdf: None,
         cached: false,
+        cancelled: true,
     }
 }
 

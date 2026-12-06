@@ -6,7 +6,7 @@ Task IDs: **RF-001** through **RF-037** have been allocated. Next task ID: **RF-
 
 Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audit; each entry is owned by its own PR thread and stays unchecked until that PR lands. (Originally reserved as RF-032…RF-036, renumbered +1 after #262 landed RF-032 first; scopes unchanged.)
 
-- [ ] **RF-033** Liveness: wall-clock timeouts for LaTeX/biber/bibtex steps and provider turns (Codex `turn/start`, OpenCode run), a visible compile Cancel control, raster cancellation, and a byte cap on the uncancellable `inspect_aux` scan.
+- [x] **RF-033** Liveness: wall-clock timeouts for LaTeX/biber/bibtex steps and provider turns (Codex `turn/start`, OpenCode run), a visible compile Cancel control, raster cancellation, and a byte cap on the uncancellable `inspect_aux` scan. TeX steps time out per step, provider turns have total/idle deadlines, the compile pane shows Cancel while building, and the aux scan stops at 8 MiB; raster cancellation remains a follow-up.
 - [ ] **RF-034** Unix credential parity: move Codex account tokens out of plaintext JSON (`0600` only) into the OS keychain/Secret Service like Windows DPAPI, and zeroize MCP/catalog secrets.
 - [x] **RF-035** Snapshot integrity: verify the version manifest digest and manifest↔ZIP entry-set equality on open/restore before any mutation. `open_version` now recomputes the v2 digest from archive contents and rejects tampered/extra/missing entries before restore; legacy manifests without a digest keep working.
 - [ ] **RF-036** Restore crash windows: journal the comment-persist step in single-file and whole-project restore, make per-project startup recovery non-fatal with a user-visible notice.
