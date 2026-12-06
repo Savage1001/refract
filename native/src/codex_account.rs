@@ -283,7 +283,7 @@ impl CodexConnection {
 /// problems, whatever kind the underlying filesystem error had; keep them
 /// out of the typed AuthRequired setup classification.
 fn storage_error(error: io::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, error)
+    io::Error::other(error)
 }
 
 fn auth_error(error: oauth::Error) -> io::Error {
