@@ -336,6 +336,15 @@ mod tests {
 
     #[gpui::test]
     fn grid_thumbnail_stays_at_the_top_when_a_project_title_wraps(cx: &mut TestAppContext) {
+        assert_grid_icon_alignment(cx, true);
+    }
+
+    #[gpui::test]
+    fn grid_placeholder_stays_at_the_top_when_a_project_title_wraps(cx: &mut TestAppContext) {
+        assert_grid_icon_alignment(cx, false);
+    }
+
+    fn assert_grid_icon_alignment(cx: &mut TestAppContext, with_preview: bool) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let short = create_project(&projects, "Short title").unwrap();
@@ -344,17 +353,19 @@ mod tests {
             "A long project title that wraps across several lines in the project grid",
         )
         .unwrap();
-        let pdf = STANDARD
-            .decode(
-                include_str!("../../test/fixtures/parity-document.pdf.b64")
-                    .lines()
-                    .collect::<String>(),
-            )
-            .unwrap();
-        for project in [&short, &long] {
-            let build = projects.join(&project.id).join(".refract-build");
-            fs::create_dir(&build).unwrap();
-            fs::write(build.join("main.pdf"), &pdf).unwrap();
+        if with_preview {
+            let pdf = STANDARD
+                .decode(
+                    include_str!("../../test/fixtures/parity-document.pdf.b64")
+                        .lines()
+                        .collect::<String>(),
+                )
+                .unwrap();
+            for project in [&short, &long] {
+                let build = projects.join(&project.id).join(".refract-build");
+                fs::create_dir(&build).unwrap();
+                fs::write(build.join("main.pdf"), &pdf).unwrap();
+            }
         }
         let entries = load_project_thumbnails(
             &projects,
@@ -362,7 +373,7 @@ mod tests {
             &HashMap::new(),
             &AtomicBool::new(false),
         );
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), if with_preview { 2 } else { 0 });
 
         cx.update(initialize_app);
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -383,7 +394,12 @@ mod tests {
             let short_title = window.find(format!("project-title/{}", short.id)).bounds();
             let long_title = window.find(format!("project-title/{}", long.id)).bounds();
             assert!(long_title.size.height > short_title.size.height);
-            assert_eq!(short_icon.size, size(px(44.), px(60.)));
+            let expected_size = if with_preview {
+                size(px(44.), px(60.))
+            } else {
+                size(px(40.), px(50.))
+            };
+            assert_eq!(short_icon.size, expected_size);
             assert_eq!(short_icon.size, long_icon.size);
             assert_eq!(short_icon.top(), long_icon.top());
         });

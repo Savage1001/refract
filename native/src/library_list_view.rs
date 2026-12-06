@@ -568,8 +568,7 @@ impl Library {
             .map(|morph| ProjectCardContent::new(morph, show_date, folder_expanded.is_some()));
         let vertical = transition.map_or(if grid { 1. } else { 0. }, |morph| morph.vertical);
         let thumbnail = self.thumbnails.image(&project.id, vertical, palette);
-        let has_thumbnail = thumbnail.is_some();
-        let icon_height = if has_thumbnail {
+        let icon_height = if thumbnail.is_some() {
             48. + 12. * vertical
         } else {
             50.
@@ -650,7 +649,7 @@ impl Library {
                             .id(SharedString::from(format!("project-icon/{}", project.id)))
                             .test_support()
                             .flex_none()
-                            .when(has_thumbnail && !resting_list, |icon| icon.self_start())
+                            .when(!resting_list, |icon| icon.self_start())
                             .child(project_icon),
                     )
                     .child(
