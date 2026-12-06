@@ -3,15 +3,15 @@ use crate::deleted_projects_view::{
     recovery_button, recovery_details, recovery_empty, recovery_footer, recovery_list,
     recovery_row, recovery_title,
 };
-use chrono::Local;
+use chrono::{Local, Utc};
 use gpui::{
     App, Context, FocusHandle, KeyBinding, KeyDownEvent, WeakEntity, Window, actions, div,
     prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::{
-    DeletedEntry, ProjectEntryKind, ProjectFilePath, list_deleted_entries, project_tree,
-    restore_deleted_entry, trash_project_entry,
+    DeletedEntry, ProjectEntryKind, ProjectFilePath, list_deleted_entries, list_deleted_entries_with_expiry,
+    project_tree, restore_deleted_entry, trash_project_entry,
 };
 use std::{cell::RefCell, io, rc::Rc};
 
@@ -37,6 +37,7 @@ pub(super) struct DeletedFilesDialog {
     busy: bool,
     error: Option<String>,
     notice: Option<String>,
+    expired: usize,
 }
 
 struct RestoredEntry {
@@ -265,6 +266,7 @@ impl Library {
             busy: true,
             error: None,
             notice: None,
+            expired: 0,
         }));
         self.deleted_files_dialog = Some(state.clone());
         let library = cx.weak_entity();
@@ -298,7 +300,7 @@ impl Library {
         let dir = self.projects_dir.clone();
         let load = cx
             .background_executor()
-            .spawn(async move { list_deleted_entries(&dir, &project) });
+            .spawn(async move { list_deleted_entries_with_expiry(&dir, &project) });
         cx.spawn_in(window, async move |library, cx| {
             let items = load.await;
             let _ = library.update_in(cx, |library, window, cx| {
@@ -312,7 +314,10 @@ impl Library {
                 let mut state = state.borrow_mut();
                 state.busy = false;
                 match items {
-                    Ok(items) => state.replace_items(items, cx),
+                    Ok((items, expired)) => {
+                        state.expired = expired;
+                        state.replace_items(items, cx)
+                    }
                     Err(error) => {
                         state.error = Some(format!("Couldn’t load deleted files. {error}"))
                     }
@@ -483,7 +488,7 @@ fn deleted_files_contents(
         } else {
             list.child(recovery_empty(
                 "No deleted files",
-                "Deleted files and folders from this project appear here.",
+                "Deleted files and folders from this project appear here for up to 30 days.",
                 palette,
             ))
         }
@@ -506,12 +511,19 @@ fn deleted_files_contents(
                         ),
                         None => kind.to_owned(),
                     };
+                    let remaining = record.days_remaining(Utc::now()).map(|days| {
+                        if days == 1 {
+                            "1 day remaining".to_owned()
+                        } else {
+                            format!("{days} days remaining")
+                        }
+                    });
                     let icon = match record.kind() {
                         ProjectEntryKind::File => "refract/preview.svg",
                         ProjectEntryKind::Folder => "refract/folder.svg",
                     };
                     recovery_row(record.id.clone(), icon, palette)
-                        .child(recovery_details(name, detail, None, palette))
+                        .child(recovery_details(name, detail, remaining, palette))
                         .child(recovery_button(
                             "restore",
                             "Restore",
@@ -547,6 +559,15 @@ fn deleted_files_contents(
                 .map(|error| div().text_color(rgb(palette.warning)).child(error)),
         )
         .children(state.notice.clone())
+        .children((state.expired > 0).then(|| {
+            format!(
+                "{} deleted item{} expired after {} days and {} removed.",
+                state.expired,
+                if state.expired == 1 { "" } else { "s" },
+                refract_native::retention::DELETED_RETENTION.num_days(),
+                if state.expired == 1 { "was" } else { "were" }
+            )
+        }))
         .child(recovery_footer(palette).child(recovery_button(
             "close",
             "Close",

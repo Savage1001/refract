@@ -489,12 +489,39 @@ impl Library {
             })
             .gap(px(20.))
             .child(tool_heading("Versions"));
+        let retention_notice = match (selection.pruned_versions, selection.removed_orphan_archives)
+        {
+            (0, 0) => None,
+            (pruned, orphans) => {
+                let mut parts = Vec::new();
+                if pruned > 0 {
+                    parts.push(format!(
+                        "removed {pruned} older version{} beyond the newest {}",
+                        if pruned == 1 { "" } else { "s" },
+                        refract_native::retention::VERSION_HISTORY_LIMIT
+                    ));
+                }
+                if orphans > 0 {
+                    parts.push(format!(
+                        "cleaned up {orphans} orphaned archive{}",
+                        if orphans == 1 { "" } else { "s" }
+                    ));
+                }
+                Some(format!("Retention {}.", parts.join(" and ")))
+            }
+        };
         let list = div()
             .id("version-list")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
         pane.children(selection.restore_error.clone())
+            .children(retention_notice.map(|notice| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .child(notice)
+            }))
             .child(match &selection.versions {
                 None => list.child("Loading versions…"),
                 Some(Err(error)) => list.child(format!("Couldn’t load version history: {error}")),
