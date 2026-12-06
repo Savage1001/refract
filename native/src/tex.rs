@@ -633,7 +633,7 @@ fn execute_build(
         || !(aux.single_pass_candidate || warm.is_some())
         || !first_pass_complete(dir, output, settings.engine, &build.result.log, warm);
     let minimum_additional = usize::from(second_pass) + usize::from(bibliography);
-    let mut previous_digest = reference_digest(dir, output, settings.engine);
+    let mut previous_digest = reference_digest(output);
     let mut stable = false;
     let mut additional_passes = 0usize;
     let mut latex_passes = 1usize;
@@ -650,7 +650,7 @@ fn execute_build(
         }
         additional_passes += 1;
         latex_passes += 1;
-        let current_digest = reference_digest(dir, output, settings.engine);
+        let current_digest = reference_digest(output);
         stable = current_digest.is_some() && current_digest == previous_digest;
         if current_digest.is_some() {
             previous_digest = current_digest;
@@ -933,9 +933,17 @@ fn draft_root_is_safe(root: &Path) -> bool {
     // The wrapper path reaches \input through a \readline token, so any
     // character TeX tokenizes specially in a file name breaks it. Such
     // names compile without draft mode instead.
-    tool_path(root)
-        .to_str()
-        .is_some_and(|source| !source.contains(['%', '{', '}', '#', '\r', '\n']))
+    let Some(source) = tool_path(root).to_str() else {
+        return false;
+    };
+    // On Windows backslashes are path separators (converted by the
+    // wrapper); elsewhere a literal backslash in a directory name would
+    // be tokenized as a control sequence and rewritten to '/'.
+    #[cfg(not(windows))]
+    if source.contains('\\') {
+        return false;
+    }
+    !source.contains(['%', '{', '}', '#', '\r', '\n'])
 }
 
 fn write_draft_wrapper(output: &Path, root: &Path) -> io::Result<()> {
@@ -1116,10 +1124,45 @@ impl ReferenceFiles {
     }
 }
 
-fn reference_digest(dir: &Path, output: &Path, engine: LatexEngine) -> Option<blake3::Hash> {
-    recorded_pass(dir, output, engine)
-        .and_then(|pass| ReferenceFiles::read(output, pass.lists))
-        .map(|reference| reference.digest)
+fn reference_digest(output: &Path) -> Option<blake3::Hash> {
+    // Digest the reference files a pass actually left behind, whether or
+    // not the recorder output is simple enough for the warm/single-pass
+    // trust checks in recorded_pass (hyperref's main.out, for example,
+    // makes recorded_pass return None). Stabilization is only ever used
+    // to stop looping, never to skip the minimum passes.
+    let mut lists = [false; CONTENT_LISTS.len()];
+    for (present, name) in lists.iter_mut().zip(CONTENT_LISTS) {
+        match output.join(name).symlink_metadata() {
+            Ok(_) => *present = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    let base = ReferenceFiles::read(output, lists)?.digest;
+    // Hyperref reads the previous pass's main.out back to build PDF
+    // outlines, so it lags the aux by one pass: an aux-stable pass whose
+    // .out still changed produced outlines from the older .out, and only
+    // the next pass would fix them. Fold .out into the digest when present.
+    match output.join("main.out").symlink_metadata() {
+        Ok(_) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(base.as_bytes());
+            let mut file = build_file(&output.join("main.out")).ok()?;
+            let mut remaining = 4 * 1024 * 1024u64;
+            let mut chunk = [0; 8192];
+            loop {
+                let count = file.read(&mut chunk).ok()?;
+                if count == 0 {
+                    break;
+                }
+                remaining = remaining.checked_sub(count as u64)?;
+                hasher.update(&chunk[..count]);
+            }
+            Some(hasher.finalize())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(base),
+        Err(_) => None,
+    }
 }
 
 fn first_pass_complete(

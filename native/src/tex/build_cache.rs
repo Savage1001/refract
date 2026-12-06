@@ -518,8 +518,15 @@ fn resolve_bibliography_input(
             variants.push(format!("{name}{extension}"));
         }
     }
+    // BibTeX runs in the output directory and searches BSTINPUTS (`.`
+    // first) for styles; only BIBINPUTS gets the project directory, so a
+    // project-root .bst is never the file BibTeX read and must not be
+    // stamped in its place. Styles resolve from the output directory or
+    // the distribution roots below, else they stay unverifiable.
     let bases: Vec<PathBuf> = if Path::new(&name).is_absolute() {
         vec![PathBuf::new()]
+    } else if style {
+        vec![output.to_path_buf()]
     } else {
         vec![dir.to_path_buf(), output.to_path_buf()]
     };
@@ -533,7 +540,8 @@ fn resolve_bibliography_input(
     }
     // BIBINPUTS includes the project directory recursively (dir//), so a
     // bare name may live in a nested folder. Accept only a unique match.
-    if !Path::new(&name).is_absolute() {
+    // Styles skip this search: the project directory is not in BSTINPUTS.
+    if !style && !Path::new(&name).is_absolute() {
         let mut leaves = Vec::new();
         if let Ok(entries) = read_project_entries(dir, "") {
             collect_project_leaves(&entries, &mut leaves);

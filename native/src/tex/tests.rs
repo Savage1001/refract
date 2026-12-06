@@ -406,6 +406,48 @@ fn loops_until_rerun_warnings_clear_and_stops_at_the_pass_cap() {
         .unwrap();
     assert_eq!(passes, MAX_LATEX_PASSES);
     assert!(result.pdf.is_some());
+
+    // An extra recorder OUTPUT (hyperref's main.out) makes recorded_pass
+    // return None, but the loop must still stop at the fixed point instead
+    // of running to the cap under a persistent warning. main.out lags the
+    // aux by a pass: it changes on the second pass and stabilizes on the
+    // third, so the loop owes that third pass even though the aux was
+    // already stable after the second.
+    let project = Fixture::new();
+    let mut passes = 0;
+    let result = project
+        .build(&AtomicBool::new(false), |_, _| {
+            passes += 1;
+            fs::write(
+                project.output.join("main.aux"),
+                "\\relax\n\\newlabel{s}{{1}{1}}\n\\gdef \\@abspage@last{1}\n",
+            )?;
+            fs::write(
+                project.output.join("main.out"),
+                format!("bookmarks-v{}", passes.min(2)),
+            )?;
+            fs::write(
+                project.output.join("main.fls"),
+                "INPUT main.tex\nOUTPUT .refract-build/main.aux\nOUTPUT .refract-build/main.out\n",
+            )?;
+            fs::write(project.output.join("main.synctex.gz"), "Sync data")?;
+            fs::write(project.output.join("main.log"), "Build log")?;
+            fs::write(project.output.join("main.pdf"), b"%PDF-fixture")?;
+            Ok(success(
+                "LaTeX Warning: Rerun to get cross-references right.",
+            ))
+        })
+        .unwrap();
+    assert_eq!(passes, 3);
+    assert!(result.pdf.is_some());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn draft_roots_with_literal_backslashes_are_unsafe_off_windows() {
+    assert!(draft_root_is_safe(Path::new("/tmp/paper/main.tex")));
+    assert!(!draft_root_is_safe(Path::new("/tmp/pa\\per/main.tex")));
+    assert!(!draft_root_is_safe(Path::new("/tmp/paper/re%port.tex")));
 }
 
 #[test]
@@ -434,6 +476,11 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
                             "\\relax\n\\gdef \\@abspage@last{1}\n"
                         };
                         fs::write(fixture.output.join("main.aux"), aux)?;
+                        if bibliography == "bibtex" {
+                            // BibTeX runs in the output directory, which is
+                            // where its `.` BSTINPUTS entry finds the style.
+                            fs::write(fixture.output.join("local.bst"), "bst v1")?;
+                        }
                         if bibliography == "biber" {
                             fs::write(
                                 fixture.output.join("main.bcf"),
@@ -471,6 +518,20 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
         let third = compile(true, &mut runs);
         assert!(!third.cached, "{bibliography} build ignored a .bib change");
         assert!(!runs.is_empty());
+        if bibliography == "bibtex" {
+            // The style BibTeX reads lives in the output directory; changing
+            // only that copy must invalidate (a project-first resolution
+            // would keep reusing the cached build here).
+            runs.clear();
+            fs::write(
+                fixture.output.join("local.bst"),
+                "bst v2 with a different length",
+            )
+            .unwrap();
+            let fourth = compile(true, &mut runs);
+            assert!(!fourth.cached, "build ignored an output .bst change");
+            assert!(!runs.is_empty());
+        }
     }
 }
 
@@ -505,7 +566,9 @@ fn toc_tampering_and_same_size_pdf_replacement_invalidate_reuse() {
     fs::write(fixture.output.join("main.toc"), "Tampered contents").unwrap();
     assert!(!compile(true).cached);
     assert!(compile(false).cached);
-    // Same length, different bytes: only the content hash can tell.
+    // Same length, different bytes: the replacement must miss. (Rewriting
+    // also moves the stamp times, so this does not isolate the content
+    // hash; it proves same-size replacements are never reused.)
     let pdf = fixture.output.join("main.pdf");
     let mut replaced = fs::read(&pdf).unwrap();
     replaced[10] = b'X';
