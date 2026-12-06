@@ -38,7 +38,7 @@ Versions lists existing and newly captured snapshots. Refract captures a snapsho
 
 When opening a project, the preview retries cleanup of temporary restore data recorded by earlier releases. It shows a notice if a stage still contains data that could not be verified or removed.
 
-From the repository root, use stable Rust and the platform’s GPUI build dependencies. On Windows, use the MSVC toolchain. On macOS, use an Apple Silicon Mac and the arm64 toolchain. Running the binary opens a desktop window.
+From the repository root, use the pinned Rust toolchain in `../rust-toolchain.toml` and the platform’s GPUI build dependencies. rustup selects that toolchain automatically for commands run from the repository root or below, so plain `cargo` is correct — do not add `+stable`. On Windows, use the MSVC toolchain. On macOS, use an Apple Silicon Mac and the arm64 toolchain. Running the binary opens a desktop window.
 
 ```sh
 cargo build --locked --manifest-path native/Cargo.toml
@@ -75,14 +75,16 @@ Run the project-library tests without building GPUI or opening a window.
 cargo test --locked --no-default-features --manifest-path native/Cargo.toml
 ```
 
-Add `--features latex-syntax` to include the native lexer tests. To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`.
+Add `--features latex-syntax` to include the native lexer tests. To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.
 
 On macOS and Linux, add `--features portable-pdf` to exercise PDF rasterization without opening a window.
 
 The Windows job runs the native dependency helper on a fresh CI profile and verifies that the compiler finds the checksum-verified TinyTeX and SyncTeX install automatically. It runs the helper again to check reuse of the existing installation. The macOS job builds the helper and runs its fixture tests.
 
-The Windows CI job also exercises keyboard navigation through GPUI's simulated platform, using a temporary profile.
+The Windows CI job also exercises keyboard navigation through GPUI's simulated platform, using a temporary profile. The GPUI tests live in the binary crate behind the `ui-tests` feature, and a plain `cargo test` silently skips all of them (the binary has 31 tests without the feature and 102 with it, at the time of writing) while still reporting success — the feature is required to run them:
 
 ```sh
 cargo test --locked --bin refract-native --features ui-tests --manifest-path native/Cargo.toml
 ```
+
+CI also lints every feature set above with Clippy (`-D warnings`; see `../.github/workflows/native-windows.yml`) and checks the crate graph with the pinned `cargo-deny`/`cargo-about` tools in `../.github/workflows/supply-chain.yml`. Regenerate `licenses/THIRD-PARTY-NOTICES.txt` with the command in its header whenever `Cargo.lock` changes.

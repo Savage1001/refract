@@ -1307,6 +1307,9 @@ impl Library {
         self.change_chat_sidebar(drag.id(), action, cx);
     }
 
+    // GPUI render helper: the row, pane, clock, and window pieces it paints
+    // with are all supplied by the one parent render pass.
+    #[allow(clippy::too_many_arguments)]
     fn conversation_row(
         &self,
         pane: &ConversationPane,
@@ -1690,6 +1693,9 @@ impl Library {
         )
     }
 
+    // GPUI render helper: layout inputs come straight from the parent
+    // render pass, so a parameter struct would add churn without reuse.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn conversation_pane(
         &self,
         selection: &Selection,

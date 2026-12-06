@@ -10,6 +10,7 @@ on:
       # A VERSION merge is the release commit; run the required suite on
       # that exact main SHA so release gating can verify it.
       - VERSION
+      - rust-toolchain.toml
       - .github/workflows/native-linux-packages.yml
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - scripts/native-linux/**
       - scripts/release_gate.py
       - native/**
+      - rust-toolchain.toml
       - VERSION
       - resources/logo.png
       - resources/fonts/Inter-OFL.txt
@@ -51,16 +53,19 @@ jobs:
       - name: Verify ChatGPT account setup
         working-directory: native
         run: |
-          cargo +stable test --locked --no-default-features --features codex-account --lib codex_account::
-          cargo +stable test --locked --no-default-features --features codex-account --lib managed_codex::
-          cargo +stable test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
+          cargo test --locked --no-default-features --features codex-account --lib codex_account::
+          cargo test --locked --no-default-features --features codex-account --lib managed_codex::
+          cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
       - name: Verify TeX process cleanup
         working-directory: native
-        run: cargo +stable test --locked --no-default-features --features codex-account --lib tex::process::tests::a_query_finishes_when_a_descendant_inherits_the_output_pipe -- --exact
+        run: cargo test --locked --no-default-features --features codex-account --lib tex::process::tests::a_query_finishes_when_a_descendant_inherits_the_output_pipe -- --exact
 
   build:
     runs-on: ubuntu-24.04
-    container: rust:bookworm
+    # Pinned to the rust-toolchain.toml release and digest (RF-044), not the
+    # floating rust:bookworm tag: the Debian 12 baseline stays, the compiler
+    # version does not drift underneath it.
+    container: rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
     timeout-minutes: 45
     env:
       CARGO_PROFILE_RELEASE_STRIP: symbols

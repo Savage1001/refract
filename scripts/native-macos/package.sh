@@ -39,6 +39,9 @@ mkdir -p "$contents/MacOS" "$resources/licenses" "$stage/scripts" "$stage/Refrac
 install -m755 "$app_binary" "$contents/MacOS/Refract"
 install -m755 "$helper_binary" "$contents/MacOS/$helper"
 install -m644 LICENSE "$resources/LICENSE"
+# THIRD-PARTY-NOTICES.txt (cargo-about generated, RF-044) ships here via
+# the glob; fail loudly instead of silently omitting it if it is missing.
+test -f native/licenses/THIRD-PARTY-NOTICES.txt
 install -m644 native/licenses/*.txt resources/fonts/Inter-OFL.txt "$resources/licenses"
 install -m755 scripts/native-macos/postinstall "$stage/scripts/postinstall"
 for size in 16 32 128 256 512; do

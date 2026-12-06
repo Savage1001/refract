@@ -1,0 +1,122 @@
+name: Supply chain
+
+on:
+  # RF-044 hardening: dependency policy runs on PRs that change the crate
+  # graph, the policy files, the generated notices, or the generated
+  # LaTeX parser - not on unrelated changes.
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/Cargo.lock
+      - native/deny.toml
+      - native/about.toml
+      - native/about.hbs
+      - native/licenses/THIRD-PARTY-NOTICES.txt
+      - native/latex-syntax/**
+      - rust-toolchain.toml
+      - .github/workflows/supply-chain.yml
+  pull_request:
+    paths:
+      - native/Cargo.toml
+      - native/Cargo.lock
+      - native/deny.toml
+      - native/about.toml
+      - native/about.hbs
+      - native/licenses/THIRD-PARTY-NOTICES.txt
+      - native/latex-syntax/**
+      - rust-toolchain.toml
+      - .github/workflows/supply-chain.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-chain-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Pinned tool: exact release version plus the published SHA-256 of
+      # the asset (from the release's digest), verified before use. This
+      # is the same binary revision used to derive native/deny.toml.
+      - name: Install pinned cargo-deny 0.22.3
+        run: |
+          asset=cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          expected=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          mkdir -p "$RUNNER_TEMP/cargo-deny"
+          curl --fail --location --silent --show-error \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$asset" \
+            --output "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$expected" "$RUNNER_TEMP/$asset" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cargo-deny" --strip-components=1
+          echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
+      - name: Check advisories, bans, licenses, and sources
+        run: cargo-deny --locked --manifest-path native/Cargo.toml check
+
+  notices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Pinned tool, hash-verified like cargo-deny above. This is the same
+      # binary revision that generated the committed notices file.
+      - name: Install pinned cargo-about 0.9.3
+        run: |
+          asset=cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
+          expected=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+          mkdir -p "$RUNNER_TEMP/cargo-about"
+          curl --fail --location --silent --show-error \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$asset" \
+            --output "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$expected" "$RUNNER_TEMP/$asset" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cargo-about" --strip-components=1
+          echo "$RUNNER_TEMP/cargo-about" >> "$GITHUB_PATH"
+      - name: Regenerate crate notices and compare
+        run: |
+          generated="$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          cargo-about generate --manifest-path native/Cargo.toml --locked --fail \
+            native/about.hbs --output-file "$generated"
+          if ! cmp native/licenses/THIRD-PARTY-NOTICES.txt "$generated"; then
+            echo 'native/licenses/THIRD-PARTY-NOTICES.txt is stale.' >&2
+            echo 'Regenerate it with the command in that file and commit the result.' >&2
+            exit 1
+          fi
+
+  tree-sitter-drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Pinned to the Tree-sitter version the checked-in parser was
+      # generated with (native/README.md), hash-verified before use.
+      - name: Install pinned tree-sitter 0.25.10
+        run: |
+          asset=tree-sitter-linux-x64.gz
+          expected=8283ddba69253c698f6e987ba0e2f9285e079c8db4d36ebe1394b5bb3a0ebdfd
+          mkdir -p "$RUNNER_TEMP/tree-sitter"
+          curl --fail --location --silent --show-error \
+            "https://github.com/tree-sitter/tree-sitter/releases/download/v0.25.10/$asset" \
+            --output "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$expected" "$RUNNER_TEMP/$asset" | sha256sum --check
+          gzip --decompress --stdout "$RUNNER_TEMP/$asset" > "$RUNNER_TEMP/tree-sitter/tree-sitter"
+          chmod +x "$RUNNER_TEMP/tree-sitter/tree-sitter"
+          echo "$RUNNER_TEMP/tree-sitter" >> "$GITHUB_PATH"
+      - name: Regenerate the LaTeX parser and compare
+        working-directory: native/latex-syntax
+        run: |
+          generated=$(mktemp -d "$RUNNER_TEMP/tree-sitter-generated.XXXXXX")
+          tree-sitter generate --abi 14 --output "$generated" grammar.json
+          cmp generated/parser.c "$generated/parser.c"
+          cmp generated/tree_sitter/parser.h "$generated/tree_sitter/parser.h"

@@ -579,7 +579,7 @@ impl Library {
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.input_border))
                 .close_button(false)
-                .content(move |content, window, app| {
+                .content(move |content, window, _app| {
                     content.gap_0().child(scroll.contents(
                         &contents.borrow(),
                         body_owner.clone(),

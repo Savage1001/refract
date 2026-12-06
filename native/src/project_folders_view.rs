@@ -660,8 +660,8 @@ impl Library {
             .catalog
             .folders
             .names
-            .iter()
-            .map(|(id, _)| {
+            .keys()
+            .map(|id| {
                 let path = self.catalog.folders.display_path(id);
                 FolderChoice(format!("In {path}"), Some(id.clone()))
             })
@@ -865,14 +865,18 @@ impl Library {
             ProjectDropTarget::Library if changed => None,
             ProjectDropTarget::Library => return,
         };
-        if self.move_project_to_folder(&drag.id, folder, window, cx) && changed {
-            if !cx.reduce_motion() {
-                self.catalog.project_landing =
-                    ProjectLanding::new(drag, window, target, cx.background_executor().now());
-            }
+        if self.move_project_to_folder(&drag.id, folder, window, cx)
+            && changed
+            && !cx.reduce_motion()
+        {
+            self.catalog.project_landing =
+                ProjectLanding::new(drag, window, target, cx.background_executor().now());
         }
     }
 
+    // Library-scope render inputs from the parent pass; see the allow on
+    // project_folder_rows for the same pattern.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_scope_rows(
         &self,
         projects: &[&Project],
@@ -1017,6 +1021,9 @@ impl Library {
         );
     }
 
+    // Library render inputs from the parent pass; no second caller would
+    // reuse a parameter struct.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn project_folder_rows(
         &self,
         projects: &[&Project],
@@ -1157,6 +1164,9 @@ impl Library {
         )
     }
 
+    // Folder-tree recursion inputs shared with the rows render pass; see
+    // the too_many_arguments allow on project_folder_rows.
+    #[allow(clippy::too_many_arguments)]
     fn project_folder_level(
         &self,
         parent: Option<&str>,

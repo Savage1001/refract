@@ -53,7 +53,7 @@ REQUIRED_RELEASE_CHECKS = (
     "package",
     "windows",
     "native (macos-15)",
-    "native (ubuntu-latest)",
+    "native (ubuntu-24.04)",
 )
 REQUIRED_CI_WORKFLOWS = (
     "Native desktop",
@@ -74,7 +74,7 @@ REQUIRED_JOB_WORKFLOWS = {
     "package": ".github/workflows/native-windows-package.yml",
     "windows": ".github/workflows/native-windows.yml",
     "native (macos-15)": ".github/workflows/native-windows.yml",
-    "native (ubuntu-latest)": ".github/workflows/native-windows.yml",
+    "native (ubuntu-24.04)": ".github/workflows/native-windows.yml",
 }
 # The Linux ``account`` job runs only on pull requests, so on main it is
 # legitimately skipped; every other required job must succeed outright.

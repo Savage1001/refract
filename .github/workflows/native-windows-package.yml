@@ -8,10 +8,12 @@ on:
       - native/Cargo.toml
       - native/Cargo.lock
       - VERSION
+      - rust-toolchain.toml
       - .github/workflows/native-windows-package.yml
   pull_request:
     paths:
       - native/**
+      - rust-toolchain.toml
       - scripts/native-windows/**
       - scripts/release_gate.py
       - resources/logo.ico
@@ -35,7 +37,9 @@ concurrency:
 
 jobs:
   package:
-    runs-on: windows-latest
+    # windows-2025, not windows-latest (RF-044): pin the runner image like
+    # native-windows.yml so package builds do not drift when the alias rolls.
+    runs-on: windows-2025
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,21 +53,22 @@ jobs:
           shared-key: windows-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The Chocolatey fallback installs a pinned NSIS version (RF-044).
       - name: Find NSIS
         shell: pwsh
         run: |
           $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
           if (!(Test-Path -LiteralPath "$nsis/makensis.exe")) {
-            choco install nsis -y --no-progress
+            choco install nsis --version 3.13.0 -y --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if (!(Test-Path -LiteralPath "$nsis/makensis.exe")) { throw 'NSIS is not installed.' }
           $nsis >> $env:GITHUB_PATH
       - name: Build native application and dependency installer
         run: |
-          cargo +stable build --locked --release --manifest-path native/Cargo.toml --bin refract-native
+          cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable build --locked --release --manifest-path native/Cargo.toml --no-default-features --features installer --bin refract-install-dependencies
+          cargo build --locked --release --manifest-path native/Cargo.toml --no-default-features --features installer --bin refract-install-dependencies
       - name: Package Windows update assets
         run: |
           ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows-release-assets -ReleaseAssets

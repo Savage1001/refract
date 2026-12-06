@@ -448,6 +448,9 @@ fn build(
     result
 }
 
+// The build paths, toolchain, cancellation flag, and test runner are all
+// independent inputs; grouping them would only obscure the call sites.
+#[allow(clippy::too_many_arguments)]
 fn execute_build(
     dir: &Path,
     output: &Path,

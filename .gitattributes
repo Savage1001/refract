@@ -1,0 +1,8 @@
+# Generated files and the templates that produce them must keep LF endings
+# so byte-for-byte regeneration on Windows, Linux, and macOS agrees (RF-044).
+native/about.hbs text eol=lf
+native/latex-syntax/generated/parser.c text eol=lf
+native/latex-syntax/generated/tree_sitter/parser.h text eol=lf
+# Some packaged license texts contain CRLF; -text stores the generated
+# bytes exactly so a fresh regeneration compares equal on every platform.
+native/licenses/THIRD-PARTY-NOTICES.txt -text

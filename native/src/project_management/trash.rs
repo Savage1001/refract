@@ -284,7 +284,7 @@ mod tests {
         assert!(list_projects(root.path()).unwrap().is_empty());
         assert_eq!(
             list_deleted_projects(root.path()).unwrap(),
-            [record.clone()]
+            vec![record.clone()]
         );
         assert_eq!(record.days_remaining(Utc::now()), Some(30));
         assert!(!active.exists());

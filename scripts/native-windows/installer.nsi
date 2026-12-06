@@ -172,6 +172,7 @@ Section "Install"
   File "..\..\resources\fonts\Inter-OFL.txt"
   File "..\..\native\licenses\KaTeX-OFL.txt"
   File "..\..\native\licenses\Tree-sitter-MIT.txt"
+  File "..\..\native\licenses\THIRD-PARTY-NOTICES.txt"
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
   ${If} ${Errors}
     !insertmacro Fail "Could not replace the Refract application files. Close Refract and retry." 2
@@ -226,6 +227,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Inter-OFL.txt"
   Delete "$INSTDIR\KaTeX-OFL.txt"
   Delete "$INSTDIR\Tree-sitter-MIT.txt"
+  Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\uninstallerIcon.ico"
   Delete "$INSTDIR\${UNINSTALLER}"
   ${If} ${Errors}

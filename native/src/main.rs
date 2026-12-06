@@ -3,7 +3,7 @@
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, Pixels,
     RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb, size, svg,
+    WindowBounds, WindowOptions, actions, canvas, div, img, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode,
@@ -746,14 +746,14 @@ impl Library {
             state,
             window,
             move |library, editor, event: &InputEvent, window, cx| {
-                library.update_commands_for_input(&editor, event, window, cx);
+                library.update_commands_for_input(editor, event, window, cx);
                 if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                     cx.notify();
                 }
                 if matches!(event, InputEvent::Change) {
                     library.queue_save(&file, false, window, cx);
-                    library.sync_find_selection(&editor, true, window, cx);
-                    library.refresh_outline(&editor, window, cx);
+                    library.sync_find_selection(editor, true, window, cx);
+                    library.refresh_outline(editor, window, cx);
                 }
             },
         )
@@ -4207,10 +4207,10 @@ fn save_window_maximized(profile: &Path, maximized: bool) -> io::Result<()> {
     let path = window_maximized_path(profile);
     if maximized {
         fs::File::create(path)?;
-    } else if let Err(error) = fs::remove_file(path) {
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(error);
-        }
+    } else if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
     }
     Ok(())
 }
@@ -4306,7 +4306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
     use gpui_component::WindowExt as _;
 
     #[test]

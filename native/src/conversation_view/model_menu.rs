@@ -343,6 +343,9 @@ impl ModelMenu {
             }))
     }
 
+    // Render helper over the picker's live state; a parameter struct would
+    // only be constructed by the one caller below.
+    #[allow(clippy::too_many_arguments)]
     fn results(
         &mut self,
         colors: &MenuColors,

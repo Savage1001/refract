@@ -75,10 +75,6 @@ pub(super) struct RestoreJournal {
 }
 
 impl RestoreJournal {
-    pub(super) fn create(folder: &Path, recovery_id: String) -> io::Result<Self> {
-        Self::create_with(folder, recovery_id, None, None)
-    }
-
     /// Publish the journal in a single atomic write, already carrying the
     /// single-file scope and journaled comment copies when present. Callers
     /// finish all fallible preparation (including writing the copies via

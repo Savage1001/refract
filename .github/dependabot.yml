@@ -1,0 +1,20 @@
+# Dependabot configuration (RF-044).
+#
+# github-actions: Dependabot rewrites SHA-pinned actions and their trailing
+# version comments in place, which is exactly the upkeep the pinning policy
+# in the workflows needs; it does not unpin anything.
+# cargo: bumps native/Cargo.lock (and the exact-version pins in
+# native/Cargo.toml where needed). Such PRs retrigger supply-chain.yml,
+# which re-checks native/deny.toml and regenerates the crate notices diff.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "/native"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

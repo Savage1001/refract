@@ -39,6 +39,9 @@ Categories=Office;
 DESKTOP
 convert resources/logo.png -resize 256x256 "$payload/usr/share/icons/hicolor/256x256/apps/refract.png"
 install -m644 LICENSE "$payload/usr/share/doc/refract/copyright"
+# THIRD-PARTY-NOTICES.txt (cargo-about generated, RF-044) ships here via
+# the glob; fail loudly instead of silently omitting it if it is missing.
+test -f native/licenses/THIRD-PARTY-NOTICES.txt
 install -m644 resources/fonts/Inter-OFL.txt native/licenses/*.txt "$payload/usr/share/doc/refract"
 size=$(find "$payload" -type f -printf '%s\n' | awk '{ size += $1 } END { printf "%.0f\n", size }')
 

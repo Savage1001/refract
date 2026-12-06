@@ -1,0 +1,12 @@
+# Pinned Rust toolchain for Refract (RF-044).
+#
+# 1.97.1 is the stable release CI effectively used when this pin landed
+# (the workflows previously floated on `cargo +stable` / the runner's
+# default). rustup selects this toolchain automatically for any cargo
+# command run from the repository root or below, so workflows must not
+# pass `+stable` - plain `cargo` honors this file. Bump deliberately:
+# update this channel, then let CI prove the new compiler.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

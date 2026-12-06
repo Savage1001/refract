@@ -151,6 +151,9 @@ impl SidebarDisclosure {
         true
     }
 
+    // Disclosure animation inputs (target, trigger geometry, extent, and
+    // direction) are all known at the single start call site.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         &self,
         target: DisclosureTarget,
@@ -223,7 +226,7 @@ impl SidebarDisclosure {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ui-tests"))]
     pub(super) fn is_animating(&self) -> bool {
         self.motion.borrow().is_some()
     }

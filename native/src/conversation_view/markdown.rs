@@ -391,9 +391,7 @@ fn safe_markdown(source: &str) -> Option<Cow<'_, str>> {
         if range.end <= offset {
             continue;
         }
-        if source.get(range.clone()).is_none() {
-            return None;
-        }
+        source.get(range.clone())?;
         if range.start >= offset {
             cleaned.push_str(source.get(offset..range.start)?);
         }
