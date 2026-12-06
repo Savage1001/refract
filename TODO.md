@@ -10,7 +10,7 @@ Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audi
 - [ ] **RF-034** Unix credential parity: wrap the Codex account encryption key with macOS Keychain and Linux Secret Service. Unix now migrates plaintext tokens to AES-256-GCM with a separate private key file, and MCP/catalog secrets are zeroized.
 - [x] **RF-035** Snapshot integrity: verify the version manifest digest and manifest↔ZIP entry-set equality on open/restore before any mutation. `open_version` now recomputes the v2 digest from archive contents and rejects tampered/extra/missing entries before restore; legacy manifests without a digest keep working.
 - [x] **RF-036** Restore crash windows: journal the comment-persist step in single-file and whole-project restore, make per-project startup recovery non-fatal with a user-visible notice. Done: the restore journal now carries original/staged comment copies and finishes only after comments persist; next-open recovery converges to the matching side or orphan-marks diverged anchors, and one corrupt journal no longer blocks library load.
-- [ ] **RF-037** Release gating: verify CI-green for the release SHA plus `VERSION`↔tag match in `release-installers.yml`, derive previous-installer fixtures from the latest release instead of hard-coded 0.3.4, and add a PR trigger for the workflow itself.
+- [x] **RF-037** Release gating: verify CI-green for the release SHA plus `VERSION`↔tag match in `release-installers.yml`, derive previous-installer fixtures from the latest release instead of hard-coded 0.3.4, and add a PR trigger for the workflow itself. Done: fail-closed check/tag gate and derived stable-previous fixtures, with a PR validate job and offline gate tests.
 
 ## Workflows and verification
 

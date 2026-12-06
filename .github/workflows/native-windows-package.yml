@@ -7,11 +7,13 @@ on:
     paths:
       - native/Cargo.toml
       - native/Cargo.lock
+      - VERSION
       - .github/workflows/native-windows-package.yml
   pull_request:
     paths:
       - native/**
       - scripts/native-windows/**
+      - scripts/release_gate.py
       - resources/logo.ico
       - resources/fonts/Inter-OFL.txt
       - VERSION
@@ -66,6 +68,8 @@ jobs:
         run: |
           ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows-release-assets -ReleaseAssets
       - name: Verify silent install, upgrade, and uninstall
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/native-windows/verify.py native/target/installer/windows-release-assets
       - name: Stage the verified installer under the PR artifact filename
         if: inputs.release-ref == ''

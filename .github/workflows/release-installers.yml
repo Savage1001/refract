@@ -1,10 +1,17 @@
 name: Release installers
 
 on:
+  # Validate the release workflow itself on PRs without building installers.
+  # scripts/test_release_gate.py covers the gate logic with fake payloads.
+  pull_request:
+    paths:
+      - .github/workflows/release-installers.yml
+      - scripts/release_gate.py
+      - scripts/test_release_gate.py
   workflow_dispatch:
     inputs:
       ref:
-        description: Latest GitHub main commit SHA
+        description: Latest main commit SHA or its matching release tag (v<version>)
         required: true
         type: string
       platform:
@@ -17,8 +24,37 @@ permissions:
   contents: read
 
 jobs:
-  source:
+  validate:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Parse workflow YAML and test the release gate
+        run: |
+          python3 -m py_compile scripts/release_gate.py scripts/test_release_gate.py scripts/native-windows/verify.py
+          python3 scripts/test_release_gate.py
+          use_yaml=0
+          if python3 -c 'import yaml' 2>/dev/null; then use_yaml=1; fi
+          for workflow in .github/workflows/*.yml; do
+            if [[ "$use_yaml" == 1 ]]; then
+              python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$workflow"
+            else
+              yq eval '.' "$workflow" >/dev/null
+            fi
+          done
+
+  source:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Read-only: contents for the ref/VERSION lookups, actions to query
+    # the required workflows' runs and attempt jobs for this SHA.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
     steps:
@@ -26,17 +62,30 @@ jobs:
         with:
           ref: refs/heads/main
           persist-credentials: false
-      - name: Require the current main commit
+      - name: Resolve and verify the release ref
         id: verify
         env:
           REQUESTED: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sha=$(git rev-parse HEAD)
-          if [[ "$REQUESTED" != "$sha" ]]; then
-            echo 'Build the release using the latest GitHub main SHA.' >&2
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Dispatch the release installer workflow from main.' >&2
             exit 1
           fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          main_sha=$(git rev-parse HEAD)
+          python3 scripts/release_gate.py resolve-ref \
+            --requested "$REQUESTED" \
+            --repo "$GITHUB_REPOSITORY" \
+            --main-sha "$main_sha" \
+            --main-version "$(cat VERSION)" >> "$GITHUB_OUTPUT"
+      - name: Require successful checks for the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release_gate.py check-runs \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "${{ steps.verify.outputs.sha }}" \
+            --exclude-run-id "$GITHUB_RUN_ID"
 
   windows:
     if: inputs.platform == 'all'
