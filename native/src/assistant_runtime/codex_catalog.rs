@@ -84,7 +84,7 @@ fn discovery_reply(
         if cancelled(cancel) {
             return Err(CANCELLED.into());
         }
-        if let Some(CodexMessage::Reply { id, result }) = connection.poll(Some(deadline))?
+        if let Some(CodexMessage::Reply { id, result }) = connection.poll(Some(deadline))?.1
             && id == request
         {
             return result.map_err(|_| "Codex model discovery request failed".into());

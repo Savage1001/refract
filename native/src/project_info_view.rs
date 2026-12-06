@@ -467,6 +467,7 @@ mod tests {
             exit_code: Some(0),
             log: String::new(),
             pdf: Some(pdf),
+            cancelled: false,
         })
     }
 
