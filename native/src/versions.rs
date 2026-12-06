@@ -209,7 +209,7 @@ pub fn restore_version_file(
         }
     }
 
-    let recovery = snapshot_project(projects_dir, project)?;
+    let recovery = snapshot_restore_backup(projects_dir, project)?;
     if let Some(expected) = &before {
         let (_, mut backup) = open_version(&folder, &recovery.id)?;
         let entry = version_file(&mut backup, &name)?;
@@ -476,9 +476,173 @@ fn open_version(folder: &Path, version_id: &str) -> io::Result<(Version, ZipArch
             "Invalid version archive",
         ));
     }
-    let archive =
-        ZipArchive::new(open_local_file(&versions_dir, &path)?).map_err(io::Error::other)?;
+    let mut archive = ZipArchive::new(open_local_file(&versions_dir, &path)?)
+        .map_err(|error| integrity_error(version_id, format!("invalid archive: {error}")))?;
+    verify_version_archive(&version, &mut archive)?;
     Ok((version, archive))
+}
+
+fn integrity_error(version_id: &str, detail: String) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Version {version_id} failed integrity verification: {detail}"),
+    )
+}
+
+/// Verify a version archive against its manifest before any caller can read
+/// or restore from it.
+///
+/// The ZIP file-entry set must equal the manifest file set exactly: no
+/// extra, missing, or duplicate entries. Central-directory duplicate names
+/// are rejected up front, since `ZipArchive` collapses them before
+/// iteration and name lookup would silently retain only one copy. The v2
+/// digest is then recomputed from the archive contents in manifest order,
+/// reusing the construction in `snapshot_project`, and compared with the
+/// manifest digest. Manifests written by the Electron 0.1.x/0.2.x releases
+/// carry the predecessor v1 digest (same layout JSON without the
+/// `refract-snapshot-v2:` prefix, per-file `len:name:size:` framing over
+/// the raw contents) instead, so that digest is accepted as a fallback;
+/// a tampered archive matches neither.
+///
+/// The earliest Electron writer omitted layout metadata and hashed the same
+/// file frames without a layout prefix. A manifest with no digest can only
+/// be checked against the ZIP entry set.
+fn verify_version_archive(version: &Version, archive: &mut ZipArchive<File>) -> io::Result<()> {
+    if archive.has_duplicate_names() {
+        return Err(integrity_error(
+            &version.id,
+            "duplicate entry in central directory".into(),
+        ));
+    }
+    let manifest: HashSet<&str> = version.files.iter().map(String::as_str).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    for index in 0..archive.len() {
+        // `by_index_data` reads central-directory metadata only, so an
+        // entry that cannot be opened (e.g. an encrypted directory entry,
+        // which is exempt below) does not fail this pass.
+        let entry = archive
+            .by_index_data(index)
+            .map_err(|error| integrity_error(&version.id, format!("invalid entry: {error}")))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|error| integrity_error(&version.id, format!("invalid entry name: {error}")))?
+            .into_owned();
+        drop(entry);
+        if !seen.insert(name.clone()) {
+            return Err(integrity_error(
+                &version.id,
+                format!("duplicate entry {name}"),
+            ));
+        }
+        if !manifest.contains(name.as_str()) {
+            return Err(integrity_error(
+                &version.id,
+                format!("unexpected entry {name}"),
+            ));
+        }
+    }
+    for name in &version.files {
+        if !seen.contains(name) {
+            return Err(integrity_error(
+                &version.id,
+                format!("missing entry {name}"),
+            ));
+        }
+    }
+
+    if version.digest.is_empty() {
+        return Ok(());
+    }
+    let mut legacy = Sha256::new();
+    match (&version.directories, &version.root_file) {
+        (Some(directories), Some(root_file)) => {
+            let layout = serde_json::to_vec(
+                &serde_json::json!({ "directories": directories, "rootFile": root_file }),
+            )
+            .map_err(|error| integrity_error(&version.id, format!("invalid layout: {error}")))?;
+            if matches_v2_digest(version, archive, &layout)? {
+                return Ok(());
+            }
+            legacy.update(layout);
+        }
+        (None, None) => {}
+        _ => {
+            return Err(integrity_error(
+                &version.id,
+                "incomplete snapshot layout".into(),
+            ));
+        }
+    }
+    for name in &version.files {
+        let mut entry = version_file(archive, name).map_err(|error| {
+            integrity_error(&version.id, format!("cannot read entry {name}: {error}"))
+        })?;
+        let size = entry.size();
+        legacy.update(format!(
+            "{}:{}:{}:",
+            name.encode_utf16().count(),
+            name,
+            size
+        ));
+        let mut remaining = size;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let read = entry.read(&mut chunk).map_err(|error| {
+                integrity_error(&version.id, format!("cannot read entry {name}: {error}"))
+            })?;
+            if read == 0 {
+                break;
+            }
+            remaining = remaining.checked_sub(read as u64).ok_or_else(|| {
+                integrity_error(&version.id, format!("entry {name} has an invalid size"))
+            })?;
+            legacy.update(&chunk[..read]);
+        }
+        if remaining != 0 {
+            return Err(integrity_error(
+                &version.id,
+                format!("entry {name} has an invalid size"),
+            ));
+        }
+    }
+    if format!("{:x}", legacy.finalize()) != version.digest {
+        return Err(integrity_error(&version.id, "digest mismatch".into()));
+    }
+    Ok(())
+}
+
+fn matches_v2_digest(
+    version: &Version,
+    archive: &mut ZipArchive<File>,
+    layout: &[u8],
+) -> io::Result<bool> {
+    let mut digest = Sha256::new();
+    digest.update(b"refract-snapshot-v2:");
+    digest.update(layout);
+    for name in &version.files {
+        let entry = version_file(archive, name).map_err(|error| {
+            integrity_error(&version.id, format!("cannot read entry {name}: {error}"))
+        })?;
+        let size = entry.size();
+        let (actual_size, fingerprint) =
+            copy_and_hash(entry.take(size.saturating_add(1)), &mut io::sink()).map_err(
+                |error| integrity_error(&version.id, format!("cannot read entry {name}: {error}")),
+            )?;
+        if actual_size != size {
+            return Err(integrity_error(
+                &version.id,
+                format!("entry {name} has an invalid size"),
+            ));
+        }
+        digest.update(
+            serde_json::to_vec(&(name, size, fingerprint))
+                .map_err(|error| integrity_error(&version.id, format!("invalid entry: {error}")))?,
+        );
+    }
+    Ok(format!("{:x}", digest.finalize()) == version.digest)
 }
 
 fn valid_version_path(name: &str) -> bool {
@@ -619,6 +783,18 @@ fn read_manifest(folder: &Path, id: &str) -> io::Result<Version> {
 }
 
 pub fn snapshot_project(projects_dir: &Path, project: &Project) -> io::Result<Version> {
+    snapshot_project_inner(projects_dir, project, false)
+}
+
+fn snapshot_restore_backup(projects_dir: &Path, project: &Project) -> io::Result<Version> {
+    snapshot_project_inner(projects_dir, project, true)
+}
+
+fn snapshot_project_inner(
+    projects_dir: &Path,
+    project: &Project,
+    verify_existing: bool,
+) -> io::Result<Version> {
     let folder = project_directory(projects_dir, project)?;
     let versions = list_project_versions(&folder)?;
     let tree = VersionTree::from_project(&folder)?;
@@ -641,6 +817,7 @@ pub fn snapshot_project(projects_dir: &Path, project: &Project) -> io::Result<Ve
             .join(format!("{}.zip", latest.id))
             .symlink_metadata()
             .is_ok_and(|info| info.is_file())
+        && (!verify_existing || open_version(&folder, &latest.id).is_ok())
     {
         return Ok(latest.clone());
     }
@@ -1077,6 +1254,360 @@ mod tests {
         let current = text.current.unwrap();
         assert_eq!(current.lines[1].text, "Updated");
         assert_eq!(current.changed_indices, [1]);
+    }
+
+    fn integrity_fixture() -> (tempfile::TempDir, PathBuf, Project, Version) {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join(".refract.json"),
+            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+        )
+        .unwrap();
+        fs::write(folder.join("main.tex"), "Draft\n").unwrap();
+        fs::write(folder.join("asset.bin"), [0, 255, 10]).unwrap();
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+        let version = snapshot_project(root.path(), &project).unwrap();
+        (root, folder, project, version)
+    }
+
+    fn version_zip(folder: &Path, version_id: &str) -> PathBuf {
+        folder
+            .join(".refract-versions")
+            .join(format!("{version_id}.zip"))
+    }
+
+    fn archive_entries(zip_path: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut archive = ZipArchive::new(File::open(zip_path).unwrap()).unwrap();
+        let mut entries = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            if !entry.is_file() {
+                continue;
+            }
+            let name = entry.name().unwrap().into_owned();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            entries.push((name, bytes));
+        }
+        entries
+    }
+
+    fn write_archive(zip_path: &Path, entries: &[(String, Vec<u8>)]) {
+        let mut zip = ZipWriter::new(File::create(zip_path).unwrap());
+        for (name, bytes) in entries {
+            zip.start_file(
+                name.as_str(),
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn rejects_a_same_size_tampered_entry_before_any_restore() {
+        let (root, folder, project, version) = integrity_fixture();
+        let zip_path = version_zip(&folder, &version.id);
+        let mut entries = archive_entries(&zip_path);
+        for (name, bytes) in &mut entries {
+            if name == "main.tex" {
+                assert_eq!(bytes, b"Draft\n");
+                // Same size, with the ZIP CRC regenerated by ZipWriter.
+                *bytes = b"Evil!\n".to_vec();
+            }
+        }
+        write_archive(&zip_path, &entries);
+        fs::write(folder.join("main.tex"), "Keep this edit\n").unwrap();
+        let before = list_versions(root.path(), &project).unwrap().len();
+
+        let result = restore_version_file(root.path(), &project, &version.id, "main.tex");
+        assert!(
+            result.is_err(),
+            "tampered entry restored silently; main.tex is now {:?}",
+            fs::read_to_string(folder.join("main.tex")).unwrap()
+        );
+        let error = result.err().unwrap();
+        assert!(
+            error.to_string().contains(&version.id)
+                && error.to_string().contains("digest mismatch"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Keep this edit\n"
+        );
+        assert_eq!(list_versions(root.path(), &project).unwrap().len(), before);
+
+        let error = restore_project_version(root.path(), &project, &version.id)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&version.id)
+                && error.to_string().contains("digest mismatch"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Keep this edit\n"
+        );
+        assert_eq!(list_versions(root.path(), &project).unwrap().len(), before);
+    }
+
+    #[test]
+    fn rejects_an_extra_archive_entry() {
+        let (root, folder, project, version) = integrity_fixture();
+        let zip_path = version_zip(&folder, &version.id);
+        let mut entries = archive_entries(&zip_path);
+        entries.push(("extra.tex".into(), b"extra".to_vec()));
+        write_archive(&zip_path, &entries);
+        fs::write(folder.join("main.tex"), "Keep this edit\n").unwrap();
+        let before = list_versions(root.path(), &project).unwrap().len();
+
+        let error = restore_version_file(root.path(), &project, &version.id, "main.tex")
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&version.id) && error.to_string().contains("extra.tex"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Keep this edit\n"
+        );
+        assert_eq!(list_versions(root.path(), &project).unwrap().len(), before);
+    }
+
+    #[test]
+    fn rejects_a_missing_archive_entry() {
+        let (root, folder, project, version) = integrity_fixture();
+        let zip_path = version_zip(&folder, &version.id);
+        let entries: Vec<_> = archive_entries(&zip_path)
+            .into_iter()
+            .filter(|(name, _)| name != "asset.bin")
+            .collect();
+        write_archive(&zip_path, &entries);
+        fs::write(folder.join("main.tex"), "Keep this edit\n").unwrap();
+        let before = list_versions(root.path(), &project).unwrap().len();
+
+        let error = restore_version_file(root.path(), &project, &version.id, "main.tex")
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&version.id) && error.to_string().contains("asset.bin"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Keep this edit\n"
+        );
+        assert_eq!(list_versions(root.path(), &project).unwrap().len(), before);
+    }
+
+    #[test]
+    fn rejects_duplicate_central_directory_entries() {
+        let (root, folder, project, version) = integrity_fixture();
+        let zip_path = version_zip(&folder, &version.id);
+        let mut entries = archive_entries(&zip_path);
+        // `ZipWriter` refuses duplicate names, so build the duplicate by
+        // renaming a same-length entry in the finished archive bytes. The
+        // duplicate copy has the same contents as `main.tex`, so it would
+        // pass digest verification if `ZipArchive` did not collapse it.
+        entries.push(("moin.tex".into(), b"Draft\n".to_vec()));
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, bytes) in &entries {
+            writer
+                .start_file(
+                    name.as_str(),
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let needle = b"moin.tex";
+        let mut index = 0;
+        while index + needle.len() <= bytes.len() {
+            if &bytes[index..index + needle.len()] == needle {
+                bytes[index..index + needle.len()].copy_from_slice(b"main.tex");
+                index += needle.len();
+            } else {
+                index += 1;
+            }
+        }
+        fs::write(&zip_path, &bytes).unwrap();
+        assert!(
+            ZipArchive::new(File::open(&zip_path).unwrap())
+                .unwrap()
+                .has_duplicate_names()
+        );
+        fs::write(folder.join("main.tex"), "Keep this edit\n").unwrap();
+
+        let error = restore_version_file(root.path(), &project, &version.id, "main.tex")
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&version.id) && error.to_string().contains("duplicate"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Keep this edit\n"
+        );
+    }
+
+    #[test]
+    fn ignores_directory_entries_in_the_archive() {
+        let (root, folder, project, version) = integrity_fixture();
+        let zip_path = version_zip(&folder, &version.id);
+        let mut entries = archive_entries(&zip_path);
+        entries.push(("sections/".into(), Vec::new()));
+        write_archive(&zip_path, &entries);
+        fs::write(folder.join("main.tex"), "Changed\n").unwrap();
+
+        restore_version_file(root.path(), &project, &version.id, "main.tex").unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Draft\n"
+        );
+    }
+
+    #[test]
+    fn legacy_v1_digest_manifest_restores_and_rejects_tampering() {
+        let (root, folder, project, _) = integrity_fixture();
+        // A supplementary-plane character in a filename distinguishes the
+        // JavaScript (UTF-16 code units) name length from byte/char counts.
+        fs::write(folder.join("😀.tex"), "Emoji\n").unwrap();
+        let version = snapshot_project(root.path(), &project).unwrap();
+        assert!(version.files.contains(&"😀.tex".to_string()));
+        // Electron 0.1.x/0.2.x digest: layout JSON without the v2 prefix,
+        // then `len:name:size:` framing over each file's raw contents.
+        let contents: std::collections::HashMap<String, Vec<u8>> =
+            archive_entries(&version_zip(&folder, &version.id))
+                .into_iter()
+                .collect();
+        let mut legacy = Sha256::new();
+        legacy.update(
+            serde_json::to_vec(&serde_json::json!({"directories": [], "rootFile": "main.tex"}))
+                .unwrap(),
+        );
+        for name in &version.files {
+            let bytes = &contents[name];
+            legacy.update(format!(
+                "{}:{}:{}:",
+                name.encode_utf16().count(),
+                name,
+                bytes.len()
+            ));
+            legacy.update(bytes);
+        }
+        let mut v1 = version.clone();
+        v1.digest = format!("{:x}", legacy.finalize());
+        fs::write(
+            folder
+                .join(".refract-versions")
+                .join(format!("{}.json", version.id)),
+            serde_json::to_vec(&v1).unwrap(),
+        )
+        .unwrap();
+        fs::write(folder.join("main.tex"), "Changed\n").unwrap();
+        restore_version_file(root.path(), &project, &version.id, "main.tex").unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Draft\n"
+        );
+
+        let zip_path = version_zip(&folder, &version.id);
+        let mut entries = archive_entries(&zip_path);
+        for (name, bytes) in &mut entries {
+            if name == "😀.tex" {
+                assert_eq!(bytes, b"Emoji\n");
+                *bytes = b"Evil!\n".to_vec();
+            }
+        }
+        write_archive(&zip_path, &entries);
+        fs::write(folder.join("main.tex"), "Keep this edit\n").unwrap();
+        let error = restore_version_file(root.path(), &project, &version.id, "main.tex")
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(&version.id)
+                && error.to_string().contains("digest mismatch"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Keep this edit\n"
+        );
+    }
+
+    #[test]
+    fn verifies_the_oldest_digest_without_layout_fields() {
+        let (_, folder, _, mut version) = integrity_fixture();
+        let path = version_zip(&folder, &version.id);
+        let mut entries = archive_entries(&path);
+        let mut digest = Sha256::new();
+        for (name, bytes) in &entries {
+            digest.update(format!(
+                "{}:{}:{}:",
+                name.encode_utf16().count(),
+                name,
+                bytes.len()
+            ));
+            digest.update(bytes);
+        }
+        version.digest = format!("{:x}", digest.finalize());
+        version.directories = None;
+        version.root_file = None;
+        fs::write(
+            path.with_extension("json"),
+            serde_json::to_vec(&version).unwrap(),
+        )
+        .unwrap();
+        assert!(open_version(&folder, &version.id).is_ok());
+
+        entries[0].1[0] ^= 1;
+        write_archive(&path, &entries);
+        assert!(open_version(&folder, &version.id).is_err());
+    }
+
+    #[test]
+    fn restore_backup_replaces_a_corrupt_deduplicated_archive() {
+        let (root, folder, project, version) = integrity_fixture();
+        fs::write(version_zip(&folder, &version.id), b"corrupt").unwrap();
+
+        let backup = snapshot_restore_backup(root.path(), &project).unwrap();
+        assert_ne!(backup.id, version.id);
+        assert_eq!(backup.digest, version.digest);
+        assert!(open_version(&folder, &backup.id).is_ok());
+        assert_eq!(
+            fs::read(version_zip(&folder, &version.id)).unwrap(),
+            b"corrupt"
+        );
+    }
+
+    #[test]
+    fn legacy_empty_digest_manifest_still_restores() {
+        let (root, folder, project, version) = integrity_fixture();
+        let mut legacy = version.clone();
+        legacy.digest.clear();
+        fs::write(
+            folder
+                .join(".refract-versions")
+                .join(format!("{}.json", version.id)),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        fs::write(folder.join("main.tex"), "Changed\n").unwrap();
+
+        restore_version_file(root.path(), &project, &version.id, "main.tex").unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "Draft\n"
+        );
     }
 
     #[test]

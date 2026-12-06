@@ -18,6 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const STARTUP_LIMIT: usize = 16 * 1024;
 const MAX_CATALOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -38,12 +39,13 @@ pub fn discover_opencode_models(
     cancel: &AtomicBool,
 ) -> Result<Vec<OpenCodeCatalogModel>, String> {
     check_cancelled(cancel)?;
-    let mut secret = [0_u8; 32];
-    getrandom::fill(&mut secret).map_err(|_| "Could not authenticate OpenCode model discovery")?;
+    let mut secret = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut *secret).map_err(|_| "Could not authenticate OpenCode model discovery")?;
     let mut password = String::with_capacity(64);
-    for byte in secret {
+    for byte in secret.iter() {
         write!(password, "{byte:02x}").expect("string writes succeed");
     }
+    let password = Zeroizing::new(password);
     let mut command = cli
         .catalog_server_command(Some(workspace), &password)
         .map_err(|_| "Could not configure OpenCode model discovery")?;

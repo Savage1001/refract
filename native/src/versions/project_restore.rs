@@ -2,8 +2,8 @@ use super::{
     Project, Version, VersionTree, comments, copy_and_hash, open_local_file, open_restore_target,
     open_version, project_directory, read_anchor_text, read_local_file,
     restore_stage::{RestoreJournal, checked_info},
-    snapshot_project, source_path, stage_file, valid_project_component, valid_version_path,
-    version_file,
+    snapshot_project, snapshot_restore_backup, source_path, stage_file, valid_project_component,
+    valid_version_path, version_file,
 };
 use crate::METADATA_LIMIT;
 use serde_json::Value;
@@ -33,7 +33,7 @@ pub fn restore_project_version(
     let folder = project_directory(projects_dir, project)?;
     let mut target = ArchivedProject::open(&folder, version_id)?;
     let current = read_metadata(&folder)?.1;
-    let before = snapshot_project(projects_dir, &current)?;
+    let before = snapshot_restore_backup(projects_dir, &current)?;
     let comments = prepare_comments(&folder, &mut target)?;
     // Finish all fallible preparation before publishing the journal, so a
     // failure here cannot leave a rollback armed for a restore that never
@@ -113,7 +113,7 @@ pub fn recover_project_restore(
         None
     };
     let current = read_metadata(&folder)?.1;
-    let before = snapshot_project(projects_dir, &current)?;
+    let before = snapshot_restore_backup(projects_dir, &current)?;
     let mut restored =
         complete_restore(projects_dir, &folder, &before, target, &mut journal, true)?;
     if let Some((original, staged, affected)) = comment_recovery {
@@ -204,7 +204,7 @@ fn complete_restore(
             if modified {
                 let rollback = (|| {
                     let current = read_metadata(folder)?.1;
-                    let partial = snapshot_project(projects_dir, &current)?;
+                    let partial = snapshot_restore_backup(projects_dir, &current)?;
                     let mut recovery = ArchivedProject::open(folder, &recovery_id)?;
                     let mut rolled_back = false;
                     let recovered = recovery.apply(folder, &partial, journal, &mut rolled_back)?;
@@ -1013,6 +1013,7 @@ mod tests {
         fs::write(folder.join("Figures/notes.tex"), "Original").unwrap();
         let mut version = snapshot_project(root.path(), &project).unwrap();
         version.directories = None;
+        version.digest.clear();
         let manifest = folder
             .join(".refract-versions")
             .join(format!("{}.json", version.id));
@@ -1107,6 +1108,7 @@ mod tests {
         let mut version = fixture.initial.clone();
         version.root_file = None;
         version.directories = None;
+        version.digest.clear();
         fs::write(manifest, serde_json::to_vec(&version).unwrap()).unwrap();
         let restored =
             restore_project_version(fixture.root.path(), &fixture.current, &version.id).unwrap();

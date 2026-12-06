@@ -770,6 +770,7 @@ mod tests {
             exit_code: Some(0),
             log: String::new(),
             pdf: Some(path),
+            cancelled: false,
         })
     }
 

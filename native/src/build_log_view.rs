@@ -423,6 +423,7 @@ mod tests {
             exit_code: Some(1),
             log: BUILD_LOG.into(),
             pdf: None,
+            cancelled: false,
         })
     }
 
