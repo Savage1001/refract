@@ -4,6 +4,7 @@ use crate::{
     Project,
     conversation::{Attachment, ConversationDraft, ConversationId, MAX_ATTACHMENTS},
     is_project_id, list_projects, open_local_file,
+    profile_path::Profile,
     project_catalog::{LibraryPreferences, ProjectSort},
     project_entries::checked_project_directory,
     project_management::{has_one_link, is_link},
@@ -36,10 +37,12 @@ type FileStamp = (u64, SystemTime);
 /// The original database remains unopened by LevelDB. The snapshot and
 /// recovery logs exist only in a bounded in-memory LevelDB environment.
 pub fn migrate_legacy_profile(projects_dir: &Path) -> io::Result<()> {
-    let profile = projects_dir
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let profile_dir = Profile::from_projects_dir(projects_dir);
+    let profile = if profile_dir.dir().as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        profile_dir.dir()
+    };
     let marker = profile.join(MARKER);
     if target_exists(&marker)? {
         return Ok(());
@@ -230,19 +233,19 @@ impl Preferences {
                 grid: self.grid.unwrap_or_default(),
             };
             save_if_absent(
-                &profile.join(".refract-native-library.json"),
+                &Profile::new(profile).library_preferences_file(),
                 &serde_json::to_vec(&library)?,
             )?;
         }
         if let Some(panes) = self.panes {
             save_if_absent(
-                &profile.join(".refract-native-workspace.json"),
+                &Profile::new(profile).workspace_layout_file(),
                 &serde_json::to_vec(&panes)?,
             )?;
         }
         if let Some(height) = self.outline_height {
             save_if_absent(
-                &profile.join(".refract-native-outline-height"),
+                &Profile::new(profile).outline_height_file(),
                 height.to_string().as_bytes(),
             )?;
         }
@@ -519,14 +522,14 @@ mod tests {
 
     fn assert_preferences(profile: &Path, projects: &Path, project: &Project) {
         assert_eq!(
-            LibraryPreferences::read(&profile.join(".refract-native-library.json")),
+            LibraryPreferences::read(&Profile::new(profile).library_preferences_file()),
             LibraryPreferences {
                 sort: ProjectSort::Edited,
                 grid: true
             },
         );
         assert_eq!(
-            PaneVisibility::read(&profile.join(".refract-native-workspace.json")),
+            PaneVisibility::read(&Profile::new(profile).workspace_layout_file()),
             PaneVisibility {
                 agent: false,
                 editor: true,

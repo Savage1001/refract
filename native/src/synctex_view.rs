@@ -27,6 +27,14 @@ enum SyncResult {
 }
 
 impl Library {
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn hold_test_sync(&mut self, cx: &Context<Self>) {
+        self.sync_task = Some(RunningSync {
+            cancel: Arc::new(AtomicBool::new(false)),
+            _task: cx.background_executor().spawn(async {}),
+        });
+    }
+
     pub(super) fn show_in_pdf_button(
         &self,
         selection: &Selection,
@@ -145,10 +153,11 @@ impl Library {
             let result = query.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.sync_task = None;
+                let navigation_pending = library.has_pending_navigation();
                 if let Some(selection) = &mut library.selection
                     && library.project_open_sequence == sequence
                     && selection.build.pdf().is_some()
-                    && library.navigation_after_save.is_none()
+                    && !navigation_pending
                     && expected_source
                         .as_ref()
                         .is_none_or(|file| selection.file.as_ref() == Some(file))

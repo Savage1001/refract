@@ -269,7 +269,7 @@ impl ModelPicker {
             provider,
             mode,
             PathBuf::new(),
-            profile.to_owned(),
+            profile.to_path_buf(),
             cx.weak_entity(),
         );
         picker.catalog = Some(Ok(Catalog {
@@ -733,23 +733,21 @@ impl Library {
             .iter()
             .find(|provider| provider.kind() == kind)
             .cloned();
-        let Some(profile) = self.projects_dir.parent() else {
-            return;
-        };
+        let profile = self.profile.dir().to_path_buf();
         let workspace = self.projects_dir.join(&selection.project.id);
         let parent = cx.weak_entity();
         let mode = provider.as_ref().map_or_else(
             || match kind {
                 Provider::OpenCode => AssistantConnection::OpenCode,
-                Provider::Codex if CodexMode::load(profile) == CodexMode::Account => {
+                Provider::Codex if CodexMode::load(&profile) == CodexMode::Account => {
                     AssistantConnection::CodexAccount
                 }
                 Provider::Codex => AssistantConnection::CodexCli,
             },
             InstalledProvider::mode,
         );
-        let picker = cx
-            .new(|_| ModelPicker::new(provider, kind, mode, workspace, profile.to_owned(), parent));
+        let picker =
+            cx.new(|_| ModelPicker::new(provider, kind, mode, workspace, profile.clone(), parent));
         pane.models.insert(kind, picker.clone());
         picker.update(cx, |picker, cx| picker.load(cx));
         cx.notify();
