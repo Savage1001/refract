@@ -297,6 +297,7 @@ impl RestoreJournal {
 }
 
 pub fn retry_retained_restore_stages(projects_dir: &Path, project: &Project) -> io::Result<usize> {
+    let _write = super::lock_version_writes()?;
     let folder = project_directory(projects_dir, project)?;
     for entry in fs::read_dir(&folder)? {
         let entry = entry?;

@@ -1,17 +1,18 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, Pixels,
-    RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb, size, svg,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight, KeyBinding,
+    Pixels, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _, Window,
+    WindowBounds, WindowOptions, actions, canvas, div, img, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
     input::{EditorState, Input, InputEvent, InputState},
-    scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode},
+    scroll::ScrollbarAxis,
 };
 use refract_native::comments::{Comment, read_comments};
+use refract_native::profile_path::Profile;
 use refract_native::project_catalog::matches_query;
 use refract_native::versions::{
     Version, list_versions, recover_startup_projects, restore_project_version,
@@ -24,16 +25,16 @@ use refract_native::{Project, ProjectEntry, list_projects, project_tree, save_so
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    env, fs, io,
-    path::{Path, PathBuf},
+    fs, io,
+    path::PathBuf,
     rc::Rc,
-    sync::{Arc, LazyLock},
     time::Duration,
 };
 
 mod account_settings_view;
 mod asset_image;
 mod asset_view;
+mod bootstrap;
 mod build_log_view;
 mod commands_view;
 mod comments_view;
@@ -51,11 +52,14 @@ mod file_search_view;
 mod file_thumbnails;
 mod file_transfer_view;
 mod file_trash_view;
+mod file_tree_view;
 mod instance;
+mod library_list_view;
 #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
 mod macos_capture;
 mod math_image;
 mod outline_view;
+mod palette;
 #[cfg(all(test, any(windows, feature = "ui-tests")))]
 mod pdf_test_fixture;
 mod pdf_view;
@@ -73,6 +77,7 @@ mod sidebar_disclosure;
 mod source_theme;
 mod synctex_view;
 mod tracked_label;
+mod ui_common;
 mod version_view;
 mod vertically_lifted_card;
 #[cfg(windows)]
@@ -80,7 +85,13 @@ mod window_chrome;
 mod workspace_layout_view;
 mod workspace_motion;
 mod workspace_tools;
+mod workspace_view;
+mod write_lane;
+
 use asset_view::{AssetPreview, LoadedFile, load_file};
+pub(crate) use bootstrap::{
+    initial_window_bounds, initialize_app, quit_when_last_window_closes, save_window_maximized,
+};
 use build_log_view::BuildLogView;
 use commands_view::Commands;
 use comments_view::CommentDrafts;
@@ -94,7 +105,15 @@ use file_move_view::{EntryMenu, EntryMoveDraft};
 use file_search_view::{FileSearch, RefractAssets};
 use file_thumbnails::FileThumbnails;
 use file_trash_view::DeletedFilesDialog;
+pub(crate) use file_tree_view::{
+    FileDropZone, FileTreeDrag, collect_expanded_folders, entry_parent, file_tree_row_height,
+    folder_children, preferred_source, visible_folder_extent,
+};
+pub(crate) use library_list_view::{PROJECT_ACTIONS_GAP, PROJECT_DATE_WIDTH};
 use outline_view::OutlinePane;
+pub(crate) use palette::{
+    DESKTOP_SCROLLBAR_WIDTH, Palette, desktop_scrollbar, project_tile_height,
+};
 use project_catalog_view::ProjectCatalogView;
 use project_import_view::ImportDraft;
 use project_info_view::ProjectInfoState;
@@ -107,10 +126,14 @@ use project_view_transition::{
 use settings_view::SettingsView;
 use sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarDisclosure, SidebarGeometry};
 use synctex_view::RunningSync;
+pub(crate) use ui_common::{
+    REFRACT_LOGO, dialog_form_footer, dialog_title, grab_cursor, monospace_font, tool_heading,
+};
 use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
 use workspace_motion::{LayoutFade, PaneSizes, SidebarSlide, Surface, WorkspaceMotion};
 use workspace_tools::{ToolsExpansion, WorkspaceTool};
+use write_lane::WriteLane;
 
 actions!(editor, [SaveSource]);
 
@@ -142,14 +165,9 @@ struct SourceSave {
     explicit: bool,
 }
 
-const PROJECT_VIEW_WIDTH: f32 = 42.;
-const PROJECT_VIEW_HEIGHT: f32 = 30.;
-const PROJECT_VIEW_GAP: f32 = 2.;
-const PROJECT_DATE_WIDTH: f32 = 140.;
-const PROJECT_ACTIONS_GAP: f32 = 16.;
-
 struct Library {
     projects_dir: PathBuf,
+    profile: Profile,
     projects: Option<io::Result<Vec<Project>>>,
     project_query: Entity<InputState>,
     project_scroll: ScrollHandle,
@@ -203,7 +221,7 @@ struct Library {
     snapshot_timer: Option<Task<()>>,
     snapshot_needed: bool,
     restore_task: Option<Task<()>>,
-    navigation_after_save: Option<Navigation>,
+    pending_navigations: VecDeque<Navigation>,
     discard_prompt: Option<Task<()>>,
     focus_handle: FocusHandle,
     project_focus: HashMap<String, ProjectFocus>,
@@ -310,6 +328,15 @@ impl Navigation {
     }
 }
 
+/// Outcome of dispatching a navigation: handled now, deferred until the
+/// write lane drains, or blocked by a prompt/draft guard. The caller owns
+/// re-queueing deferred/blocked requests so FIFO order is preserved.
+enum DispatchOutcome {
+    Done,
+    Deferred(Navigation),
+    Blocked(Navigation),
+}
+
 #[derive(Clone, Copy)]
 enum RestoreKind {
     File,
@@ -343,12 +370,9 @@ impl Library {
             let _ = library.update_in(cx, |library, window, cx| {
                 library.catalog.reload_preferences(window, cx);
                 library.outline.reload_height();
-                library.workspace_layout.panes = PaneVisibility::read(
-                    &library
-                        .projects_dir
-                        .with_file_name(".refract-native-workspace.json"),
-                );
-                library.set_projects(projects, cx);
+                library.workspace_layout.panes =
+                    PaneVisibility::read(&library.profile.workspace_layout_file());
+                library.set_projects(projects, window, cx);
                 if !recovery_warnings.is_empty() {
                     for warning in &recovery_warnings {
                         eprintln!("{warning}");
@@ -393,13 +417,17 @@ impl Library {
                 }
             });
         });
-        cx.observe_window_bounds(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_bounds(window, |view, window, cx| {
+            view.sync_pdf_visibility(window);
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 let slides = view.catalog.folder_slides.get_mut();
                 let folder_slide = !slides.is_empty();
                 slides.clear();
+                view.queue_file_drag_return(window, cx);
                 if view.settle_sidebar_disclosure() || folder_slide {
                     cx.notify();
                 }
@@ -407,8 +435,12 @@ impl Library {
         })
         .detach();
         gpui_component::Theme::sync_system_appearance(Some(window), cx);
-        cx.observe_window_appearance(window, |_, window, cx| {
+        cx.observe_window_appearance(window, |view, window, cx| {
             gpui_component::Theme::sync_system_appearance(Some(window), cx);
+            let editor_focused = view
+                .active_editor()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+            source_theme::set_editor_focus(editor_focused, cx);
             cx.notify();
         })
         .detach();
@@ -425,11 +457,12 @@ impl Library {
         });
         let catalog = ProjectCatalogView::new(&projects_dir, window, cx);
         let settings = SettingsView::new(&projects_dir, window, cx);
-        let workspace_layout = WorkspaceLayout::new(PaneVisibility::read(
-            &projects_dir.with_file_name(".refract-native-workspace.json"),
-        ));
+        let profile = Profile::from_projects_dir(&projects_dir);
+        let workspace_layout =
+            WorkspaceLayout::new(PaneVisibility::read(&profile.workspace_layout_file()));
         Self {
             projects_dir,
+            profile,
             projects: None,
             project_query,
             project_scroll: ScrollHandle::new(),
@@ -483,7 +516,7 @@ impl Library {
             snapshot_timer: None,
             snapshot_needed: false,
             restore_task: None,
-            navigation_after_save: None,
+            pending_navigations: VecDeque::new(),
             discard_prompt: None,
             focus_handle,
             project_focus: HashMap::new(),
@@ -578,17 +611,18 @@ impl Library {
                 retry_retained_restore_stages(&path, &project).is_ok_and(|count| count > 0);
             (project_tree(&path, &project), retained)
         });
-        self.tree_task = Some(cx.spawn(async move |library, cx| {
+        self.tree_task = Some(cx.spawn_in(window, async move |library, cx| {
             let (tree, retained) = load.await;
-            let _ = library.update(cx, |library, cx| {
+            let _ = library.update_in(cx, |library, window, cx| {
                 if let Some(selection) = &mut library.selection {
                     if let Ok(entries) = &tree {
                         collect_expanded_folders(entries, &mut selection.expanded_folders);
                     }
                     selection.set_tree(tree);
                     selection.retained_restore_stages = retained;
-                    cx.notify();
                 }
+                library.refresh_file_thumbnails(window, cx);
+                cx.notify();
             });
         }));
         self.load_project_conversation(Default::default(), window, cx);
@@ -752,6 +786,7 @@ impl Library {
             move |library, editor, event: &InputEvent, window, cx| {
                 library.update_commands_for_input(&editor, event, window, cx);
                 if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    source_theme::set_editor_focus(matches!(event, InputEvent::Focus), cx);
                     cx.notify();
                 }
                 if matches!(event, InputEvent::Change) {
@@ -850,7 +885,7 @@ impl Library {
             }
         }
         self.refresh_project_edits(cx);
-        self.refresh_project_thumbnails(cx);
+        self.refresh_project_thumbnails(window, cx);
         cx.notify();
     }
 
@@ -912,43 +947,14 @@ impl Library {
     fn file_to_restore<'a>(&'a self, version: &Version, cx: &App) -> Option<&'a str> {
         let selection = self.selection.as_ref()?;
         let file = selection.file.as_deref()?;
-        (self.project_writes_idle()
+        (!self.busy(WriteLane::PROJECT_IDLE)
             && !self.has_unsaved_changes(&Navigation::CloseFile(file.to_owned()), cx)
             && version.files.iter().any(|name| name == file))
         .then_some(file)
     }
 
-    fn project_writes_idle(&self) -> bool {
-        self.build_task.is_none() && self.entry_writes_idle()
-    }
-
-    fn entry_writes_idle(&self) -> bool {
-        self.entry_writes_ready()
-            && self.rename_draft.is_none()
-            && self.entry_draft.is_none()
-            && self.move_draft.is_none()
-            && self.entry_delete_prompt.is_none()
-            && self.deleted_files_dialog.is_none()
-    }
-
-    fn project_writes_ready(&self) -> bool {
-        self.build_task.is_none() && self.entry_writes_ready()
-    }
-
-    fn entry_writes_ready(&self) -> bool {
-        self.restore_task.is_none()
-            && self.sync_task.is_none()
-            && self.comment_write_task.is_none()
-            && self.project_rename_task.is_none()
-            && self.entry_write_task.is_none()
-            && self.save_task.is_none()
-            && self.save_queue.is_empty()
-            && self.snapshot_task.is_none()
-            && self.discard_prompt.is_none()
-    }
-
     fn can_restore_project(&self, cx: &App) -> bool {
-        self.project_writes_idle() && !self.has_unsaved_changes(&Navigation::Projects, cx)
+        !self.busy(WriteLane::PROJECT_IDLE) && !self.has_unsaved_changes(&Navigation::Projects, cx)
     }
 
     fn request_version_restore(
@@ -1066,6 +1072,7 @@ impl Library {
                         library.load_comments(cx);
                     }
                 }
+                library.refresh_file_thumbnails(window, cx);
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
@@ -1140,13 +1147,7 @@ impl Library {
     }
 
     fn start_next_save(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.save_task.is_some()
-            || self.build_task.is_some()
-            || self.snapshot_task.is_some()
-            || self.restore_task.is_some()
-            || self.comment_write_task.is_some()
-            || self.entry_write_task.is_some()
-        {
+        if self.busy(WriteLane::SAVE_SNAPSHOT) {
             return;
         }
         let (project, file, explicit, expected, edited) = loop {
@@ -1456,14 +1457,7 @@ impl Library {
     }
 
     fn start_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.snapshot_needed
-            || self.build_task.is_some()
-            || self.save_task.is_some()
-            || self.snapshot_task.is_some()
-            || self.restore_task.is_some()
-            || self.comment_write_task.is_some()
-            || self.entry_write_task.is_some()
-        {
+        if !self.snapshot_needed || self.busy(WriteLane::SAVE_SNAPSHOT) {
             return;
         }
         let Some(selection) = &self.selection else {
@@ -1505,32 +1499,94 @@ impl Library {
 
     fn resume_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_pending_project_setting(window, cx);
-        if self.save_task.is_none()
-            && self.build_task.is_none()
-            && self.sync_task.is_none()
-            && self.snapshot_task.is_none()
-            && self.restore_task.is_none()
-            && self.comment_write_task.is_none()
-            && self.project_rename_task.is_none()
-            && self.entry_write_task.is_none()
-            && (!self.preparing_exit() || self.ready_to_exit())
-            && let Some(navigation) = self.navigation_after_save.take()
-        {
+        loop {
+            if self.discard_prompt.is_some()
+                || self.busy(WriteLane::NAVIGATION)
+                || (self.preparing_exit() && !self.ready_to_exit())
+            {
+                break;
+            }
+            let Some(navigation) = self.pending_navigations.pop_front() else {
+                break;
+            };
             let closing_window = navigation.exits();
-            self.request_navigation(navigation, window, cx);
-            if closing_window {
-                return;
+            match self.dispatch_navigation(navigation, window, cx) {
+                DispatchOutcome::Done => {
+                    if closing_window {
+                        return;
+                    }
+                }
+                DispatchOutcome::Deferred(navigation) | DispatchOutcome::Blocked(navigation) => {
+                    // Keep the front request at the front: items queued
+                    // behind it must not overtake it once the lane drains.
+                    self.pending_navigations.push_front(navigation);
+                    break;
+                }
             }
         }
-        if self.navigation_after_save.is_none() {
+        if self.pending_navigations.is_empty() {
             self.start_queued_build(window, cx);
         }
     }
 
-    fn preparing_exit(&self) -> bool {
-        self.navigation_after_save
-            .as_ref()
-            .is_some_and(Navigation::exits)
+    /// Schedule clearing of finished landing/reorder motions. The timer
+    /// re-checks the same finished predicates render used to apply inline;
+    /// a newer motion is left alone because it is not finished yet.
+    pub(crate) fn schedule_landing_expiry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The longest landing motion runs 240 ms (layout motions: 200 ms);
+        // fire just after every motion has finished so the finished
+        // predicates in `clear_finished_landings` hold.
+        let expiry = cx.background_executor().timer(Duration::from_millis(245));
+        cx.spawn_in(window, async move |library, cx| {
+            expiry.await;
+            let _ = library.update_in(cx, |library, _, cx| {
+                if library.clear_finished_landings(cx) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_finished_landings(&mut self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        let mut cleared = false;
+        if self.selection.is_some()
+            || self
+                .catalog
+                .project_landing
+                .as_ref()
+                .is_some_and(|landing| cx.reduce_motion() || landing.finished(now))
+        {
+            cleared |= self.catalog.project_landing.take().is_some();
+        }
+        if self.selection.is_some()
+            || self.catalog.folder_landing.as_ref().is_some_and(|landing| {
+                cx.reduce_motion()
+                    || workspace_motion::layout_progress(landing.start, now).is_none()
+            })
+        {
+            cleared |= self.catalog.folder_landing.take().is_some();
+        }
+        if let Some(selection) = &mut self.selection {
+            if selection
+                .entry_reorder
+                .as_ref()
+                .is_some_and(|reorder| cx.reduce_motion() || reorder.progress(now).is_none())
+            {
+                selection.entry_reorder = None;
+                cleared = true;
+            }
+            if selection
+                .entry_landing
+                .as_ref()
+                .is_some_and(|(motion, _, _)| cx.reduce_motion() || motion.finished(now))
+            {
+                selection.entry_landing = None;
+                cleared = true;
+            }
+        }
+        cleared
     }
 
     fn ready_to_exit(&self) -> bool {
@@ -1563,18 +1619,31 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preparing_exit()
-            || self.discard_prompt.is_some()
+        if self.preparing_exit() {
+            // An exit is already pending: queue behind it instead of
+            // dropping or overwriting either request.
+            self.queue_navigation(navigation);
+            return;
+        }
+        match self.dispatch_navigation(navigation, window, cx) {
+            DispatchOutcome::Done | DispatchOutcome::Blocked(_) => {}
+            DispatchOutcome::Deferred(navigation) => self.queue_navigation(navigation),
+        }
+    }
+
+    fn dispatch_navigation(
+        &mut self,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DispatchOutcome {
+        if self.discard_prompt.is_some()
             || self.project_action_prompt.is_some()
             || self.entry_delete_prompt.is_some()
-            || (self.rename_draft.is_some()
-                || self.deleted_projects_dialog.is_some()
-                || self.entry_draft.is_some()
-                || self.move_draft.is_some()
-                || self.deleted_files_dialog.is_some())
-                && !navigation.exits()
+            || ((self.busy(WriteLane::DRAFTS_ONLY) || self.deleted_projects_dialog.is_some())
+                && !navigation.exits())
         {
-            return;
+            return DispatchOutcome::Blocked(navigation);
         }
         if navigation.exits() {
             self.settings.prepare_exit();
@@ -1583,30 +1652,20 @@ impl Library {
             && !matches!(navigation, Navigation::CloseFile(_))
         {
             self.stop_build();
-            self.navigation_after_save = Some(navigation);
-            return;
+            return DispatchOutcome::Deferred(navigation);
         }
-        if self.save_task.is_some()
-            || !self.save_queue.is_empty()
-            || self.restore_task.is_some()
-            || self.comment_write_task.is_some()
-            || self.project_rename_task.is_some()
-            || self.entry_write_task.is_some()
-            || navigation.exits() && !self.ready_to_exit()
-        {
-            self.navigation_after_save = Some(navigation);
-            return;
+        if self.busy(WriteLane::NAVIGATION_QUEUE) || navigation.exits() && !self.ready_to_exit() {
+            return DispatchOutcome::Deferred(navigation);
         }
         if !matches!(navigation, Navigation::CloseFile(_))
             && (self.snapshot_needed || self.snapshot_task.is_some())
         {
-            self.navigation_after_save = Some(navigation);
             self.start_snapshot(window, cx);
-            return;
+            return DispatchOutcome::Deferred(navigation);
         }
         if !self.has_unsaved_changes(&navigation, cx) {
             self.navigate(navigation, window, cx);
-            return;
+            return DispatchOutcome::Done;
         }
         let answer = prompt_view::open(
             window,
@@ -1622,15 +1681,26 @@ impl Library {
             let should_discard = answer.recv().await.unwrap_or(false);
             let _ = library.update_in(cx, |library, window, cx| {
                 library.discard_prompt = None;
+                let closing_window = navigation.exits();
+                let mut closed = false;
                 if should_discard {
                     if library.save_task.is_some() {
-                        library.navigation_after_save = Some(navigation);
+                        library.queue_navigation(navigation);
                     } else {
+                        closed = closing_window;
                         library.navigate(navigation, window, cx);
                     }
                 }
+                // Drain whatever queued behind this navigation (also when
+                // the user chose to keep editing and this request was
+                // abandoned) unless the window just closed.
+                if !closed {
+                    library.resume_navigation(window, cx);
+                }
+                cx.notify();
             });
         }));
+        DispatchOutcome::Done
     }
 
     fn navigate(&mut self, navigation: Navigation, window: &mut Window, cx: &mut Context<Self>) {
@@ -1649,8 +1719,7 @@ impl Library {
             }
         }
         if navigation.exits() {
-            let profile = self.projects_dir.parent().unwrap_or(&self.projects_dir);
-            if let Err(error) = save_window_maximized(profile, window.is_maximized()) {
+            if let Err(error) = save_window_maximized(&self.profile, window.is_maximized()) {
                 eprintln!("Couldn't save the Refract window state: {error}");
             }
         }
@@ -1710,168 +1779,19 @@ impl Library {
     }
 }
 
-static REFRACT_LOGO: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
-    asset_image::decode(
-        include_bytes!("../../resources/logo.png").to_vec(),
-        refract_native::file_preview::ImageKind::Png,
-    )
-    .expect("the bundled Refract logo is a valid PNG")
-});
-
-#[derive(Clone, Copy)]
-struct Palette {
-    canvas: u32,
-    library: u32,
-    sidebar: u32,
-    surface: u32,
-    text: u32,
-    muted: u32,
-    sidebar_muted: u32,
-    border: u32,
-    input_border: u32,
-    form_border: u32,
-    hover: u32,
-    selection: u32,
-    message: u32,
-    accent: u32,
-    accent_hover: u32,
-    focus: u32,
-    shadow: u32,
-    error: u32,
-    error_surface: u32,
-    warning: u32,
-    warning_surface: u32,
-}
-
-fn project_tile_height(grid: bool) -> gpui::Pixels {
-    px(if grid { 170. } else { 85. })
-}
-
-const DESKTOP_SCROLLBAR_WIDTH: gpui::Pixels = px(10.);
-
-fn desktop_scrollbar(handle: &(impl ScrollbarHandle + Clone), palette: Palette) -> Scrollbar {
-    Scrollbar::new(handle)
-        .mode(ScrollbarMode::Always)
-        .styles(|styles| {
-            styles
-                .track(|track| {
-                    track
-                        .width(DESKTOP_SCROLLBAR_WIDTH)
-                        .bg(gpui::transparent_black())
-                })
-                .thumb(|thumb| {
-                    thumb
-                        .bg(rgb(palette.input_border))
-                        .width(px(6.))
-                        .inset(px(2.))
-                        .radius(px(3.))
-                })
-        })
-}
-
-impl Palette {
-    fn for_theme(cx: &App) -> Self {
-        match Theme::global(cx).mode {
-            ThemeMode::Dark => Self {
-                canvas: 0x0a0a0a,
-                library: 0x000000,
-                sidebar: 0x000000,
-                surface: 0x111111,
-                text: 0xf5f5f5,
-                muted: 0x818181,
-                sidebar_muted: 0xa3a3a3,
-                border: 0x191919,
-                input_border: 0x1e1e1e,
-                form_border: 0x646464,
-                hover: 0x141414,
-                selection: 0x1a1b1b,
-                message: 0x141414,
-                accent: 0x346bf1,
-                accent_hover: 0x3061d9,
-                focus: 0x79a8ff,
-                shadow: 0x00000066,
-                error: 0xff6467,
-                error_surface: 0x301214,
-                warning: 0xffb900,
-                warning_surface: 0x312108,
-            },
-            ThemeMode::Light => Self {
-                canvas: 0xfcfcfc,
-                library: 0xfcfcfc,
-                sidebar: 0xfafafa,
-                surface: 0xffffff,
-                text: 0x27272a,
-                muted: 0x71717b,
-                sidebar_muted: 0x71717b,
-                border: 0xe4e4e7,
-                input_border: 0xd4d4d8,
-                form_border: 0xd4d4d8,
-                hover: 0xf4f4f5,
-                selection: 0xf4f4f5,
-                message: 0xf4f4f5,
-                accent: 0x1b4ed8,
-                accent_hover: 0x3160db,
-                focus: 0x1b4ed8,
-                shadow: 0x00000014,
-                error: 0xc10007,
-                error_surface: 0xfcebec,
-                warning: 0xbb4d00,
-                warning_surface: 0xfcf4e8,
-            },
-        }
-    }
-}
-
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui::Focusable as _;
-
-        let editor_focused = self
-            .active_editor()
-            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
-        source_theme::set_editor_focus(editor_focused, cx);
-        if self.selection.is_some()
-            || self
-                .catalog
-                .project_landing
-                .as_ref()
-                .is_some_and(|landing| {
-                    cx.reduce_motion() || landing.finished(cx.background_executor().now())
-                })
-        {
-            self.catalog.project_landing = None;
-        }
-        if self.selection.is_some()
-            || self.catalog.folder_landing.as_ref().is_some_and(|landing| {
-                cx.reduce_motion()
-                    || workspace_motion::layout_progress(
-                        landing.start,
-                        cx.background_executor().now(),
-                    )
-                    .is_none()
-            })
-        {
-            self.catalog.folder_landing = None;
-        }
-        self.thumbnails.release_replaced(window);
-        self.refresh_file_thumbnails(window, cx);
-        if !self.pdf_is_visible(window)
-            && let Some(selection) = &mut self.selection
-        {
-            selection.build.preview.hide(window);
-        }
-        if !cx.has_active_drag() {
-            self.return_file_drag(window, cx);
-        }
         let palette = Palette::for_theme(cx);
-        if let Some(selection) = &mut self.selection
+        // Pure projection: expired landing/reorder motions are cleared by
+        // expiry timers scheduled when they start (see
+        // `schedule_landing_expiry`), thumbnails refresh on tree-change
+        // completions, and the PDF preview hides on pane-visibility events.
+        if let Some(selection) = &self.selection
             && let Some(reorder) = &selection.entry_reorder
+            && !cx.reduce_motion()
+            && reorder.progress(cx.background_executor().now()).is_some()
         {
-            if cx.reduce_motion() || reorder.progress(cx.background_executor().now()).is_none() {
-                selection.entry_reorder = None;
-            } else {
-                window.request_animation_frame();
-            }
+            window.request_animation_frame();
         }
         let view = match &self.selection {
             Some(selection) => self
@@ -1882,24 +1802,14 @@ impl Render for Library {
         let now = cx.background_executor().now();
         let entry_landing = self
             .selection
-            .as_mut()
-            .and_then(|selection| {
-                if selection
-                    .entry_landing
-                    .as_ref()
-                    .is_some_and(|(motion, _, _)| cx.reduce_motion() || motion.finished(now))
-                {
-                    selection.entry_landing = None;
-                }
-                selection.entry_landing.as_ref()
-            })
+            .as_ref()
+            .and_then(|selection| selection.entry_landing.as_ref())
             .map(|(motion, bounds, _)| {
                 div()
                     .absolute()
                     .inset_0()
                     .child(motion.render(window, now, *bounds))
             });
-        self.settings.refresh_dialog();
         let root = Self::find_shortcuts(cx)
             .id("library")
             .track_focus(&self.focus_handle)
@@ -1962,2319 +1872,19 @@ impl Render for Library {
     }
 }
 
-impl Library {
-    fn projects(
-        &self,
-        window: &Window,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let query = self.project_query.read(cx).value().to_lowercase();
-        let preview = self.project_drop_preview(&query, window, cx);
-        let width = f32::from(window.viewport_size().width);
-        let narrow = width <= 800.;
-        let (padding, vertical_padding) = if narrow {
-            (18., 24.)
-        } else if WorkspaceLayout::compact(width) {
-            (28., 28.)
-        } else {
-            ((width * 0.05).clamp(24., 80.), 44.)
-        };
-        let scroll = &self.project_scroll;
-        let reserve_gutter = !cfg!(target_os = "macos") && scroll.max_offset().y > px(0.);
-        let gutter = if reserve_gutter {
-            DESKTOP_SCROLLBAR_WIDTH
-        } else {
-            px(0.)
-        };
-        let columns = (((width - padding * 2. - f32::from(gutter)).min(1120.) + 16.) / 256.)
-            .floor()
-            .max(1.) as u16;
-        self.project_card_bounds.measured.borrow_mut().clear();
-        let page = div()
-            .on_children_prepainted({
-                let scroll = scroll.clone();
-                move |_, window, app| {
-                    let needs_gutter = !cfg!(target_os = "macos") && scroll.max_offset().y > px(0.);
-                    if needs_gutter != reserve_gutter {
-                        window.defer(app, |window, _| window.refresh());
-                    }
-                }
-            })
-            .size_full()
-            .id("projects")
-            .test_support()
-            .overflow_y_scroll()
-            .track_scroll(scroll)
-            .on_drag_move(cx.listener(
-                |_, _: &gpui::DragMoveEvent<project_drag::ProjectDrag>, _, cx| cx.notify(),
-            ))
-            .on_drop(
-                cx.listener(|library, drag: &project_drag::ProjectDrag, window, cx| {
-                    library.finish_project_drag(drag, window, cx);
-                }),
-            )
-            .on_drag_move(cx.listener(
-                |_, _: &gpui::DragMoveEvent<project_folders_view::FolderDrag>, _, cx| cx.notify(),
-            ))
-            .on_drop(cx.listener(
-                |library, drag: &project_folders_view::FolderDrag, window, cx| {
-                    library.finish_folder_drag(drag, window, cx);
-                },
-            ))
-            .capture_any_mouse_down(cx.listener(|library, event: &gpui::MouseDownEvent, _, _| {
-                if event.button == gpui::MouseButton::Left {
-                    for slide in library.catalog.folder_slides.get_mut().values_mut() {
-                        slide.hold();
-                    }
-                }
-            }))
-            .capture_any_mouse_up(cx.listener(|library, event: &gpui::MouseUpEvent, _, cx| {
-                if event.button == gpui::MouseButton::Left {
-                    library.resume_project_folder_slide(cx);
-                }
-            }))
-            .on_mouse_up_out(
-                gpui::MouseButton::Left,
-                cx.listener(|library, _, _, cx| library.resume_project_folder_slide(cx)),
-            )
-            .text_size(px(13.))
-            .on_click(cx.listener(|library, _, _, cx| library.dismiss_project_menu(cx)));
-        let content = div()
-            .w_full()
-            .max_w(px(1120.))
-            .mx_auto()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(24.))
-                    .mb(px(20.))
-                    .child(img(REFRACT_LOGO.clone()).size(px(50.)).rounded(px(14.)))
-                    .child(
-                        div()
-                            .text_size(px(32.))
-                            .line_height(px(48.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("Refract"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(28.))
-                    .line_height(px(42.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tracked_label::tracked_label(
-                        "Your projects",
-                        if cfg!(windows) { -0.037 } else { -0.025 },
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .mb(px(11.))
-                    .child(self.create_project_button("new-project", "New project", palette, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .border_y_1()
-                    .border_color(rgb(palette.border))
-                    .py(px(16.))
-                    .child(self.project_search_field(palette))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(self.catalog.sort_control(palette))
-                            .child(self.project_view_switch(window, palette, cx))
-                            .child(self.project_library_icon_actions(palette, cx))
-                            .child(self.deleted_projects_button(palette, cx)),
-                    ),
-            )
-            .child(match &self.projects {
-                Some(Ok(projects))
-                    if !projects.is_empty() || !self.catalog.folders.names.is_empty() =>
-                {
-                    let projects = self.catalog.visible_projects(projects, &query);
-                    let folders =
-                        self.project_folder_rows(&projects, &query, !narrow, columns, palette, window, preview.as_ref(), cx);
-                    let empty = projects.is_empty() && folders.is_empty();
-                    div()
-                        .when(empty, |content| {
-                            content.child(self.no_project_matches(palette, cx))
-                        })
-                        .when(!empty, |content| {
-                            content
-                                .when(!self.catalog.is_grid(), |content| {
-                                    content.child(
-                                        div()
-                                            .px(px(14.))
-                                            .py(px(10.))
-                                            .flex()
-                                            .border_b_1()
-                                            .border_color(rgb(palette.border))
-                                            .text_size(px(11.))
-                                            .line_height(px(16.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.muted))
-                                            .child(
-                                                div().flex_1().child(tracked_label::tracked_label(
-                                                    "NAME", 0.07,
-                                                )),
-                                            )
-                                            .when(!narrow, |header| {
-                                                header.child(
-                                                    div()
-                                                        .debug_selector(|| {
-                                                            "project-created-header".into()
-                                                        })
-                                                        .w(px(PROJECT_DATE_WIDTH))
-                                                        .flex_none()
-                                                        .mr(px(PROJECT_ACTIONS_GAP
-                                                            + project_management_view::PROJECT_ACTIONS_SIZE))
-                                                        .child(tracked_label::tracked_label(
-                                                            "CREATED", 0.07,
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("project-list")
-                                        .relative()
-                                        .child({
-                                            let bounds = self.catalog.project_drop_area.clone();
-                                            gpui::canvas(
-                                                move |area, _, _| bounds.set(area),
-                                                |_, (), _, _| {},
-                                            )
-                                            .absolute()
-                                            .inset_0()
-                                        })
-                                        .track_focus(&self.project_list_fade.focus)
-                                        .when_some(
-                                            self.project_list_fade.frame(window, cx),
-                                            |list, opacity| list.opacity(opacity),
-                                        )
-                                        .when(self.catalog.is_grid(), |list| {
-                                            list.grid().grid_cols(columns).gap(px(16.)).pt(px(16.))
-                                        })
-                                        .children(folders)
-                                        .children(self.project_scope_rows(
-                                            &projects,
-                                            None,
-                                            !query.is_empty(),
-                                            !narrow,
-                                            None,
-                                            preview.as_ref(),
-                                            palette,
-                                            cx,
-                                        )),
-                                )
-                        })
-                }
-                Some(Ok(_)) => {
-                    div()
-                        .py_6()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Make space for your ideas"),
-                        )
-                        .child(div().text_color(rgb(palette.muted)).child(
-                            "Create your first project to start writing and compiling LaTeX.",
-                        ))
-                        .child(self.create_project_button(
-                            "start-project",
-                            "Start from Scratch",
-                            palette,
-                            cx,
-                        ))
-                }
-                None => div()
-                    .py_6()
-                    .text_color(rgb(palette.muted))
-                    .child("Loading projects…"),
-                Some(Err(error)) => div()
-                    .py_6()
-                    .text_color(rgb(palette.muted))
-                    .child(format!("Couldn’t read projects: {error}")),
-            });
-        div()
-            .relative()
-            .size_full()
-            .child(
-                page.child(
-                    div()
-                        .w_full()
-                        .pl(px(padding))
-                        .pr(px(padding) + gutter)
-                        .pt(px(WORKSPACE_HEADER_HEIGHT + vertical_padding))
-                        .pb(px(vertical_padding))
-                        .child(content),
-                ),
-            )
-            .child(desktop_scrollbar(scroll, palette).axis(ScrollbarAxis::Vertical))
-    }
-
-    fn project_search_field(&self, palette: Palette) -> impl IntoElement {
-        div()
-            .debug_selector(|| "project-search".into())
-            .w(px(280.))
-            .max_w_full()
-            .rounded_lg()
-            .hover(move |style| style.bg(rgb(palette.selection)))
-            .child(
-                Input::new(&self.project_query)
-                    .aria_label("Search projects")
-                    .appearance(false)
-                    .tab_index(1)
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .h(px(36.))
-                    .prefix(
-                        svg()
-                            .path("refract/search.svg")
-                            .size(px(18.))
-                            .text_color(rgb(palette.muted)),
-                    ),
-            )
-    }
-
-    fn no_project_matches(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .py_6()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("No projects found"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(palette.muted))
-                    .child("Try a different search or clear your filter."),
-            )
-            .child(workspace_tools::tool_button(
-                "clear-project-search",
-                "Clear search",
-                false,
-                palette,
-                cx,
-                |library, window, cx| {
-                    library.project_query.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
-                        input.focus(window, cx);
-                    });
-                    cx.notify();
-                },
-            ))
-    }
-
-    fn project_view_switch(
-        &self,
-        window: &Window,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let position = if let Some(position) = self.project_view_slide_position(window, cx) {
-            window.request_animation_frame();
-            position
-        } else if self.catalog.is_grid() {
-            1.
-        } else {
-            0.
-        };
-        if let Some(slide) = self.project_view_slide.get() {
-            self.project_card_bounds
-                .rendered_mix
-                .set(slide.cards_fraction(cx.background_executor().now()));
-        }
-        let offset = position * (PROJECT_VIEW_WIDTH + PROJECT_VIEW_GAP);
-        div()
-            .p(px(2.))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .rounded_md()
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .gap(px(PROJECT_VIEW_GAP))
-                    .child(
-                        div()
-                            .id("project-view-highlight")
-                            .debug_selector(|| "project-view-highlight".into())
-                            .absolute()
-                            .top(px(0.))
-                            .left(px(offset))
-                            .w(px(PROJECT_VIEW_WIDTH))
-                            .h(px(PROJECT_VIEW_HEIGHT))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(palette.input_border))
-                            .bg(rgb(palette.surface))
-                            .shadow_sm(),
-                    )
-                    .child(self.view_toggle(false, "List", palette, cx))
-                    .child(self.view_toggle(true, "Grid", palette, cx)),
-            )
-    }
-
-    fn view_toggle(
-        &self,
-        grid: bool,
-        label: &'static str,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id(label)
-            .role(gpui::Role::Button)
-            .aria_label(if grid { "Grid view" } else { "List view" })
-            .aria_toggled(if self.catalog.is_grid() == grid {
-                gpui::Toggled::True
-            } else {
-                gpui::Toggled::False
-            })
-            .debug_selector(|| label.to_owned())
-            .tab_index(1)
-            .cursor_pointer()
-            .rounded_md()
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .w(px(PROJECT_VIEW_WIDTH))
-            .h(px(PROJECT_VIEW_HEIGHT))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(12.))
-            .text_color(rgb(palette.muted))
-            .focus_visible(move |style| style.border_color(rgb(palette.muted)))
-            .hover(move |style| style.text_color(rgb(palette.text)))
-            .when(self.catalog.is_grid() == grid, |button| {
-                button.text_color(rgb(palette.text))
-            })
-            .child(label)
-            .on_click(cx.listener(move |library, _, window, cx| {
-                library.change_library_view(grid, window, cx);
-            }))
-            .on_key_down(
-                cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                        library.change_library_view(grid, window, cx);
-                    }
-                }),
-            )
-    }
-
-    fn resume_project_folder_slide(&mut self, cx: &mut Context<Self>) {
-        let mut resumed = false;
-        for slide in self.catalog.folder_slides.get_mut().values_mut() {
-            resumed |= slide.resume(cx);
-        }
-        if resumed {
-            cx.notify();
-        }
-    }
-
-    fn project_view_slide_position(&self, window: &Window, cx: &App) -> Option<f32> {
-        let slide = self.project_view_slide.get()?;
-        if !cx.reduce_motion()
-            && window.is_visible()
-            && slide.grid == self.catalog.is_grid()
-            && let Some(progress) =
-                workspace_motion::layout_progress(slide.start, cx.background_executor().now())
-        {
-            return Some(slide.highlight_from + (slide.target() - slide.highlight_from) * progress);
-        }
-        self.project_view_slide.set(None);
-        None
-    }
-
-    fn change_library_view(&mut self, grid: bool, window: &Window, cx: &mut Context<Self>) {
-        if self.catalog.is_grid() != grid {
-            self.catalog.folder_slides.get_mut().clear();
-            let slide = if !cx.reduce_motion() && window.is_visible() {
-                let now = cx.background_executor().now();
-                let previous = if grid { 0. } else { 1. };
-                let cards_from = self
-                    .project_view_slide
-                    .get()
-                    .map_or(previous, |_| self.project_card_bounds.rendered_mix.get());
-                let highlight_from = self
-                    .project_view_slide_position(window, cx)
-                    .unwrap_or(previous);
-                Some(ProjectViewSlide {
-                    start: now,
-                    highlight_from,
-                    cards_from,
-                    grid,
-                })
-            } else {
-                None
-            };
-            self.project_view_slide.set(slide);
-            self.project_card_origins.clear();
-            if slide.is_some() {
-                self.project_card_origins =
-                    std::mem::take(&mut *self.project_card_bounds.measured.borrow_mut());
-            }
-            self.project_list_fade.restart(window, cx);
-            self.set_library_grid(grid, cx);
-        }
-    }
-
-    fn project_row(
-        &self,
-        project: &Project,
-        show_date: bool,
-        folder_expanded: Option<bool>,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let card = self.project_card(project, show_date, folder_expanded, None, palette, cx);
-        if folder_expanded == Some(false) {
-            return card;
-        }
-        let key = CardKey::Project(project.id.clone());
-        let motion = self
-            .project_card_motion(&key)
-            .map(|(progress, morph, from)| {
-                (
-                    progress,
-                    from,
-                    MovingCard::Project(self.project_card(
-                        project,
-                        show_date,
-                        folder_expanded,
-                        Some(morph),
-                        palette,
-                        cx,
-                    )),
-                )
-            });
-        TransitioningCard {
-            key,
-            card,
-            motion,
-            geometry: self.project_card_bounds.clone(),
-            scroll: self.project_scroll.clone(),
-        }
-        .into_any_element()
-    }
-
-    fn project_card_motion(
-        &self,
-        key: &CardKey,
-    ) -> Option<(ProjectCardMorph, ProjectCardMorph, Bounds<Pixels>)> {
-        let slide = self.project_view_slide.get()?;
-        let from = *self.project_card_origins.get(key)?;
-        let mix = self.project_card_bounds.rendered_mix.get();
-        let (progress, morph) = ProjectCardMorph::between(slide.cards_from, mix, slide.target());
-        Some((progress, morph, from))
-    }
-
-    fn project_card(
-        &self,
-        project: &Project,
-        show_date: bool,
-        folder_expanded: Option<bool>,
-        transition: Option<ProjectCardMorph>,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let grid = self.catalog.is_grid();
-        let interactive = folder_expanded.unwrap_or(true);
-        let date = project
-            .created
-            .as_deref()
-            .and_then(|created| chrono::DateTime::parse_from_rfc3339(created).ok())
-            .map(|created| {
-                created
-                    .with_timezone(&chrono::Local)
-                    .format("%-m/%-d/%Y")
-                    .to_string()
-            });
-
-        let resting_list = transition.is_none() && !grid;
-        let resting_grid = transition.is_none() && grid;
-        let content = transition
-            .map(|morph| ProjectCardContent::new(morph, show_date, folder_expanded.is_some()));
-        let vertical = transition.map_or(if grid { 1. } else { 0. }, |morph| morph.vertical);
-        let thumbnail = self.thumbnails.image(&project.id, vertical, palette);
-        let has_thumbnail = thumbnail.is_some();
-        let icon_height = if has_thumbnail {
-            48. + 12. * vertical
-        } else {
-            50.
-        };
-        let project_icon = thumbnail
-            .map(IntoElement::into_any_element)
-            .unwrap_or_else(|| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_center()
-                    .items_center()
-                    .w(px(40.))
-                    .h(px(50.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(rgb(palette.input_border))
-                    .bg(rgb(palette.surface))
-                    .text_color(rgb(palette.muted))
-                    .font_family(monospace_font())
-                    .text_size(px(9.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("TEX")
-                    .into_any_element()
-            });
-
-        let row = div()
-            .id(SharedString::from(project.id.clone()))
-            .flex()
-            .rounded_lg()
-            .border_b_1()
-            .border_color(rgb(palette.border))
-            .when(transition.is_none(), |row| {
-                row.min_h(project_tile_height(grid))
-            })
-            .when(resting_list, |row| {
-                row.items_center()
-                    .gap(px(16.))
-                    .px(px(14.))
-                    // Account for the folder panel's right border in the Created column.
-                    .when(folder_expanded.is_some(), |row| row.pr(px(13.)))
-                    .py(px(12.))
-            })
-            .when(resting_grid, |row| {
-                row.relative()
-                    .flex_col()
-                    .justify_between()
-                    .gap(px(20.))
-                    .p(px(20.))
-                    .border_1()
-                    .bg(rgb(palette.surface))
-            })
-            .when_some(transition, |row, morph| {
-                let mut row = row
-                    .size_full()
-                    .relative()
-                    .overflow_hidden()
-                    .bg(gpui::Hsla::from(rgb(palette.surface)).opacity(morph.horizontal));
-                let edge = Some(px(morph.horizontal).into());
-                let border = &mut row.style().border_widths;
-                border.top = edge;
-                border.left = edge;
-                border.right = edge;
-                row
-            })
-            .child(
-                div()
-                    .flex()
-                    .min_w(px(0.))
-                    .when(resting_grid, |body| body.w_full().flex_none().gap(px(16.)))
-                    .when(resting_list, |body| body.flex_1().gap(px(14.)))
-                    .when_some(content.as_ref(), |body, layout| {
-                        layout.body(body, icon_height)
-                    })
-                    .items_center()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("project-icon/{}", project.id)))
-                            .test_support()
-                            .flex_none()
-                            .when(has_thumbnail && !resting_list, |icon| icon.self_start())
-                            .child(project_icon),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_1()
-                            .flex_col()
-                            .when(transition.is_some(), |name| name.max_h_full())
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("project-title/{}", project.id)))
-                                    .test_support()
-                                    .when(!resting_grid && vertical <= 0.5, |name| name.truncate())
-                                    .when(transition.is_some(), |name| {
-                                        name.min_h(px(0.)).overflow_hidden()
-                                    })
-                                    .text_size(px(14.))
-                                    .line_height(px(21.))
-                                    .font_weight(FontWeight(550.))
-                                    .child(project.name.clone()),
-                            )
-                            .when(grid || transition.is_some(), |name| {
-                                name.child(
-                                    div()
-                                        .mt(px(6.))
-                                        .when(transition.is_some(), |hint| {
-                                            hint.mt(px(6. * vertical))
-                                                .h(px(18. * vertical))
-                                                .flex_shrink_0()
-                                                .overflow_hidden()
-                                                .opacity(vertical)
-                                        })
-                                        .text_size(px(12.))
-                                        .line_height(px(18.))
-                                        .text_color(rgb(palette.muted))
-                                        .child("Open project →"),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(PROJECT_ACTIONS_GAP))
-                    .when(resting_grid, |footer| footer.w_full().justify_between())
-                    .when_some(content.as_ref(), |footer, layout| layout.footer(footer))
-                    .id(SharedString::from(format!("project-footer/{}", project.id)))
-                    .test_support()
-                    .when_some(content.as_ref(), |footer, layout| {
-                        footer.child(
-                            div()
-                                .flex_basis(px(0.))
-                                .flex_grow(1. - layout.footer_spread()),
-                        )
-                    })
-                    .when(show_date, |footer| {
-                        footer.child(
-                            div()
-                                .debug_selector(|| format!("project-created-{}", project.id))
-                                .id(SharedString::from(format!(
-                                    "project-created-{}",
-                                    project.id
-                                )))
-                                .test_support()
-                                .when(resting_list, |date| {
-                                    date.w(px(PROJECT_DATE_WIDTH)).flex_none()
-                                })
-                                .when_some(transition, |date, morph| {
-                                    date.w(morph.date_width()).flex_none()
-                                })
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(rgb(palette.muted))
-                                .children(date),
-                        )
-                    })
-                    .when(show_date, |footer| {
-                        footer.when_some(content.as_ref(), |footer, layout| {
-                            footer.child(
-                                div()
-                                    .min_w(px(PROJECT_ACTIONS_GAP))
-                                    .flex_basis(px(PROJECT_ACTIONS_GAP))
-                                    .flex_grow(layout.footer_spread()),
-                            )
-                        })
-                    })
-                    .when(interactive, |footer| {
-                        footer.child(self.project_actions(project, palette, cx))
-                    })
-                    .when(!interactive, |footer| {
-                        footer.child(Self::project_actions_icon(palette))
-                    })
-                    .when(!show_date, |footer| {
-                        footer.when_some(content.as_ref(), |footer, layout| {
-                            footer.child(div().flex_basis(px(0.)).flex_grow(layout.footer_spread()))
-                        })
-                    }),
-            );
-        if !interactive {
-            return row.into_any_element();
-        }
-
-        let keyboard_project = project.clone();
-        let click_project = project.clone();
-        let accessible_project = project.clone();
-        let accessible_library = cx.weak_entity();
-        let drag_library = cx.weak_entity();
-        row.on_drag(
-            project_drag::ProjectDrag::new(project, self.thumbnails.preview(&project.id), palette),
-            move |drag, offset, _, cx| {
-                let view = drag.lift(offset, cx.background_executor().now(), !cx.reduce_motion());
-                let lift = std::rc::Rc::downgrade(&view.lift);
-                let preview = cx.new(|_| view);
-                let _ = drag_library.update(cx, |library, cx| {
-                    library.catalog.project_lift = lift;
-                    library.catalog.project_drop_slot.set(None);
-                    library.catalog.project_landing = None;
-                    cx.notify();
-                });
-                preview
-            },
-        )
-        .test_support()
-        .role(gpui::Role::Button)
-        .aria_label(format!("Open {}", project.name))
-        .track_focus(&self.project_focus[&project.id].open)
-        .cursor(grab_cursor())
-        .when(self.keyboard_focus, |row| {
-            row.focus(move |style| style.border_color(rgb(palette.focus)))
-        })
-        .hover(move |style| style.bg(rgb(palette.selection)))
-        .on_click(
-            cx.listener(move |library, event: &gpui::ClickEvent, window, cx| {
-                library.keyboard_focus = event.is_keyboard();
-                library.open_project(click_project.clone(), window, cx);
-            }),
-        )
-        .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, app| {
-            let _ = accessible_library.update(app, |library, cx| {
-                library.keyboard_focus = true;
-                library.open_project(accessible_project.clone(), window, cx);
-            });
-        })
-        .on_key_down(
-            cx.listener(move |library, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    library.open_project(keyboard_project.clone(), window, cx);
-                }
-            }),
-        )
-        .into_any_element()
-    }
-
-    fn workspace(
-        &self,
-        selection: &Selection,
-        window: &Window,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let width = f32::from(window.viewport_size().width);
-        let collapsed = self.workspace_layout.sidebar_collapsed;
-        let sidebar = self.workspace_layout.sidebar_width(width);
-        let slide = selection.sidebar_slide.get().and_then(|slide| {
-            if window.last_input_was_keyboard()
-                && (self.sidebar_body_focus.contains_focused(window, cx)
-                    || self.home_focus.is_focused(window)
-                    || self.sidebar_resize_focus.is_focused(window))
-            {
-                None
-            } else {
-                slide.frame(width, sidebar, window, cx)
-            }
-        });
-        if slide.is_none() {
-            selection.sidebar_slide.set(None);
-        }
-        let sidebar_edge = slide.unwrap_or(sidebar);
-        let sidebar_openness = ((sidebar_edge - 56.)
-            / (self.workspace_layout.expanded_sidebar_width(width) - 56.))
-            .clamp(0., 1.);
-        let sidebar_opacity = if collapsed {
-            selection.sidebar_fade.stop();
-            None
-        } else {
-            selection.sidebar_fade.frame(window, cx)
-        };
-        let sidebar_geometry = SidebarGeometry::new(window, sidebar);
-        let sidebar_disclosure = if collapsed || selection.conversation.sidebar_open {
-            selection.sidebar_disclosure.settle();
-            None
-        } else {
-            selection.sidebar_disclosure.frame(
-                sidebar_geometry,
-                self.outline.has_measurement(),
-                &self.sidebar_body_focus,
-                window,
-                cx,
-            )
-        };
-        let editor_width = slide.map_or_else(
-            || self.workspace_layout.editor_width(width),
-            |edge| self.workspace_layout.editor_width_at_sidebar(width, edge),
-        );
-        let visible = self.displayed_panes(selection, width);
-        let left = visible.editor || visible.agent;
-        let split = left && (visible.preview || selection.tool.is_some());
-        let content_width = (width - sidebar_edge).max(0.);
-        let content_height =
-            (f32::from(window.viewport_size().height) - WORKSPACE_HEADER_HEIGHT).max(0.);
-        let margin = if width <= 800. { 10. } else { 16. };
-        let agent_height = if !visible.agent {
-            0.
-        } else if visible.editor {
-            (self.docked_agent_height(selection, window) + margin).min(content_height)
-        } else {
-            content_height
-        };
-        let target = PaneSizes {
-            left: if split {
-                editor_width
-            } else if left {
-                content_width
-            } else {
-                0.
-            },
-            editor: if visible.editor {
-                content_height - agent_height
-            } else {
-                0.
-            },
-            agent: agent_height,
-            agent_top: if visible.agent && !visible.editor {
-                margin
-            } else {
-                0.
-            },
-        };
-        let pane_slide = selection.workspace_motion.pane_frame(
-            visible,
-            target,
-            selection.tool.is_none(),
-            window,
-            cx,
-        );
-        let sizes = pane_slide.unwrap_or(target);
-        let preview_width = (content_width - sizes.left).max(0.);
-        let opacity = selection
-            .workspace_motion
-            .frame(selection, visible, window, cx);
-        let shell = div()
-            .id("workspace-shell")
-            .track_focus(&selection.workspace_motion.shell_focus)
-            .flex()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .when_some(opacity.for_surface(Surface::Shell), |shell, opacity| {
-                shell.opacity(opacity)
-            })
-            .when(left || sizes.left > 0., |shell| {
-                shell.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w(px(0.))
-                        .min_h(px(0.))
-                        .when(pane_slide.is_some(), |pane| {
-                            pane.w(px(sizes.left)).flex_none().overflow_hidden()
-                        })
-                        .when(pane_slide.is_none() && split, |pane| {
-                            pane.w(px(editor_width)).flex_none()
-                        })
-                        .when(pane_slide.is_none() && !split, |pane| pane.flex_1())
-                        .when(visible.editor || sizes.editor > 0., |pane| {
-                            let editor = self.source_pane(selection, width, palette, cx);
-                            if pane_slide.is_some() {
-                                pane.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_h(px(0.))
-                                        .h(px(sizes.editor))
-                                        .overflow_hidden()
-                                        .child(editor),
-                                )
-                            } else {
-                                pane.child(editor)
-                            }
-                        })
-                        .when(visible.agent || sizes.agent > 0., |pane| {
-                            let conversation = self.conversation_pane(
-                                selection,
-                                visible.editor,
-                                pane_slide.is_some(),
-                                window,
-                                palette,
-                                opacity.for_surface(Surface::ChatMessages),
-                                cx,
-                            );
-                            if pane_slide.is_some() {
-                                pane.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_h(px(0.))
-                                        .h(px(sizes.agent))
-                                        .pt(px(sizes.agent_top))
-                                        .overflow_hidden()
-                                        .child(conversation),
-                                )
-                            } else {
-                                pane.child(conversation)
-                            }
-                        }),
-                )
-            })
-            .when(split && pane_slide.is_none(), |shell| {
-                shell.child(self.workspace_divider(
-                    Divider::Editor,
-                    editor_width,
-                    palette,
-                    window,
-                    cx,
-                ))
-            })
-            .when_some(selection.tool, |shell, tool| {
-                shell.child(self.workspace_tools_pane(
-                    selection,
-                    tool,
-                    palette,
-                    opacity.for_surface(Surface::Tools),
-                    cx,
-                ))
-            })
-            .when(
-                visible.preview || (pane_slide.is_some() && preview_width > 0.),
-                |shell| {
-                    let preview = self.compile_pane(
-                        selection,
-                        preview_width,
-                        window,
-                        palette,
-                        opacity.for_surface(Surface::PdfPages),
-                        cx,
-                    );
-                    if pane_slide.is_some() {
-                        shell.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .w(px(preview_width))
-                                .overflow_hidden()
-                                .child(preview),
-                        )
-                    } else {
-                        shell.child(preview)
-                    }
-                },
-            );
-        let home = div()
-            .id("home")
-            .debug_selector(|| "workspace-home".into())
-            .role(gpui::Role::Button)
-            .aria_label("Your Projects")
-            .track_focus(&self.home_focus)
-            .when(slide.is_some(), |home| {
-                home.absolute()
-                    .left(px(18.))
-                    .opacity(((sidebar_edge - 134.) / (sidebar - 134.)).clamp(0., 1.))
-            })
-            .cursor_pointer()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(10.))
-            .rounded_md()
-            .ml(px(-8.))
-            .px(px(8.))
-            .py(px(6.))
-            .text_size(px(15.))
-            .font_weight(FontWeight(650.))
-            .focus(move |style| style.bg(rgb(palette.selection)))
-            .hover(move |style| style.bg(rgb(palette.selection)))
-            .child(
-                img(REFRACT_LOGO.clone())
-                    .debug_selector(|| "workspace-home-logo".into())
-                    .size(px(28.))
-                    .rounded(px(7.)),
-            )
-            // Hide the label below 140 px of sidebar content width.
-            .when(sidebar > 165., |home| {
-                home.child(tracked_label::tracked_label("Refract", -0.02))
-            })
-            .on_click(cx.listener(|library, _, window, cx| {
-                library.request_navigation(Navigation::Projects, window, cx)
-            }))
-            .on_key_down(
-                cx.listener(|library, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                        library.request_navigation(Navigation::Projects, window, cx);
-                    }
-                }),
-            );
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            // The branding row sits 11 px lower than the title bar. Paint the
-            // sidebar behind both rows so the body can't cover its controls.
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .w(px(sidebar_edge))
-                    .bg(rgb(palette.sidebar)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .h(px(WORKSPACE_HEADER_HEIGHT))
-                    .flex_none()
-                    .items_center()
-                    .bg(rgb(palette.sidebar))
-                    .child(
-                        div()
-                            .w(px(sidebar_edge))
-                            .flex_none()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .relative()
-                            .top(px(11.))
-                            .px(px(14. + 4. * sidebar_openness))
-                            .when(collapsed, |bar| bar.justify_center())
-                            .when(!collapsed, |bar| bar.justify_between().child(home))
-                            .when(slide.is_some(), |bar| bar.justify_end())
-                            .map(|bar| {
-                                #[cfg(windows)]
-                                let bar = bar.when(!collapsed && !window.is_fullscreen(), |bar| {
-                                    bar.child(window_chrome::drag_space(
-                                        px(WORKSPACE_HEADER_HEIGHT - 11.),
-                                        px(0.),
-                                    ))
-                                });
-                                bar
-                            })
-                            .child(self.sidebar_collapse_button(sidebar_openness, palette, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .pl_3()
-                            .overflow_hidden()
-                            .border_b_1()
-                            .border_color(rgb(palette.border))
-                            .child(self.project_name_control(
-                                &selection.project,
-                                window,
-                                palette,
-                                cx,
-                            ))
-                            .map(|title| {
-                                #[cfg(windows)]
-                                let title = title.when(!window.is_fullscreen(), |title| {
-                                    title.child(window_chrome::drag_space(
-                                        px(WORKSPACE_HEADER_HEIGHT),
-                                        window_chrome::resize_strip(window),
-                                    ))
-                                });
-                                title
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .gap(px(6.))
-                            .pr_3()
-                            .map(|actions| {
-                                #[cfg(windows)]
-                                let actions =
-                                    actions.pr(px(12.) + window_chrome::controls_width(window));
-                                actions
-                            })
-                            .flex_none()
-                            .border_b_1()
-                            .border_color(rgb(palette.border))
-                            .child(self.workspace_pane_buttons(
-                                visible,
-                                WorkspaceLayout::compact(width),
-                                palette,
-                                cx,
-                            ))
-                            .child(self.workspace_tools_button(selection, palette, cx))
-                            .child(self.export_project_button(palette, cx)),
-                    ),
-            )
-            .when(!visible.preview, |workspace| {
-                workspace.children(selection.build.sync_error.clone().map(|error| {
-                    div()
-                        .px_3()
-                        .py_1()
-                        .text_color(rgb(palette.warning))
-                        .child(error)
-                }))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(
-                        div()
-                            .id("project-sidebar-body")
-                            .debug_selector(|| "project-sidebar-body".into())
-                            .track_focus(&self.sidebar_body_focus)
-                            .w(px(sidebar_edge))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .border_r_1()
-                            .border_color(rgb(palette.border))
-                            .overflow_hidden()
-                            .when(!collapsed, |panel| {
-                                let palette = Palette {
-                                    muted: palette.sidebar_muted,
-                                    ..palette
-                                };
-                                panel.child(div()
-                                    .w(px(sidebar - 1.))
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .px_3()
-                                    .pb_3()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .pt(px(61.))
-                                            .pb_2()
-                                            .px(px(10.))
-                                            .text_size(px(11.))
-                                            .line_height(px(16.5))
-                                            .font_weight(FontWeight(650.))
-                                            .text_color(rgb(palette.muted))
-                                            .child(tracked_label::tracked_label("PROJECT", 0.12)),
-                                    )
-
-                                    .child(self.project_sidebar_tabs(selection, palette, cx))
-                                    .child(div()
-                                        .id("sidebar-content")
-                                        .track_focus(&selection.sidebar_fade.focus)
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_h(px(0.))
-                                        .when_some(sidebar_opacity, |sidebar, opacity| sidebar.opacity(opacity))
-                                        .when(!selection.conversation.sidebar_open, |sidebar| {
-                                            sidebar
-                                            .capture_any_mouse_down(cx.listener(
-                                                |view, event: &gpui::MouseDownEvent, _, _| {
-                                                    if event.button == gpui::MouseButton::Left
-                                                        && let Some(selection) = &view.selection
-                                                    {
-                                                        selection.sidebar_disclosure.hold();
-                                                    }
-                                                },
-                                            ))
-                                            .capture_any_mouse_up(cx.listener(
-                                                |view, event: &gpui::MouseUpEvent, _, cx| {
-                                                    if event.button == gpui::MouseButton::Left
-                                                        && view.resume_sidebar_disclosure(cx)
-                                                    {
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                            .on_mouse_up_out(
-                                                gpui::MouseButton::Left,
-                                                cx.listener(|view, _, _, cx| {
-                                                    if view.resume_sidebar_disclosure(cx) {
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            )
-
-                                            .child(self.file_search_panel(selection, window, palette, cx))
-                                            .child(self.file_tree(
-                                                selection,
-                                                sidebar_disclosure.as_ref(),
-                                                palette,
-                                                window,
-                                                cx,
-                                            ))
-                                            .child(self.outline_pane(
-                                                selection,
-                                                sidebar_geometry,
-                                                sidebar_disclosure.as_ref(),
-                                                palette,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(selection.conversation.sidebar_open, |sidebar| {
-                                            sidebar.child(self.conversation_list(selection, window, palette, cx))
-                                        })))
-                            }),
-                    )
-                    .when(!collapsed, |body| {
-                        body.child(self.workspace_divider(Divider::Sidebar, sidebar, palette, window, cx))
-                    })
-                    .child(shell),
-            )
-    }
-
-    fn versions_pane(
-        &self,
-        selection: &Selection,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let pane = div()
-            .id("versions-pane")
-            .size_full()
-            .flex()
-            .flex_col()
-            .p(px(24.))
-            .when(!cfg!(target_os = "macos"), |pane| {
-                pane.pr(px(24.) + DESKTOP_SCROLLBAR_WIDTH)
-            })
-            .gap(px(20.))
-            .child(tool_heading("Versions"));
-        let retention_notice = match (selection.pruned_versions, selection.removed_orphan_archives)
-        {
-            (0, 0) => None,
-            (pruned, orphans) => {
-                let mut parts = Vec::new();
-                if pruned > 0 {
-                    parts.push(format!(
-                        "removed {pruned} older version{} beyond the newest {}",
-                        if pruned == 1 { "" } else { "s" },
-                        refract_native::retention::VERSION_HISTORY_LIMIT
-                    ));
-                }
-                if orphans > 0 {
-                    parts.push(format!(
-                        "cleaned up {orphans} orphaned archive{}",
-                        if orphans == 1 { "" } else { "s" }
-                    ));
-                }
-                Some(format!("Retention {}.", parts.join(" and ")))
-            }
-        };
-        let list = div()
-            .id("version-list")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll();
-        pane.children(selection.restore_error.clone())
-            .children(retention_notice.map(|notice| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.muted))
-                    .child(notice)
-            }))
-            .child(match &selection.versions {
-                None => list.child("Loading versions…"),
-                Some(Err(error)) => list.child(format!("Couldn’t load version history: {error}")),
-                Some(Ok(versions)) if versions.is_empty() => list.child("No saved versions."),
-                Some(Ok(versions)) => {
-                    list.children(versions.iter().enumerate().map(|(index, version)| {
-                        self.version_row(
-                            version,
-                            versions.len() - index,
-                            selection.comparisons.get(&version.id),
-                            palette,
-                            cx,
-                        )
-                    }))
-                }
-            })
-    }
-
-    fn file_tree(
-        &self,
-        selection: &Selection,
-        disclosure: Option<&DisclosureFrame>,
-        palette: Palette,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        selection.file_drag_rows.borrow_mut().clear();
-        let tree = div()
-            .id("file-tree")
-            .track_scroll(&self.outline.file_scroll)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .on_drag_move(cx.listener(
-                |library, event: &gpui::DragMoveEvent<FileTreeDrag>, window, cx| {
-                    let drag = event.drag(cx).clone();
-                    library.preview_file_drop(&drag, window, cx);
-                },
-            ))
-            .on_drop(cx.listener(|library, drag: &FileTreeDrag, window, cx| {
-                library.finish_file_drop(drag, window, cx);
-            }))
-            .on_scroll(cx.listener(|view, _, window, cx| {
-                if view.settle_sidebar_disclosure() {
-                    cx.notify();
-                }
-                view.refresh_file_drop(window, cx);
-            }));
-        let root_names: Rc<[String]> = selection
-            .tree
-            .as_ref()
-            .and_then(|tree| tree.as_ref().ok())
-            .into_iter()
-            .flatten()
-            .map(|entry| entry.name.clone())
-            .collect();
-        let background = Self::measure_file_drop_row(
-            div()
-                .id("file-tree-background")
-                .debug_selector(|| "file-tree-background".into())
-                .role(gpui::Role::Group)
-                .aria_label("File list background")
-                .flex_grow(1.)
-                .flex_shrink_0()
-                .min_h(px(48.)),
-            selection,
-            SharedString::default(),
-            Some(true),
-            root_names,
-        );
-        let gap = selection
-            .file_drag
-            .as_ref()
-            .and_then(|drag| drag.gap(&self.outline.file_scroll, window, cx));
-        let outline = gap.map(|(bounds, is_root, opacity)| {
-            div()
-                .id(if is_root {
-                    "file-tree-root-slot"
-                } else {
-                    "file-tree-reorder-gap"
-                })
-                .debug_selector(move || {
-                    if is_root {
-                        "file-tree-root-slot".into()
-                    } else {
-                        "file-tree-reorder-gap".into()
-                    }
-                })
-                .absolute()
-                .left(bounds.left() - self.outline.file_scroll.bounds().left())
-                .top(bounds.top() - self.outline.file_scroll.bounds().top())
-                .w(bounds.size.width)
-                .h(bounds.size.height)
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(palette.accent).opacity(0.7))
-                .bg(rgb(palette.accent).opacity(0.09))
-                .opacity(opacity)
-        });
-        let tree = match &selection.tree {
-            None => tree.child(div().text_color(rgb(palette.muted)).child("Loading files…")),
-            Some(Err(error)) => tree.child(format!("Couldn’t list project files: {error}")),
-            Some(Ok(entries)) => tree.children(entries.iter().map(|entry| {
-                Self::file_tree_entry(entry, selection, palette, 0, disclosure, true, cx)
-            })),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(48.))
-            .pt(px(10.))
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .child(tree.child(background))
-                    .children(outline),
-            )
-    }
-
-    fn measure_file_drop_row(
-        row: gpui::Stateful<gpui::Div>,
-        selection: &Selection,
-        target: SharedString,
-        folder_expanded: Option<bool>,
-        child_names: Rc<[String]>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let rows = selection.file_drag_rows.clone();
-        row.relative().child(
-            canvas(
-                move |bounds, _, _| {
-                    rows.borrow_mut().insert(
-                        target.clone(),
-                        file_move_view::EntryDropRow {
-                            bounds,
-                            folder_expanded,
-                            child_names: child_names.clone(),
-                        },
-                    );
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        )
-    }
-
-    fn file_tree_entry(
-        entry: &ProjectEntry,
-        selection: &Selection,
-        palette: Palette,
-        depth: usize,
-        disclosure: Option<&DisclosureFrame>,
-        live: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let path = SharedString::from(entry.path.clone());
-        let is_folder = entry.children.is_some();
-        let expanded = selection.expanded_folders.contains(&entry.path);
-        let active = selection.file.as_deref() == Some(entry.path.as_str());
-        let thumbnail = selection.file_thumbnails.get(entry);
-        let inset = if is_folder { 4. } else { 10. } + 12. * depth as f32;
-        let height = file_tree_row_height(is_folder, thumbnail.is_some());
-        let folder_focus =
-            (is_folder && live).then(|| selection.sidebar_disclosure.folder_focus(&path, cx));
-        let frame = disclosure.filter(
-            |frame| matches!(&frame.target, DisclosureTarget::Folder(target) if target == &path),
-        );
-        let row = div()
-            .id(SharedString::from(format!("tree/{}", entry.path)))
-            .debug_selector(|| format!("tree/{}", entry.path))
-            .flex()
-            .items_center()
-            .relative()
-            .overflow_hidden()
-            .gap_2()
-            .rounded(px(if is_folder { 5. } else { 6. }))
-            .pl(px(inset))
-            .pr(px(32.))
-            .h(height)
-            .text_size(px(13.))
-            .line_height(px(19.5))
-            .when(active, |row| {
-                row.bg(rgb(palette.selection))
-                    .font_weight(FontWeight(550.))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(2.))
-                            .bg(rgb(palette.accent)),
-                    )
-            })
-            .when(is_folder, |row| {
-                row.text_color(rgb(palette.muted))
-                    .child(
-                        sidebar_disclosure::disclosure_chevron(expanded, frame)
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(rgb(palette.muted)),
-                    )
-                    .child(
-                        svg()
-                            .path("refract/folder.svg")
-                            .size(px(15.))
-                            .flex_none()
-                            .text_color(rgb(palette.muted)),
-                    )
-            })
-            .when_some(thumbnail, |row, image| {
-                row.child(
-                    div()
-                        .id("file-thumbnail")
-                        .debug_selector(|| format!("thumbnail/{}", entry.path))
-                        .flex_none()
-                        .size(px(32.))
-                        .rounded(px(4.))
-                        .bg(gpui::rgba(0x88888822))
-                        .child(
-                            img(image.clone())
-                                .size_full()
-                                .rounded(px(4.))
-                                .object_fit(gpui::ObjectFit::Contain),
-                        ),
-                )
-            })
-            .when(!is_folder && thumbnail.is_none(), |row| {
-                let extension: String = entry
-                    .name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or("file")
-                    .chars()
-                    .take(4)
-                    .collect();
-                row.child(
-                    div()
-                        .flex_none()
-                        .rounded(px(3.))
-                        .px(px(3.))
-                        .py(px(1.))
-                        .border_1()
-                        .border_color(rgb(palette.input_border))
-                        .font_family(monospace_font())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(8.))
-                        .line_height(px(9.))
-                        .text_color(rgb(palette.muted))
-                        .child(extension.to_uppercase()),
-                )
-            })
-            .child(div().min_w(px(0.)).truncate().child(entry.name.clone()));
-        let row = row.when_some(
-            selection
-                .file_drag
-                .as_ref()
-                .and_then(|drag| drag.highlight_opacity(&path, cx.background_executor().now())),
-            |row, opacity| {
-                row.child(
-                    div()
-                        .id("file-tree-nesting")
-                        .debug_selector(|| format!("file-tree-nesting/{path}"))
-                        .absolute()
-                        .inset_0()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(palette.accent).opacity(opacity * 3.))
-                        .bg(rgb(palette.accent).opacity(opacity)),
-                )
-            },
-        );
-        let row = if live {
-            let row_bottom = Rc::new(Cell::<Pixels>::default());
-            let action_path = path.clone();
-            let action_bottom = row_bottom.clone();
-            let activate =
-                move |library: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                    if is_folder {
-                        library.toggle_folder(&action_path, action_bottom.get(), window, cx);
-                    } else {
-                        library.reveal_workspace_pane(Pane::Editor, window, cx);
-                        library.open_file(action_path.to_string(), window, cx);
-                    }
-                };
-            let click = activate.clone();
-            let drag = FileTreeDrag {
-                project: selection.project.id.clone(),
-                project_directory: selection.project_directory.clone(),
-                path: path.clone(),
-                preview: Rc::new(project_drag::ProjectDrag::for_entry(
-                    entry,
-                    thumbnail.cloned(),
-                    palette,
-                )),
-                is_folder,
-            };
-            let owner = cx.weak_entity();
-            let row = Self::measure_file_drop_row(
-                row,
-                selection,
-                path.clone(),
-                is_folder.then_some(expanded),
-                entry
-                    .children
-                    .iter()
-                    .flatten()
-                    .map(|child| child.name.clone())
-                    .collect(),
-            )
-            .cursor(grab_cursor())
-            .on_drag(drag, move |drag, offset, window, cx| {
-                let now = cx.background_executor().now();
-                let animate = !cx.reduce_motion();
-                let preview = cx.new(|_| drag.preview.lift(offset, now, animate));
-                let _ = owner.update(cx, |library, cx| library.begin_file_drag(drag, window, cx));
-                preview
-            })
-            .tab_index(1)
-            .role(gpui::Role::Button)
-            .hover(move |style| style.bg(rgb(palette.hover)))
-            .focus(move |style| style.text_color(rgb(palette.focus)))
-            .when_some(folder_focus.as_ref(), |row, focus| {
-                row.track_focus(&focus.trigger)
-                    .aria_label(entry.name.clone())
-                    .aria_expanded(expanded)
-                    .child(
-                        canvas(
-                            move |bounds, _, _| row_bottom.set(bounds.bottom()),
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-            })
-            .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
-            .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
-            .on_key_down(cx.listener(
-                move |library, event: &gpui::KeyDownEvent, window, cx| {
-                    if !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        window.prevent_default();
-                        activate(library, window, cx);
-                    }
-                },
-            ));
-            let actions_focus = selection
-                .entry_action_focus
-                .as_ref()
-                .filter(|(path, _)| *path == entry.path)
-                .map(|(_, focus)| focus);
-            Self::entry_menu(
-                row,
-                entry.path.clone(),
-                is_folder,
-                active,
-                actions_focus,
-                palette,
-                cx,
-            )
-            .into_any_element()
-        } else {
-            row.into_any_element()
-        };
-        let mut node = div()
-            .id(SharedString::from(format!("entry/{}", entry.path)))
-            .flex_none()
-            .when_some(
-                selection
-                    .file_drag
-                    .as_ref()
-                    .filter(|drag| drag.source == path),
-                |node, drag| node.opacity(drag.source_opacity(cx.background_executor().now())),
-            )
-            .when_some(
-                selection
-                    .entry_landing
-                    .as_ref()
-                    .filter(|(_, _, target)| target == &path),
-                |node, (motion, _, _)| node.opacity(motion.reveal(cx.background_executor().now())),
-            )
-            .when_some(
-                selection
-                    .file_drag
-                    .as_ref()
-                    .and_then(|drag| drag.offset(&path, cx.background_executor().now()))
-                    .or_else(|| {
-                        selection.entry_reorder.as_ref().and_then(|reorder| {
-                            reorder.offset(&entry.path, cx.background_executor().now())
-                        })
-                    }),
-                |node, offset| node.relative().top(offset),
-            )
-            .when(is_folder && live, |node| {
-                node.tab_index(1).tab_stop(false).tab_group()
-            })
-            .child(row);
-        if let Some(children) = entry
-            .children
-            .as_ref()
-            .filter(|_| expanded || frame.is_some())
-        {
-            let live_children = live && expanded;
-            node = node.child(
-                div()
-                    .id("folder-children")
-                    .debug_selector(|| format!("folder-children/{path}"))
-                    .when_some(
-                        folder_focus.as_ref().filter(|_| live_children),
-                        |body, focus| body.track_focus(&focus.children),
-                    )
-                    .when_some(frame, |body, frame| {
-                        body.h(frame.height).min_h(px(0.)).overflow_hidden()
-                    })
-                    .children(children.iter().map(|entry| {
-                        Self::file_tree_entry(
-                            entry,
-                            selection,
-                            palette,
-                            depth + 1,
-                            disclosure,
-                            live_children,
-                            cx,
-                        )
-                    })),
-            );
-        }
-        node.into_any_element()
-    }
-
-    fn file_tabs(
-        &self,
-        selection: &Selection,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id("file-tabs")
-            .flex()
-            .flex_none()
-            .w_full()
-            .min_h(px(44.))
-            .gap_1()
-            .overflow_x_scroll()
-            .children(selection.tabs.iter().map(|tab| {
-                let is_active = selection.file.as_deref() == Some(tab.path.as_str());
-                let text = if is_active {
-                    palette.text
-                } else {
-                    palette.muted
-                };
-                let name = tab.path.rsplit('/').next().unwrap_or(&tab.path).to_owned();
-                let open = tab.path.clone();
-                let open_by_key = open.clone();
-                let close = open.clone();
-                let close_by_key = open.clone();
-                div()
-                    .id(SharedString::from(format!("tab/{}", tab.path)))
-                    .debug_selector(|| format!("tab/{}", tab.path))
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .pb(px(2.))
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(gpui::transparent_black())
-                    .text_color(rgb(text))
-                    .when(is_active, |tab| {
-                        tab.bg(rgb(palette.hover))
-                            .border_color(rgb(palette.border))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left(px(-1.))
-                                    .right(px(-1.))
-                                    .h(px(2.))
-                                    .bg(rgb(palette.accent)),
-                            )
-                    })
-                    .child(
-                        div()
-                            .id("open")
-                            .track_focus(&tab.open_focus)
-                            .cursor_pointer()
-                            .py(px(10.))
-                            .px(px(9.))
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .focus(move |style| style.text_color(rgb(palette.focus)))
-                            .hover(move |style| style.bg(rgb(palette.hover)))
-                            .child(name)
-                            .on_click(cx.listener(move |library, _, window, cx| {
-                                library.open_file(open.clone(), window, cx)
-                            }))
-                            .on_key_down(cx.listener(
-                                move |library, event: &gpui::KeyDownEvent, window, cx| {
-                                    if event.keystroke.key == "enter"
-                                        || event.keystroke.key == "space"
-                                    {
-                                        library.open_file(open_by_key.clone(), window, cx);
-                                    }
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("close")
-                            .track_focus(&tab.close_focus)
-                            .cursor_pointer()
-                            .w(px(32.))
-                            .h(px(28.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(palette.sidebar_muted))
-                            .focus(move |style| style.text_color(rgb(palette.focus)))
-                            .hover(move |style| {
-                                let background = if is_active {
-                                    gpui::Hsla::from(rgb(palette.text)).opacity(0.08)
-                                } else {
-                                    rgb(palette.hover).into()
-                                };
-                                style.bg(background).text_color(rgb(palette.text))
-                            })
-                            .child(
-                                svg()
-                                    .path("refract/close.svg")
-                                    .size(px(18.))
-                                    .text_color(rgb(palette.sidebar_muted)),
-                            )
-                            .on_click(cx.listener(move |library, _, window, cx| {
-                                library.request_navigation(
-                                    Navigation::CloseFile(close.clone()),
-                                    window,
-                                    cx,
-                                )
-                            }))
-                            .on_key_down(cx.listener(
-                                move |library, event: &gpui::KeyDownEvent, window, cx| {
-                                    if event.keystroke.key == "enter"
-                                        || event.keystroke.key == "space"
-                                    {
-                                        library.request_navigation(
-                                            Navigation::CloseFile(close_by_key.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                },
-                            )),
-                    )
-            }))
-    }
-
-    fn source_pane(
-        &self,
-        selection: &Selection,
-        viewport_width: f32,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let pane = div()
-            .debug_selector(|| "source-pane".into())
-            .relative()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .when(selection.retained_restore_stages, |pane| {
-                pane.child(
-                    div().p_2().bg(rgb(palette.warning_surface)).child(
-                        "Temporary restore data remains in this project. It has been preserved because it could not be safely cleaned.",
-                    ),
-                )
-            });
-        let Some(path) = &selection.file else {
-            return pane.child(
-                div()
-                    .text_color(rgb(palette.muted))
-                    .child("Choose a file from the sidebar."),
-            );
-        };
-        let editor = selection
-            .tabs
-            .iter()
-            .find(|tab| &tab.path == path)
-            .and_then(|tab| tab.editor.as_ref());
-        let compact_header = viewport_width <= 800.;
-        let action_padding = px(if compact_header { 6. } else { 8. });
-        let header_inset = px(if compact_header { 10. } else { 16. });
-        let mut header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .min_h(px(40.))
-            .gap(px(6.))
-            .py(px(5.))
-            .mx(header_inset)
-            .border_t_1()
-            .border_color(rgb(palette.border))
-            .text_size(px(if compact_header { 11. } else { 12. }))
-            .text_color(rgb(palette.muted))
-            .child(self.show_in_pdf_button(selection, action_padding, palette, cx));
-        if let Some(Ok(editor)) = editor {
-            header = header
-                .child(self.commands_button(action_padding, palette, cx))
-                .child(self.source_find_button(action_padding, palette, cx));
-            if editor.save_error.is_some() {
-                header = header.child(workspace_tools::tool_button(
-                    "save-file",
-                    "Retry save",
-                    false,
-                    palette,
-                    cx,
-                    |library, window, cx| library.save_active_file(window, cx),
-                ));
-            }
-        }
-        let (preview, top_inset) = match (&selection.asset_preview, editor) {
-            (Some(asset), _) => (
-                self.asset_preview(asset, palette, cx).into_any_element(),
-                20.,
-            ),
-            (_, None) => (div().child("Loading source…").into_any_element(), 20.),
-            (_, Some(Err(error))) => (
-                div()
-                    .child(format!("Couldn’t open source: {error}"))
-                    .into_any_element(),
-                20.,
-            ),
-            // The text editor contributes its own top inset before the first line.
-            (_, Some(Ok(editor))) => (
-                self.source_editor(editor, palette, cx).into_any_element(),
-                if cfg!(windows) { 10. } else { 9. },
-            ),
-        };
-        pane.child(
-            div()
-                .flex_none()
-                .border_b_1()
-                .border_color(rgb(palette.border))
-                .child(self.file_tabs(selection, palette, cx))
-                .child(header),
-        )
-        .when(
-            self.editor_find.visible && editor.is_some_and(Result::is_ok),
-            |pane| pane.child(self.source_find_panel(palette, cx)),
-        )
-        .children(
-            editor
-                .and_then(|editor| editor.as_ref().ok()?.save_error.clone())
-                .map(|error| format!("Couldn’t save source: {error}")),
-        )
-        .children(selection.comment_status)
-        .children(self.commands_popup(palette, cx))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .pt(px(top_inset))
-                .child(preview),
-        )
-    }
-}
-
-fn grab_cursor() -> gpui::CursorStyle {
-    // GPUI's Windows backend falls back to the arrow for OpenHand.
-    if cfg!(windows) {
-        gpui::CursorStyle::PointingHand
-    } else {
-        gpui::CursorStyle::OpenHand
-    }
-}
-
-fn monospace_font() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Consolas"
-    } else if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "Liberation Mono"
-    }
-}
-
-fn dialog_form_footer(
-    focus: &FocusHandle,
-    action: impl Into<SharedString>,
-) -> impl gpui::IntoElement {
-    use gpui_component::dialog::{Confirm, DialogClose, DialogFooter};
-
-    let focus = focus.clone();
-    DialogFooter::new()
-        .child(
-            div().child(
-                DialogClose::new().trigger(|button| button.label("Cancel").cursor_pointer()),
-            ),
-        )
-        .child(
-            Button::new("confirm")
-                .cursor_pointer()
-                .primary()
-                .label(action)
-                .track_focus(&focus)
-                .on_click(move |_, window, cx| {
-                    focus.dispatch_action(&Confirm { secondary: false }, window, cx);
-                }),
-        )
-}
-
-fn dialog_title(text: impl Into<SharedString>) -> impl gpui::IntoElement {
-    div()
-        .text_size(px(18.))
-        .line_height(px(27.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(tracked_label::tracked_label(text, -0.025))
-}
-
-fn tool_heading(text: &'static str) -> impl gpui::IntoElement {
-    div()
-        .text_size(px(18.))
-        .line_height(px(27.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(tracked_label::tracked_label(text, -0.02))
-}
-
-#[derive(Clone)]
-struct FileTreeDrag {
-    project: String,
-    project_directory: PathBuf,
-    path: SharedString,
-    preview: Rc<project_drag::ProjectDrag>,
-    is_folder: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FileDropZone {
-    Into,
-    Before,
-    After,
-}
-
-fn entry_parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
-impl FileTreeDrag {
-    fn drop_zone(
-        &self,
-        target: &str,
-        folder_expanded: Option<bool>,
-        bounds: gpui::Bounds<Pixels>,
-        pointer: gpui::Point<Pixels>,
-    ) -> Option<FileDropZone> {
-        if !target.is_empty()
-            && target != self.path.as_ref()
-            && entry_parent(target) == entry_parent(&self.path)
-        {
-            let edge = bounds.size.height * 0.25;
-            if folder_expanded.is_none()
-                || (self.is_folder && folder_expanded == Some(false))
-                || pointer.y <= bounds.top() + edge
-                || pointer.y >= bounds.bottom() - edge
-            {
-                return Some(if pointer.y < bounds.center().y {
-                    FileDropZone::Before
-                } else {
-                    FileDropZone::After
-                });
-            }
-        }
-        (folder_expanded.is_some_and(|expanded| expanded || !self.is_folder)
-            && self.destination(target).is_some())
-        .then_some(FileDropZone::Into)
-    }
-
-    fn can_move_into(&self, target: &str, child_names: &[String]) -> bool {
-        let Some(destination) = self.destination(target) else {
-            return false;
-        };
-        let name = destination.rsplit('/').next().unwrap_or(&destination);
-        if child_names.iter().any(|child| child == name) {
-            return false;
-        }
-        let folded = name.to_lowercase();
-        // Consult the filesystem only for differently cased names that might collide.
-        !child_names
-            .iter()
-            .any(|child| child.to_lowercase() == folded)
-            || self
-                .project_directory
-                .join(destination)
-                .symlink_metadata()
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    }
-
-    fn destination(&self, target: &str) -> Option<String> {
-        let source = self.path.as_ref();
-        let (parent, name) = source.rsplit_once('/').unwrap_or(("", source));
-        if parent == target
-            || target == source
-            || target
-                .strip_prefix(source)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return None;
-        }
-        Some(if target.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{target}/{name}")
-        })
-    }
-}
-
-fn file_tree_row_height(folder: bool, thumbnail: bool) -> Pixels {
-    px(if folder {
-        31.5
-    } else if thumbnail {
-        48.
-    } else {
-        35.5
-    })
-}
-
-fn folder_children<'a>(entries: &'a [ProjectEntry], path: &str) -> Option<&'a [ProjectEntry]> {
-    entries.iter().find_map(|entry| {
-        let children = entry.children.as_deref()?;
-        if entry.path == path {
-            Some(children)
-        } else if path
-            .strip_prefix(&entry.path)
-            .is_some_and(|rest| rest.starts_with('/'))
-        {
-            folder_children(children, path)
-        } else {
-            None
-        }
-    })
-}
-
-fn visible_folder_extent(
-    entries: &[ProjectEntry],
-    selection: &Selection,
-    limit: Pixels,
-    window: &Window,
-) -> Pixels {
-    let mut extent = px(0.);
-    for entry in entries {
-        extent += window.pixel_snap(file_tree_row_height(
-            entry.children.is_some(),
-            selection.file_thumbnails.get(entry).is_some(),
-        ));
-        if extent >= limit {
-            return limit;
-        }
-        if let Some(children) = &entry.children
-            && selection.expanded_folders.contains(&entry.path)
-        {
-            extent += visible_folder_extent(children, selection, limit - extent, window);
-        }
-    }
-    extent.min(limit)
-}
-
-fn collect_expanded_folders(entries: &[ProjectEntry], expanded: &mut HashSet<String>) {
-    for entry in entries {
-        if let Some(children) = &entry.children {
-            expanded.insert(entry.path.clone());
-            collect_expanded_folders(children, expanded);
-        }
-    }
-}
-
-fn preferred_source<'a>(entries: &'a [ProjectEntry], preferred: &str) -> Option<&'a str> {
-    let mut first = None;
-    for entry in entries {
-        let file = if let Some(children) = &entry.children {
-            preferred_source(children, preferred)
-        } else {
-            Some(entry.path.as_str())
-        };
-        if file == Some(preferred) {
-            return file;
-        }
-        first = first.or(file);
-    }
-    first
-}
-
-fn projects_dir() -> Option<PathBuf> {
-    if let Some(profile) = env::var_os("REFRACT_DATA_DIR").filter(|path| !path.is_empty()) {
-        return Some(PathBuf::from(profile).join("projects"));
-    }
-    if cfg!(target_os = "windows") {
-        return env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("Refract").join("projects"));
-    }
-    let config_dir = if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-    } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    };
-    config_dir.map(|dir| refract_native::profile_path::unix_profile_dir(&dir).join("projects"))
-}
-
-fn initialize_app(cx: &mut App) {
-    gpui_component::init(cx);
-    source_theme::init(cx);
-    conversation_view::init(cx);
-    commands_view::init(cx);
-    editor_find_view::init(cx);
-    pdf_view::init(cx);
-    file_trash_view::init(cx);
-    comments_view::init(cx);
-    deleted_projects_view::init(cx);
-    file_creation_view::init(cx);
-    cx.bind_keys([KeyBinding::new(
-        if cfg!(target_os = "macos") {
-            "cmd-s"
-        } else {
-            "ctrl-s"
-        },
-        SaveSource,
-        None,
-    )]);
-}
-
-fn quit_when_last_window_closes(cx: &mut App, instance: instance::Instance) {
-    let mut instance = Some(instance);
-    cx.on_window_closed(move |cx, _| {
-        if cx.windows().is_empty() {
-            // All guarded writes have finished. Release the profile before
-            // platform teardown so a new launch can open its own window.
-            drop(instance.take());
-            cx.quit();
-        }
-    })
-    .detach();
-}
-
-fn window_maximized_path(profile: &Path) -> PathBuf {
-    profile.join("window-maximized")
-}
-
-fn save_window_maximized(profile: &Path, maximized: bool) -> io::Result<()> {
-    let path = window_maximized_path(profile);
-    if maximized {
-        fs::File::create(path)?;
-    } else if let Err(error) = fs::remove_file(path) {
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
-fn initial_window_bounds(profile: &Path, bounds: Bounds<Pixels>) -> WindowBounds {
-    if window_maximized_path(profile).is_file() {
-        WindowBounds::Maximized(bounds)
-    } else {
-        WindowBounds::Windowed(bounds)
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos")) {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos")) {
         return macos_capture::run();
     }
-    let projects_dir = projects_dir().ok_or_else(|| {
+    let projects_dir = bootstrap::projects_dir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "Couldn’t locate the Refract profile. Set REFRACT_DATA_DIR to its folder.",
         )
     })?;
-    let Some(instance) = instance::Instance::claim(projects_dir.parent().unwrap_or(&projects_dir))?
-    else {
+    let profile = Profile::from_projects_dir(&projects_dir);
+    let Some(instance) = instance::Instance::claim(profile.dir())? else {
         return Ok(());
     };
     let activations = instance.activations();
@@ -4285,10 +1895,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         desktop_motion::watch(cx);
         quit_when_last_window_closes(cx, instance);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let profile = projects_dir.parent().unwrap_or(&projects_dir);
+        let profile = Profile::from_projects_dir(&projects_dir);
         let window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(initial_window_bounds(profile, bounds)),
+                window_bounds: Some(initial_window_bounds(&profile, bounds)),
                 #[cfg(windows)]
                 titlebar: Some(window_chrome::titlebar_options()),
                 #[cfg(target_os = "linux")]
@@ -4343,787 +1953,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
-mod tests {
-    use super::*;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use gpui_component::WindowExt as _;
-
-    #[test]
-    fn restores_the_window_state_saved_at_exit() {
-        let profile = tempfile::tempdir().unwrap();
-        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
-        assert!(matches!(
-            initial_window_bounds(profile.path(), bounds),
-            WindowBounds::Windowed(_)
-        ));
-        save_window_maximized(profile.path(), true).unwrap();
-        assert!(matches!(
-            initial_window_bounds(profile.path(), bounds),
-            WindowBounds::Maximized(_)
-        ));
-        save_window_maximized(profile.path(), false).unwrap();
-        assert!(matches!(
-            initial_window_bounds(profile.path(), bounds),
-            WindowBounds::Windowed(_)
-        ));
-    }
-
-    fn click(cx: &mut VisualTestContext, selector: &'static str) {
-        cx.refresh().unwrap();
-        let bounds = cx.debug_bounds(selector).expect(selector);
-        cx.simulate_click(bounds.center(), Modifiers::none());
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn project_dates_align_with_the_created_header_in_list_view(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let top_level = "b3b9ffb5-13c0-4d22-b427-545203476841";
-        let nested = "b3b9ffb5-13c0-4d22-b427-545203476842";
-        for (id, name) in [(top_level, "Top level"), (nested, "Nested")] {
-            let project = projects.join(id);
-            fs::create_dir_all(&project).unwrap();
-            fs::write(
-                project.join(".refract.json"),
-                serde_json::json!({"id": id, "name": name, "created": "2026-01-01T00:00:00Z"})
-                    .to_string(),
-            )
-            .unwrap();
-        }
-        cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
-        cx.run_until_parked();
-        cx.simulate_resize(size(px(1440.), px(900.)));
-        cx.update(|_, app| {
-            library.update(app, |view, cx| {
-                view.catalog
-                    .folders
-                    .names
-                    .insert("papers".into(), "Papers".into());
-                view.catalog
-                    .folders
-                    .members
-                    .insert(nested.into(), "papers".into());
-                view.catalog.expanded_folders.insert("papers".into());
-                cx.notify();
-            });
-        });
-        cx.refresh().unwrap();
-
-        let header = cx.debug_bounds("project-created-header").unwrap();
-        let date_selectors = [
-            "project-created-b3b9ffb5-13c0-4d22-b427-545203476841",
-            "project-created-b3b9ffb5-13c0-4d22-b427-545203476842",
-        ];
-        for selector in date_selectors {
-            let date = cx.debug_bounds(selector).unwrap();
-            assert_eq!(header.origin.x, date.origin.x, "{selector}");
-        }
-
-        cx.simulate_resize(size(px(800.), px(900.)));
-        cx.refresh().unwrap();
-        assert!(cx.debug_bounds("project-created-header").is_none());
-        for selector in date_selectors {
-            assert!(cx.debug_bounds(selector).is_none(), "{selector}");
-        }
-    }
-
-    #[gpui::test]
-    fn library_exposes_search_and_project_actions_to_accesskit(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        cx.update(initialize_app);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let app = cx.new(|cx| Library::new(projects, window, cx));
-            Root::new(app, window, cx)
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        cx.update(|window, _| {
-            let nodes = gpui::base::test_support::snapshots(window);
-            let node = |label| {
-                nodes
-                    .iter()
-                    .find(|node| node.label() == Some(label))
-                    .unwrap_or_else(|| {
-                        panic!("missing {label} in the control snapshots: {nodes:?}")
-                    })
-            };
-            assert_eq!(node("Search projects").role(), Some(gpui::Role::TextInput));
-            assert_eq!(node("New project").role(), Some(gpui::Role::Button));
-            assert_eq!(node("Import ZIP").role(), Some(gpui::Role::Button));
-
-            let settings = node("Settings").bounds();
-            let import = node("Import ZIP").bounds();
-            let trash = node("Deleted projects").bounds();
-            let folder = node("New folder").bounds();
-            assert_eq!(import.size, settings.size);
-            assert_eq!(import.center().y, settings.center().y);
-            assert_eq!(import.center().y, folder.center().y);
-            assert_eq!(import.center().y, trash.center().y);
-            assert!(node("New project").bounds().bottom() < trash.top());
-        });
-    }
-
-    #[gpui::test]
-    fn closing_waits_for_project_writes(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let marker = profile.path().join("write-completed");
-        let saved = marker.clone();
-        let (finish, wait) = async_channel::bounded::<()>(1);
-
-        let instance = instance::Instance::claim(profile.path()).unwrap().unwrap();
-        cx.update(|app| {
-            initialize_app(app);
-            quit_when_last_window_closes(app, instance);
-        });
-        let mut library = None;
-        let (_, view) = cx.add_window_view(|window, cx| {
-            let app = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(app.clone());
-            Root::new(app, window, cx)
-        });
-        let library = library.unwrap();
-        view.update(|window, app| {
-            library.update(app, |library, cx| {
-                library.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
-                    wait.recv().await.unwrap();
-                    fs::write(saved, "Saved").unwrap();
-                    library
-                        .update_in(cx, |library, window, cx| {
-                            library.entry_write_task = None;
-                            library.resume_navigation(window, cx);
-                        })
-                        .unwrap();
-                }));
-                library.request_navigation(Navigation::CloseWindow, window, cx);
-                library.request_navigation(Navigation::Projects, window, cx);
-                assert!(library.preparing_exit());
-            });
-        });
-        cx.run_until_parked();
-        assert!(!marker.exists());
-        cx.update(|app| assert_eq!(app.windows().len(), 1));
-
-        finish.try_send(()).unwrap();
-        cx.run_until_parked();
-        assert_eq!(fs::read_to_string(marker).unwrap(), "Saved");
-        assert!(instance::Instance::claim(profile.path()).unwrap().is_some());
-        cx.update(|app| assert!(app.windows().is_empty()));
-    }
-
-    #[gpui::test]
-    fn source_can_be_selected_and_copied_during_a_project_write(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = refract_native::create_project(&projects, "Paper").unwrap();
-        let source = "Sample source";
-        let file = projects.join(&project.id).join("main.tex");
-        fs::write(&file, source).unwrap();
-
-        cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
-        cx.update(|window, app| {
-            library.update(app, |view, cx| view.open_project(project, window, cx))
-        });
-        cx.run_until_parked();
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.entry_write_task = Some(cx.spawn_in(window, async |_, _| {
-                    std::future::pending::<()>().await;
-                }));
-                view.active_editor().unwrap().update(cx, |editor, cx| {
-                    editor.set_cursor_position(
-                        gpui_component::input::Position::new(0, 6),
-                        window,
-                        cx,
-                    );
-                });
-                cx.notify();
-            });
-        });
-        cx.refresh().unwrap();
-
-        cx.simulate_keystrokes(&["shift-left"; 6].join(" "));
-        cx.simulate_input("This would overwrite the selection");
-        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-c"
-        } else {
-            "ctrl-c"
-        });
-        cx.update(|_, app| {
-            let editor = library.read(app).active_editor().unwrap();
-            assert_eq!(editor.read(app).value().as_ref(), source);
-            assert_eq!(
-                app.read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .as_deref(),
-                Some("Sample")
-            );
-        });
-        assert_eq!(fs::read_to_string(file).unwrap(), source);
-    }
-
-    #[gpui::test]
-    fn first_file_tab_starts_at_the_source_pane_left_edge(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = refract_native::create_project(&projects, "File tabs").unwrap();
-
-        cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        cx.update(|window, app| {
-            library
-                .unwrap()
-                .update(app, |view, cx| view.open_project(project, window, cx));
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-
-        let pane = cx.debug_bounds("source-pane").unwrap();
-        let first_tab = cx.debug_bounds("tab/main.tex").unwrap();
-        assert_eq!(first_tab.origin.x, pane.origin.x);
-    }
-
-    #[gpui::test]
-    fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
-        cx: &mut TestAppContext,
-    ) {
-        use gpui::{EntityInputHandler, MouseMoveEvent, ScrollDelta, ScrollEvent, point};
-        use gpui_component::input::RopeExt;
-
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = refract_native::create_project(&projects, "Source views").unwrap();
-        let file = projects.join(&project.id).join("main.tex");
-        let source = (0..160)
-            .map(|line| format!("Line {line:03}: Source view fixture.\n"))
-            .collect::<String>();
-        fs::write(&file, &source).unwrap();
-
-        cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
-        let open_project = |cx: &mut VisualTestContext| {
-            cx.update(|window, app| {
-                library.update(app, |view, cx| {
-                    view.open_project(project.clone(), window, cx)
-                });
-            });
-            cx.run_until_parked();
-            cx.refresh().unwrap();
-        };
-        let read_view = |cx: &mut VisualTestContext| {
-            cx.update(|window, app| {
-                let editor = library.read(app).active_editor().unwrap();
-                editor.update(app, |input, cx| {
-                    let selection = input.selected_text_range(false, window, cx).unwrap();
-                    let top = input.scroll_offset().y;
-                    // GPUI's platform selection reports a normalized range. The caret
-                    // identifies the moving end of the selection in this ASCII fixture.
-                    (selection.range, input.cursor(), top)
-                })
-            })
-        };
-        open_project(cx);
-        cx.update(|window, app| {
-            library
-                .read(app)
-                .active_editor()
-                .unwrap()
-                .update(app, |input, cx| {
-                    let position = input.text().offset_to_position(8);
-                    input.set_cursor_position(position, window, cx);
-                });
-        });
-        cx.simulate_keystrokes("shift-left shift-left");
-        cx.refresh().unwrap();
-        let initial_view = read_view(cx);
-        let editor_bounds = cx.debug_bounds("document-editor").unwrap();
-        let pointer = editor_bounds.center();
-        cx.simulate_event(MouseMoveEvent {
-            position: pointer,
-            ..MouseMoveEvent::default()
-        });
-        cx.simulate_event(ScrollEvent {
-            position: pointer,
-            delta: ScrollDelta::Pixels(point(px(0.), px(-460.))),
-            ..ScrollEvent::default()
-        });
-        cx.refresh().unwrap();
-        let first_view = read_view(cx);
-        assert_eq!(first_view.0, 6..8);
-        assert_eq!(first_view.1, first_view.0.start);
-        assert!(
-            first_view.2 < initial_view.2 - px(250.),
-            "Expected the wheel to move the viewport, before {initial_view:?}, after {first_view:?}"
-        );
-
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.request_navigation(Navigation::CloseFile("main.tex".into()), window, cx);
-                view.open_file("main.tex".into(), window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        assert_eq!(read_view(cx), first_view);
-
-        let go_home = |cx: &mut VisualTestContext| {
-            cx.update(|window, app| {
-                library.update(app, |view, cx| {
-                    view.request_navigation(Navigation::Projects, window, cx)
-                });
-            });
-            cx.run_until_parked();
-        };
-        go_home(cx);
-        open_project(cx);
-        assert_eq!(read_view(cx), first_view);
-
-        go_home(cx);
-        fs::write(&file, "Changed outside Refract.\n").unwrap();
-        open_project(cx);
-        cx.update(|_, app| {
-            let editor = library.read(app).active_editor().unwrap();
-            assert_eq!(
-                editor.read(app).value().as_ref(),
-                "Changed outside Refract.\n"
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
-        let projects = tempfile::tempdir().unwrap();
-        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
-        let folder = projects.path().join(id);
-        fs::create_dir(&folder).unwrap();
-        fs::write(
-            folder.join(".refract.json"),
-            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
-        )
-        .unwrap();
-        let source = folder.join("main.tex");
-        fs::write(&source, "Original\n").unwrap();
-        let project = list_projects(projects.path()).unwrap().pop().unwrap();
-        let version = snapshot_project_with_retention(projects.path(), &project)
-            .unwrap()
-            .0;
-        fs::write(&source, "Current\n").unwrap();
-        let notes = folder.join("notes.tex");
-        fs::write(&notes, "Later notes").unwrap();
-
-        cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.path().to_path_buf(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
-        cx.update(|window, app| {
-            library.update(app, |library, cx| {
-                library.open_project(project, window, cx);
-                library.select_workspace_tool(WorkspaceTool::Versions, window, cx);
-            })
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        assert_eq!(
-            cx.debug_bounds("compare-version-1").unwrap().size.height,
-            px(34.)
-        );
-        let request = |window: &mut Window, app: &mut App| {
-            library.update(app, |library, cx| {
-                library.request_version_restore(&version.id, RestoreKind::File, window, cx)
-            });
-        };
-        cx.update(request);
-        prompt_view::answer(cx, false);
-        cx.run_until_parked();
-        assert_eq!(fs::read_to_string(&source).unwrap(), "Current\n");
-
-        cx.update(request);
-        prompt_view::answer(cx, true);
-        cx.run_until_parked();
-        assert_eq!(fs::read_to_string(&source).unwrap(), "Original\n");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            let document = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(document.state.read(app).value().as_ref(), "Original\n");
-            assert_eq!(document.saved, "Original\n");
-            assert_eq!(
-                selection.versions.as_ref().unwrap().as_ref().unwrap().len(),
-                3
-            );
-            assert!(selection.restore_error.is_none());
-        });
-        cx.update(|window, app| {
-            library.update(app, |library, cx| {
-                library.open_file("notes.tex".into(), window, cx)
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|window, app| {
-            library.update(app, |library, cx| {
-                library.request_version_restore(&version.id, RestoreKind::Project, window, cx)
-            });
-        });
-        prompt_view::answer(cx, true);
-        cx.run_until_parked();
-        assert!(!notes.exists());
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert_eq!(selection.file.as_deref(), Some("main.tex"));
-            assert_eq!(selection.tabs.len(), 1);
-            let document = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(document.state.read(app).value().as_ref(), "Original\n");
-            assert!(selection.restore_error.is_none());
-        });
-    }
-
-    #[gpui::test]
-    fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
-        let project = projects.join(id);
-        fs::create_dir_all(&project).unwrap();
-        fs::write(
-            project.join(".refract.json"),
-            serde_json::json!({"id": id, "name": "A paper", "created": "2026-01-01T00:00:00Z"})
-                .to_string(),
-        )
-        .unwrap();
-        fs::write(project.join("main.tex"), "A line of LaTeX\n").unwrap();
-        fs::create_dir(project.join("sections")).unwrap();
-        fs::write(project.join("sections/abstract.tex"), "An abstract\n").unwrap();
-        fs::write(
-            project.join(".refract-comments.json"),
-            serde_json::json!([{
-                "id": "fixture-comment",
-                "file": "sections/abstract.tex",
-                "quote": "abstract",
-                "text": "Check this statement",
-                "resolved": true,
-            "replies": [{"text": "Checked"}],
-            "anchor": {"start": 3, "end": 11, "prefix": "An ", "suffix": "\n", "sourceHash": "", "status": "attached"}
-            }])
-            .to_string(),
-        )
-        .unwrap();
-
-        cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
-        cx.refresh().unwrap();
-        click(cx, "project-search");
-        cx.simulate_input("Missing project");
-        click(cx, "clear-project-search");
-        cx.update(|_, app| assert!(library.read(app).project_query.read(app).value().is_empty()));
-        cx.simulate_input("PAPER");
-        cx.refresh().unwrap();
-        let list_bounds = cx.debug_bounds("List").unwrap();
-        let grid_bounds = cx.debug_bounds("Grid").unwrap();
-        assert_eq!(
-            cx.debug_bounds("project-view-highlight").unwrap(),
-            list_bounds
-        );
-        click(cx, "Grid");
-        cx.update(|_, app| {
-            assert!(library.read(app).catalog.is_grid());
-            assert_eq!(
-                library.read(app).project_list_fade.current_opacity(app),
-                Some(0.72)
-            );
-        });
-        cx.executor()
-            .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
-        cx.update(|window, app| window.simulate_next_frame(app));
-        let before = cx.update(|_, app| library.read(app).project_list_fade.current_opacity(app));
-        cx.refresh().unwrap();
-        let highlight = cx.debug_bounds("project-view-highlight").unwrap();
-        assert!(list_bounds.origin.x < highlight.origin.x);
-        assert!(highlight.origin.x < grid_bounds.origin.x);
-        click(cx, "List");
-        cx.refresh().unwrap();
-        assert_eq!(
-            cx.debug_bounds("project-view-highlight").unwrap(),
-            highlight
-        );
-        cx.update(|_, app| {
-            assert!(!library.read(app).catalog.is_grid());
-            assert_eq!(
-                library.read(app).project_list_fade.current_opacity(app),
-                before
-            );
-        });
-        cx.executor()
-            .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
-        cx.update(|window, app| window.simulate_next_frame(app));
-        let reversing = cx.debug_bounds("project-view-highlight").unwrap();
-        assert!(list_bounds.origin.x < reversing.origin.x);
-        assert!(reversing.origin.x < highlight.origin.x);
-        cx.executor()
-            .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
-        cx.update(|window, app| window.simulate_next_frame(app));
-        assert_eq!(
-            cx.debug_bounds("project-view-highlight").unwrap(),
-            list_bounds
-        );
-
-        click(cx, "Grid");
-        cx.update(|_, app| app.set_reduce_motion(true));
-        cx.refresh().unwrap();
-        assert_eq!(
-            cx.debug_bounds("project-view-highlight").unwrap(),
-            grid_bounds
-        );
-        cx.update(|_, app| app.set_reduce_motion(false));
-        cx.refresh().unwrap();
-        assert_eq!(
-            cx.debug_bounds("project-view-highlight").unwrap(),
-            grid_bounds
-        );
-
-        cx.update(|_, app| app.set_reduce_motion(true));
-        click(cx, "List");
-        click(cx, "Grid");
-        cx.update(|_, app| {
-            assert!(library.read(app).catalog.is_grid());
-            assert!(
-                library
-                    .read(app)
-                    .project_list_fade
-                    .current_opacity(app)
-                    .is_none()
-            );
-            app.set_reduce_motion(false);
-        });
-        cx.refresh().unwrap();
-        assert_eq!(
-            cx.debug_bounds("project-view-highlight").unwrap(),
-            grid_bounds
-        );
-        cx.update(|window, app| {
-            let focus = library.read(app).project_focus[id].open.clone();
-            window.focus(&focus, app);
-        });
-        cx.simulate_keystrokes("enter");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().expect("open project");
-            assert_eq!(selection.project.id, id);
-            let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(editor.state.read(app).value().as_ref(), "A line of LaTeX\n");
-        });
-        click(cx, "tree/sections");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert!(!selection.expanded_folders.contains("sections"));
-        });
-        cx.simulate_keystrokes("space");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert!(selection.expanded_folders.contains("sections"));
-        });
-        cx.simulate_keystrokes("tab enter");
-        cx.update(|window, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert_eq!(selection.file.as_deref(), Some("sections/abstract.tex"));
-            assert_eq!(selection.tabs.len(), 2);
-            let editor = selection.tabs[1]
-                .editor
-                .as_ref()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .state
-                .clone();
-            assert_eq!(editor.read(app).value().as_ref(), "An abstract\n");
-            editor.update(app, |editor, cx| {
-                editor.set_cursor_position(gpui_component::input::Position::new(0, 11), window, cx);
-            });
-        });
-        cx.update(|window, app| {
-            window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), app);
-        });
-        cx.update(|window, app| {
-            assert!(library.read(app).save_task.is_some());
-            window.dispatch_keystroke(gpui::Keystroke::parse("A").unwrap(), app);
-        });
-        cx.update(|_, app| assert_eq!(library.read(app).save_queue.len(), 1));
-        cx.simulate_input(" draft");
-        assert_eq!(
-            fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
-            "An abstract\nA draft\n"
-        );
-        cx.update(|window, app| {
-            library.update(app, |library, cx| {
-                assert!(library.toasts.is_empty());
-                library.save_active_file(window, cx);
-                assert_eq!(library.toasts[0].message, "File saved");
-            });
-        });
-        cx.executor().advance_clock(Duration::from_secs(3));
-        cx.run_until_parked();
-        cx.update(|_, app| {
-            assert!(library.read(app).toasts.is_empty());
-            let selection = library.read(app).selection.as_ref().unwrap();
-            let versions = selection.versions.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(versions.len(), 2);
-            assert_eq!(versions[0].sequence, 2);
-        });
-        cx.update(|window, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            let focus = selection.tabs[0].open_focus.clone();
-            window.focus(&focus, app);
-        });
-        cx.simulate_keystrokes("enter");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert_eq!(selection.file.as_deref(), Some("main.tex"));
-            assert_eq!(selection.tabs.len(), 2);
-        });
-        cx.simulate_keystrokes("tab enter");
-        cx.update(|window, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert_eq!(selection.file.as_deref(), Some("sections/abstract.tex"));
-            assert_eq!(selection.tabs.len(), 1);
-            assert!(selection.tabs[0].open_focus.is_focused(window));
-            let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(
-                editor.state.read(app).value().as_ref(),
-                "An abstract\nA draft\n"
-            );
-        });
-        cx.simulate_keystrokes("tab enter");
-        cx.update(|window, app| {
-            let library = library.read(app);
-            let selection = library.selection.as_ref().unwrap();
-            assert!(selection.file.is_none());
-            assert!(selection.tabs.is_empty());
-            assert!(library.home_focus.is_focused(window));
-        });
-        click(cx, "project-tools");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert_eq!(selection.tool, Some(WorkspaceTool::Logs));
-        });
-        click(cx, "tool-versions");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert_eq!(selection.tool, Some(WorkspaceTool::Versions));
-        });
-        click(cx, "compare-version-1");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            let comparison = selection.comparisons.values().next().unwrap();
-            let changes = comparison.changes.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(changes.len(), 1);
-            assert_eq!(changes[0].name, "sections/abstract.tex");
-        });
-        click(cx, "compared-file-1-0");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            let comparison = selection.comparisons.values().next().unwrap();
-            let file = &comparison.files[&0];
-            let lines = file.lines.as_ref().unwrap().as_ref().unwrap();
-            let current = &lines.current.as_ref().unwrap().content;
-            assert_eq!(current.lines[current.changed_indices[0]].text, "A draft");
-        });
-        click(cx, "tool-comments");
-        cx.update(|_, app| {
-            let selection = library.read(app).selection.as_ref().unwrap();
-            assert_eq!(selection.tool, Some(WorkspaceTool::Comments));
-            let comments = selection.comments.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(comments[0].replies[0].text, "Checked");
-            assert!(comments[0].resolved);
-        });
-        click(cx, "comment-reference-fixture-comment");
-        cx.update(|_, app| {
-            let library = library.read(app);
-            let selection = library.selection.as_ref().unwrap();
-            assert_eq!(selection.file.as_deref(), Some("sections/abstract.tex"));
-            let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(
-                editor.state.read(app).cursor_position(),
-                gpui_component::input::Position::new(0, 3)
-            );
-            assert!(selection.comment_status.is_none());
-        });
-        fs::write(project.join("sections/abstract.tex"), "An external edit\n").unwrap();
-        cx.simulate_input("x");
-        cx.update(|window, app| {
-            let library = library.read(app);
-            let selection = library.selection.as_ref().unwrap();
-            let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
-            assert!(
-                editor
-                    .save_error
-                    .as_ref()
-                    .unwrap()
-                    .contains("changed on disk")
-            );
-            assert!(
-                editor
-                    .state
-                    .read(app)
-                    .value()
-                    .as_ref()
-                    .contains("xabstract")
-            );
-            let focus = library.home_focus.clone();
-            window.focus(&focus, app);
-        });
-        cx.simulate_keystrokes("enter");
-        prompt_view::answer(cx, false);
-        cx.run_until_parked();
-        cx.update(|_, app| assert!(library.read(app).selection.is_some()));
-        cx.simulate_keystrokes("enter");
-        cx.refresh().unwrap();
-        cx.update(|window, app| assert!(window.has_active_dialog(app)));
-        cx.simulate_keystrokes("tab space");
-        cx.update(|window, app| assert!(!window.has_active_dialog(app)));
-        cx.run_until_parked();
-        cx.update(|window, app| {
-            let library = library.read(app);
-            assert!(library.selection.is_none());
-            assert!(library.catalog.is_grid());
-            assert!(library.project_focus[id].open.is_focused(window));
-        });
-        assert_eq!(
-            fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
-            "An external edit\n"
-        );
-    }
-}
+#[path = "library_tests.rs"]
+mod tests;

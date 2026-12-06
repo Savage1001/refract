@@ -157,6 +157,7 @@ pub fn restore_version_file(
     version_id: &str,
     file: &str,
 ) -> io::Result<()> {
+    let _write = lock_version_writes()?;
     let folder = project_directory(projects_dir, project)?;
     let (version, mut archive) = open_version(&folder, version_id)?;
     if !version.files.iter().any(|name| name == file) {
@@ -185,7 +186,7 @@ pub fn restore_version_file(
         ));
     }
     if before.as_ref() == Some(&after) {
-        return snapshot_project(projects_dir, project).map(|_| ());
+        return snapshot_restore_backup(projects_dir, project).map(|_| ());
     }
     if let Some(current) = &current {
         let permissions = current.metadata()?.permissions();
@@ -305,7 +306,7 @@ pub fn restore_version_file(
             )));
         }
     }
-    if let Err(error) = snapshot_project(projects_dir, project) {
+    if let Err(error) = snapshot_restore_backup(projects_dir, project) {
         // Leave the journal in place: the next open finishes the comment
         // settlement and retakes the snapshot.
         return Err(io::Error::other(format!(
@@ -793,8 +794,18 @@ fn read_manifest(folder: &Path, id: &str) -> io::Result<Version> {
     Ok(version)
 }
 
+// The desktop permits one instance per profile. Its background assistant
+// snapshots can still overlap foreground restore operations.
+static VERSION_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_version_writes() -> io::Result<std::sync::MutexGuard<'static, ()>> {
+    VERSION_WRITE
+        .lock()
+        .map_err(|_| io::Error::other("Version history is unavailable"))
+}
+
 pub fn snapshot_project(projects_dir: &Path, project: &Project) -> io::Result<Version> {
-    snapshot_project_inner(projects_dir, project, false).map(|(version, _)| version)
+    snapshot_project_with_retention(projects_dir, project).map(|(version, _)| version)
 }
 
 /// Like [`snapshot_project`], but also reports what the RF-043 retention
@@ -803,6 +814,7 @@ pub fn snapshot_project_with_retention(
     projects_dir: &Path,
     project: &Project,
 ) -> io::Result<(Version, RetentionOutcome)> {
+    let _write = lock_version_writes()?;
     snapshot_project_inner(projects_dir, project, false)
 }
 

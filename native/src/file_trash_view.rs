@@ -1,4 +1,4 @@
-use super::{Library, Palette, ProjectEntry};
+use super::{Library, Palette, ProjectEntry, WriteLane};
 use crate::deleted_projects_view::{
     recovery_button, recovery_details, recovery_empty, recovery_footer, recovery_list,
     recovery_row, recovery_title,
@@ -95,7 +95,7 @@ impl Library {
         let Some(selection) = &self.selection else {
             return;
         };
-        if !self.entry_writes_idle() || window.has_active_dialog(cx) {
+        if self.busy(WriteLane::ENTRY_IDLE) || window.has_active_dialog(cx) {
             return;
         }
         let project_id = selection.project.id.clone();
@@ -127,7 +127,7 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ready = self.entry_writes_idle();
+        let ready = !self.busy(WriteLane::ENTRY_IDLE);
         let Some(selection) = self
             .selection
             .as_mut()
@@ -215,6 +215,7 @@ impl Library {
                 }
             }
         }
+        self.refresh_file_thumbnails(window, cx);
         window.focus(&self.deleted_files_focus, cx);
     }
 
@@ -340,7 +341,7 @@ impl Library {
         if dialog.busy {
             return;
         }
-        if !self.entry_writes_ready() {
+        if self.busy(WriteLane::ENTRY_READY) {
             dialog.error = Some("Wait for the current project operation to finish.".into());
             cx.notify();
             return;
@@ -440,6 +441,7 @@ impl Library {
             );
             self.open_file(open, window, cx);
         }
+        self.refresh_file_thumbnails(window, cx);
     }
 
     fn resume_after_trash_write(&mut self, window: &mut Window, cx: &mut Context<Self>) {

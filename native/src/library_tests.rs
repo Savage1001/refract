@@ -1,0 +1,898 @@
+use super::*;
+use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
+use gpui_component::WindowExt as _;
+
+#[test]
+fn restores_the_window_state_saved_at_exit() {
+    let profile = tempfile::tempdir().unwrap();
+    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
+    assert!(matches!(
+        initial_window_bounds(&Profile::new(profile.path()), bounds),
+        WindowBounds::Windowed(_)
+    ));
+    save_window_maximized(&Profile::new(profile.path()), true).unwrap();
+    assert!(matches!(
+        initial_window_bounds(&Profile::new(profile.path()), bounds),
+        WindowBounds::Maximized(_)
+    ));
+    save_window_maximized(&Profile::new(profile.path()), false).unwrap();
+    assert!(matches!(
+        initial_window_bounds(&Profile::new(profile.path()), bounds),
+        WindowBounds::Windowed(_)
+    ));
+}
+
+#[gpui::test]
+fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            let pending = |cx: &mut Context<Library>, window: &mut Window| {
+                cx.spawn_in(window, async |_, _| {
+                    std::future::pending::<()>().await;
+                })
+            };
+            let lanes = [
+                WriteLane::ENTRY_READY,
+                WriteLane::ENTRY_IDLE,
+                WriteLane::PROJECT_READY,
+                WriteLane::PROJECT_IDLE,
+                WriteLane::SAVE_SNAPSHOT,
+                WriteLane::NAVIGATION,
+                WriteLane::NAVIGATION_QUEUE,
+            ];
+            for lane in lanes {
+                assert!(!library.busy(lane), "idle library must not be busy");
+            }
+
+            library.save_task = Some(pending(cx, window));
+            for lane in lanes {
+                assert!(library.busy(lane), "save_task must gate {lane:?}");
+            }
+            library.save_task = None;
+
+            library.snapshot_task = Some(pending(cx, window));
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+            assert!(library.busy(WriteLane::NAVIGATION));
+            assert!(!library.busy(WriteLane::NAVIGATION_QUEUE));
+            library.snapshot_task = None;
+
+            library.restore_task = Some(pending(cx, window));
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+            assert!(library.busy(WriteLane::NAVIGATION_QUEUE));
+            library.restore_task = None;
+
+            library.comment_write_task = Some(pending(cx, window));
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+            library.comment_write_task = None;
+
+            library.entry_write_task = Some(pending(cx, window));
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+            library.entry_write_task = None;
+
+            library.project_rename_task = Some(pending(cx, window));
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::NAVIGATION));
+            assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+            library.project_rename_task = None;
+
+            library.discard_prompt = Some(pending(cx, window));
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+            assert!(!library.busy(WriteLane::NAVIGATION));
+            library.discard_prompt = None;
+
+            library.entry_delete_prompt = Some(pending(cx, window));
+            assert!(library.busy(WriteLane::ENTRY_IDLE));
+            assert!(library.busy(WriteLane::PROJECT_IDLE));
+            assert!(!library.busy(WriteLane::ENTRY_READY));
+            library.entry_delete_prompt = None;
+
+            // The build task gates every project lane and the save/snapshot
+            // executors, but not the entry-ready lane.
+            library.open_project(
+                refract_native::create_project(&library.projects_dir, "Held build").unwrap(),
+                window,
+                cx,
+            );
+            // Opening the project starts a snapshot; park it so only the
+            // held build gates the lanes below.
+            library.snapshot_task = None;
+            library.snapshot_timer = None;
+            library.snapshot_needed = false;
+            library.hold_test_build(cx);
+            assert!(library.busy(WriteLane::PROJECT_READY));
+            assert!(library.busy(WriteLane::PROJECT_IDLE));
+            assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+            assert!(library.busy(WriteLane::NAVIGATION));
+            assert!(!library.busy(WriteLane::ENTRY_READY));
+            library.build_task = None;
+            library.return_to_projects(window, cx);
+
+            // The sync task gates entry/project readiness and navigation,
+            // but not the save/snapshot executors.
+            library.hold_test_sync(cx);
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::PROJECT_READY));
+            assert!(library.busy(WriteLane::NAVIGATION));
+            assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+            library.sync_task = None;
+
+            library.save_queue.push_back(SourceSave {
+                file: "main.tex".into(),
+                explicit: false,
+            });
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::NAVIGATION_QUEUE));
+            assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+            library.save_queue.clear();
+
+            for lane in lanes {
+                assert!(!library.busy(lane), "cleared library must not be busy");
+            }
+        });
+    });
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.refresh().unwrap();
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn project_dates_align_with_the_created_header_in_list_view(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let top_level = "b3b9ffb5-13c0-4d22-b427-545203476841";
+    let nested = "b3b9ffb5-13c0-4d22-b427-545203476842";
+    for (id, name) in [(top_level, "Top level"), (nested, "Nested")] {
+        let project = projects.join(id);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join(".refract.json"),
+            serde_json::json!({"id": id, "name": name, "created": "2026-01-01T00:00:00Z"})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.update(|_, app| {
+        library.update(app, |view, cx| {
+            view.catalog
+                .folders
+                .names
+                .insert("papers".into(), "Papers".into());
+            view.catalog
+                .folders
+                .members
+                .insert(nested.into(), "papers".into());
+            view.catalog.expanded_folders.insert("papers".into());
+            cx.notify();
+        });
+    });
+    cx.refresh().unwrap();
+
+    let header = cx.debug_bounds("project-created-header").unwrap();
+    let date_selectors = [
+        "project-created-b3b9ffb5-13c0-4d22-b427-545203476841",
+        "project-created-b3b9ffb5-13c0-4d22-b427-545203476842",
+    ];
+    for selector in date_selectors {
+        let date = cx.debug_bounds(selector).unwrap();
+        assert_eq!(header.origin.x, date.origin.x, "{selector}");
+    }
+
+    cx.simulate_resize(size(px(800.), px(900.)));
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-created-header").is_none());
+    for selector in date_selectors {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+    }
+}
+
+#[gpui::test]
+fn library_exposes_search_and_project_actions_to_accesskit(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        Root::new(app, window, cx)
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.update(|window, _| {
+        let nodes = gpui::base::test_support::snapshots(window);
+        let node = |label| {
+            nodes
+                .iter()
+                .find(|node| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label} in the control snapshots: {nodes:?}"))
+        };
+        assert_eq!(node("Search projects").role(), Some(gpui::Role::TextInput));
+        assert_eq!(node("New project").role(), Some(gpui::Role::Button));
+        assert_eq!(node("Import ZIP").role(), Some(gpui::Role::Button));
+
+        let settings = node("Settings").bounds();
+        let import = node("Import ZIP").bounds();
+        let trash = node("Deleted projects").bounds();
+        let folder = node("New folder").bounds();
+        assert_eq!(import.size, settings.size);
+        assert_eq!(import.center().y, settings.center().y);
+        assert_eq!(import.center().y, folder.center().y);
+        assert_eq!(import.center().y, trash.center().y);
+        assert!(node("New project").bounds().bottom() < trash.top());
+    });
+}
+
+#[gpui::test]
+fn closing_waits_for_project_writes(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let marker = profile.path().join("write-completed");
+    let saved = marker.clone();
+    let (finish, wait) = async_channel::bounded::<()>(1);
+
+    let instance = instance::Instance::claim(profile.path()).unwrap().unwrap();
+    cx.update(|app| {
+        initialize_app(app);
+        quit_when_last_window_closes(app, instance);
+    });
+    let mut library = None;
+    let (_, view) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    view.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
+                wait.recv().await.unwrap();
+                fs::write(saved, "Saved").unwrap();
+                library
+                    .update_in(cx, |library, window, cx| {
+                        library.entry_write_task = None;
+                        library.resume_navigation(window, cx);
+                    })
+                    .unwrap();
+            }));
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+            library.request_navigation(Navigation::Projects, window, cx);
+            assert!(library.preparing_exit());
+        });
+    });
+    cx.run_until_parked();
+    assert!(!marker.exists());
+    cx.update(|app| assert_eq!(app.windows().len(), 1));
+
+    finish.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(marker).unwrap(), "Saved");
+    assert!(instance::Instance::claim(profile.path()).unwrap().is_some());
+    cx.update(|app| assert!(app.windows().is_empty()));
+}
+
+#[gpui::test]
+fn source_can_be_selected_and_copied_during_a_project_write(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    let source = "Sample source";
+    let file = projects.join(&project.id).join("main.tex");
+    fs::write(&file, source).unwrap();
+
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.update(|window, app| library.update(app, |view, cx| view.open_project(project, window, cx)));
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.entry_write_task = Some(cx.spawn_in(window, async |_, _| {
+                std::future::pending::<()>().await;
+            }));
+            view.active_editor().unwrap().update(cx, |editor, cx| {
+                editor.set_cursor_position(gpui_component::input::Position::new(0, 6), window, cx);
+            });
+            cx.notify();
+        });
+    });
+    cx.refresh().unwrap();
+
+    cx.simulate_keystrokes(&["shift-left"; 6].join(" "));
+    cx.simulate_input("This would overwrite the selection");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    cx.update(|_, app| {
+        let editor = library.read(app).active_editor().unwrap();
+        assert_eq!(editor.read(app).value().as_ref(), source);
+        assert_eq!(
+            app.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("Sample")
+        );
+    });
+    assert_eq!(fs::read_to_string(file).unwrap(), source);
+}
+
+#[gpui::test]
+fn first_file_tab_starts_at_the_source_pane_left_edge(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "File tabs").unwrap();
+
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.update(|window, app| {
+        library
+            .unwrap()
+            .update(app, |view, cx| view.open_project(project, window, cx));
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+
+    let pane = cx.debug_bounds("source-pane").unwrap();
+    let first_tab = cx.debug_bounds("tab/main.tex").unwrap();
+    assert_eq!(first_tab.origin.x, pane.origin.x);
+}
+
+#[gpui::test]
+fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{EntityInputHandler, MouseMoveEvent, ScrollDelta, ScrollEvent, point};
+    use gpui_component::input::RopeExt;
+
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Source views").unwrap();
+    let file = projects.join(&project.id).join("main.tex");
+    let source = (0..160)
+        .map(|line| format!("Line {line:03}: Source view fixture.\n"))
+        .collect::<String>();
+    fs::write(&file, &source).unwrap();
+
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    let open_project = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+    };
+    let read_view = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            let editor = library.read(app).active_editor().unwrap();
+            editor.update(app, |input, cx| {
+                let selection = input.selected_text_range(false, window, cx).unwrap();
+                let top = input.scroll_offset().y;
+                // GPUI's platform selection reports a normalized range. The caret
+                // identifies the moving end of the selection in this ASCII fixture.
+                (selection.range, input.cursor(), top)
+            })
+        })
+    };
+    open_project(cx);
+    cx.update(|window, app| {
+        library
+            .read(app)
+            .active_editor()
+            .unwrap()
+            .update(app, |input, cx| {
+                let position = input.text().offset_to_position(8);
+                input.set_cursor_position(position, window, cx);
+            });
+    });
+    cx.simulate_keystrokes("shift-left shift-left");
+    cx.refresh().unwrap();
+    let initial_view = read_view(cx);
+    let editor_bounds = cx.debug_bounds("document-editor").unwrap();
+    let pointer = editor_bounds.center();
+    cx.simulate_event(MouseMoveEvent {
+        position: pointer,
+        ..MouseMoveEvent::default()
+    });
+    cx.simulate_event(ScrollEvent {
+        position: pointer,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-460.))),
+        ..ScrollEvent::default()
+    });
+    cx.refresh().unwrap();
+    let first_view = read_view(cx);
+    assert_eq!(first_view.0, 6..8);
+    assert_eq!(first_view.1, first_view.0.start);
+    assert!(
+        first_view.2 < initial_view.2 - px(250.),
+        "Expected the wheel to move the viewport, before {initial_view:?}, after {first_view:?}"
+    );
+
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.request_navigation(Navigation::CloseFile("main.tex".into()), window, cx);
+            view.open_file("main.tex".into(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert_eq!(read_view(cx), first_view);
+
+    let go_home = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.request_navigation(Navigation::Projects, window, cx)
+            });
+        });
+        cx.run_until_parked();
+    };
+    go_home(cx);
+    open_project(cx);
+    assert_eq!(read_view(cx), first_view);
+
+    go_home(cx);
+    fs::write(&file, "Changed outside Refract.\n").unwrap();
+    open_project(cx);
+    cx.update(|_, app| {
+        let editor = library.read(app).active_editor().unwrap();
+        assert_eq!(
+            editor.read(app).value().as_ref(),
+            "Changed outside Refract.\n"
+        );
+    });
+}
+
+#[gpui::test]
+fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
+    let projects = tempfile::tempdir().unwrap();
+    let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+    let folder = projects.path().join(id);
+    fs::create_dir(&folder).unwrap();
+    fs::write(
+        folder.join(".refract.json"),
+        serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+    )
+    .unwrap();
+    let source = folder.join("main.tex");
+    fs::write(&source, "Original\n").unwrap();
+    let project = list_projects(projects.path()).unwrap().pop().unwrap();
+    let version = refract_native::versions::snapshot_project(projects.path(), &project).unwrap();
+    fs::write(&source, "Current\n").unwrap();
+    let notes = folder.join("notes.tex");
+    fs::write(&notes, "Later notes").unwrap();
+
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.path().to_path_buf(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.open_project(project, window, cx);
+            library.select_workspace_tool(WorkspaceTool::Versions, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.debug_bounds("compare-version-1").unwrap().size.height,
+        px(34.)
+    );
+    let request = |window: &mut Window, app: &mut App| {
+        library.update(app, |library, cx| {
+            library.request_version_restore(&version.id, RestoreKind::File, window, cx)
+        });
+    };
+    cx.update(request);
+    prompt_view::answer(cx, false);
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&source).unwrap(), "Current\n");
+
+    cx.update(request);
+    prompt_view::answer(cx, true);
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&source).unwrap(), "Original\n");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        let document = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(document.state.read(app).value().as_ref(), "Original\n");
+        assert_eq!(document.saved, "Original\n");
+        assert_eq!(
+            selection.versions.as_ref().unwrap().as_ref().unwrap().len(),
+            3
+        );
+        assert!(selection.restore_error.is_none());
+    });
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.open_file("notes.tex".into(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_version_restore(&version.id, RestoreKind::Project, window, cx)
+        });
+    });
+    prompt_view::answer(cx, true);
+    cx.run_until_parked();
+    assert!(!notes.exists());
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert_eq!(selection.file.as_deref(), Some("main.tex"));
+        assert_eq!(selection.tabs.len(), 1);
+        let document = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(document.state.read(app).value().as_ref(), "Original\n");
+        assert!(selection.restore_error.is_none());
+    });
+}
+
+#[gpui::test]
+fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+    let project = projects.join(id);
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join(".refract.json"),
+        serde_json::json!({"id": id, "name": "A paper", "created": "2026-01-01T00:00:00Z"})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(project.join("main.tex"), "A line of LaTeX\n").unwrap();
+    fs::create_dir(project.join("sections")).unwrap();
+    fs::write(project.join("sections/abstract.tex"), "An abstract\n").unwrap();
+    fs::write(
+            project.join(".refract-comments.json"),
+            serde_json::json!([{
+                "id": "fixture-comment",
+                "file": "sections/abstract.tex",
+                "quote": "abstract",
+                "text": "Check this statement",
+                "resolved": true,
+            "replies": [{"text": "Checked"}],
+            "anchor": {"start": 3, "end": 11, "prefix": "An ", "suffix": "\n", "sourceHash": "", "status": "attached"}
+            }])
+            .to_string(),
+        )
+        .unwrap();
+
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.refresh().unwrap();
+    click(cx, "project-search");
+    cx.simulate_input("Missing project");
+    click(cx, "clear-project-search");
+    cx.update(|_, app| assert!(library.read(app).project_query.read(app).value().is_empty()));
+    cx.simulate_input("PAPER");
+    cx.refresh().unwrap();
+    let list_bounds = cx.debug_bounds("List").unwrap();
+    let grid_bounds = cx.debug_bounds("Grid").unwrap();
+    assert_eq!(
+        cx.debug_bounds("project-view-highlight").unwrap(),
+        list_bounds
+    );
+    click(cx, "Grid");
+    cx.update(|_, app| {
+        assert!(library.read(app).catalog.is_grid());
+        assert_eq!(
+            library.read(app).project_list_fade.current_opacity(app),
+            Some(0.72)
+        );
+    });
+    cx.executor()
+        .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
+    cx.update(|window, app| window.simulate_next_frame(app));
+    let before = cx.update(|_, app| library.read(app).project_list_fade.current_opacity(app));
+    cx.refresh().unwrap();
+    let highlight = cx.debug_bounds("project-view-highlight").unwrap();
+    assert!(list_bounds.origin.x < highlight.origin.x);
+    assert!(highlight.origin.x < grid_bounds.origin.x);
+    click(cx, "List");
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.debug_bounds("project-view-highlight").unwrap(),
+        highlight
+    );
+    cx.update(|_, app| {
+        assert!(!library.read(app).catalog.is_grid());
+        assert_eq!(
+            library.read(app).project_list_fade.current_opacity(app),
+            before
+        );
+    });
+    cx.executor()
+        .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
+    cx.update(|window, app| window.simulate_next_frame(app));
+    let reversing = cx.debug_bounds("project-view-highlight").unwrap();
+    assert!(list_bounds.origin.x < reversing.origin.x);
+    assert!(reversing.origin.x < highlight.origin.x);
+    cx.executor()
+        .advance_clock(workspace_motion::LAYOUT_DURATION / 2);
+    cx.update(|window, app| window.simulate_next_frame(app));
+    assert_eq!(
+        cx.debug_bounds("project-view-highlight").unwrap(),
+        list_bounds
+    );
+
+    click(cx, "Grid");
+    cx.update(|_, app| app.set_reduce_motion(true));
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.debug_bounds("project-view-highlight").unwrap(),
+        grid_bounds
+    );
+    cx.update(|_, app| app.set_reduce_motion(false));
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.debug_bounds("project-view-highlight").unwrap(),
+        grid_bounds
+    );
+
+    cx.update(|_, app| app.set_reduce_motion(true));
+    click(cx, "List");
+    click(cx, "Grid");
+    cx.update(|_, app| {
+        assert!(library.read(app).catalog.is_grid());
+        assert!(
+            library
+                .read(app)
+                .project_list_fade
+                .current_opacity(app)
+                .is_none()
+        );
+        app.set_reduce_motion(false);
+    });
+    cx.refresh().unwrap();
+    assert_eq!(
+        cx.debug_bounds("project-view-highlight").unwrap(),
+        grid_bounds
+    );
+    cx.update(|window, app| {
+        let focus = library.read(app).project_focus[id].open.clone();
+        window.focus(&focus, app);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().expect("open project");
+        assert_eq!(selection.project.id, id);
+        let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(editor.state.read(app).value().as_ref(), "A line of LaTeX\n");
+    });
+    click(cx, "tree/sections");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert!(!selection.expanded_folders.contains("sections"));
+    });
+    cx.simulate_keystrokes("space");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert!(selection.expanded_folders.contains("sections"));
+    });
+    cx.simulate_keystrokes("tab enter");
+    cx.update(|window, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert_eq!(selection.file.as_deref(), Some("sections/abstract.tex"));
+        assert_eq!(selection.tabs.len(), 2);
+        let editor = selection.tabs[1]
+            .editor
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .state
+            .clone();
+        assert_eq!(editor.read(app).value().as_ref(), "An abstract\n");
+        editor.update(app, |editor, cx| {
+            editor.set_cursor_position(gpui_component::input::Position::new(0, 11), window, cx);
+        });
+    });
+    cx.update(|window, app| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), app);
+    });
+    cx.update(|window, app| {
+        assert!(library.read(app).save_task.is_some());
+        window.dispatch_keystroke(gpui::Keystroke::parse("A").unwrap(), app);
+    });
+    cx.update(|_, app| assert_eq!(library.read(app).save_queue.len(), 1));
+    cx.simulate_input(" draft");
+    assert_eq!(
+        fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
+        "An abstract\nA draft\n"
+    );
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            assert!(library.toasts.is_empty());
+            library.save_active_file(window, cx);
+            assert_eq!(library.toasts[0].message, "File saved");
+        });
+    });
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(library.read(app).toasts.is_empty());
+        let selection = library.read(app).selection.as_ref().unwrap();
+        let versions = selection.versions.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].sequence, 2);
+    });
+    cx.update(|window, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        let focus = selection.tabs[0].open_focus.clone();
+        window.focus(&focus, app);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert_eq!(selection.file.as_deref(), Some("main.tex"));
+        assert_eq!(selection.tabs.len(), 2);
+    });
+    cx.simulate_keystrokes("tab enter");
+    cx.update(|window, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert_eq!(selection.file.as_deref(), Some("sections/abstract.tex"));
+        assert_eq!(selection.tabs.len(), 1);
+        assert!(selection.tabs[0].open_focus.is_focused(window));
+        let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            editor.state.read(app).value().as_ref(),
+            "An abstract\nA draft\n"
+        );
+    });
+    cx.simulate_keystrokes("tab enter");
+    cx.update(|window, app| {
+        let library = library.read(app);
+        let selection = library.selection.as_ref().unwrap();
+        assert!(selection.file.is_none());
+        assert!(selection.tabs.is_empty());
+        assert!(library.home_focus.is_focused(window));
+    });
+    click(cx, "project-tools");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert_eq!(selection.tool, Some(WorkspaceTool::Logs));
+    });
+    click(cx, "tool-versions");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert_eq!(selection.tool, Some(WorkspaceTool::Versions));
+    });
+    click(cx, "compare-version-1");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        let comparison = selection.comparisons.values().next().unwrap();
+        let changes = comparison.changes.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].name, "sections/abstract.tex");
+    });
+    click(cx, "compared-file-1-0");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        let comparison = selection.comparisons.values().next().unwrap();
+        let file = &comparison.files[&0];
+        let lines = file.lines.as_ref().unwrap().as_ref().unwrap();
+        let current = &lines.current.as_ref().unwrap().content;
+        assert_eq!(current.lines[current.changed_indices[0]].text, "A draft");
+    });
+    click(cx, "tool-comments");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        assert_eq!(selection.tool, Some(WorkspaceTool::Comments));
+        let comments = selection.comments.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(comments[0].replies[0].text, "Checked");
+        assert!(comments[0].resolved);
+    });
+    click(cx, "comment-reference-fixture-comment");
+    cx.update(|_, app| {
+        let library = library.read(app);
+        let selection = library.selection.as_ref().unwrap();
+        assert_eq!(selection.file.as_deref(), Some("sections/abstract.tex"));
+        let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            editor.state.read(app).cursor_position(),
+            gpui_component::input::Position::new(0, 3)
+        );
+        assert!(selection.comment_status.is_none());
+    });
+    fs::write(project.join("sections/abstract.tex"), "An external edit\n").unwrap();
+    cx.simulate_input("x");
+    cx.update(|window, app| {
+        let library = library.read(app);
+        let selection = library.selection.as_ref().unwrap();
+        let editor = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
+        assert!(
+            editor
+                .save_error
+                .as_ref()
+                .unwrap()
+                .contains("changed on disk")
+        );
+        assert!(
+            editor
+                .state
+                .read(app)
+                .value()
+                .as_ref()
+                .contains("xabstract")
+        );
+        let focus = library.home_focus.clone();
+        window.focus(&focus, app);
+    });
+    cx.simulate_keystrokes("enter");
+    prompt_view::answer(cx, false);
+    cx.run_until_parked();
+    cx.update(|_, app| assert!(library.read(app).selection.is_some()));
+    cx.simulate_keystrokes("enter");
+    cx.refresh().unwrap();
+    cx.update(|window, app| assert!(window.has_active_dialog(app)));
+    cx.simulate_keystrokes("tab space");
+    cx.update(|window, app| assert!(!window.has_active_dialog(app)));
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let library = library.read(app);
+        assert!(library.selection.is_none());
+        assert!(library.catalog.is_grid());
+        assert!(library.project_focus[id].open.is_focused(window));
+    });
+    assert_eq!(
+        fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
+        "An external edit\n"
+    );
+}

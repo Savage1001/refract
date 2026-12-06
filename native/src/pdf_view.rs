@@ -136,6 +136,16 @@ impl Library {
         self.start_pdf_frame(window, cx);
     }
 
+    /// Hide (release) the compiled PDF preview when it is not displayed.
+    /// Called from pane-visibility events instead of mutating during render.
+    pub(super) fn sync_pdf_visibility(&mut self, window: &mut Window) {
+        if !self.pdf_is_visible(window)
+            && let Some(selection) = &mut self.selection
+        {
+            selection.build.preview.hide(window);
+        }
+    }
+
     pub(super) fn request_pdf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selection) = &mut self.selection {
             selection.build.preview.apply_sync_jump(window);

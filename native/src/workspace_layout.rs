@@ -82,6 +82,7 @@ impl PaneVisibility {
         fs::create_dir_all(root)?;
         let mut stage = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(stage.as_file_mut(), &self)?;
+        stage.as_file().sync_all()?;
         stage.persist(path).map(|_| ()).map_err(|error| error.error)
     }
 }
