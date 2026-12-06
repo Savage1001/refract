@@ -574,6 +574,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_partial_text_after_an_oversized_event() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let mut turn = TurnOutput {
+            text: "some retained text".into(),
+            oversized: true,
+            ..TurnOutput::default()
+        };
+        let error = turn
+            .check_result(ExitStatus::from_raw(0), b"", None)
+            .unwrap_err();
+        assert_eq!(error.message(), "OpenCode returned an oversized event");
+    }
+
+    #[test]
     fn preserves_inherited_configuration_in_both_provider_modes() {
         let config = r#"{"model":"existing","mcp":{"timeout":{"execution":90000},"servers":{"current":{"type":"remote","url":"https://example.com"}},"legacy":{"type":"local","command":["example"]}}}"#;
         let tools = ToolConnection {

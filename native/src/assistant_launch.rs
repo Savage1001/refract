@@ -489,6 +489,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn both_clis_dispatch_through_the_provider_trait_object() {
         use crate::assistant_runtime::AssistantProvider;

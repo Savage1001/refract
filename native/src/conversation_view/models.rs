@@ -6,12 +6,13 @@ use icu_collator::{
     preferences::CollationNumericOrdering,
 };
 use icu_locale_core::Locale;
+pub(super) use refract_native::assistant_runtime::CatalogError as DiscoveryError;
 use refract_native::{
     assistant_preferences::{
         AssistantConnection, AssistantPreferences, load_assistant_preferences,
         save_assistant_preferences, valid_codex_effort,
     },
-    assistant_runtime::{CatalogError as DiscoveryError, CatalogModel},
+    assistant_runtime::CatalogModel,
     codex_connection::CodexMode,
     conversation::Provider,
     provider_error::{ProviderError, append_provider_diagnostic},
