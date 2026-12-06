@@ -1,5 +1,5 @@
 use super::{
-    ConversationPane, Library, Palette, chat_button_base,
+    ConversationPane, Library, Palette, WriteLane, chat_button_base,
     models::{CHECKING_MODELS, ModelSelection},
 };
 use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
@@ -21,6 +21,7 @@ use refract_native::{
         begin_conversation_turn,
     },
     project_tree,
+    provider_error::{ProviderError, append_provider_diagnostic},
     versions::{Version, list_versions, snapshot_project},
 };
 use std::{
@@ -107,7 +108,10 @@ impl InstalledProvider {
         }
     }
 
-    pub(super) fn prepare(&self, cancel: &AtomicBool) -> io::Result<PreparedProvider<'_>> {
+    pub(super) fn prepare(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<PreparedProvider<'_>, ProviderError> {
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = cancel;
         match self {
@@ -116,10 +120,10 @@ impl InstalledProvider {
             Self::CodexAccount(account) => account
                 .connection(cancel)
                 .map(CodexBackend::Account)
-                .map(PreparedProvider::Codex),
+                .map(PreparedProvider::Codex)
+                .map_err(ProviderError::from_setup_io),
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-            Self::CodexAccount => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            Self::CodexAccount => Err(ProviderError::auth_required(
                 refract_native::managed_codex::UNSUPPORTED_PLATFORM,
             )),
             Self::OpenCode(cli) => Ok(PreparedProvider::OpenCode(cli)),
@@ -234,6 +238,8 @@ struct TurnWork {
 
 struct CompletedTurn {
     history: io::Result<Conversation>,
+    /// Reply text kept so it can still be shown when saving history fails.
+    reply_text: Option<String>,
     tree: io::Result<Vec<ProjectEntry>>,
     versions: io::Result<Vec<Version>>,
     checkpoint_error: Option<io::Error>,
@@ -246,7 +252,10 @@ fn run_turn(
     notices: async_channel::Sender<TurnNotice>,
 ) -> io::Result<CompletedTurn> {
     check_turn_cancellation(cancel)?;
-    let prepared = work.provider.prepare(cancel)?;
+    let prepared = work
+        .provider
+        .prepare(cancel)
+        .map_err(ProviderError::into_io_error)?;
     check_turn_cancellation(cancel)?;
     let account_key = match &prepared {
         PreparedProvider::Codex(codex) => codex.key(),
@@ -278,9 +287,13 @@ fn run_turn(
         },
     )?;
     let _ = notices.try_send(TurnNotice::Saved);
+    let profile = work.projects.parent().map(Path::to_path_buf);
+    let provider_name = work.provider.kind().as_str();
     let mut checkpoint_error = None;
+    let mut checkpointed_session: Option<String> = None;
     let mut update = |update: CodexUpdate<'_>| match update {
         CodexUpdate::Session(session) => {
+            checkpointed_session = Some(session.to_owned());
             checkpoint_error = turn.checkpoint_session(session).err();
         }
         CodexUpdate::Progress(progress) => {
@@ -291,7 +304,7 @@ fn run_turn(
         PreparedProvider::Codex(codex) => {
             let command = match codex.command(&context.workspace) {
                 Ok(command) => command,
-                Err(error) => return (Err(error.to_string()), None),
+                Err(error) => return (Err(ProviderError::from_setup_io(error)), None),
             };
             match run_codex(
                 command,
@@ -316,7 +329,15 @@ fn run_turn(
                 &mut update,
             ) {
                 Ok(reply) => (Ok(reply.text), Some(reply.session_id)),
-                Err(error) => (Err(error.message), error.session_id),
+                Err(error) => {
+                    if error.diagnostics().is_some()
+                        && let Some(profile) = &profile
+                    {
+                        let _ = append_provider_diagnostic(profile, provider_name, &error);
+                    }
+                    let session = error.session_id().map(str::to_owned);
+                    (Err(error), session)
+                }
             }
         }
         PreparedProvider::OpenCode(cli) => {
@@ -339,7 +360,15 @@ fn run_turn(
                 &mut update,
             ) {
                 Ok(reply) => (Ok(reply.text), reply.session_id),
-                Err(error) => (Err(error.message), error.session_id),
+                Err(error) => {
+                    if error.diagnostics().is_some()
+                        && let Some(profile) = &profile
+                    {
+                        let _ = append_provider_diagnostic(profile, provider_name, &error);
+                    }
+                    let session = error.session_id().map(str::to_owned);
+                    (Err(error), session)
+                }
             }
         }
     };
@@ -348,7 +377,7 @@ fn run_turn(
         context.session_id.as_deref(),
         &context.images,
     );
-    let unverified_claim = |result: &Result<String, String>| {
+    let unverified_claim = |result: &Result<String, ProviderError>| {
         !successful_build.load(Ordering::Acquire)
             && result.as_deref().is_ok_and(claims_successful_build)
     };
@@ -371,17 +400,28 @@ fn run_turn(
             result = Ok("I couldn’t verify a successful Refract build for this turn.".into());
         }
     }
+    // Only the history-safe message is persisted; diagnostics were logged
+    // above and never reach the chat file.
+    let reply_text = result.as_ref().ok().cloned();
+    let history_message = result.as_ref().map_err(|error| error.history_message());
     let history = turn.finish(
-        result.as_deref().map_err(String::as_str),
+        history_message
+            .as_ref()
+            .map(|text| text.as_str())
+            .map_err(String::as_str),
         session.as_deref(),
     );
-    let checkpoint_error = checkpoint_error.filter(|_| history.is_err());
+    // A checkpoint failure is superseded when finish() saved the same
+    // session; otherwise it is reported alongside any history failure.
+    let checkpoint_error = checkpoint_error
+        .filter(|_| history.is_err() || session.as_deref() != checkpointed_session.as_deref());
     let project = server.finish().unwrap_or(work.project);
     let tree = project_tree(&work.projects, &project);
     let versions = snapshot_project(&work.projects, &project)
         .and_then(|_| list_versions(&work.projects, &project));
     Ok(CompletedTurn {
         history,
+        reply_text,
         tree,
         versions,
         checkpoint_error,
@@ -403,7 +443,7 @@ impl Library {
     }
 
     pub(super) fn send_assistant_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.project_writes_idle() || self.navigation_after_save.is_some() {
+        if self.busy(WriteLane::PROJECT_IDLE) || self.has_pending_navigation() {
             return;
         }
         let has_edits = self.has_unsaved_changes(&super::super::Navigation::Projects, cx);
@@ -589,6 +629,7 @@ impl Library {
             }
         };
         let mut title_needed = false;
+        let mut save_errors: Vec<String> = Vec::new();
         match result.history {
             Ok(history) => {
                 let reply = history.messages.len().checked_sub(1).filter(|&last| {
@@ -610,10 +651,23 @@ impl Library {
                         .set(reply.map(|index| (index, cx.background_executor().now())));
                 }
             }
-            Err(error) => pane.error = Some(format!("Couldn’t save the conversation. {error}")),
+            Err(error) => {
+                save_errors.push(format!("Couldn’t save the conversation. {error}"));
+                // Keep the reply visible even though history did not save.
+                if let Some(text) = &result.reply_text
+                    && let Some(history) = &mut pane.history
+                {
+                    history
+                        .messages
+                        .push(Message::Assistant { text: text.clone() });
+                }
+            }
         }
         if let Some(error) = result.checkpoint_error {
-            pane.error = Some(format!("Couldn’t save the assistant session. {error}"));
+            save_errors.push(format!("Couldn’t save the assistant session. {error}"));
+        }
+        if !save_errors.is_empty() {
+            pane.error = Some(save_errors.join(" "));
         }
         let title_id = title_needed.then(|| pane.active.clone());
         let refresh_chats = pane.sidebar_open;
@@ -634,6 +688,7 @@ impl Library {
         if let Some(id) = title_id {
             self.generate_chat_title(id, true, window, cx);
         }
+        self.refresh_file_thumbnails(window, cx);
     }
 
     pub(super) fn assistant_controls(
@@ -695,7 +750,7 @@ impl Library {
                 && provider.is_some()
                 && pane.load_task.is_none()
                 && model_issue.is_none()
-                && self.project_writes_idle();
+                && !self.busy(WriteLane::PROJECT_IDLE);
             actions.child(
                 chat_button_base("send", palette, cx, move |library, window, cx| {
                     if enabled {
@@ -896,6 +951,7 @@ mod tests {
                             }],
                             ..Default::default()
                         }),
+                        reply_text: None,
                         tree: Ok(project_tree(&projects, &project).unwrap()),
                         versions: Ok(Vec::new()),
                         checkpoint_error: None,

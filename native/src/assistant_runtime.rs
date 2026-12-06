@@ -3,13 +3,15 @@ use crate::{
         CodexEvent, CodexEventKind, CodexItemKind, CodexMessage, CodexMessages, CodexRequest,
         CodexResult, CodexServerRequest, CodexThreadOptions,
     },
+    provider_error::{diagnostics_text, read_bounded_tail},
     tex::process::{ProcessTree, configure_process},
 };
+
+pub use crate::provider_error::{ProviderError, ProviderErrorKind};
 
 pub mod codex_catalog;
 pub mod opencode;
 use std::{
-    fmt,
     io::{self, BufReader, Write},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -66,7 +68,6 @@ impl Default for TurnDeadline {
 }
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 const OUTGOING_LIMIT: usize = 8 * 1024 * 1024;
-const CANCELLED: &str = "Assistant operation cancelled.";
 
 const INITIALIZE_REQUEST: u64 = 1;
 const THREAD_REQUEST: u64 = 2;
@@ -93,20 +94,6 @@ pub struct CodexTurnReply {
     pub text: String,
 }
 
-#[derive(Debug)]
-pub struct CodexRunError {
-    pub session_id: Option<String>,
-    pub message: String,
-}
-
-impl fmt::Display for CodexRunError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for CodexRunError {}
-
 /// Run one turn with a configured Codex app-server command. Call on a worker
 /// thread. The command must use the project as its working directory.
 pub fn run_codex(
@@ -114,7 +101,7 @@ pub fn run_codex(
     request: CodexTurnRequest<'_>,
     cancel: &AtomicBool,
     mut update: impl FnMut(CodexUpdate<'_>),
-) -> Result<CodexTurnReply, CodexRunError> {
+) -> Result<CodexTurnReply, ProviderError> {
     let mut session_id = request.session_id.map(str::to_owned);
     let result = with_connection(command, cancel, |connection, cwd| {
         run_connection(
@@ -131,46 +118,49 @@ pub fn run_codex(
             session_id: session_id.expect("completed Codex turns have a session"),
             text,
         }),
-        Err(message) => Err(CodexRunError {
-            session_id,
-            message,
-        }),
+        Err(error) => Err(error.with_session(session_id)),
     }
 }
 
 fn with_connection<T>(
     mut command: Command,
     cancel: &AtomicBool,
-    run: impl FnOnce(&Connection, &str) -> Result<T, String>,
-) -> Result<T, String> {
+    run: impl FnOnce(&Connection, &str) -> Result<T, ProviderError>,
+) -> Result<T, ProviderError> {
     if cancelled(cancel) {
-        return Err(CANCELLED.into());
+        return Err(ProviderError::cancelled());
     }
     let cwd = command
         .get_current_dir()
         .filter(|path| path.is_absolute())
         .and_then(protocol_path)
-        .ok_or("Codex requires an absolute UTF-8 project directory")?
+        .ok_or_else(|| ProviderError::other("Codex requires an absolute UTF-8 project directory"))?
         .to_owned();
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        // Stderr can include request data and credentials from the provider.
-        .stderr(Stdio::null());
+        // Stderr is captured as a bounded, redacted tail for diagnostics;
+        // it is never persisted into chat history.
+        .stderr(Stdio::piped());
     configure_process(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|_| "Could not start Codex app server")?;
+    let mut child = command.spawn().map_err(|error| {
+        ProviderError::new(ProviderErrorKind::Spawn, "Could not start Codex app server")
+            .with_io_kind(error.kind())
+    })?;
     let tree = match ProcessTree::attach(&child) {
         Ok(tree) => tree,
-        Err(_) => {
+        Err(error) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Could not manage the Codex app-server process".into());
+            return Err(ProviderError::new(
+                ProviderErrorKind::Other,
+                "Could not manage the Codex app-server process",
+            )
+            .with_io_kind(error.kind()));
         }
     };
     let process = AssistantProcess { child, tree };
-    thread::scope(move |scope| {
+    let (result, status, stderr) = thread::scope(move |scope| {
         // The process must be stopped before the scope tries to join workers
         // that may still be waiting on its pipes.
         let mut process = process;
@@ -178,26 +168,64 @@ fn with_connection<T>(
             .child
             .stdin
             .take()
-            .ok_or("Codex input pipe is unavailable")?;
+            .ok_or_else(|| ProviderError::other("Codex input pipe is unavailable"))?;
         let stdout = process
             .child
             .stdout
             .take()
-            .ok_or("Codex output pipe is unavailable")?;
+            .ok_or_else(|| ProviderError::other("Codex output pipe is unavailable"))?;
+        let stderr_pipe = process
+            .child
+            .stderr
+            .take()
+            .ok_or_else(|| ProviderError::other("Codex error pipe is unavailable"))?;
         let (events, incoming) = mpsc::sync_channel(2);
         let (outgoing, requests) = mpsc::sync_channel(2);
         let reader_events = events.clone();
         thread::Builder::new()
             .name("refract-codex-output".into())
             .spawn_scoped(scope, move || read_pipe(stdout, reader_events))
-            .map_err(|_| "Could not start the Codex output reader")?;
+            .map_err(|_| ProviderError::other("Could not start the Codex output reader"))?;
         thread::Builder::new()
             .name("refract-codex-input".into())
             .spawn_scoped(scope, move || write_pipe(stdin, requests, events))
-            .map_err(|_| "Could not start the Codex input writer")?;
+            .map_err(|_| ProviderError::other("Could not start the Codex input writer"))?;
+        let diagnostics = thread::Builder::new()
+            .name("refract-codex-stderr".into())
+            .spawn_scoped(scope, move || {
+                read_bounded_tail(stderr_pipe, crate::provider_error::DIAGNOSTICS_LIMIT)
+            })
+            .map_err(|_| ProviderError::other("Could not start the Codex error reader"))?;
         let connection = Connection { incoming, outgoing };
-        run(&connection, &cwd)
-    })
+        let result = run(&connection, &cwd);
+        drop(connection);
+        // Stop the process so its pipes close, then record the exit status
+        // that used to be discarded with the child.
+        let status = {
+            process.tree.stop(&mut process.child);
+            process.child.wait().ok()
+        };
+        let stderr = diagnostics
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        Ok::<_, ProviderError>((result, status, stderr))
+    })?;
+    match result {
+        Ok(value) => Ok(value),
+        Err(mut error) => {
+            if error.diagnostics().is_none() {
+                let diagnostics = diagnostics_text(status.as_ref(), &stderr, &[]);
+                if !diagnostics.is_empty() {
+                    error = error
+                        .with_exit_code(status.as_ref().and_then(|status| status.code()))
+                        .with_diagnostics(Some(diagnostics));
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 struct AssistantProcess {
@@ -288,20 +316,23 @@ struct Connection {
 }
 
 impl Connection {
-    fn send(&self, message: Outgoing) -> Result<(), String> {
+    fn send(&self, message: Outgoing) -> Result<(), ProviderError> {
         self.outgoing
             .try_send(message)
-            .map_err(|_| "Codex app-server input is unavailable".into())
+            .map_err(|_| ProviderError::other("Codex app-server input is unavailable"))
     }
 
-    fn request(&self, request: CodexRequest) -> Result<(), String> {
+    fn request(&self, request: CodexRequest) -> Result<(), ProviderError> {
         self.send(Outgoing::Request(request))
     }
 
     /// Poll once. The bool reports any provider activity, including a server
     /// request that was denied here and therefore surfaces as no message, so
     /// turn idle deadlines are not tripped by ongoing protocol exchanges.
-    fn poll(&self, deadline: Option<Instant>) -> Result<(bool, Option<CodexMessage>), String> {
+    fn poll(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<(bool, Option<CodexMessage>), ProviderError> {
         let wait = deadline.map_or(CANCEL_POLL, |deadline| {
             CANCEL_POLL.min(deadline.saturating_duration_since(Instant::now()))
         });
@@ -311,10 +342,10 @@ impl Connection {
                 Ok((true, None))
             }
             Ok(Incoming::Message(message)) => Ok((true, Some(message))),
-            Ok(Incoming::Invalid(error)) => Err(error),
+            Ok(Incoming::Invalid(error)) => Err(ProviderError::protocol(error)),
             Err(RecvTimeoutError::Timeout) => Ok((false, None)),
             Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => {
-                Err("Codex app server stopped".into())
+                Err(ProviderError::protocol("Codex app server stopped"))
             }
         }
     }
@@ -324,19 +355,19 @@ impl Connection {
         request_id: u64,
         method: &str,
         cancel: &AtomicBool,
-    ) -> Result<CodexResult, String> {
+    ) -> Result<CodexResult, ProviderError> {
         let deadline = Instant::now() + RPC_TIMEOUT;
         while Instant::now() < deadline {
             if cancelled(cancel) {
-                return Err(CANCELLED.into());
+                return Err(ProviderError::cancelled());
             }
             if let Some(CodexMessage::Reply { id, result }) = self.poll(Some(deadline))?.1
                 && id == request_id
             {
-                return result.map_err(|error| error.message);
+                return result.map_err(|error| ProviderError::protocol(error.message));
             }
         }
-        Err(format!("Codex {method} timed out"))
+        Err(ProviderError::timeout(format!("Codex {method} timed out")))
     }
 }
 
@@ -347,7 +378,7 @@ fn run_connection(
     cancel: &AtomicBool,
     session_id: &mut Option<String>,
     update: &mut impl FnMut(CodexUpdate<'_>),
-) -> Result<String, String> {
+) -> Result<String, ProviderError> {
     run_connection_with_deadline(
         connection,
         cwd,
@@ -367,14 +398,14 @@ fn run_connection_with_deadline(
     session_id: &mut Option<String>,
     update: &mut impl FnMut(CodexUpdate<'_>),
     deadline: TurnDeadline,
-) -> Result<String, String> {
+) -> Result<String, ProviderError> {
     let images = request
         .images
         .iter()
         .map(|path| {
             protocol_path(path)
                 .map(str::to_owned)
-                .ok_or("Codex requires UTF-8 attachment paths")
+                .ok_or_else(|| ProviderError::other("Codex requires UTF-8 attachment paths"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     connection.request(CodexRequest::initialize(
@@ -395,12 +426,12 @@ fn run_connection_with_deadline(
         .thread
         .map(|thread| thread.id)
         .filter(|id| !id.is_empty())
-        .ok_or("Codex returned no thread ID")?;
+        .ok_or_else(|| ProviderError::protocol("Codex returned no thread ID"))?;
     *session_id = Some(thread.clone());
     update(CodexUpdate::Session(&thread));
     if cancelled(cancel) {
         unsubscribe(connection, &thread);
-        return Err(CANCELLED.into());
+        return Err(ProviderError::cancelled());
     }
 
     connection.request(CodexRequest::start_turn(
@@ -423,7 +454,7 @@ fn run_connection_with_deadline(
 struct TurnState {
     id: Option<String>,
     text: String,
-    outcome: Option<Result<(), String>>,
+    outcome: Option<Result<(), ProviderError>>,
 }
 
 impl TurnState {
@@ -448,9 +479,9 @@ impl TurnState {
                     if self.id.as_ref().is_some_and(|id| id != &turn.id) {
                         return;
                     }
-                    self.outcome = Some(turn.outcome().map_err(str::to_owned));
+                    self.outcome = Some(turn.outcome().map_err(ProviderError::protocol));
                 } else {
-                    self.outcome = Some(Err("Codex turn failed".into()));
+                    self.outcome = Some(Err(ProviderError::protocol("Codex turn failed")));
                 }
             }
             _ => {}
@@ -465,7 +496,7 @@ fn run_turn_with_deadline(
     cancel: &AtomicBool,
     update: &mut impl FnMut(CodexUpdate<'_>),
     mut deadline: TurnDeadline,
-) -> Result<String, String> {
+) -> Result<String, ProviderError> {
     let startup_deadline = Instant::now() + RPC_TIMEOUT;
     let mut stop_deadline = None;
     let mut started = false;
@@ -475,7 +506,7 @@ fn run_turn_with_deadline(
         if stopping {
             let deadline = stop_deadline.get_or_insert_with(|| Instant::now() + STOP_TIMEOUT);
             if turn.outcome.is_some() || Instant::now() >= *deadline {
-                return Err(CANCELLED.into());
+                return Err(ProviderError::cancelled());
             }
             if !interrupt_sent && let Some(turn_id) = &turn.id {
                 connection
@@ -484,25 +515,25 @@ fn run_turn_with_deadline(
                         thread_id,
                         turn_id,
                     ))
-                    .map_err(|_| CANCELLED)?;
+                    .map_err(|_| ProviderError::cancelled())?;
                 interrupt_sent = true;
             }
         } else if started && let Some(result) = &turn.outcome {
             result.as_ref().map_err(Clone::clone)?;
             return if turn.text.is_empty() {
-                Err("Codex returned no response".into())
+                Err(ProviderError::protocol("Codex returned no response"))
             } else {
                 Ok(std::mem::take(&mut turn.text))
             };
         } else if !started && Instant::now() >= startup_deadline {
-            return Err("Codex turn/start timed out".into());
+            return Err(ProviderError::timeout("Codex turn/start timed out"));
         } else if deadline.expired(Instant::now()) {
-            return Err("Codex turn timed out".into());
+            return Err(ProviderError::timeout("Codex turn timed out"));
         }
         let poll_deadline = stop_deadline.or((!started).then_some(startup_deadline));
         let (active, message) = connection.poll(poll_deadline).map_err(|error| {
             if stopping || cancelled(cancel) {
-                CANCELLED.into()
+                ProviderError::cancelled()
             } else {
                 error
             }
@@ -517,9 +548,9 @@ fn run_turn_with_deadline(
             }) => {
                 let result = result.map_err(|error| {
                     if stopping {
-                        CANCELLED.to_owned()
+                        ProviderError::cancelled()
                     } else {
-                        error.message
+                        ProviderError::protocol(error.message)
                     }
                 })?;
                 if let Some(started) = result.turn {
@@ -531,7 +562,7 @@ fn run_turn_with_deadline(
                 id: INTERRUPT_REQUEST,
                 result: Err(_),
             }) => {
-                return Err(CANCELLED.into());
+                return Err(ProviderError::cancelled());
             }
             Some(CodexMessage::Notification(event))
                 if event.thread_id.as_deref() == Some(thread_id) =>
@@ -774,7 +805,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(session.as_deref(), Some("thread-1"));
-        assert_eq!(error, CANCELLED);
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+        assert_eq!(error.message(), "Assistant operation cancelled.");
         assert!(methods(requests).contains(&"turn/interrupt".to_owned()));
     }
 
@@ -835,7 +867,8 @@ mod tests {
             TurnDeadline::new(Duration::from_secs(30), Duration::from_millis(150)),
         )
         .unwrap_err();
-        assert_eq!(error, "Codex turn timed out");
+        assert_eq!(error.kind(), ProviderErrorKind::Timeout);
+        assert_eq!(error.message(), "Codex turn timed out");
         assert_eq!(session.as_deref(), Some("thread-1"));
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(methods(requests).contains(&"turn/start".to_owned()));
@@ -852,7 +885,46 @@ mod tests {
             |_| panic!("no provider updates expected"),
         )
         .unwrap_err();
-        assert_eq!(error.session_id.as_deref(), Some("saved-session"));
-        assert_eq!(error.message, CANCELLED);
+        assert_eq!(error.session_id(), Some("saved-session"));
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+        assert_eq!(error.message(), "Assistant operation cancelled.");
+    }
+
+    #[test]
+    fn spawn_failure_is_a_typed_spawn_error() {
+        let mut command = Command::new("missing-test-assistant");
+        command.current_dir(std::env::temp_dir());
+        let error = run_codex(command, request(), &AtomicBool::new(false), |_| {}).unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Spawn);
+        assert_eq!(error.message(), "Could not start Codex app server");
+        assert_eq!(error.io_kind(), Some(io::ErrorKind::NotFound));
+        assert_eq!(error.session_id(), None);
+    }
+
+    #[test]
+    fn a_failed_process_reports_its_exit_status_and_a_redacted_stderr_tail() {
+        #[cfg(windows)]
+        let mut command = Command::new("powershell");
+        #[cfg(windows)]
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Error.WriteLine('Bearer fixture-secret-token'); exit 3",
+        ]);
+        #[cfg(unix)]
+        let mut command = Command::new("sh");
+        #[cfg(unix)]
+        command.args(["-c", "echo 'Bearer fixture-secret-token' >&2; exit 3"]);
+        command.current_dir(std::env::temp_dir());
+        let error = run_codex(command, request(), &AtomicBool::new(false), |_| {}).unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Protocol);
+        assert_eq!(error.exit_code(), Some(3));
+        let diagnostics = error.diagnostics().expect("failure carries diagnostics");
+        assert!(diagnostics.contains("exit code 3"), "{diagnostics}");
+        assert!(diagnostics.contains("[redacted]"), "{diagnostics}");
+        assert!(!diagnostics.contains("fixture-secret-token"));
+        assert!(!error.message().contains("fixture-secret-token"));
+        assert!(!error.history_message().contains("fixture-secret-token"));
     }
 }

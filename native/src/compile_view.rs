@@ -1,7 +1,7 @@
 use super::pdf_view::PdfViewport;
 use super::{
-    Library, Navigation, Palette, Selection, build_log_view::tree_has_file, monospace_font,
-    workspace_motion::layout_progress, workspace_tools::tool_button,
+    Library, Navigation, Palette, Selection, WriteLane, build_log_view::tree_has_file,
+    monospace_font, workspace_motion::layout_progress, workspace_tools::tool_button,
 };
 use gpui::{
     ClickEvent, Context, FontWeight, KeyDownEvent, Task, TimedTransformation, Transformation,
@@ -94,7 +94,7 @@ impl WorkspaceBuild {
 
 impl Library {
     pub(super) fn start_queued_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.project_writes_idle() || window.has_active_dialog(cx) {
+        if self.busy(WriteLane::PROJECT_IDLE) || window.has_active_dialog(cx) {
             return;
         }
         // GPUI tests use a fixture compiler so opening a project never launches TeX.

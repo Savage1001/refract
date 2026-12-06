@@ -215,7 +215,8 @@ impl CodexAccount {
                 "Download the Codex runtime in Refract Settings.",
             )
         })?;
-        let mut data = AccountData::load(&self.profile)?
+        let mut data = AccountData::load(&self.profile)
+            .map_err(storage_error)?
             .filter(|data| data.session.is_some())
             .ok_or_else(|| {
                 io::Error::new(
@@ -231,18 +232,19 @@ impl CodexAccount {
             match oauth::renew(previous, cancel) {
                 Ok(session) => {
                     data.session = Some(session);
-                    data.save(&self.profile)?;
+                    data.save(&self.profile).map_err(storage_error)?;
                 }
                 Err(error @ oauth::Error::SignInRequired(_)) => {
                     data.session = None;
-                    data.save(&self.profile)?;
+                    data.save(&self.profile).map_err(storage_error)?;
                     return Err(auth_error(error));
                 }
                 Err(error) => return Err(auth_error(error)),
             }
         }
         let session = data.session.take().expect("checked account connection");
-        let workspace = AccountWorkspace::prepare(&self.profile, &session.registration.client_id)?;
+        let workspace = AccountWorkspace::prepare(&self.profile, &session.registration.client_id)
+            .map_err(storage_error)?;
         self.active.fetch_add(1, Ordering::AcqRel);
         Ok(CodexConnection {
             account: self.clone(),
@@ -275,6 +277,13 @@ impl CodexConnection {
         self.workspace
             .app_server_command(&self.executable, workspace, &self.session.access_token)
     }
+}
+
+/// Storage/workspace failures inside `connection()` are not sign-in
+/// problems, whatever kind the underlying filesystem error had; keep them
+/// out of the typed AuthRequired setup classification.
+fn storage_error(error: io::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, error)
 }
 
 fn auth_error(error: oauth::Error) -> io::Error {
