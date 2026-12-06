@@ -111,6 +111,7 @@ pub fn save_conversation_draft(
     let dir = path.parent().expect("draft path has a parent directory");
     let mut staged = tempfile::NamedTempFile::new_in(dir)?;
     staged.write_all(&content)?;
+    staged.as_file().sync_all()?;
     private_directory(&root, DRAFTS_DIRECTORY, false)?;
     staged
         .persist(&path)

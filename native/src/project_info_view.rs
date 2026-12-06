@@ -1,4 +1,4 @@
-use super::{DESKTOP_SCROLLBAR_WIDTH, Library, Palette, Selection, desktop_scrollbar};
+use super::{DESKTOP_SCROLLBAR_WIDTH, Library, Palette, Selection, WriteLane, desktop_scrollbar};
 use chrono::{DateTime, Local};
 use gpui::{
     BoxShadow, Context, Entity, KeyDownEvent, ScrollHandle, SharedString, Subscription, Window,
@@ -135,7 +135,7 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.project_writes_idle() {
+        if self.busy(WriteLane::PROJECT_IDLE) {
             return;
         }
         let Some(selection) = &mut self.selection else {

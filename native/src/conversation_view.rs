@@ -1,5 +1,5 @@
 use super::{
-    Library, Palette, Selection, asset_image,
+    Library, Palette, Selection, WriteLane, asset_image,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
@@ -582,11 +582,12 @@ impl Library {
         let needs_providers = !selection.conversation.providers_loaded;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let account = self.settings.account.service();
+        let profile = self.profile.clone();
         let load = cx.background_executor().spawn(async move {
             let history = load_conversation(&path, &project, &id);
             let draft = load_conversation_draft(&path, &project, &id);
             let providers = needs_providers.then(|| {
-                let profile = path.parent().unwrap_or(&path);
+                let profile = profile.dir();
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 let providers = installed_providers(profile, account);
                 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -657,7 +658,7 @@ impl Library {
         }));
     }
 
-    fn switch_project_sidebar(&mut self, chats: bool, window: &Window, cx: &mut Context<Self>) {
+    fn switch_project_sidebar(&mut self, chats: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selection) = &mut self.selection {
             if selection.conversation.sidebar_open != chats {
                 selection.sidebar_disclosure.settle();
@@ -669,13 +670,14 @@ impl Library {
                 self.refresh_conversation_list(cx);
             } else {
                 self.refresh_file_search(window, cx);
+                self.refresh_file_thumbnails(window, cx);
             }
             cx.notify();
         }
     }
 
     fn change_conversation(&mut self, change: Change, window: &Window, cx: &mut Context<Self>) {
-        let writable = self.project_writes_ready() && self.navigation_after_save.is_none();
+        let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -1544,7 +1546,7 @@ impl Library {
     }
 
     fn delete_chat(&mut self, id: ConversationId, window: &mut Window, cx: &mut Context<Self>) {
-        let writable = self.project_writes_ready() && self.navigation_after_save.is_none();
+        let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -1730,8 +1732,8 @@ impl Library {
                     .child("Conversation"),
             )
             .child(
-                chat_button("expand-chat", palette, cx, move |library, _, cx| {
-                    library.expand_workspace_chat(editor_shown, cx)
+                chat_button("expand-chat", palette, cx, move |library, window, cx| {
+                    library.expand_workspace_chat(editor_shown, window, cx)
                 })
                 .aria_label(if editor_shown {
                     "Expand chat"

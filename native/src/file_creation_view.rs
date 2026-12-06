@@ -1,4 +1,4 @@
-use super::{Library, Palette};
+use super::{Library, Palette, WriteLane};
 use gpui::{
     App, Context, Entity, KeyBinding, KeyDownEvent, PathPromptOptions, SharedString, Subscription,
     Window, actions, div, prelude::*, px, rgb, svg,
@@ -157,7 +157,7 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.entry_writes_idle() || window.has_active_dialog(cx) {
+        if self.busy(WriteLane::ENTRY_IDLE) || window.has_active_dialog(cx) {
             return;
         }
         let Some(selection) = &self.selection else {
@@ -326,7 +326,7 @@ impl Library {
             format!("{destination}/{name}")
         };
         let project = selection.project.clone();
-        if !self.entry_writes_ready() {
+        if self.busy(WriteLane::ENTRY_READY) {
             return false;
         }
         let id = project.id.clone();
@@ -371,6 +371,7 @@ impl Library {
                         }
                     }
                 }
+                library.refresh_file_thumbnails(window, cx);
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
@@ -387,7 +388,7 @@ impl Library {
         let (Some(draft), Some(selection)) = (&self.entry_draft, &self.selection) else {
             return;
         };
-        if !self.entry_writes_ready() {
+        if self.busy(WriteLane::ENTRY_READY) {
             *draft.error.borrow_mut() =
                 Some("Wait for the current project operation to finish.".into());
             cx.notify();
@@ -448,6 +449,7 @@ impl Library {
                         library.show_toast(format!("Couldn’t {action}. {error}"), true, window, cx);
                     }
                 }
+                library.refresh_file_thumbnails(window, cx);
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
