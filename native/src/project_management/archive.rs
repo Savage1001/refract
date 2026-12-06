@@ -244,29 +244,10 @@ fn read_entries(source: &mut ZipArchive<File>) -> io::Result<Vec<ArchiveEntry>> 
     Ok(entries)
 }
 
-fn valid_archive_component(part: &str, lower: &str) -> bool {
-    if part.is_empty()
-        || lower.starts_with(".refract")
-        || part.ends_with(['.', ' '])
-        || part
-            .chars()
-            .any(|c| c <= '\u{1f}' || "<>:\"|?*\\".contains(c))
-    {
-        return false;
-    }
-    let device = lower.split('.').next().unwrap_or(lower);
-    if matches!(device, "con" | "prn" | "aux" | "nul") {
-        return false;
-    }
-    !device
-        .strip_prefix("com")
-        .or_else(|| device.strip_prefix("lpt"))
-        .is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
+fn valid_archive_component(part: &str, _lower: &str) -> bool {
+    // One shared component validator; archives keep the historical rule that
+    // leading-dot components other than `.refract*` are allowed.
+    crate::ProjectFilePath::is_valid_archive_component(part)
 }
 
 fn remove_packaging_metadata(entries: &mut Vec<ArchiveEntry>) {

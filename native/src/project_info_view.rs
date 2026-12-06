@@ -204,7 +204,9 @@ impl Library {
         let Some(selection) = &self.selection else {
             return;
         };
-        let root = selection.project.root_file().replace('\\', "/");
+        let root = selection.project.root_path().unwrap_or_else(|| {
+            refract_native::ProjectFilePath::new("main.tex").expect("valid fallback root")
+        });
         self.reveal_workspace_pane(refract_native::workspace_layout::Pane::Editor, window, cx);
         self.open_file(root.clone(), window, cx);
         let Some(selection) = &mut self.selection else {

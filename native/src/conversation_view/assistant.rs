@@ -8,12 +8,8 @@ use refract_native::{
     Project, ProjectEntry,
     assistant_launch::{CodexCli, OpenCodeCli, discover_codex_cli, discover_opencode_cli},
     assistant_preferences::AssistantConnection,
-    assistant_protocol::{CodexThreadOptions, CodexToolConnection},
-    assistant_runtime::{
-        CodexTurnRequest, CodexUpdate,
-        opencode::{OpenCodeToolConnection, OpenCodeTurnRequest, run_opencode},
-        run_codex,
-    },
+    assistant_protocol::ToolConnection,
+    assistant_runtime::{AssistantProvider, CodexUpdate, TurnRequest},
     assistant_tools::{AssistantToolServer, AssistantTools, claims_successful_build},
     codex_connection::CodexMode,
     conversation::{
@@ -27,7 +23,6 @@ use refract_native::{
 use std::{
     io,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -48,32 +43,19 @@ pub(super) enum InstalledProvider {
 // would churn every provider call site for a 224-byte transient.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum PreparedProvider<'a> {
-    Codex(CodexBackend<'a>),
+    Codex(&'a CodexCli),
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    Account(refract_native::codex_account::CodexConnection),
     OpenCode(&'a OpenCodeCli),
 }
 
-// Same transient per-turn value as PreparedProvider; see that allow.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum CodexBackend<'a> {
-    Cli(&'a CodexCli),
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    Account(refract_native::codex_account::CodexConnection),
-}
-
-impl CodexBackend<'_> {
-    pub(super) fn key(&self) -> Option<&str> {
+impl PreparedProvider<'_> {
+    pub(super) fn runtime(&self) -> &dyn AssistantProvider {
         match self {
-            Self::Cli(_) => None,
+            Self::Codex(cli) => *cli,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            Self::Account(connection) => Some(connection.account_key()),
-        }
-    }
-
-    pub(super) fn command(&self, cwd: &Path) -> io::Result<Command> {
-        match self {
-            Self::Cli(cli) => Ok(cli.app_server_command(cwd)),
-            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            Self::Account(connection) => connection.app_server_command(cwd),
+            Self::Account(connection) => connection,
+            Self::OpenCode(cli) => *cli,
         }
     }
 }
@@ -120,12 +102,11 @@ impl InstalledProvider {
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = cancel;
         match self {
-            Self::Codex(cli) => Ok(PreparedProvider::Codex(CodexBackend::Cli(cli))),
+            Self::Codex(cli) => Ok(PreparedProvider::Codex(cli)),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::CodexAccount(account) => account
                 .connection(cancel)
-                .map(CodexBackend::Account)
-                .map(PreparedProvider::Codex)
+                .map(PreparedProvider::Account)
                 .map_err(ProviderError::from_setup_io),
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => Err(ProviderError::auth_required(
@@ -262,10 +243,8 @@ fn run_turn(
         .prepare(cancel)
         .map_err(ProviderError::into_io_error)?;
     check_turn_cancellation(cancel)?;
-    let account_key = match &prepared {
-        PreparedProvider::Codex(codex) => codex.key(),
-        PreparedProvider::OpenCode(_) => None,
-    };
+    let runtime = prepared.runtime();
+    let account_key = runtime.account_key();
     snapshot_project(&work.projects, &work.project)?;
     check_turn_cancellation(cancel)?;
     let tools = AssistantTools::new(
@@ -305,76 +284,35 @@ fn run_turn(
             let _ = notices.try_send(TurnNotice::Progress(progress));
         }
     };
-    let mut execute = |prompt: &str, session_id: Option<&str>, images: &[PathBuf]| match &prepared {
-        PreparedProvider::Codex(codex) => {
-            let command = match codex.command(&context.workspace) {
-                Ok(command) => command,
-                Err(error) => return (Err(ProviderError::from_setup_io(error)), None),
-            };
-            match run_codex(
-                command,
-                CodexTurnRequest {
-                    account_connection: account_key.is_some(),
-                    session_id,
-                    prompt,
-                    images,
-                    options: CodexThreadOptions {
-                        title_only: false,
-                        model: Some(work.model_selection.model.as_str()),
-                        reasoning_effort: work.model_selection.effort.as_deref(),
-                        fast_mode: work.model_selection.fast_mode,
-                        developer_instructions: Some(&engine_instructions),
-                        tools: Some(CodexToolConnection {
-                            url: server.url(),
-                            token: server.token(),
-                        }),
-                    },
-                },
-                cancel,
-                &mut update,
-            ) {
-                Ok(reply) => (Ok(reply.text), Some(reply.session_id)),
-                Err(error) => {
-                    if error.diagnostics().is_some()
-                        && let Some(profile) = &profile
-                    {
-                        let _ = append_provider_diagnostic(profile, provider_name, &error);
-                    }
-                    let session = error.session_id().map(str::to_owned);
-                    (Err(error), session)
-                }
+    let mut execute = |prompt: &str, session_id: Option<&str>, images: &[PathBuf]| match runtime
+        .run_turn(
+            TurnRequest {
+                cwd: &context.workspace,
+                session_id,
+                prompt,
+                images,
+                model: Some(work.model_selection.model.as_str()),
+                effort: work.model_selection.effort.as_deref(),
+                fast_mode: work.model_selection.fast_mode,
+                developer_instructions: Some(&engine_instructions),
+                tools: Some(ToolConnection {
+                    url: server.url(),
+                    token: server.token(),
+                }),
+                title_only: false,
+            },
+            cancel,
+            &mut update,
+        ) {
+        Ok(reply) => (Ok(reply.text), reply.session_id),
+        Err(error) => {
+            if error.diagnostics().is_some()
+                && let Some(profile) = &profile
+            {
+                let _ = append_provider_diagnostic(profile, provider_name, &error);
             }
-        }
-        PreparedProvider::OpenCode(cli) => {
-            match run_opencode(
-                cli,
-                OpenCodeTurnRequest {
-                    title_only: false,
-                    cwd: &context.workspace,
-                    session_id,
-                    prompt,
-                    images,
-                    model: Some(work.model_selection.model.as_str()),
-                    variant: work.model_selection.effort.as_deref(),
-                    tools: Some(OpenCodeToolConnection {
-                        url: server.url(),
-                        token: server.token(),
-                    }),
-                },
-                cancel,
-                &mut update,
-            ) {
-                Ok(reply) => (Ok(reply.text), reply.session_id),
-                Err(error) => {
-                    if error.diagnostics().is_some()
-                        && let Some(profile) = &profile
-                    {
-                        let _ = append_provider_diagnostic(profile, provider_name, &error);
-                    }
-                    let session = error.session_id().map(str::to_owned);
-                    (Err(error), session)
-                }
-            }
+            let session = error.session_id().map(str::to_owned);
+            (Err(error), session)
         }
     };
     let (mut result, mut session) = execute(

@@ -488,4 +488,22 @@ mod tests {
             .map(OsStr::new)
         );
     }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn both_clis_dispatch_through_the_provider_trait_object() {
+        use crate::assistant_runtime::AssistantProvider;
+
+        let codex = CodexCli {
+            program: PathBuf::from("codex"),
+            npm_script: None,
+        };
+        let opencode = OpenCodeCli {
+            program: PathBuf::from("opencode"),
+        };
+        let providers: [&dyn AssistantProvider; 2] = [&codex, &opencode];
+        for provider in providers {
+            assert_eq!(provider.account_key(), None);
+        }
+    }
 }

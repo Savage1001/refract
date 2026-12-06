@@ -9,6 +9,16 @@ use std::{
 const CODEX_FRAME_LIMIT: usize = 8 * 1024 * 1024;
 const OPENCODE_FRAME_LIMIT: usize = 4 * 1024 * 1024;
 
+/// The single documented `clientInfo.version` Refract sends in the Codex
+/// `initialize` handshake. This is Refract's client/protocol version, bumped
+/// when the wire shape above changes; it is distinct from the Codex server
+/// version, which is pinned separately as `managed_codex::VERSION`
+/// (`0.170.0`) for the downloaded runtime and is whatever the user installed
+/// for the CLI path. No `capabilities` are sent: absence means server
+/// defaults, and experimental capabilities are only attached by the
+/// test-only managed-account initializer.
+pub const CODEX_CLIENT_VERSION: &str = "0.2.1";
+
 #[derive(Serialize)]
 pub struct CodexRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,10 +34,12 @@ pub struct CodexThreadOptions<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub fast_mode: Option<bool>,
     pub developer_instructions: Option<&'a str>,
-    pub tools: Option<CodexToolConnection<'a>>,
+    pub tools: Option<ToolConnection<'a>>,
 }
 
-pub struct CodexToolConnection<'a> {
+/// Temporary authenticated tool connection handed to either provider for one
+/// turn. Shared by the Codex and OpenCode runtimes.
+pub struct ToolConnection<'a> {
     pub url: &'a str,
     pub token: &'a str,
 }
@@ -49,7 +61,7 @@ impl CodexRequest {
                 "clientInfo": {
                     "name": if account_connection { "Refract" } else { "refract" },
                     "title": "Refract",
-                    "version": "0.2.1",
+                    "version": CODEX_CLIENT_VERSION,
                 }
             }),
         )
@@ -193,10 +205,6 @@ impl CodexRequest {
             "turn/interrupt",
             json!({"threadId": thread_id, "turnId": turn_id}),
         )
-    }
-
-    pub fn unsubscribe(id: u64, thread_id: &str) -> Self {
-        Self::new(id, "thread/unsubscribe", json!({"threadId": thread_id}))
     }
 
     pub fn write_to(&self, output: &mut impl Write) -> io::Result<()> {
@@ -799,6 +807,47 @@ mod tests {
             ]
             .map(OsString::from)
         );
+    }
+
+    #[test]
+    fn initialize_keeps_the_documented_client_shape() {
+        for (account_connection, name) in [(false, "refract"), (true, "Refract")] {
+            let request = CodexRequest::initialize(9, account_connection);
+            let value = serde_json::to_value(&request).unwrap();
+            assert_eq!(value["id"], 9);
+            assert_eq!(value["method"], "initialize");
+            assert_eq!(value["params"]["clientInfo"]["name"], name);
+            assert_eq!(value["params"]["clientInfo"]["title"], "Refract");
+            assert_eq!(
+                value["params"]["clientInfo"]["version"],
+                CODEX_CLIENT_VERSION
+            );
+            // No capabilities are sent on the normal path (server defaults);
+            // see the constant's documentation.
+            assert!(value["params"].get("capabilities").is_none());
+        }
+        let initialized = serde_json::to_value(CodexRequest::initialized()).unwrap();
+        assert!(initialized.get("id").is_none());
+        assert_eq!(initialized["method"], "initialized");
+        assert_eq!(initialized["params"], json!({}));
+    }
+
+    #[test]
+    fn oversized_opencode_event_is_flagged_between_text_events() {
+        let mut wire = String::from("{\"type\":\"text\",\"part\":{\"text\":\"before\"}}\n");
+        wire.push_str(&"x".repeat(OPENCODE_FRAME_LIMIT + 1));
+        wire.push_str("\n{\"type\":\"text\",\"part\":{\"text\":\"after\"}}\n");
+        let mut events = OpenCodeEvents::new(BufReader::new(wire.as_bytes()));
+        assert_eq!(
+            events.read_next().unwrap().unwrap().kind,
+            OpenCodeEventKind::Text("before".into())
+        );
+        assert_eq!(
+            events.read_next().unwrap().unwrap().kind,
+            OpenCodeEventKind::Text("after".into())
+        );
+        assert!(events.had_oversized_event());
+        assert!(events.read_next().unwrap().is_none());
     }
 
     #[test]

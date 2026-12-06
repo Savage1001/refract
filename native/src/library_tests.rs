@@ -133,7 +133,7 @@ fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext)
             library.sync_task = None;
 
             library.save_queue.push_back(SourceSave {
-                file: "main.tex".into(),
+                file: ProjectFilePath::new("main.tex").unwrap(),
                 explicit: false,
             });
             assert!(library.busy(WriteLane::ENTRY_READY));
@@ -457,8 +457,12 @@ fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
 
     cx.update(|window, app| {
         library.update(app, |view, cx| {
-            view.request_navigation(Navigation::CloseFile("main.tex".into()), window, cx);
-            view.open_file("main.tex".into(), window, cx);
+            view.request_navigation(
+                Navigation::CloseFile(ProjectFilePath::new("main.tex").unwrap()),
+                window,
+                cx,
+            );
+            view.open_file(ProjectFilePath::new("main.tex").unwrap(), window, cx);
         });
     });
     cx.run_until_parked();
@@ -555,7 +559,7 @@ fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
     });
     cx.update(|window, app| {
         library.update(app, |library, cx| {
-            library.open_file("notes.tex".into(), window, cx)
+            library.open_file(ProjectFilePath::new("notes.tex").unwrap(), window, cx)
         });
     });
     cx.run_until_parked();

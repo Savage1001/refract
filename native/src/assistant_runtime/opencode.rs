@@ -1,9 +1,9 @@
-use super::{CANCEL_POLL, TurnDeadline, cancelled};
+use super::{CANCEL_POLL, REPLY_LIMIT, TurnDeadline, cancelled};
 use crate::{
     assistant_launch::OpenCodeCli,
-    assistant_protocol::{OpenCodeEvent, OpenCodeEventKind, OpenCodeEvents},
+    assistant_protocol::{OpenCodeEvent, OpenCodeEventKind, OpenCodeEvents, ToolConnection},
     provider_error::{ProviderError, ProviderErrorKind, diagnostics_text, read_bounded_tail},
-    tex::process::{ProcessTree, configure_process, try_finish_process},
+    tex::process::ManagedProcess,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -12,14 +12,14 @@ use std::{
     ffi::OsString,
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{
         Mutex, OnceLock,
         atomic::AtomicBool,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub use super::CodexUpdate as OpenCodeUpdate;
@@ -31,7 +31,6 @@ const HELP_TIMEOUT: Duration = Duration::from_secs(10);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(20);
 const HELP_LIMIT: usize = 64_000;
 const STDERR_LIMIT: usize = 12_000;
-const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 const CONFIG_ENV: &str = "OPENCODE_CONFIG_CONTENT";
 
 pub struct OpenCodeTurnRequest<'a> {
@@ -42,12 +41,7 @@ pub struct OpenCodeTurnRequest<'a> {
     pub images: &'a [PathBuf],
     pub model: Option<&'a str>,
     pub variant: Option<&'a str>,
-    pub tools: Option<OpenCodeToolConnection<'a>>,
-}
-
-pub struct OpenCodeToolConnection<'a> {
-    pub url: &'a str,
-    pub token: &'a str,
+    pub tools: Option<ToolConnection<'a>>,
 }
 
 #[derive(Debug)]
@@ -141,15 +135,20 @@ fn run(
     turn.check_result(status, &stderr, request.tools.as_ref())
 }
 
+type StandaloneCacheKey = (OsString, SystemTime, u64);
+
+fn standalone_cache_key(program: OsString) -> Option<StandaloneCacheKey> {
+    let metadata = std::fs::metadata(&program).ok()?;
+    Some((program, metadata.modified().ok()?, metadata.len()))
+}
+
 fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, ProviderError> {
-    static CACHE: OnceLock<Mutex<HashMap<OsString, bool>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<StandaloneCacheKey, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut help = cli.run_help_command();
-    let program = help.get_program().to_owned();
-    if let Some(supported) = cache
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&program).copied())
+    let key = standalone_cache_key(help.get_program().to_owned());
+    if let Some(key) = &key
+        && let Some(supported) = cache.lock().ok().and_then(|cache| cache.get(key).copied())
     {
         return Ok(supported);
     }
@@ -157,7 +156,7 @@ fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, P
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let inspected = (|| -> io::Result<bool> {
-        let process = ManagedProcess::spawn(help, cancel)?;
+        let process = ManagedProcess::spawn(help)?;
         thread::scope(move |scope| {
             let mut process = process;
             let stdout = process
@@ -180,8 +179,10 @@ fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, P
     check_cancelled(cancel)?;
     let supported = inspected
         .map_err(|_| ProviderError::other("Could not inspect OpenCode CLI capabilities"))?;
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(program, supported);
+    if let Some(key) = key
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.insert(key, supported);
     }
     Ok(supported)
 }
@@ -198,7 +199,7 @@ fn prepare_session(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        ManagedProcess::spawn(command, cancel)?.wait_bounded(PREPARE_TIMEOUT, cancel)
+        ManagedProcess::spawn(command)?.wait_bounded(PREPARE_TIMEOUT, cancel)
     })();
     check_cancelled(cancel)?;
     if prepared.is_ok_and(|status| status.success()) {
@@ -212,7 +213,7 @@ fn prepare_session(
 
 fn tools_config(
     inherited: &str,
-    tools: &OpenCodeToolConnection<'_>,
+    tools: &ToolConnection<'_>,
     standalone: bool,
 ) -> Result<String, ProviderError> {
     let invalid = |_| ProviderError::other("Invalid OpenCode CLI configuration");
@@ -257,7 +258,7 @@ fn take_object(value: Option<Value>) -> Map<String, Value> {
     }
 }
 
-fn redact_token(message: String, tools: Option<&OpenCodeToolConnection<'_>>) -> String {
+fn redact_token(message: String, tools: Option<&ToolConnection<'_>>) -> String {
     match tools.filter(|tools| !tools.token.is_empty()) {
         Some(tools) => message.replace(tools.token, "[redacted]"),
         None => message,
@@ -275,7 +276,8 @@ fn execute_turn(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let process = ManagedProcess::spawn(command, cancel).map_err(|error| {
+    check_cancelled(cancel)?;
+    let process = ManagedProcess::spawn(command).map_err(|error| {
         if cancelled(cancel) {
             ProviderError::cancelled()
         } else {
@@ -509,7 +511,7 @@ impl TurnOutput {
         &mut self,
         status: ExitStatus,
         stderr: &[u8],
-        tools: Option<&OpenCodeToolConnection<'_>>,
+        tools: Option<&ToolConnection<'_>>,
     ) -> Result<(), ProviderError> {
         if let Some(error) = self.error.take() {
             return Err(ProviderError::protocol(error));
@@ -531,7 +533,7 @@ impl TurnOutput {
                 .with_exit_code(status.code())
                 .with_diagnostics(Some(diagnostics)));
         }
-        if self.text.is_empty() {
+        if self.oversized || self.text.is_empty() {
             let message = if self.oversized {
                 "OpenCode returned an oversized event"
             } else {
@@ -567,87 +569,32 @@ fn read_tail(input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     read_bounded_tail(input, limit)
 }
 
-struct ManagedProcess {
-    child: Child,
-    tree: Option<ProcessTree>,
-}
-
-impl ManagedProcess {
-    fn spawn(mut command: Command, cancel: &AtomicBool) -> io::Result<Self> {
-        if cancelled(cancel) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Assistant operation cancelled.",
-            ));
-        }
-        configure_process(&mut command);
-        let mut child = command.spawn()?;
-        match ProcessTree::attach(&child) {
-            Ok(tree) => Ok(Self {
-                child,
-                tree: Some(tree),
-            }),
-            Err(_) if child.try_wait().is_ok_and(|status| status.is_some()) => {
-                // A short probe can exit before Windows assigns it to the job.
-                Ok(Self { child, tree: None })
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(error)
-            }
-        }
-    }
-
-    fn wait_bounded(&mut self, timeout: Duration, cancel: &AtomicBool) -> io::Result<ExitStatus> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if cancelled(cancel) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Assistant operation cancelled.",
-                ));
-            }
-            if let Some(status) = self.try_finish()? {
-                return Ok(status);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "OpenCode command timed out",
-                ));
-            }
-            thread::sleep(CANCEL_POLL.min(remaining));
-        }
-    }
-
-    fn try_finish(&mut self) -> io::Result<Option<ExitStatus>> {
-        try_finish_process(&mut self.child, &mut self.tree)
-    }
-
-    fn stop(&mut self) {
-        if let Some(tree) = self.tree.take() {
-            tree.stop(&mut self.child);
-            let _ = self.child.wait();
-        }
-    }
-}
-
-impl Drop for ManagedProcess {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn rejects_partial_text_after_an_oversized_event() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let mut turn = TurnOutput {
+            text: "some retained text".into(),
+            oversized: true,
+            ..TurnOutput::default()
+        };
+        let error = turn
+            .check_result(ExitStatus::from_raw(0), b"", None)
+            .unwrap_err();
+        assert_eq!(error.message(), "OpenCode returned an oversized event");
+    }
+
+    #[test]
     fn preserves_inherited_configuration_in_both_provider_modes() {
         let config = r#"{"model":"existing","mcp":{"timeout":{"execution":90000},"servers":{"current":{"type":"remote","url":"https://example.com"}},"legacy":{"type":"local","command":["example"]}}}"#;
-        let tools = OpenCodeToolConnection {
+        let tools = ToolConnection {
             url: "http://127.0.0.1:3000/mcp",
             token: "fixture-token",
         };
@@ -719,7 +666,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut process = ManagedProcess::spawn(command, &AtomicBool::new(false)).unwrap();
+        let mut process = ManagedProcess::spawn(command).unwrap();
         let (messages, incoming) = mpsc::sync_channel(2);
         // Mirror execute_turn: a reader thread reports EOF once the killed
         // process tree closes the pipe, which is what await_turn drains on.
@@ -759,13 +706,13 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut process = ManagedProcess::spawn(command, &AtomicBool::new(false)).unwrap();
+        let mut process = ManagedProcess::spawn(command).unwrap();
         let status = process
             .wait_bounded(Duration::from_secs(10), &AtomicBool::new(false))
             .unwrap();
         assert_eq!(status.code(), Some(3));
 
-        let tools = OpenCodeToolConnection {
+        let tools = ToolConnection {
             url: "http://127.0.0.1:3000/mcp",
             token: "fixture-token",
         };

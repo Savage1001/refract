@@ -93,6 +93,10 @@ pub fn valid_opencode_variant(variant: &str) -> bool {
         })
 }
 
+/// The Codex reasoning-effort allowlist. Callers filtering a model's
+/// advertised efforts through this allowlist must surface the case where a
+/// model advertises efforts but none pass (see the catalog mapping in the
+/// desktop model picker), instead of silently presenting no efforts.
 pub fn valid_codex_effort(effort: &str) -> bool {
     matches!(
         effort,

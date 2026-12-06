@@ -1,5 +1,5 @@
 use super::{COMMENTS_LIMIT, Comment, make_anchor, read_comments_file};
-use crate::{Project, project_directory, read_source, stage_file, valid_project_component};
+use crate::{Project, ProjectFilePath, project_directory, read_source, stage_file};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -111,10 +111,10 @@ fn new_comment(
     text: &str,
     selection: Option<CommentSelection>,
 ) -> io::Result<Box<RawValue>> {
-    if !file.split(['/', '\\']).all(valid_project_component) {
-        return Err(invalid_comment("Invalid project file path"));
-    }
-    let file = file.replace('\\', "/");
+    let file = match ProjectFilePath::new(file) {
+        Ok(path) if !path.is_root() => path.to_string(),
+        _ => return Err(invalid_comment("Invalid project file path")),
+    };
     let text = nonempty_text(text, "Comment is empty")?;
     let (quote, anchor) = match selection {
         Some(selection) => {

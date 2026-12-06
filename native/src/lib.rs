@@ -20,6 +20,13 @@ pub mod comments;
 pub mod conversation;
 pub mod editor_find;
 pub mod file_preview;
+#[cfg(any(
+    feature = "desktop",
+    feature = "installer",
+    feature = "codex-account",
+    feature = "windows-updater"
+))]
+pub(crate) mod http_client;
 pub mod latex_commands;
 #[cfg(feature = "latex-syntax")]
 pub mod latex_syntax;
@@ -46,6 +53,7 @@ mod pdf_test_fixture;
 pub mod profile_path;
 pub mod project_catalog;
 mod project_entries;
+pub mod project_file_path;
 mod project_management;
 pub mod project_search;
 pub mod provider_error;
@@ -59,6 +67,9 @@ pub use project_entries::{
     export_project_zip, list_deleted_entries, list_deleted_entries_with_expiry, move_project_entry,
     move_project_entry_with_references, restore_deleted_entry, trash_project_entry,
     upload_project_files, upload_project_folder,
+};
+pub use project_file_path::{
+    InvalidProjectFilePath, MAX_PROJECT_COMPONENT_BYTES, MAX_PROJECT_FILE_DEPTH, ProjectFilePath,
 };
 pub use project_management::{
     DeletedProject, ProjectArchive, ProjectSetting, create_project, duplicate_project,
@@ -89,11 +100,16 @@ impl Project {
             .filter(|path| !path.is_empty())
             .unwrap_or("main.tex")
     }
+
+    /// The root document as a validated project path, when it is one.
+    pub fn root_path(&self) -> Option<ProjectFilePath> {
+        ProjectFilePath::new(self.root_file()).ok()
+    }
 }
 
 pub struct ProjectEntry {
     pub name: String,
-    pub path: String,
+    pub path: ProjectFilePath,
     pub children: Option<Vec<ProjectEntry>>,
     pub thumbnail_stamp: Option<file_preview::ThumbnailStamp>,
 }
@@ -136,10 +152,19 @@ pub fn list_projects(projects_dir: &Path) -> io::Result<Vec<Project>> {
 }
 
 pub fn project_tree(projects_dir: &Path, project: &Project) -> io::Result<Vec<ProjectEntry>> {
-    read_project_entries(&project_directory(projects_dir, project)?, "")
+    read_project_entries(
+        &project_directory(projects_dir, project)?,
+        &ProjectFilePath::ROOT,
+    )
 }
 
-fn read_project_entries(root: &Path, parent: &str) -> io::Result<Vec<ProjectEntry>> {
+fn read_project_entries(root: &Path, parent: &ProjectFilePath) -> io::Result<Vec<ProjectEntry>> {
+    if parent.depth() > MAX_PROJECT_FILE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Project folder is nested too deeply",
+        ));
+    }
     let mut entries = Vec::new();
     for entry in fs::read_dir(root.join(parent))? {
         let entry = entry?;
@@ -147,11 +172,7 @@ fn read_project_entries(root: &Path, parent: &str) -> io::Result<Vec<ProjectEntr
         let Some(name) = name.to_str().filter(|name| valid_project_component(name)) else {
             continue;
         };
-        let path = if parent.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{parent}/{name}")
-        };
+        let path = parent.join_component(name)?;
         let file_type = entry.file_type()?;
         let children = if file_type.is_dir() {
             if project_management::is_link(&entry.metadata()?) {
@@ -199,13 +220,15 @@ pub fn read_source(projects_dir: &Path, project: &Project, file: &str) -> io::Re
 }
 
 fn source_path(project_dir: &Path, file: &str) -> io::Result<PathBuf> {
-    let parts = file.split(['/', '\\']);
-    if !parts.clone().all(valid_project_component) {
+    let path = ProjectFilePath::new(file)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid project file path"))?;
+    if path.is_root() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Invalid project file path",
         ));
     }
+    let parts = path.components();
     let mut target = project_dir.to_owned();
     if project_management::is_link(&fs::symlink_metadata(&target)?) {
         return Err(io::Error::new(
@@ -261,7 +284,11 @@ pub fn save_source(
     let next_comments = match &original_comments {
         Some(bytes) => comments::plan_edit(
             bytes,
-            &file.replace('\\', "/"),
+            ProjectFilePath::new(file)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Invalid project file path")
+                })?
+                .as_str(),
             Some(expected),
             Some(edited),
         )?,
@@ -365,7 +392,7 @@ fn is_project_id(id: &str) -> bool {
 }
 
 fn valid_project_component(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0'])
+    ProjectFilePath::validate_component(name).is_ok()
 }
 
 fn read_local_file(folder: &Path, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
@@ -643,5 +670,25 @@ mod tests {
         let project = list_projects(root.path()).unwrap().pop().unwrap();
         assert!(save_source(root.path(), &project, "main.tex", "Original", "Edited").is_err());
         assert_eq!(fs::read_to_string(source).unwrap(), "Original");
+    }
+
+    #[test]
+    fn rejects_project_trees_beyond_the_depth_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = write_metadata(
+            root.path(),
+            LEGACY_ID,
+            json!({"id": LEGACY_ID, "name": "Paper"}),
+        );
+        #[cfg(windows)]
+        let base = Path::new(&format!(r"\\?\{}", folder.display())).to_path_buf();
+        #[cfg(not(windows))]
+        let base = folder.clone();
+        let deep = base.join("a").join("a/".repeat(150));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.tex"), "Leaf").unwrap();
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+        assert!(project_tree(root.path(), &project).is_err());
+        fs::remove_dir_all(base.join("a")).unwrap();
     }
 }

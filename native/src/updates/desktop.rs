@@ -2,7 +2,7 @@ use super::{
     InstallerPlatform, Release, UpdateCandidate, UpdateTrack, installed_version, select_update,
     version_order,
 };
-use crate::project_management::is_link;
+use crate::{http_client::https_builder, project_management::is_link};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -210,11 +210,8 @@ fn is_windows_install(executable: &Path) -> bool {
 }
 
 fn client(timeout: Duration) -> io::Result<Client> {
-    Client::builder()
-        .https_only(true)
+    https_builder(Duration::from_secs(15), timeout)
         .user_agent("Refract-updater")
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(timeout)
         .build()
         .map_err(io::Error::other)
 }

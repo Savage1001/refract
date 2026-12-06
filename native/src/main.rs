@@ -21,7 +21,9 @@ use refract_native::versions::{
 use refract_native::workspace_layout::{
     Divider, Pane, PaneVisibility, WORKSPACE_HEADER_HEIGHT, WorkspaceLayout,
 };
-use refract_native::{Project, ProjectEntry, list_projects, project_tree, save_source};
+use refract_native::{
+    Project, ProjectEntry, ProjectFilePath, list_projects, project_tree, save_source,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -106,8 +108,8 @@ use file_search_view::{FileSearch, RefractAssets};
 use file_thumbnails::FileThumbnails;
 use file_trash_view::DeletedFilesDialog;
 pub(crate) use file_tree_view::{
-    FileDropZone, FileTreeDrag, collect_expanded_folders, entry_parent, file_tree_row_height,
-    folder_children, preferred_source, visible_folder_extent,
+    FileDropZone, FileTreeDrag, collect_expanded_folders, file_tree_row_height, folder_children,
+    preferred_source, visible_folder_extent,
 };
 pub(crate) use library_list_view::{PROJECT_ACTIONS_GAP, PROJECT_DATE_WIDTH};
 use outline_view::OutlinePane;
@@ -161,7 +163,7 @@ impl Toast {
 }
 
 struct SourceSave {
-    file: String,
+    file: ProjectFilePath,
     explicit: bool,
 }
 
@@ -245,23 +247,23 @@ struct Selection {
     tree: Option<io::Result<Vec<ProjectEntry>>>,
     file_thumbnails: FileThumbnails,
 
-    expanded_folders: HashSet<String>,
-    file_drag_rows: Rc<RefCell<HashMap<SharedString, file_move_view::EntryDropRow>>>,
+    expanded_folders: HashSet<ProjectFilePath>,
+    file_drag_rows: Rc<RefCell<HashMap<ProjectFilePath, file_move_view::EntryDropRow>>>,
     file_drag: Option<file_move_view::EntryDragMotion>,
     entry_landing: Option<(
         project_drag::DragLanding,
         gpui::Bounds<Pixels>,
-        SharedString,
+        ProjectFilePath,
     )>,
     file_order: file_move_view::FileOrder,
     entry_reorder: Option<file_move_view::EntryReorder>,
     sidebar_disclosure: SidebarDisclosure,
     sidebar_fade: LayoutFade,
     sidebar_slide: Cell<Option<SidebarSlide>>,
-    entry_action_focus: Option<(String, FocusHandle)>,
+    entry_action_focus: Option<(ProjectFilePath, FocusHandle)>,
     file_search: FileSearch,
     conversation: ConversationPane,
-    file: Option<String>,
+    file: Option<ProjectFilePath>,
     asset_preview: Option<AssetPreview>,
     tabs: Vec<FileTab>,
     tool: Option<WorkspaceTool>,
@@ -290,7 +292,7 @@ struct Selection {
 impl Selection {
     fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>) {
         if let Ok(entries) = &mut tree {
-            self.file_order.apply("", entries);
+            self.file_order.apply(&ProjectFilePath::ROOT, entries);
         }
         self.entry_reorder = None;
         self.sidebar_disclosure
@@ -301,7 +303,7 @@ impl Selection {
 }
 
 struct FileTab {
-    path: String,
+    path: ProjectFilePath,
     open_focus: FocusHandle,
     close_focus: FocusHandle,
     editor: Option<io::Result<EditorDocument>>,
@@ -316,7 +318,7 @@ struct EditorDocument {
 }
 
 enum Navigation {
-    CloseFile(String),
+    CloseFile(ProjectFilePath),
     Projects,
     CloseWindow,
     RestartForUpdate,
@@ -551,7 +553,9 @@ impl Library {
         self.project_menu = None;
         self.entry_menu = None;
         self.project_open_sequence = self.project_open_sequence.wrapping_add(1);
-        let file = project.root_file().replace('\\', "/");
+        let file = project
+            .root_path()
+            .unwrap_or_else(|| ProjectFilePath::new("main.tex").expect("valid fallback root"));
         if let Some(selection) = &mut self.selection {
             selection.file_thumbnails.clear(window);
             selection.conversation.clear_thumbnails(window);
@@ -632,7 +636,7 @@ impl Library {
         window.focus(&self.project_name_focus, cx);
     }
 
-    fn open_file(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file(&mut self, file: ProjectFilePath, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -742,7 +746,7 @@ impl Library {
                         Self::jump_to_comment(&editor.state, &comment, window, cx);
                 }
                 if let Some((target, word)) = selection.pending_source_jump.take()
-                    && target.file == file
+                    && target.file.as_str() == file.as_str()
                     && let Some(Ok(editor)) = tab.editor.as_ref()
                 {
                     Self::select_source_line(&editor.state, target.line, word.as_ref(), window, cx);
@@ -775,11 +779,11 @@ impl Library {
 
     fn watch_source(
         state: &Entity<EditorState>,
-        file: &str,
+        file: &ProjectFilePath,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        let file = file.to_owned();
+        let file = file.clone();
         cx.subscribe_in(
             state,
             window,
@@ -798,7 +802,7 @@ impl Library {
         )
     }
 
-    fn close_file(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_file(&mut self, file: &ProjectFilePath, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -811,7 +815,7 @@ impl Library {
             self.editor_views
                 .remember(&selection.project.id, tab.path, editor, cx);
         }
-        if selection.file.as_deref() == Some(file) {
+        if selection.file.as_deref() == Some(file.as_str()) {
             if let Some(last) = selection.tabs.last() {
                 let path = last.path.clone();
                 self.open_file(path, window, cx);
@@ -903,7 +907,7 @@ impl Library {
 
     fn toggle_folder(
         &mut self,
-        path: &SharedString,
+        path: &str,
         row_bottom: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -911,11 +915,18 @@ impl Library {
         let Some(selection) = &mut self.selection else {
             return;
         };
-        let expanded = !selection.expanded_folders.remove(path.as_ref());
-        if expanded {
-            selection.expanded_folders.insert(path.to_string());
+        let parsed = ProjectFilePath::new(path)
+            .ok()
+            .filter(|parsed| !parsed.is_root());
+        let mut expanded = false;
+        if let Some(parsed) = &parsed {
+            expanded = !selection.expanded_folders.remove(parsed);
+            if expanded {
+                selection.expanded_folders.insert(parsed.clone());
+            }
         }
-        let focus = selection.sidebar_disclosure.folder_focus(path, cx);
+        let shared = SharedString::from(path);
+        let focus = selection.sidebar_disclosure.folder_focus(&shared, cx);
         if !expanded && focus.children.contains_focused(window, cx) {
             window.focus(&focus.trigger, cx);
         }
@@ -923,7 +934,9 @@ impl Library {
         let limit = (scroll_bounds.bottom() - row_bottom).max(px(0.));
         let extent = if row_bottom > scroll_bounds.top()
             && let Some(Ok(entries)) = &selection.tree
-            && let Some(children) = folder_children(entries, path.as_ref())
+            && let Some(children) = parsed
+                .as_ref()
+                .and_then(|parsed| folder_children(entries, parsed))
         {
             visible_folder_extent(children, selection, limit, window)
         } else {
@@ -933,7 +946,7 @@ impl Library {
             .workspace_layout
             .sidebar_width(f32::from(window.viewport_size().width));
         selection.sidebar_disclosure.start(
-            DisclosureTarget::Folder(path.clone()),
+            DisclosureTarget::Folder(shared),
             &focus.trigger,
             SidebarGeometry::new(window, sidebar),
             extent,
@@ -944,12 +957,15 @@ impl Library {
         cx.notify();
     }
 
-    fn file_to_restore<'a>(&'a self, version: &Version, cx: &App) -> Option<&'a str> {
+    fn file_to_restore<'a>(&'a self, version: &Version, cx: &App) -> Option<&'a ProjectFilePath> {
         let selection = self.selection.as_ref()?;
-        let file = selection.file.as_deref()?;
+        let file = selection.file.as_ref()?;
         (!self.busy(WriteLane::PROJECT_IDLE)
-            && !self.has_unsaved_changes(&Navigation::CloseFile(file.to_owned()), cx)
-            && version.files.iter().any(|name| name == file))
+            && !self.has_unsaved_changes(&Navigation::CloseFile(file.clone()), cx)
+            && version
+                .files
+                .iter()
+                .any(|name| name.as_str() == file.as_str()))
         .then_some(file)
     }
 
@@ -1046,11 +1062,15 @@ impl Library {
                             selection.comment_status = None;
                             library.preview_task = None;
                             if let Some(Ok(entries)) = &selection.tree {
-                                let root = selection.project.root_file().replace('\\', "/");
-                                reload_source = preferred_source(entries, &root).map(str::to_owned);
+                                let root = selection.project.root_path().unwrap_or_else(|| {
+                                    ProjectFilePath::new("main.tex")
+                                        .expect("valid fallback root")
+                                });
+                                reload_source =
+                                    preferred_source(entries, &root).cloned();
                             }
                             if let Some(path) = &reload_source {
-                                selection.expanded_folders.extend(path.match_indices('/').map(|(index, _)| path[..index].to_owned()));
+                                selection.expanded_folders.extend(path.ancestors());
                             }
                         }
                         Ok(None) => selection.build.invalidate(),
@@ -1114,7 +1134,13 @@ impl Library {
         }
     }
 
-    fn queue_save(&mut self, file: &str, explicit: bool, window: &Window, cx: &mut Context<Self>) {
+    fn queue_save(
+        &mut self,
+        file: &ProjectFilePath,
+        explicit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(selection) = &mut self.selection
             && selection.tabs.iter().any(|tab| {
                 tab.path == file
@@ -1139,7 +1165,7 @@ impl Library {
             queued.explicit |= explicit;
         } else {
             self.save_queue.push_back(SourceSave {
-                file: file.to_owned(),
+                file: file.clone(),
                 explicit,
             });
         }
@@ -1741,7 +1767,9 @@ impl Library {
         else {
             return;
         };
-        let file = comment.file.replace('\\', "/");
+        let Ok(file) = ProjectFilePath::new(&comment.file) else {
+            return;
+        };
         self.reveal_workspace_pane(Pane::Editor, window, cx);
         self.open_file(file.clone(), window, cx);
         let Some(selection) = &mut self.selection else {

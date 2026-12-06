@@ -124,55 +124,110 @@ fn capture_process(
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer);
-    configure_process(&mut command);
-    let mut child = command.spawn()?;
-    drop(command);
-    let mut tree = match ProcessTree::attach(&child) {
-        Ok(tree) => Some(tree),
-        Err(error) => {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Ok((status.code(), read_tail(&mut reader, limit)?));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
+    let mut process = ManagedProcess::spawn(command)?;
     let started = Instant::now();
     thread::scope(|scope| {
         let output = scope.spawn(move || read_tail(&mut reader, limit));
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
-                tree.as_ref()
-                    .expect("running process tree")
-                    .stop(&mut child);
-                break child.wait().map(|_| None);
+                process.stop();
+                break Ok(None);
             }
             if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
-                tree.as_ref()
-                    .expect("running process tree")
-                    .stop(&mut child);
-                let _ = child.wait();
+                process.stop();
                 break Err(io::Error::new(io::ErrorKind::TimedOut, timeout_message));
             }
-            match try_finish_process(&mut child, &mut tree) {
+            match process.try_finish() {
                 Ok(Some(status)) => break Ok(status.code()),
                 Ok(None) => thread::sleep(Duration::from_millis(25)),
                 Err(error) => {
-                    if let Some(tree) = &tree {
-                        tree.stop(&mut child);
-                        let _ = child.wait();
-                    }
+                    process.stop();
                     break Err(error);
                 }
             }
         };
-        drop(tree);
+        // Dropping the process closes its job/group so descendants holding
+        // the output pipe cannot block the reader indefinitely.
+        drop(process);
         let output = output
             .join()
             .map_err(|_| io::Error::other("Compiler output reader failed"))??;
         Ok((status?, output))
     })
+}
+
+/// Shared supervised child process: one spawn/attach path for provider and
+/// TeX processes. Dropping it stops the whole process tree and reaps the
+/// child, so a dropped per-turn process cannot outlive its turn.
+pub(crate) struct ManagedProcess {
+    pub(crate) child: Child,
+    tree: Option<ProcessTree>,
+}
+
+impl ManagedProcess {
+    pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
+        configure_process(&mut command);
+        let mut child = command.spawn()?;
+        match ProcessTree::attach(&child) {
+            Ok(tree) => Ok(Self {
+                child,
+                tree: Some(tree),
+            }),
+            Err(_) if child.try_wait().is_ok_and(|status| status.is_some()) => {
+                // A short-lived probe can exit before Windows assigns it to the job.
+                Ok(Self { child, tree: None })
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn wait_bounded(
+        &mut self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Process operation cancelled",
+                ));
+            }
+            if let Some(status) = self.try_finish()? {
+                return Ok(status);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Process command timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(25).min(remaining));
+        }
+    }
+
+    pub(crate) fn try_finish(&mut self) -> io::Result<Option<ExitStatus>> {
+        try_finish_process(&mut self.child, &mut self.tree)
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(tree) = self.tree.take() {
+            tree.stop(&mut self.child);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[cfg(windows)]

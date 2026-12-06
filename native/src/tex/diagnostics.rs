@@ -1,5 +1,4 @@
 use super::synctex::SourcePosition;
-use crate::valid_project_component;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticLevel {
@@ -12,15 +11,19 @@ pub fn diagnostic_source(line: &str) -> Option<SourcePosition> {
         .strip_prefix("./")
         .or_else(|| line.strip_prefix(".\\"))?;
     let mut parts = local.splitn(3, ':');
-    let file = parts.next()?.replace('\\', "/");
+    let raw_file = parts.next()?;
     let number = parts.next()?.parse().ok()?;
-    if number == 0
-        || parts.next()?.trim().is_empty()
-        || !file.split('/').all(valid_project_component)
-    {
+    if number == 0 || parts.next()?.trim().is_empty() {
         return None;
     }
-    Some(SourcePosition { file, line: number })
+    let path = crate::ProjectFilePath::new(raw_file).ok()?;
+    if path.is_root() {
+        return None;
+    }
+    Some(SourcePosition {
+        file: path.to_string(),
+        line: number,
+    })
 }
 
 pub fn diagnostic_level(line: &str) -> Option<DiagnosticLevel> {

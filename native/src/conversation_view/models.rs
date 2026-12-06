@@ -1,7 +1,4 @@
-use super::{
-    Library,
-    assistant::{InstalledProvider, PreparedProvider},
-};
+use super::{Library, assistant::InstalledProvider};
 use gpui::{AppContext, Context, Task, WeakEntity, Window};
 use icu_collator::{
     Collator, CollatorBorrowed, CollatorPreferences,
@@ -9,15 +6,13 @@ use icu_collator::{
     preferences::CollationNumericOrdering,
 };
 use icu_locale_core::Locale;
+pub(super) use refract_native::assistant_runtime::CatalogError as DiscoveryError;
 use refract_native::{
     assistant_preferences::{
         AssistantConnection, AssistantPreferences, load_assistant_preferences,
         save_assistant_preferences, valid_codex_effort,
     },
-    assistant_runtime::{
-        codex_catalog::{CodexCatalogModel, discover_codex_models},
-        opencode::catalog::{OpenCodeCatalogModel, discover_opencode_models},
-    },
+    assistant_runtime::CatalogModel,
     codex_connection::CodexMode,
     conversation::Provider,
     provider_error::{ProviderError, append_provider_diagnostic},
@@ -76,25 +71,6 @@ impl Model {
 struct Catalog {
     options: Result<Vec<Model>, DiscoveryError>,
     preferences: AssistantPreferences,
-}
-
-pub(super) enum DiscoveryError {
-    Connection(ProviderError),
-    Catalog(ProviderError),
-}
-
-impl DiscoveryError {
-    fn message(&self) -> &str {
-        match self {
-            Self::Connection(error) | Self::Catalog(error) => error.message(),
-        }
-    }
-
-    /// Setup failures arrive as typed auth-required connection errors, so
-    /// the sign-in prompt never depends on message wording.
-    fn is_auth_required(&self) -> bool {
-        matches!(self, Self::Connection(error) if error.is_auth_required())
-    }
 }
 
 impl Catalog {
@@ -539,49 +515,40 @@ pub(super) fn load_models(
     project: &Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<Model>, DiscoveryError> {
-    match provider
+    let prepared = provider
         .prepare(cancel)
-        .map_err(DiscoveryError::Connection)?
-    {
-        PreparedProvider::Codex(codex) => {
-            let command = codex
-                .command(project)
-                .map_err(|error| DiscoveryError::Connection(ProviderError::from_setup_io(error)))?;
-            discover_codex_models(command, codex.key().is_some(), cancel)
-                .map_err(DiscoveryError::Catalog)
-                .map(|models| {
-                    let mut models = codex_models(models);
-                    distinguish_names(&mut models);
-                    models
-                })
+        .map_err(DiscoveryError::Connection)?;
+    let catalog = prepared.runtime().discover_models(project, cancel)?;
+    Ok(match provider.kind() {
+        Provider::Codex => {
+            let mut models = codex_models(catalog);
+            distinguish_names(&mut models);
+            models
         }
-        PreparedProvider::OpenCode(cli) => discover_opencode_models(cli, project, cancel)
-            .map_err(DiscoveryError::Catalog)
-            .map(open_code_models),
-    }
+        Provider::OpenCode => open_code_models(catalog),
+    })
 }
 
-fn codex_models(catalog: Vec<CodexCatalogModel>) -> Vec<Model> {
+fn codex_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
     let mut positions = HashMap::new();
     let mut models: Vec<Model> = Vec::new();
     for model in catalog {
-        let legacy_id = (model.id != model.model).then_some(model.id);
-        if let Some(&position) = positions.get(&model.model) {
+        let legacy_id = (model.id != model.canonical_id).then_some(model.id);
+        if let Some(&position) = positions.get(&model.canonical_id) {
             let existing: &mut Model = &mut models[position];
             existing.legacy_ids.extend(legacy_id);
             existing.is_default |= model.is_default;
             continue;
         }
-        positions.insert(model.model.clone(), models.len());
+        positions.insert(model.canonical_id.clone(), models.len());
         let efforts: Vec<_> = model
-            .supported_reasoning_efforts
+            .efforts
             .into_iter()
-            .map(|effort| effort.effort)
             .filter(|effort| valid_codex_effort(effort))
             .collect();
-        let default_effort = preferred_effort(&efforts, model.default_reasoning_effort.as_deref());
+        let default_effort = preferred_effort(&efforts, model.default_effort.as_deref());
         models.push(Model {
-            id: model.model,
+            id: model.canonical_id,
             name: format_model_name(&model.display_name),
             source: None,
             disambiguator: None,
@@ -614,18 +581,18 @@ fn open_code_source(id: &str) -> String {
     .to_owned()
 }
 
-fn open_code_models(catalog: Vec<OpenCodeCatalogModel>) -> Vec<Model> {
+fn open_code_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
     let mut models: Vec<_> = catalog
         .into_iter()
         .map(|model| Model {
-            name: format_model_name(&model.name),
+            name: format_model_name(&model.display_name),
             source: Some(open_code_source(&model.id)),
             disambiguator: None,
             legacy_ids: Vec::new(),
             id: model.id,
             description: String::new(),
-            default_effort: preferred_effort(&model.variants, None),
-            efforts: model.variants,
+            default_effort: preferred_effort(&model.efforts, None),
+            efforts: model.efforts,
             is_default: false,
         })
         .collect();
@@ -817,10 +784,14 @@ mod tests {
 
     #[test]
     fn open_code_catalog_orders_labels_and_prefers_the_highest_advertised_version() {
-        let record = |id: &str, name: &str| OpenCodeCatalogModel {
+        let record = |id: &str, name: &str| CatalogModel {
             id: id.into(),
-            name: name.into(),
-            variants: vec!["high".into(), "low".into()],
+            canonical_id: id.into(),
+            display_name: name.into(),
+            efforts: vec!["high".into(), "low".into()],
+            description: String::new(),
+            default_effort: None,
+            is_default: false,
         };
         let models = open_code_models(vec![
             record("openrouter/example-4.9", "Example-4.9"),
@@ -967,18 +938,13 @@ mod tests {
 
     #[test]
     fn uses_the_same_canonical_codex_ids_as_saved_preferences() {
-        use refract_native::assistant_runtime::codex_catalog::CodexCatalogEffort;
-
-        let record = |id: &str, canonical_id: &str| CodexCatalogModel {
+        let record = |id: &str, canonical_id: &str| CatalogModel {
             id: id.into(),
-            model: canonical_id.into(),
+            canonical_id: canonical_id.into(),
             display_name: canonical_id.into(),
             description: String::new(),
-            supported_reasoning_efforts: vec![CodexCatalogEffort {
-                effort: "high".into(),
-                description: String::new(),
-            }],
-            default_reasoning_effort: Some("high".into()),
+            efforts: vec!["high".into()],
+            default_effort: Some("high".into()),
             is_default: false,
         };
         let models = codex_models(vec![

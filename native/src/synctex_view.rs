@@ -3,6 +3,7 @@ use gpui::{
     Context, Entity, Focusable, KeyDownEvent, Pixels, Task, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::input::{EditorState, Position, SelectToEndOfLine};
+use refract_native::ProjectFilePath;
 use refract_native::pdf_raster::text::TextHit;
 use refract_native::tex::{
     TexToolchain,
@@ -17,7 +18,7 @@ pub(super) struct RunningSync {
 }
 
 enum SyncRequest {
-    Forward { file: String, line: u32 },
+    Forward { file: ProjectFilePath, line: u32 },
     Reverse(PdfPosition, Option<TextHit>),
 }
 
@@ -211,14 +212,20 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.reveal_workspace_pane(Pane::Editor, window, cx);
-        self.open_file(position.file.clone(), window, cx);
+        let Ok(path) = ProjectFilePath::new(&position.file) else {
+            if let Some(selection) = &mut self.selection {
+                selection.pending_source_jump = Some((position, word));
+            }
+            return;
+        };
+        self.open_file(path.clone(), window, cx);
         let Some(selection) = &mut self.selection else {
             return;
         };
         if let Some(Ok(editor)) = selection
             .tabs
             .iter()
-            .find(|tab| tab.path == position.file)
+            .find(|tab| tab.path == path)
             .and_then(|tab| tab.editor.as_ref())
         {
             Self::select_source_line(&editor.state, position.line, word.as_ref(), window, cx);

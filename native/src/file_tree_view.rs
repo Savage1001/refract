@@ -51,7 +51,7 @@ impl Library {
                 .flex_shrink_0()
                 .min_h(px(48.)),
             selection,
-            SharedString::default(),
+            ProjectFilePath::ROOT,
             Some(true),
             root_names,
         );
@@ -113,7 +113,7 @@ impl Library {
     fn measure_file_drop_row(
         row: gpui::Stateful<gpui::Div>,
         selection: &Selection,
-        target: SharedString,
+        target: ProjectFilePath,
         folder_expanded: Option<bool>,
         child_names: Rc<[String]>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -146,7 +146,7 @@ impl Library {
         live: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let path = SharedString::from(entry.path.clone());
+        let path = SharedString::from(entry.path.as_str());
         let is_folder = entry.children.is_some();
         let expanded = selection.expanded_folders.contains(&entry.path);
         let active = selection.file.as_deref() == Some(entry.path.as_str());
@@ -245,10 +245,9 @@ impl Library {
             })
             .child(div().min_w(px(0.)).truncate().child(entry.name.clone()));
         let row = row.when_some(
-            selection
-                .file_drag
-                .as_ref()
-                .and_then(|drag| drag.highlight_opacity(&path, cx.background_executor().now())),
+            selection.file_drag.as_ref().and_then(|drag| {
+                drag.highlight_opacity(&entry.path, cx.background_executor().now())
+            }),
             |row, opacity| {
                 row.child(
                     div()
@@ -265,22 +264,23 @@ impl Library {
         );
         let row = if live {
             let row_bottom = Rc::new(Cell::<Pixels>::default());
-            let action_path = path.clone();
+            let action_path = entry.path.clone();
             let action_bottom = row_bottom.clone();
-            let activate =
-                move |library: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                    if is_folder {
-                        library.toggle_folder(&action_path, action_bottom.get(), window, cx);
-                    } else {
-                        library.reveal_workspace_pane(Pane::Editor, window, cx);
-                        library.open_file(action_path.to_string(), window, cx);
-                    }
-                };
+            let activate = move |library: &mut Self,
+                                 window: &mut Window,
+                                 cx: &mut Context<Self>| {
+                if is_folder {
+                    library.toggle_folder(action_path.as_str(), action_bottom.get(), window, cx);
+                } else {
+                    library.reveal_workspace_pane(Pane::Editor, window, cx);
+                    library.open_file(action_path.clone(), window, cx);
+                }
+            };
             let click = activate.clone();
             let drag = FileTreeDrag {
                 project: selection.project.id.clone(),
                 project_directory: selection.project_directory.clone(),
-                path: path.clone(),
+                path: entry.path.clone(),
                 preview: Rc::new(project_drag::ProjectDrag::for_entry(
                     entry,
                     thumbnail.cloned(),
@@ -292,7 +292,7 @@ impl Library {
             let row = Self::measure_file_drop_row(
                 row,
                 selection,
-                path.clone(),
+                entry.path.clone(),
                 is_folder.then_some(expanded),
                 entry
                     .children
@@ -363,21 +363,21 @@ impl Library {
                 selection
                     .file_drag
                     .as_ref()
-                    .filter(|drag| drag.source == path),
+                    .filter(|drag| drag.source.as_str() == path.as_ref()),
                 |node, drag| node.opacity(drag.source_opacity(cx.background_executor().now())),
             )
             .when_some(
                 selection
                     .entry_landing
                     .as_ref()
-                    .filter(|(_, _, target)| target == &path),
+                    .filter(|(_, _, target)| target == &entry.path),
                 |node, (motion, _, _)| node.opacity(motion.reveal(cx.background_executor().now())),
             )
             .when_some(
                 selection
                     .file_drag
                     .as_ref()
-                    .and_then(|drag| drag.offset(&path, cx.background_executor().now()))
+                    .and_then(|drag| drag.offset(&entry.path, cx.background_executor().now()))
                     .or_else(|| {
                         selection.entry_reorder.as_ref().and_then(|reorder| {
                             reorder.offset(&entry.path, cx.background_executor().now())
@@ -668,7 +668,7 @@ impl Library {
 pub(super) struct FileTreeDrag {
     pub(super) project: String,
     pub(super) project_directory: PathBuf,
-    pub(super) path: SharedString,
+    pub(super) path: ProjectFilePath,
     pub(super) preview: Rc<project_drag::ProjectDrag>,
     pub(super) is_folder: bool,
 }
@@ -680,21 +680,17 @@ pub(super) enum FileDropZone {
     After,
 }
 
-pub(super) fn entry_parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
 impl FileTreeDrag {
     pub(super) fn drop_zone(
         &self,
-        target: &str,
+        target: &ProjectFilePath,
         folder_expanded: Option<bool>,
         bounds: gpui::Bounds<Pixels>,
         pointer: gpui::Point<Pixels>,
     ) -> Option<FileDropZone> {
-        if !target.is_empty()
-            && target != self.path.as_ref()
-            && entry_parent(target) == entry_parent(&self.path)
+        if !target.is_root()
+            && target != &self.path
+            && target.parent_str() == self.path.parent_str()
         {
             let edge = bounds.size.height * 0.25;
             if folder_expanded.is_none()
@@ -714,11 +710,11 @@ impl FileTreeDrag {
         .then_some(FileDropZone::Into)
     }
 
-    pub(super) fn can_move_into(&self, target: &str, child_names: &[String]) -> bool {
+    pub(super) fn can_move_into(&self, target: &ProjectFilePath, child_names: &[String]) -> bool {
         let Some(destination) = self.destination(target) else {
             return false;
         };
-        let name = destination.rsplit('/').next().unwrap_or(&destination);
+        let name = destination.name();
         if child_names.iter().any(|child| child == name) {
             return false;
         }
@@ -734,22 +730,20 @@ impl FileTreeDrag {
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
-    pub(super) fn destination(&self, target: &str) -> Option<String> {
-        let source = self.path.as_ref();
-        let (parent, name) = source.rsplit_once('/').unwrap_or(("", source));
-        if parent == target
+    pub(super) fn destination(&self, target: &ProjectFilePath) -> Option<ProjectFilePath> {
+        let source = &self.path;
+        let parent = source
+            .parent()
+            .unwrap_or_else(|| ProjectFilePath::ROOT.clone());
+        if parent == *target
             || target == source
             || target
                 .strip_prefix(source)
-                .is_some_and(|rest| rest.starts_with('/'))
+                .is_some_and(|rest| !rest.is_root())
         {
             return None;
         }
-        Some(if target.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{target}/{name}")
-        })
+        target.join_component(source.name()).ok()
     }
 }
 
@@ -765,15 +759,15 @@ pub(super) fn file_tree_row_height(folder: bool, thumbnail: bool) -> Pixels {
 
 pub(super) fn folder_children<'a>(
     entries: &'a [ProjectEntry],
-    path: &str,
+    path: &ProjectFilePath,
 ) -> Option<&'a [ProjectEntry]> {
     entries.iter().find_map(|entry| {
         let children = entry.children.as_deref()?;
-        if entry.path == path {
+        if entry.path == *path {
             Some(children)
         } else if path
             .strip_prefix(&entry.path)
-            .is_some_and(|rest| rest.starts_with('/'))
+            .is_some_and(|rest| !rest.is_root())
         {
             folder_children(children, path)
         } else {
@@ -806,7 +800,10 @@ pub(super) fn visible_folder_extent(
     extent.min(limit)
 }
 
-pub(super) fn collect_expanded_folders(entries: &[ProjectEntry], expanded: &mut HashSet<String>) {
+pub(super) fn collect_expanded_folders(
+    entries: &[ProjectEntry],
+    expanded: &mut HashSet<ProjectFilePath>,
+) {
     for entry in entries {
         if let Some(children) = &entry.children {
             expanded.insert(entry.path.clone());
@@ -817,14 +814,14 @@ pub(super) fn collect_expanded_folders(entries: &[ProjectEntry], expanded: &mut 
 
 pub(super) fn preferred_source<'a>(
     entries: &'a [ProjectEntry],
-    preferred: &str,
-) -> Option<&'a str> {
+    preferred: &ProjectFilePath,
+) -> Option<&'a ProjectFilePath> {
     let mut first = None;
     for entry in entries {
         let file = if let Some(children) = &entry.children {
             preferred_source(children, preferred)
         } else {
-            Some(entry.path.as_str())
+            Some(&entry.path)
         };
         if file == Some(preferred) {
             return file;
