@@ -50,6 +50,7 @@ pub fn save_catalog(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let mut stage = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(&mut stage, value)?;
     stage.flush()?;
+    stage.as_file().sync_all()?;
     stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 

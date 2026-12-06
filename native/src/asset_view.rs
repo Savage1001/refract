@@ -3,7 +3,7 @@ use super::{
 };
 use gpui::{Context, ObjectFit, RenderImage, Window, div, img, prelude::*, px, rgb};
 use refract_native::{
-    Project,
+    Project, ProjectFilePath,
     file_preview::{Preview, inspect_file},
 };
 use std::{io, path::Path, sync::Arc};
@@ -271,7 +271,7 @@ mod tests {
         let initial = cx.update(|_, app| library.read(app).active_editor().unwrap());
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.open_file("diagram.svg".into(), window, cx)
+                view.open_file(ProjectFilePath::new("diagram.svg").unwrap(), window, cx)
             });
         });
         cx.run_until_parked();
@@ -296,7 +296,9 @@ mod tests {
             ("data.bin", "This file cannot be previewed as text."),
         ] {
             cx.update(|window, app| {
-                library.update(app, |view, cx| view.open_file(file.into(), window, cx));
+                library.update(app, |view, cx| {
+                    view.open_file(ProjectFilePath::new(file).unwrap(), window, cx)
+                });
             });
             cx.run_until_parked();
             cx.update(|_, app| {
@@ -310,7 +312,7 @@ mod tests {
         }
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.open_file("main.tex".into(), window, cx)
+                view.open_file(ProjectFilePath::new("main.tex").unwrap(), window, cx)
             });
             assert_eq!(
                 library.read(app).active_editor().unwrap().entity_id(),

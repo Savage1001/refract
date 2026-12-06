@@ -315,6 +315,7 @@ fn save_cache(
     let mut stage = tempfile::NamedTempFile::new_in(parent)?;
     stage.write_all(&bytes)?;
     stage.flush()?;
+    stage.as_file().sync_all()?;
     stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 

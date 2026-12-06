@@ -100,16 +100,19 @@ impl VersionTree {
         fn visit(nodes: Vec<ProjectEntry>, tree: &mut VersionTree) {
             for node in nodes {
                 if let Some(children) = node.children {
-                    tree.directories.push(node.path);
+                    tree.directories.push(node.path.to_string());
                     visit(children, tree);
                 } else {
-                    tree.files.push(node.path);
+                    tree.files.push(node.path.to_string());
                 }
             }
         }
 
         let mut tree = Self::default();
-        visit(read_project_entries(folder, "")?, &mut tree);
+        visit(
+            read_project_entries(folder, &crate::ProjectFilePath::ROOT)?,
+            &mut tree,
+        );
         // JavaScript's default sort compares string code units.
         tree.files
             .sort_by(|left, right| left.encode_utf16().cmp(right.encode_utf16()));
@@ -154,7 +157,15 @@ pub fn restore_version_file(
             "File not found in version",
         ));
     }
-    let name = file.replace('\\', "/");
+    let name = match crate::ProjectFilePath::new(file) {
+        Ok(path) if !path.is_root() => path.to_string(),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid version file path",
+            ));
+        }
+    };
     let target = folder.join(&name);
     let current = open_restore_target(&folder, &name)?;
     let before = current
@@ -223,7 +234,9 @@ pub fn restore_version_file(
     }
     let mut created_folders = CreatedFolders::new(&folder)?;
     if let Some((parent, _)) = name.rsplit_once('/') {
-        created_folders.ensure(parent)?;
+        let parent = crate::ProjectFilePath::new(parent)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid version file path"))?;
+        created_folders.ensure(&parent)?;
     }
     let current = open_restore_target(&folder, &name)?
         .map(|file| copy_and_hash(file, &mut io::sink()))

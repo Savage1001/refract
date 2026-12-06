@@ -3,8 +3,8 @@ use super::{
     relocate::{check_children, check_entry, checked_target, rename_without_replacement},
 };
 use crate::{
-    METADATA_LIMIT, Project, is_project_id, project_management::is_link, read_local_file,
-    valid_project_component,
+    METADATA_LIMIT, Project, ProjectFilePath, is_project_id, project_management::is_link,
+    read_local_file,
 };
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ const TRASH_DIR: &str = ".refract-trash";
 pub struct DeletedEntry {
     pub id: String,
     #[serde(rename = "name")]
-    pub path: String,
+    pub path: ProjectFilePath,
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<ProjectEntryKind>,
     deleted: Option<String>,
@@ -43,7 +43,10 @@ pub fn trash_project_entry(
     path: &str,
     kind: ProjectEntryKind,
 ) -> io::Result<DeletedEntry> {
-    let path = normalize_path(path)?;
+    let path = ProjectFilePath::new(path).map_err(|_| invalid_destination())?;
+    if path.is_root() {
+        return Err(invalid_destination());
+    }
     let folder = checked_project_directory(projects_dir, project)?;
     let source = checked_target(&folder, &path)?;
     check_entry(&source, kind)?;
@@ -137,8 +140,8 @@ pub fn restore_deleted_entry(
         check_children(&source)?;
     }
     let mut parents = CreatedFolders::new(&folder)?;
-    let (parent, name) = record.path.rsplit_once('/').unwrap_or(("", &record.path));
-    let target = parents.ensure(parent)?.join(name);
+    let parent = record.path.parent().ok_or_else(invalid_destination)?;
+    let target = parents.ensure(&parent)?.join(record.path.name());
     if let Err(error) = rename_without_replacement(&source, &target) {
         if target.symlink_metadata().is_ok() {
             return Err(io::Error::new(
@@ -151,14 +154,6 @@ pub fn restore_deleted_entry(
     parents.keep();
     remove_matching_record(&trash, &trash.join(format!("{id}.json")), &bytes);
     Ok(record)
-}
-
-fn normalize_path(path: &str) -> io::Result<String> {
-    let path = path.replace('\\', "/");
-    if !path.split('/').all(valid_project_component) {
-        return Err(invalid_destination());
-    }
-    Ok(path)
 }
 
 fn check_trash_directory(path: &Path) -> io::Result<()> {
@@ -181,16 +176,12 @@ fn read_record(trash: &Path, id: &str) -> io::Result<Option<(DeletedEntry, Vec<u
         Err(error) if is_missing_or_invalid(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let Ok(mut record) = serde_json::from_slice::<DeletedEntry>(&bytes) else {
+    let Ok(record) = serde_json::from_slice::<DeletedEntry>(&bytes) else {
         return Ok(None);
     };
-    if record.id != id {
+    if record.id != id || record.path.is_root() {
         return Ok(None);
     }
-    let Ok(path) = normalize_path(&record.path) else {
-        return Ok(None);
-    };
-    record.path = path;
     match check_entry(&trash.join(id), record.kind()) {
         Ok(()) => Ok(Some((record, bytes))),
         Err(error) if is_missing_or_invalid(&error) => Ok(None),
@@ -340,6 +331,30 @@ mod tests {
         );
         assert!(restore_deleted_entry(root.path(), &project, LEGACY_ID).is_err());
         assert!(!root.path().join("paper.tex").exists());
+        assert_eq!(
+            fs::read_to_string(trash.join(LEGACY_ID)).unwrap(),
+            "Keep me"
+        );
+    }
+
+    #[test]
+    fn skips_records_with_an_empty_path_and_does_not_panic_on_restore() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let trash = root.path().join(&project.id).join(TRASH_DIR);
+        fs::create_dir(&trash).unwrap();
+        fs::write(trash.join(LEGACY_ID), "Keep me").unwrap();
+        fs::write(
+            trash.join(format!("{LEGACY_ID}.json")),
+            json!({"id": LEGACY_ID, "name": ""}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            list_deleted_entries(root.path(), &project)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(restore_deleted_entry(root.path(), &project, LEGACY_ID).is_err());
         assert_eq!(
             fs::read_to_string(trash.join(LEGACY_ID)).unwrap(),
             "Keep me"

@@ -1,8 +1,8 @@
 use super::{ProjectEntryKind, checked_project_directory, invalid_destination};
 use crate::{
-    METADATA_LIMIT, Project, comments,
+    MAX_PROJECT_FILE_DEPTH, METADATA_LIMIT, Project, ProjectFilePath, comments,
     project_management::{is_link, read_project_metadata},
-    read_local_file, stage_file, valid_project_component,
+    read_local_file, stage_file,
     versions::snapshot_project,
 };
 use serde_json::{Map, Value};
@@ -15,20 +15,16 @@ use tempfile::NamedTempFile;
 
 #[derive(Clone)]
 pub struct ProjectEntryMove {
-    source: String,
-    destination: String,
+    source: ProjectFilePath,
+    destination: ProjectFilePath,
     kind: ProjectEntryKind,
 }
 
 impl ProjectEntryMove {
     pub fn new(source: &str, destination: &str, kind: ProjectEntryKind) -> io::Result<Self> {
-        let source = source.replace('\\', "/");
-        let destination = destination.replace('\\', "/");
-        if !source
-            .split('/')
-            .chain(destination.split('/'))
-            .all(valid_project_component)
-        {
+        let source = ProjectFilePath::new(source).map_err(|_| invalid_destination())?;
+        let destination = ProjectFilePath::new(destination).map_err(|_| invalid_destination())?;
+        if source.is_root() || destination.is_root() {
             return Err(invalid_destination());
         }
         let entry = Self {
@@ -41,7 +37,7 @@ impl ProjectEntryMove {
                 && entry
                     .destination
                     .strip_prefix(&entry.source)
-                    .is_some_and(|suffix| suffix.starts_with('/'))
+                    .is_some_and(|remaining| !remaining.is_root())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -51,20 +47,30 @@ impl ProjectEntryMove {
         Ok(entry)
     }
 
-    pub fn destination(&self) -> &str {
+    pub fn destination(&self) -> &ProjectFilePath {
         &self.destination
     }
 
+    pub fn source(&self) -> &ProjectFilePath {
+        &self.source
+    }
+
     pub fn remap_path(&self, path: &str) -> Option<String> {
-        let path = path.replace('\\', "/");
-        let remaining = path.strip_prefix(&self.source)?;
-        if remaining.is_empty() {
-            Some(self.destination.clone())
-        } else if self.kind == ProjectEntryKind::Folder && remaining.starts_with('/') {
-            Some(format!("{}{remaining}", self.destination))
-        } else {
-            None
+        let path = ProjectFilePath::new(path).ok()?;
+        if path == self.source {
+            return Some(self.destination.to_string());
         }
+        if self.kind != ProjectEntryKind::Folder {
+            return None;
+        }
+        let remaining = path.strip_prefix(&self.source)?;
+        if remaining.is_root() {
+            return None;
+        }
+        self.destination
+            .join(&remaining)
+            .ok()
+            .map(|path| path.to_string())
     }
 
     pub fn remap_existing_path(&self, project_folder: &Path, path: &str) -> Option<String> {
@@ -72,24 +78,24 @@ impl ProjectEntryMove {
             return Some(path);
         }
         // Older records can use a different spelling on case-insensitive volumes.
-        let path = path.replace('\\', "/");
-        let mut components = path.split('/');
-        let mut prefix_len = 0;
-        for part in self.source.split('/') {
+        let path = ProjectFilePath::new(path).ok()?;
+        let mut components = path.components().into_iter();
+        let mut prefix = ProjectFilePath::ROOT;
+        for part in self.source.components() {
             let component = components.next()?;
             if component.to_lowercase() != part.to_lowercase() {
                 return None;
             }
-            prefix_len += component.len() + 1;
+            prefix = prefix.join_component(component).ok()?;
         }
-        let (prefix, suffix) = path.split_at(prefix_len - 1);
         let folder = project_folder.canonicalize().ok()?;
         let source = checked_target(&folder, &self.source).ok()?;
-        let alias = checked_target(&folder, prefix).ok()?;
+        let alias = checked_target(&folder, &prefix).ok()?;
         if !same_entry(&source, &alias).ok()? {
             return None;
         }
-        self.remap_path(&format!("{}{suffix}", self.source))
+        let suffix = path.strip_prefix(&prefix)?;
+        self.remap_path(self.source.join(&suffix).ok()?.as_str())
     }
 }
 
@@ -147,7 +153,10 @@ pub fn move_project_entry_with_references(
     let mut references = HashMap::new();
     let mut remap = |path: &str| {
         let destination = entry.remap_existing_path(&folder, path)?;
-        references.insert(path.replace('\\', "/"), destination.clone());
+        let normalized = ProjectFilePath::new(path)
+            .map(|path| path.to_string())
+            .unwrap_or_else(|_| path.to_owned());
+        references.insert(normalized, destination.clone());
         Some(destination)
     };
     let (updated, root_edit) = if let Some(path) = remap(current.root_file()) {
@@ -256,12 +265,12 @@ impl RecordEdit {
     }
 }
 
-pub(super) fn checked_target(folder: &Path, relative: &str) -> io::Result<PathBuf> {
+pub(super) fn checked_target(folder: &Path, relative: &ProjectFilePath) -> io::Result<PathBuf> {
     let mut target = folder.to_owned();
-    let mut parts = relative.split('/').peekable();
-    while let Some(part) = parts.next() {
+    let parts = relative.components();
+    for (index, part) in parts.iter().enumerate() {
         target.push(part);
-        if parts.peek().is_some() {
+        if index + 1 < parts.len() {
             let info = target.symlink_metadata()?;
             if !info.is_dir() || is_link(&info) || !target.canonicalize()?.starts_with(folder) {
                 return Err(invalid_destination());
@@ -284,17 +293,28 @@ pub(super) fn check_entry(path: &Path, kind: ProjectEntryKind) -> io::Result<()>
 }
 
 pub(super) fn check_children(folder: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(folder)? {
-        let entry = entry?.path();
-        let info = entry.symlink_metadata()?;
-        if is_link(&info) || !(info.is_dir() || info.is_file()) {
+    // Iterative walk with an explicit depth cap: deeply nested folders are a
+    // visible error, never a stack overflow.
+    let mut pending = vec![(folder.to_path_buf(), 0usize)];
+    while let Some((folder, depth)) = pending.pop() {
+        if depth > MAX_PROJECT_FILE_DEPTH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Folder contains a link or unsupported entry",
+                "Folder is nested too deeply",
             ));
         }
-        if info.is_dir() {
-            check_children(&entry)?;
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?.path();
+            let info = entry.symlink_metadata()?;
+            if is_link(&info) || !(info.is_dir() || info.is_file()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Folder contains a link or unsupported entry",
+                ));
+            }
+            if info.is_dir() {
+                pending.push((entry, depth + 1));
+            }
         }
     }
     Ok(())
@@ -302,8 +322,8 @@ pub(super) fn check_children(folder: &Path) -> io::Result<()> {
 
 fn move_checked(
     folder: &Path,
-    source: &str,
-    destination: &str,
+    source: &ProjectFilePath,
+    destination: &ProjectFilePath,
     kind: ProjectEntryKind,
 ) -> io::Result<()> {
     let source = checked_target(folder, source)?;
@@ -585,6 +605,21 @@ mod tests {
             fs::read_to_string(folder.join("notes/paper.tex")).unwrap(),
             "Other draft"
         );
+    }
+
+    #[test]
+    fn check_children_rejects_folders_beyond_the_depth_cap() {
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let base = Path::new(&format!(r"\\?\{}", root.path().display())).to_path_buf();
+        #[cfg(not(windows))]
+        let base = root.path().to_path_buf();
+        let deep = base.join("a").join("a/".repeat(150));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.tex"), "Leaf").unwrap();
+        let error = check_children(&base.join("a")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(base.join("a")).unwrap();
     }
 }
 

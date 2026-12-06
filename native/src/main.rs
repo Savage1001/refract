@@ -20,7 +20,9 @@ use refract_native::versions::{
 use refract_native::workspace_layout::{
     Divider, Pane, PaneVisibility, WORKSPACE_HEADER_HEIGHT, WorkspaceLayout,
 };
-use refract_native::{Project, ProjectEntry, list_projects, project_tree, save_source};
+use refract_native::{
+    Project, ProjectEntry, ProjectFilePath, list_projects, project_tree, save_source,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -138,7 +140,7 @@ impl Toast {
 }
 
 struct SourceSave {
-    file: String,
+    file: ProjectFilePath,
     explicit: bool,
 }
 
@@ -227,23 +229,23 @@ struct Selection {
     tree: Option<io::Result<Vec<ProjectEntry>>>,
     file_thumbnails: FileThumbnails,
 
-    expanded_folders: HashSet<String>,
-    file_drag_rows: Rc<RefCell<HashMap<SharedString, file_move_view::EntryDropRow>>>,
+    expanded_folders: HashSet<ProjectFilePath>,
+    file_drag_rows: Rc<RefCell<HashMap<ProjectFilePath, file_move_view::EntryDropRow>>>,
     file_drag: Option<file_move_view::EntryDragMotion>,
     entry_landing: Option<(
         project_drag::DragLanding,
         gpui::Bounds<Pixels>,
-        SharedString,
+        ProjectFilePath,
     )>,
     file_order: file_move_view::FileOrder,
     entry_reorder: Option<file_move_view::EntryReorder>,
     sidebar_disclosure: SidebarDisclosure,
     sidebar_fade: LayoutFade,
     sidebar_slide: Cell<Option<SidebarSlide>>,
-    entry_action_focus: Option<(String, FocusHandle)>,
+    entry_action_focus: Option<(ProjectFilePath, FocusHandle)>,
     file_search: FileSearch,
     conversation: ConversationPane,
-    file: Option<String>,
+    file: Option<ProjectFilePath>,
     asset_preview: Option<AssetPreview>,
     tabs: Vec<FileTab>,
     tool: Option<WorkspaceTool>,
@@ -270,7 +272,7 @@ struct Selection {
 impl Selection {
     fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>) {
         if let Ok(entries) = &mut tree {
-            self.file_order.apply("", entries);
+            self.file_order.apply(&ProjectFilePath::ROOT, entries);
         }
         self.entry_reorder = None;
         self.sidebar_disclosure
@@ -281,7 +283,7 @@ impl Selection {
 }
 
 struct FileTab {
-    path: String,
+    path: ProjectFilePath,
     open_focus: FocusHandle,
     close_focus: FocusHandle,
     editor: Option<io::Result<EditorDocument>>,
@@ -296,7 +298,7 @@ struct EditorDocument {
 }
 
 enum Navigation {
-    CloseFile(String),
+    CloseFile(ProjectFilePath),
     Projects,
     CloseWindow,
     RestartForUpdate,
@@ -516,7 +518,9 @@ impl Library {
         self.project_menu = None;
         self.entry_menu = None;
         self.project_open_sequence = self.project_open_sequence.wrapping_add(1);
-        let file = project.root_file().replace('\\', "/");
+        let file = project
+            .root_path()
+            .unwrap_or_else(|| ProjectFilePath::new("main.tex").expect("valid fallback root"));
         if let Some(selection) = &mut self.selection {
             selection.file_thumbnails.clear(window);
             selection.conversation.clear_thumbnails(window);
@@ -594,7 +598,7 @@ impl Library {
         window.focus(&self.project_name_focus, cx);
     }
 
-    fn open_file(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file(&mut self, file: ProjectFilePath, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -704,7 +708,7 @@ impl Library {
                         Self::jump_to_comment(&editor.state, &comment, window, cx);
                 }
                 if let Some((target, word)) = selection.pending_source_jump.take()
-                    && target.file == file
+                    && target.file.as_str() == file.as_str()
                     && let Some(Ok(editor)) = tab.editor.as_ref()
                 {
                     Self::select_source_line(&editor.state, target.line, word.as_ref(), window, cx);
@@ -737,11 +741,11 @@ impl Library {
 
     fn watch_source(
         state: &Entity<EditorState>,
-        file: &str,
+        file: &ProjectFilePath,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        let file = file.to_owned();
+        let file = file.clone();
         cx.subscribe_in(
             state,
             window,
@@ -759,7 +763,7 @@ impl Library {
         )
     }
 
-    fn close_file(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_file(&mut self, file: &ProjectFilePath, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -772,7 +776,7 @@ impl Library {
             self.editor_views
                 .remember(&selection.project.id, tab.path, editor, cx);
         }
-        if selection.file.as_deref() == Some(file) {
+        if selection.file.as_deref() == Some(file.as_str()) {
             if let Some(last) = selection.tabs.last() {
                 let path = last.path.clone();
                 self.open_file(path, window, cx);
@@ -864,7 +868,7 @@ impl Library {
 
     fn toggle_folder(
         &mut self,
-        path: &SharedString,
+        path: &str,
         row_bottom: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -872,11 +876,18 @@ impl Library {
         let Some(selection) = &mut self.selection else {
             return;
         };
-        let expanded = !selection.expanded_folders.remove(path.as_ref());
-        if expanded {
-            selection.expanded_folders.insert(path.to_string());
+        let parsed = ProjectFilePath::new(path)
+            .ok()
+            .filter(|parsed| !parsed.is_root());
+        let mut expanded = false;
+        if let Some(parsed) = &parsed {
+            expanded = !selection.expanded_folders.remove(parsed);
+            if expanded {
+                selection.expanded_folders.insert(parsed.clone());
+            }
         }
-        let focus = selection.sidebar_disclosure.folder_focus(path, cx);
+        let shared = SharedString::from(path);
+        let focus = selection.sidebar_disclosure.folder_focus(&shared, cx);
         if !expanded && focus.children.contains_focused(window, cx) {
             window.focus(&focus.trigger, cx);
         }
@@ -884,7 +895,9 @@ impl Library {
         let limit = (scroll_bounds.bottom() - row_bottom).max(px(0.));
         let extent = if row_bottom > scroll_bounds.top()
             && let Some(Ok(entries)) = &selection.tree
-            && let Some(children) = folder_children(entries, path.as_ref())
+            && let Some(children) = parsed
+                .as_ref()
+                .and_then(|parsed| folder_children(entries, parsed))
         {
             visible_folder_extent(children, selection, limit, window)
         } else {
@@ -894,7 +907,7 @@ impl Library {
             .workspace_layout
             .sidebar_width(f32::from(window.viewport_size().width));
         selection.sidebar_disclosure.start(
-            DisclosureTarget::Folder(path.clone()),
+            DisclosureTarget::Folder(shared),
             &focus.trigger,
             SidebarGeometry::new(window, sidebar),
             extent,
@@ -905,12 +918,15 @@ impl Library {
         cx.notify();
     }
 
-    fn file_to_restore<'a>(&'a self, version: &Version, cx: &App) -> Option<&'a str> {
+    fn file_to_restore<'a>(&'a self, version: &Version, cx: &App) -> Option<&'a ProjectFilePath> {
         let selection = self.selection.as_ref()?;
-        let file = selection.file.as_deref()?;
+        let file = selection.file.as_ref()?;
         (self.project_writes_idle()
-            && !self.has_unsaved_changes(&Navigation::CloseFile(file.to_owned()), cx)
-            && version.files.iter().any(|name| name == file))
+            && !self.has_unsaved_changes(&Navigation::CloseFile(file.clone()), cx)
+            && version
+                .files
+                .iter()
+                .any(|name| name.as_str() == file.as_str()))
         .then_some(file)
     }
 
@@ -1036,11 +1052,15 @@ impl Library {
                             selection.comment_status = None;
                             library.preview_task = None;
                             if let Some(Ok(entries)) = &selection.tree {
-                                let root = selection.project.root_file().replace('\\', "/");
-                                reload_source = preferred_source(entries, &root).map(str::to_owned);
+                                let root = selection.project.root_path().unwrap_or_else(|| {
+                                    ProjectFilePath::new("main.tex")
+                                        .expect("valid fallback root")
+                                });
+                                reload_source =
+                                    preferred_source(entries, &root).cloned();
                             }
                             if let Some(path) = &reload_source {
-                                selection.expanded_folders.extend(path.match_indices('/').map(|(index, _)| path[..index].to_owned()));
+                                selection.expanded_folders.extend(path.ancestors());
                             }
                         }
                         Ok(None) => selection.build.invalidate(),
@@ -1103,7 +1123,13 @@ impl Library {
         }
     }
 
-    fn queue_save(&mut self, file: &str, explicit: bool, window: &Window, cx: &mut Context<Self>) {
+    fn queue_save(
+        &mut self,
+        file: &ProjectFilePath,
+        explicit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(selection) = &mut self.selection
             && selection.tabs.iter().any(|tab| {
                 tab.path == file
@@ -1128,7 +1154,7 @@ impl Library {
             queued.explicit |= explicit;
         } else {
             self.save_queue.push_back(SourceSave {
-                file: file.to_owned(),
+                file: file.clone(),
                 explicit,
             });
         }
@@ -1660,7 +1686,9 @@ impl Library {
         else {
             return;
         };
-        let file = comment.file.replace('\\', "/");
+        let Ok(file) = ProjectFilePath::new(&comment.file) else {
+            return;
+        };
         self.reveal_workspace_pane(Pane::Editor, window, cx);
         self.open_file(file.clone(), window, cx);
         let Some(selection) = &mut self.selection else {
@@ -3308,7 +3336,7 @@ impl Library {
                 .flex_shrink_0()
                 .min_h(px(48.)),
             selection,
-            SharedString::default(),
+            ProjectFilePath::ROOT,
             Some(true),
             root_names,
         );
@@ -3370,7 +3398,7 @@ impl Library {
     fn measure_file_drop_row(
         row: gpui::Stateful<gpui::Div>,
         selection: &Selection,
-        target: SharedString,
+        target: ProjectFilePath,
         folder_expanded: Option<bool>,
         child_names: Rc<[String]>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -3403,7 +3431,7 @@ impl Library {
         live: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let path = SharedString::from(entry.path.clone());
+        let path = SharedString::from(entry.path.as_str());
         let is_folder = entry.children.is_some();
         let expanded = selection.expanded_folders.contains(&entry.path);
         let active = selection.file.as_deref() == Some(entry.path.as_str());
@@ -3502,10 +3530,9 @@ impl Library {
             })
             .child(div().min_w(px(0.)).truncate().child(entry.name.clone()));
         let row = row.when_some(
-            selection
-                .file_drag
-                .as_ref()
-                .and_then(|drag| drag.highlight_opacity(&path, cx.background_executor().now())),
+            selection.file_drag.as_ref().and_then(|drag| {
+                drag.highlight_opacity(&entry.path, cx.background_executor().now())
+            }),
             |row, opacity| {
                 row.child(
                     div()
@@ -3522,22 +3549,23 @@ impl Library {
         );
         let row = if live {
             let row_bottom = Rc::new(Cell::<Pixels>::default());
-            let action_path = path.clone();
+            let action_path = entry.path.clone();
             let action_bottom = row_bottom.clone();
-            let activate =
-                move |library: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                    if is_folder {
-                        library.toggle_folder(&action_path, action_bottom.get(), window, cx);
-                    } else {
-                        library.reveal_workspace_pane(Pane::Editor, window, cx);
-                        library.open_file(action_path.to_string(), window, cx);
-                    }
-                };
+            let activate = move |library: &mut Self,
+                                 window: &mut Window,
+                                 cx: &mut Context<Self>| {
+                if is_folder {
+                    library.toggle_folder(action_path.as_str(), action_bottom.get(), window, cx);
+                } else {
+                    library.reveal_workspace_pane(Pane::Editor, window, cx);
+                    library.open_file(action_path.clone(), window, cx);
+                }
+            };
             let click = activate.clone();
             let drag = FileTreeDrag {
                 project: selection.project.id.clone(),
                 project_directory: selection.project_directory.clone(),
-                path: path.clone(),
+                path: entry.path.clone(),
                 preview: Rc::new(project_drag::ProjectDrag::for_entry(
                     entry,
                     thumbnail.cloned(),
@@ -3549,7 +3577,7 @@ impl Library {
             let row = Self::measure_file_drop_row(
                 row,
                 selection,
-                path.clone(),
+                entry.path.clone(),
                 is_folder.then_some(expanded),
                 entry
                     .children
@@ -3620,21 +3648,21 @@ impl Library {
                 selection
                     .file_drag
                     .as_ref()
-                    .filter(|drag| drag.source == path),
+                    .filter(|drag| drag.source.as_str() == path.as_ref()),
                 |node, drag| node.opacity(drag.source_opacity(cx.background_executor().now())),
             )
             .when_some(
                 selection
                     .entry_landing
                     .as_ref()
-                    .filter(|(_, _, target)| target == &path),
+                    .filter(|(_, _, target)| target == &entry.path),
                 |node, (motion, _, _)| node.opacity(motion.reveal(cx.background_executor().now())),
             )
             .when_some(
                 selection
                     .file_drag
                     .as_ref()
-                    .and_then(|drag| drag.offset(&path, cx.background_executor().now()))
+                    .and_then(|drag| drag.offset(&entry.path, cx.background_executor().now()))
                     .or_else(|| {
                         selection.entry_reorder.as_ref().and_then(|reorder| {
                             reorder.offset(&entry.path, cx.background_executor().now())
@@ -3985,7 +4013,7 @@ fn tool_heading(text: &'static str) -> impl gpui::IntoElement {
 struct FileTreeDrag {
     project: String,
     project_directory: PathBuf,
-    path: SharedString,
+    path: ProjectFilePath,
     preview: Rc<project_drag::ProjectDrag>,
     is_folder: bool,
 }
@@ -3997,21 +4025,17 @@ enum FileDropZone {
     After,
 }
 
-fn entry_parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _)| parent)
-}
-
 impl FileTreeDrag {
     fn drop_zone(
         &self,
-        target: &str,
+        target: &ProjectFilePath,
         folder_expanded: Option<bool>,
         bounds: gpui::Bounds<Pixels>,
         pointer: gpui::Point<Pixels>,
     ) -> Option<FileDropZone> {
-        if !target.is_empty()
-            && target != self.path.as_ref()
-            && entry_parent(target) == entry_parent(&self.path)
+        if !target.is_root()
+            && target != &self.path
+            && target.parent_str() == self.path.parent_str()
         {
             let edge = bounds.size.height * 0.25;
             if folder_expanded.is_none()
@@ -4031,11 +4055,11 @@ impl FileTreeDrag {
         .then_some(FileDropZone::Into)
     }
 
-    fn can_move_into(&self, target: &str, child_names: &[String]) -> bool {
+    fn can_move_into(&self, target: &ProjectFilePath, child_names: &[String]) -> bool {
         let Some(destination) = self.destination(target) else {
             return false;
         };
-        let name = destination.rsplit('/').next().unwrap_or(&destination);
+        let name = destination.name();
         if child_names.iter().any(|child| child == name) {
             return false;
         }
@@ -4051,22 +4075,20 @@ impl FileTreeDrag {
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
-    fn destination(&self, target: &str) -> Option<String> {
-        let source = self.path.as_ref();
-        let (parent, name) = source.rsplit_once('/').unwrap_or(("", source));
-        if parent == target
+    fn destination(&self, target: &ProjectFilePath) -> Option<ProjectFilePath> {
+        let source = &self.path;
+        let parent = source
+            .parent()
+            .unwrap_or_else(|| ProjectFilePath::ROOT.clone());
+        if parent == *target
             || target == source
             || target
                 .strip_prefix(source)
-                .is_some_and(|rest| rest.starts_with('/'))
+                .is_some_and(|rest| !rest.is_root())
         {
             return None;
         }
-        Some(if target.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{target}/{name}")
-        })
+        target.join_component(source.name()).ok()
     }
 }
 
@@ -4080,14 +4102,17 @@ fn file_tree_row_height(folder: bool, thumbnail: bool) -> Pixels {
     })
 }
 
-fn folder_children<'a>(entries: &'a [ProjectEntry], path: &str) -> Option<&'a [ProjectEntry]> {
+fn folder_children<'a>(
+    entries: &'a [ProjectEntry],
+    path: &ProjectFilePath,
+) -> Option<&'a [ProjectEntry]> {
     entries.iter().find_map(|entry| {
         let children = entry.children.as_deref()?;
-        if entry.path == path {
+        if entry.path == *path {
             Some(children)
         } else if path
             .strip_prefix(&entry.path)
-            .is_some_and(|rest| rest.starts_with('/'))
+            .is_some_and(|rest| !rest.is_root())
         {
             folder_children(children, path)
         } else {
@@ -4120,7 +4145,7 @@ fn visible_folder_extent(
     extent.min(limit)
 }
 
-fn collect_expanded_folders(entries: &[ProjectEntry], expanded: &mut HashSet<String>) {
+fn collect_expanded_folders(entries: &[ProjectEntry], expanded: &mut HashSet<ProjectFilePath>) {
     for entry in entries {
         if let Some(children) = &entry.children {
             expanded.insert(entry.path.clone());
@@ -4129,13 +4154,16 @@ fn collect_expanded_folders(entries: &[ProjectEntry], expanded: &mut HashSet<Str
     }
 }
 
-fn preferred_source<'a>(entries: &'a [ProjectEntry], preferred: &str) -> Option<&'a str> {
+fn preferred_source<'a>(
+    entries: &'a [ProjectEntry],
+    preferred: &ProjectFilePath,
+) -> Option<&'a ProjectFilePath> {
     let mut first = None;
     for entry in entries {
         let file = if let Some(children) = &entry.children {
             preferred_source(children, preferred)
         } else {
-            Some(entry.path.as_str())
+            Some(&entry.path)
         };
         if file == Some(preferred) {
             return file;
@@ -4646,8 +4674,12 @@ mod tests {
 
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                view.request_navigation(Navigation::CloseFile("main.tex".into()), window, cx);
-                view.open_file("main.tex".into(), window, cx);
+                view.request_navigation(
+                    Navigation::CloseFile(ProjectFilePath::new("main.tex").unwrap()),
+                    window,
+                    cx,
+                );
+                view.open_file(ProjectFilePath::new("main.tex").unwrap(), window, cx);
             });
         });
         cx.run_until_parked();
@@ -4744,7 +4776,7 @@ mod tests {
         });
         cx.update(|window, app| {
             library.update(app, |library, cx| {
-                library.open_file("notes.tex".into(), window, cx)
+                library.open_file(ProjectFilePath::new("notes.tex").unwrap(), window, cx)
             });
         });
         cx.run_until_parked();

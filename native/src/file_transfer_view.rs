@@ -1,14 +1,16 @@
 use super::{Library, Navigation, Palette};
 use gpui::{Context, KeyDownEvent, Window, div, prelude::*, px, rgb, svg};
 use gpui_component::{WindowExt, tooltip::Tooltip};
-use refract_native::{Project, download_project_file, export_project_zip, tex::save_compiled_pdf};
+use refract_native::{
+    Project, ProjectFilePath, download_project_file, export_project_zip, tex::save_compiled_pdf,
+};
 use std::{
     io,
     path::{Path, PathBuf},
 };
 
 enum Transfer {
-    File(String),
+    File(ProjectFilePath),
     Zip,
     Pdf(PathBuf),
 }
@@ -16,7 +18,7 @@ enum Transfer {
 impl Transfer {
     fn suggested_name(&self) -> &str {
         match self {
-            Self::File(path) => path.rsplit('/').next().unwrap_or(path),
+            Self::File(path) => path.name(),
             Self::Zip => "project.zip",
             Self::Pdf(_) => "main.pdf",
         }
@@ -87,7 +89,7 @@ impl Library {
 
     pub(super) fn download_file(
         &mut self,
-        path: String,
+        path: ProjectFilePath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -234,7 +236,7 @@ mod tests {
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.save_queue.push_back(crate::SourceSave {
-                    file: "main.tex".into(),
+                    file: ProjectFilePath::new("main.tex").unwrap(),
                     explicit: false,
                 });
                 view.start_file_transfer(Transfer::Zip, window, cx);

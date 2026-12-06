@@ -381,8 +381,13 @@ fn read_build_settings(dir: &Path, project: &Project) -> io::Result<BuildSetting
     if current.id != project.id {
         return Err(invalid("Project metadata changed"));
     }
+    let root_file = current
+        .root_path()
+        .filter(|path| !path.is_root())
+        .map(|path| path.to_string())
+        .ok_or_else(|| invalid("Invalid LaTeX root file"))?;
     Ok(BuildSettings {
-        root_file: current.root_file().replace('\\', "/"),
+        root_file,
         engine: current.latex_engine()?,
         draft_mode: current.draft_mode(),
     })

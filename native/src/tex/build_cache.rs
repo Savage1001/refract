@@ -198,7 +198,7 @@ pub(super) fn build_key(
         })
         .collect();
     environment.sort_unstable();
-    let entries = read_project_entries(dir, "").ok()?;
+    let entries = read_project_entries(dir, &crate::ProjectFilePath::ROOT).ok()?;
     let mut files = BTreeMap::new();
     let mut remaining = MAX_SOURCE_BYTES;
     read_sources(dir, &entries, &mut files, &mut remaining, cancel).ok()?;
@@ -248,7 +248,10 @@ fn read_sources(
         if before != file_stamp(&build_file(&path)?)? {
             return Err(invalid("A project input changed during verification"));
         }
-        files.insert(entry.path.clone(), (before, *hash.finalize().as_bytes()));
+        files.insert(
+            entry.path.to_string(),
+            (before, *hash.finalize().as_bytes()),
+        );
     }
     Ok(())
 }

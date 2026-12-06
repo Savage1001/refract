@@ -1,7 +1,7 @@
 use super::{Library, asset_image};
 use gpui::{Context, RenderImage, Task, Window};
 use refract_native::{
-    ProjectEntry,
+    ProjectEntry, ProjectFilePath,
     file_preview::{Preview, ThumbnailStamp, inspect_file},
 };
 use std::{collections::HashMap, sync::Arc};
@@ -10,7 +10,7 @@ const RASTER_SIDE: u32 = 64;
 
 #[derive(Default)]
 pub(super) struct FileThumbnails {
-    entries: HashMap<String, Thumbnail>,
+    entries: HashMap<ProjectFilePath, Thumbnail>,
     dirty: bool,
     scan: Option<Task<()>>,
 }
@@ -128,7 +128,7 @@ impl Library {
     }
 }
 
-fn collect_images(entries: &[ProjectEntry], requests: &mut Vec<(String, ThumbnailStamp)>) {
+fn collect_images(entries: &[ProjectEntry], requests: &mut Vec<(ProjectFilePath, ThumbnailStamp)>) {
     for entry in entries {
         if let Some(stamp) = entry.thumbnail_stamp {
             requests.push((entry.path.clone(), stamp));
