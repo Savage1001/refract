@@ -176,17 +176,15 @@ fn complete(target: &Path, distribution: &Distribution) -> bool {
         let Ok(file) = file.canonicalize() else {
             return false;
         };
-        if !file.starts_with(&canonical) || !file.is_file() {
-            return false;
-        }
+        let valid = file.starts_with(&canonical) && file.is_file();
         #[cfg(unix)]
-        if matches!(distribution.platform, Platform::Mac) {
+        if valid && matches!(distribution.platform, Platform::Mac) {
             use std::os::unix::fs::PermissionsExt;
             return file
                 .metadata()
                 .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0);
         }
-        true
+        valid
     })
 }
 

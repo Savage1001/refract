@@ -225,7 +225,7 @@ fn load_thumbnail(
         .as_bytes(0)
         .ok_or_else(|| io::Error::other("Empty PDF thumbnail"))?
         .to_vec();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let mut png = Vec::new();
