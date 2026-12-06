@@ -90,7 +90,8 @@ pub(super) fn selection(
     app: &App,
     chat_models: &HashMap<Provider, Entity<ModelPicker>>,
 ) -> Option<TitleModel> {
-    let root = projects.parent()?;
+    let profile = refract_native::profile_path::Profile::from_projects_dir(projects);
+    let root = profile.dir();
     let configured = TitleSettings::load(root);
     let kind = match &configured {
         Some(settings) => Provider::parse(&settings.provider).ok()?,

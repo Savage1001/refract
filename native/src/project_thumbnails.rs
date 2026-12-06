@@ -125,7 +125,8 @@ impl Library {
         };
         let projects = projects.clone();
         let root = self.projects_dir.clone();
-        let path = root.with_file_name(".refract-native-thumbnails.json");
+        let path = refract_native::profile_path::Profile::from_projects_dir(&root)
+            .project_thumbnails_file();
         let existing = self
             .thumbnails
             .loaded

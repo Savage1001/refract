@@ -43,11 +43,7 @@ impl Library {
     fn save_panes(&self, previous: PaneVisibility) {
         let current = self.workspace_layout.panes;
         if current != previous
-            && let Err(error) = current.save(
-                &self
-                    .projects_dir
-                    .with_file_name(".refract-native-workspace.json"),
-            )
+            && let Err(error) = current.save(&self.profile.workspace_layout_file())
         {
             eprintln!("Couldn’t save the visible workspace panes. {error}");
         }

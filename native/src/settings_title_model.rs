@@ -73,7 +73,7 @@ impl Controls {
                 let Some(controls) = &mut library.settings.title_controls else {
                     return;
                 };
-                let profile = &library.settings.profile;
+                let profile = library.settings.profile.dir();
                 controls.sources = result
                     .into_iter()
                     .map(|(provider, mode, models)| {
@@ -290,7 +290,7 @@ impl Library {
         let Some(controls) = &mut self.settings.title_controls else {
             return;
         };
-        let profile = &self.settings.profile;
+        let profile = self.settings.profile.dir();
         let result = match &selected {
             Some(settings) => settings.save(profile),
             None => TitleSettings::reset(profile),

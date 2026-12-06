@@ -1,8 +1,96 @@
 use std::{
-    fs,
+    env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+
+pub const LIBRARY_PREFERENCES_FILE: &str = ".refract-native-library.json";
+pub const OUTLINE_HEIGHT_FILE: &str = ".refract-native-outline-height";
+pub const PROJECT_FOLDERS_FILE: &str = ".refract-native-project-folders.json";
+pub const PROJECT_THUMBNAILS_FILE: &str = ".refract-native-thumbnails.json";
+pub const WINDOW_MAXIMIZED_FILE: &str = "window-maximized";
+pub const WORKSPACE_LAYOUT_FILE: &str = ".refract-native-workspace.json";
+
+/// A Refract configuration profile: the directory that contains `projects`
+/// plus the sibling dotfiles the app persists next to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    dir: PathBuf,
+}
+
+impl Profile {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// The profile directory itself.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn projects_dir(&self) -> PathBuf {
+        self.dir.join("projects")
+    }
+
+    /// Recover the profile from a `projects` directory path. This is the one
+    /// place that knows `projects` lives directly inside the profile.
+    pub fn from_projects_dir(projects_dir: &Path) -> Self {
+        Self::new(
+            projects_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| projects_dir.to_path_buf()),
+        )
+    }
+
+    /// Discover the active profile from the environment, mirroring the
+    /// historical `projects_dir` resolution.
+    pub fn discover() -> Option<Self> {
+        if let Some(profile) = env::var_os("REFRACT_DATA_DIR").filter(|path| !path.is_empty()) {
+            return Some(Self::new(PathBuf::from(profile)));
+        }
+        if cfg!(target_os = "windows") {
+            return env::var_os("APPDATA").map(|dir| Self::new(PathBuf::from(dir).join("Refract")));
+        }
+        let config_dir = if cfg!(target_os = "macos") {
+            env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+        } else {
+            env::var_os("XDG_CONFIG_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        };
+        config_dir.map(|dir| Self::new(unix_profile_dir(&dir)))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    pub fn library_preferences_file(&self) -> PathBuf {
+        self.file(LIBRARY_PREFERENCES_FILE)
+    }
+
+    pub fn outline_height_file(&self) -> PathBuf {
+        self.file(OUTLINE_HEIGHT_FILE)
+    }
+
+    pub fn project_folders_file(&self) -> PathBuf {
+        self.file(PROJECT_FOLDERS_FILE)
+    }
+
+    pub fn project_thumbnails_file(&self) -> PathBuf {
+        self.file(PROJECT_THUMBNAILS_FILE)
+    }
+
+    pub fn window_maximized_file(&self) -> PathBuf {
+        self.file(WINDOW_MAXIMIZED_FILE)
+    }
+
+    pub fn workspace_layout_file(&self) -> PathBuf {
+        self.file(WORKSPACE_LAYOUT_FILE)
+    }
+}
 
 /// Resolve the configuration directory used by current and earlier releases.
 /// Prefer the profile with projects and use the lowercase spelling for ties.
@@ -103,6 +191,26 @@ mod tests {
         fs::create_dir_all(alternate.join("projects/fixture")).unwrap();
         assert_eq!(preferred_profile(&default, &alternate), default);
         assert!(alternate.join("projects/fixture").is_dir());
+    }
+
+    #[test]
+    fn profile_paths_resolve_inside_the_profile_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::new(root.path());
+        assert_eq!(profile.projects_dir(), root.path().join("projects"));
+        assert_eq!(
+            profile.workspace_layout_file(),
+            root.path().join(WORKSPACE_LAYOUT_FILE)
+        );
+        assert_eq!(
+            profile.window_maximized_file(),
+            root.path().join(WINDOW_MAXIMIZED_FILE)
+        );
+        assert_eq!(Profile::from_projects_dir(&profile.projects_dir()), profile);
+        assert_eq!(
+            Profile::from_projects_dir(Path::new("projects")).dir(),
+            Path::new("")
+        );
     }
 
     #[test]

@@ -50,7 +50,7 @@ pub(super) struct ProjectFolders {
 
 impl ProjectFolders {
     fn path(projects: &Path) -> PathBuf {
-        projects.with_file_name(".refract-native-project-folders.json")
+        refract_native::profile_path::Profile::from_projects_dir(projects).project_folders_file()
     }
 
     pub(super) fn read(projects: &Path) -> Self {

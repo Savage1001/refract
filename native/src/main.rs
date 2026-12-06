@@ -12,6 +12,7 @@ use gpui_component::{
     scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode},
 };
 use refract_native::comments::{Comment, read_comments};
+use refract_native::profile_path::Profile;
 use refract_native::project_catalog::matches_query;
 use refract_native::versions::{
     Version, list_versions, recover_startup_projects, restore_project_version,
@@ -24,8 +25,8 @@ use refract_native::{Project, ProjectEntry, list_projects, project_tree, save_so
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    env, fs, io,
-    path::{Path, PathBuf},
+    fs, io,
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -150,6 +151,7 @@ const PROJECT_ACTIONS_GAP: f32 = 16.;
 
 struct Library {
     projects_dir: PathBuf,
+    profile: Profile,
     projects: Option<io::Result<Vec<Project>>>,
     project_query: Entity<InputState>,
     project_scroll: ScrollHandle,
@@ -341,11 +343,8 @@ impl Library {
             let _ = library.update_in(cx, |library, window, cx| {
                 library.catalog.reload_preferences(window, cx);
                 library.outline.reload_height();
-                library.workspace_layout.panes = PaneVisibility::read(
-                    &library
-                        .projects_dir
-                        .with_file_name(".refract-native-workspace.json"),
-                );
+                library.workspace_layout.panes =
+                    PaneVisibility::read(&library.profile.workspace_layout_file());
                 library.set_projects(projects, cx);
                 if !recovery_warnings.is_empty() {
                     for warning in &recovery_warnings {
@@ -423,11 +422,12 @@ impl Library {
         });
         let catalog = ProjectCatalogView::new(&projects_dir, window, cx);
         let settings = SettingsView::new(&projects_dir, window, cx);
-        let workspace_layout = WorkspaceLayout::new(PaneVisibility::read(
-            &projects_dir.with_file_name(".refract-native-workspace.json"),
-        ));
+        let profile = Profile::from_projects_dir(&projects_dir);
+        let workspace_layout =
+            WorkspaceLayout::new(PaneVisibility::read(&profile.workspace_layout_file()));
         Self {
             projects_dir,
+            profile,
             projects: None,
             project_query,
             project_scroll: ScrollHandle::new(),
@@ -1637,8 +1637,7 @@ impl Library {
             }
         }
         if navigation.exits() {
-            let profile = self.projects_dir.parent().unwrap_or(&self.projects_dir);
-            if let Err(error) = save_window_maximized(profile, window.is_maximized()) {
+            if let Err(error) = save_window_maximized(&self.profile, window.is_maximized()) {
                 eprintln!("Couldn't save the Refract window state: {error}");
             }
         }
@@ -4146,22 +4145,7 @@ fn preferred_source<'a>(entries: &'a [ProjectEntry], preferred: &str) -> Option<
 }
 
 fn projects_dir() -> Option<PathBuf> {
-    if let Some(profile) = env::var_os("REFRACT_DATA_DIR").filter(|path| !path.is_empty()) {
-        return Some(PathBuf::from(profile).join("projects"));
-    }
-    if cfg!(target_os = "windows") {
-        return env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("Refract").join("projects"));
-    }
-    let config_dir = if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-    } else {
-        env::var_os("XDG_CONFIG_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-    };
-    config_dir.map(|dir| refract_native::profile_path::unix_profile_dir(&dir).join("projects"))
+    Profile::discover().map(|profile| profile.projects_dir())
 }
 
 fn initialize_app(cx: &mut App) {
@@ -4199,24 +4183,28 @@ fn quit_when_last_window_closes(cx: &mut App, instance: instance::Instance) {
     .detach();
 }
 
-fn window_maximized_path(profile: &Path) -> PathBuf {
-    profile.join("window-maximized")
-}
-
-fn save_window_maximized(profile: &Path, maximized: bool) -> io::Result<()> {
-    let path = window_maximized_path(profile);
+fn save_window_maximized(profile: &Profile, maximized: bool) -> io::Result<()> {
+    let path = profile.window_maximized_file();
     if maximized {
-        fs::File::create(path)?;
+        fs::create_dir_all(profile.dir())?;
+        let stage = tempfile::NamedTempFile::new_in(profile.dir())?;
+        stage.as_file().sync_all()?;
+        stage
+            .persist(&path)
+            .map(|_| ())
+            .map_err(|error| error.error)
     } else if let Err(error) = fs::remove_file(path) {
         if error.kind() != io::ErrorKind::NotFound {
             return Err(error);
         }
+        Ok(())
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
-fn initial_window_bounds(profile: &Path, bounds: Bounds<Pixels>) -> WindowBounds {
-    if window_maximized_path(profile).is_file() {
+fn initial_window_bounds(profile: &Profile, bounds: Bounds<Pixels>) -> WindowBounds {
+    if profile.window_maximized_file().is_file() {
         WindowBounds::Maximized(bounds)
     } else {
         WindowBounds::Windowed(bounds)
@@ -4225,7 +4213,7 @@ fn initial_window_bounds(profile: &Path, bounds: Bounds<Pixels>) -> WindowBounds
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos")) {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos")) {
         return macos_capture::run();
     }
     let projects_dir = projects_dir().ok_or_else(|| {
@@ -4234,8 +4222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Couldn’t locate the Refract profile. Set REFRACT_DATA_DIR to its folder.",
         )
     })?;
-    let Some(instance) = instance::Instance::claim(projects_dir.parent().unwrap_or(&projects_dir))?
-    else {
+    let profile = Profile::from_projects_dir(&projects_dir);
+    let Some(instance) = instance::Instance::claim(profile.dir())? else {
         return Ok(());
     };
     let activations = instance.activations();
@@ -4246,10 +4234,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         desktop_motion::watch(cx);
         quit_when_last_window_closes(cx, instance);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let profile = projects_dir.parent().unwrap_or(&projects_dir);
+        let profile = Profile::from_projects_dir(&projects_dir);
         let window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(initial_window_bounds(profile, bounds)),
+                window_bounds: Some(initial_window_bounds(&profile, bounds)),
                 #[cfg(windows)]
                 titlebar: Some(window_chrome::titlebar_options()),
                 #[cfg(target_os = "linux")]
@@ -4314,17 +4302,17 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.)));
         assert!(matches!(
-            initial_window_bounds(profile.path(), bounds),
+            initial_window_bounds(&Profile::new(profile.path()), bounds),
             WindowBounds::Windowed(_)
         ));
-        save_window_maximized(profile.path(), true).unwrap();
+        save_window_maximized(&Profile::new(profile.path()), true).unwrap();
         assert!(matches!(
-            initial_window_bounds(profile.path(), bounds),
+            initial_window_bounds(&Profile::new(profile.path()), bounds),
             WindowBounds::Maximized(_)
         ));
-        save_window_maximized(profile.path(), false).unwrap();
+        save_window_maximized(&Profile::new(profile.path()), false).unwrap();
         assert!(matches!(
-            initial_window_bounds(profile.path(), bounds),
+            initial_window_bounds(&Profile::new(profile.path()), bounds),
             WindowBounds::Windowed(_)
         ));
     }

@@ -15,12 +15,13 @@ use gpui_component::{
     select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState},
     tooltip::Tooltip,
 };
+use refract_native::profile_path::Profile;
 use refract_native::updates::{
     CHECK_INTERVAL, DesktopUpdater, PreparedUpdate, UpdateTrack, installed_version,
 };
 use std::{
     cell::{Cell, RefCell},
-    path::{Path, PathBuf},
+    path::Path,
     rc::Rc,
     sync::{
         Arc,
@@ -59,7 +60,7 @@ impl SelectItem for TrackChoice {
 }
 
 pub(super) struct SettingsView {
-    pub(crate) profile: PathBuf,
+    pub(crate) profile: Profile,
     pub(crate) title_controls: Option<title_model::Controls>,
     pub(super) account: AccountControls,
     track: UpdateTrack,
@@ -219,8 +220,8 @@ impl Drop for UpdateWork {
 
 impl SettingsView {
     pub(super) fn new(projects_dir: &Path, window: &mut Window, cx: &mut Context<Library>) -> Self {
-        let profile = projects_dir.parent().unwrap_or(projects_dir).to_path_buf();
-        let track = UpdateTrack::load(&profile);
+        let profile = Profile::from_projects_dir(projects_dir);
+        let track = UpdateTrack::load(profile.dir());
         let selector = cx.new(|cx| {
             let options = vec![
                 TrackChoice(UpdateTrack::Stable),
@@ -235,8 +236,8 @@ impl SettingsView {
                 library.change_update_track(*track, window, cx);
             }
         });
-        let updater = DesktopUpdater::installed(&profile);
-        let account = AccountControls::new(&profile, window, cx);
+        let updater = DesktopUpdater::installed(profile.dir());
+        let account = AccountControls::new(profile.dir(), window, cx);
         let message = if updater.is_some() {
             "Updates are checked every 10 minutes."
         } else {
@@ -546,7 +547,7 @@ impl Library {
         self.dismiss_project_menu(cx);
         self.refresh_account_settings(window, cx);
         self.settings.title_controls = Some(title_model::Controls::open(
-            self.settings.profile.clone(),
+            self.settings.profile.dir().to_path_buf(),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             self.settings.account.service(),
             window,
@@ -609,7 +610,7 @@ impl Library {
         let profile = self.settings.profile.clone();
         let operation = cx
             .background_executor()
-            .spawn(async move { track.save(&profile) });
+            .spawn(async move { track.save(profile.dir()) });
         self.settings.error = None;
         self.settings.save = Some(cx.spawn_in(window, async move |library, cx| {
             let result = operation.await;
