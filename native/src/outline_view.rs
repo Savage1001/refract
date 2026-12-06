@@ -100,7 +100,8 @@ impl Render for OutlineDrag {
 
 impl OutlinePane {
     pub(super) fn new(projects: &Path, cx: &App) -> Self {
-        let preferences = projects.with_file_name(".refract-native-outline-height");
+        let preferences = refract_native::profile_path::Profile::from_projects_dir(projects)
+            .outline_height_file();
         Self {
             expanded: true,
             height: read_height(&preferences),
@@ -723,7 +724,10 @@ mod tests {
         let shorter = cx.debug_bounds("outline-list").unwrap().size.height;
         assert!(shorter <= initial - px(90.));
         assert_eq!(
-            read_height(&projects.with_file_name(".refract-native-outline-height")),
+            read_height(
+                &refract_native::profile_path::Profile::from_projects_dir(&projects)
+                    .outline_height_file()
+            ),
             Some(shorter)
         );
         let divider = cx.debug_bounds("outline-resize").unwrap().center();

@@ -201,7 +201,7 @@ impl Library {
             let _ = library.update_in(cx, |library, window, cx| {
                 library.project_library_task = None;
                 let focus = restored.map(|(index, record, result, projects)| {
-                    library.set_projects(projects, cx);
+                    library.set_projects(projects, window, cx);
                     (index, record, result)
                 });
                 if library

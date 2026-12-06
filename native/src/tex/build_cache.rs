@@ -1,7 +1,7 @@
 use super::{
-    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, ReferenceFiles, build_file,
-    check_preview_cancel, invalid, recorded_pass, recorder_path, uses_previous_page_count,
-    write_transfer,
+    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, MAX_SNAPSHOT_PDF_BYTES,
+    ReferenceFiles, build_file, check_preview_cancel, invalid, recorded_pass, recorder_path,
+    uses_previous_page_count, write_transfer,
 };
 use crate::{ProjectEntry, read_project_entries, source_path};
 use serde::{Deserialize, Serialize};
@@ -380,6 +380,7 @@ fn dependencies(
 }
 
 fn content_hash(file: &mut File, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
+    let mut remaining = MAX_SNAPSHOT_PDF_BYTES;
     let mut hash = blake3::Hasher::new();
     let mut chunk = [0; 64 * 1024];
     loop {
@@ -388,6 +389,9 @@ fn content_hash(file: &mut File, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
         if bytes == 0 {
             break;
         }
+        remaining = remaining
+            .checked_sub(bytes as u64)
+            .ok_or_else(|| invalid("The compiled PDF is too large to cache"))?;
         hash.update(&chunk[..bytes]);
     }
     Ok(*hash.finalize().as_bytes())
@@ -419,6 +423,11 @@ fn bibliography_dependencies(
     }
     // BibTeX: the aux names \bibdata files and the \bibstyle style.
     let aux = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
+    // BibTeX recursively reads included aux files. The top-level file is
+    // insufficient to verify the complete bibliography input set.
+    if aux.contains(r"\@input") {
+        return Err(unverifiable());
+    }
     let mut names = Vec::new();
     for value in braced_values(&aux, "bibdata") {
         names.extend(
@@ -439,7 +448,11 @@ fn bibliography_dependencies(
             .ok_or_else(unverifiable)?;
         paths.insert(resolved);
     }
-    for style in braced_values(&aux, "bibstyle") {
+    let styles = braced_values(&aux, "bibstyle");
+    if styles.len() != 1 || env::var_os("BSTINPUTS").is_some_and(|value| !value.is_empty()) {
+        return Err(unverifiable());
+    }
+    for style in styles {
         let resolved = resolve_bibliography_input(dir, output, executable, &style, &[".bst"], true)
             .ok_or_else(unverifiable)?;
         paths.insert(resolved);
@@ -530,13 +543,12 @@ fn resolve_bibliography_input(
     } else {
         vec![dir.to_path_buf(), output.to_path_buf()]
     };
-    for base in &bases {
-        for variant in &variants {
-            let candidate = base.join(variant);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+    let mut direct = bases
+        .iter()
+        .flat_map(|base| variants.iter().map(move |variant| base.join(variant)))
+        .filter(|candidate| candidate.is_file());
+    if let Some(candidate) = direct.next() {
+        return direct.next().is_none().then_some(candidate);
     }
     // BIBINPUTS includes the project directory recursively (dir//), so a
     // bare name may live in a nested folder. Accept only a unique match.
@@ -684,6 +696,7 @@ fn file_stamp(file: &File) -> io::Result<FileStamp> {
 mod tests {
     use super::*;
     use crate::tex::LatexEngine;
+    use std::fs;
 
     #[test]
     fn tracks_windir_home_and_locale_variables() {
@@ -737,6 +750,30 @@ mod tests {
         let changed = fingerprint(&key(r"D:\WinNT"), &dependencies).unwrap();
         assert_eq!(before, same);
         assert_ne!(before, changed);
+    }
+
+    #[test]
+    fn refuses_to_cache_a_partial_bibtex_input_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("build");
+        fs::create_dir(&output).unwrap();
+        fs::write(dir.path().join("references.bib"), "").unwrap();
+        fs::write(output.join("plain.bst"), "").unwrap();
+        fs::write(
+            output.join("main.aux"),
+            r"\bibdata{references}\bibstyle{plain}\@input{chapter.aux}",
+        )
+        .unwrap();
+        assert!(
+            bibliography_dependencies(
+                dir.path(),
+                &output,
+                Path::new("pdflatex"),
+                false,
+                &mut BTreeSet::new(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

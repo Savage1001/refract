@@ -256,7 +256,7 @@ impl Library {
             let (imported, projects) = import.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.project_library_task = None;
-                library.set_projects(projects, cx);
+                library.set_projects(projects, window, cx);
                 match imported {
                     Ok(project)
                         if library.selection.is_none()
