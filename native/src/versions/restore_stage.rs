@@ -4,6 +4,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Metadata},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -49,6 +50,8 @@ struct RestoreRecord {
     /// rather than rolling the whole project back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     single_file: Option<SingleFileRestore>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rollback_comment_paths: BTreeSet<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -96,6 +99,7 @@ impl RestoreJournal {
                 comments,
                 single_file: single_file
                     .map(|(file, target_id)| SingleFileRestore { file, target_id }),
+                rollback_comment_paths: BTreeSet::new(),
             },
             finished: false,
         };
@@ -142,6 +146,10 @@ impl RestoreJournal {
             || record.single_file.as_ref().is_some_and(|single| {
                 !valid_version_path(&single.file) || !is_project_id(&single.target_id)
             })
+            || record
+                .rollback_comment_paths
+                .iter()
+                .any(|file| !valid_version_path(file))
             || record.comments.as_ref().is_some_and(|comments| {
                 !valid_sidecar_name(&comments.original, COMMENTS_ORIGINAL_PREFIX)
                     || !valid_sidecar_name(&comments.staged, COMMENTS_STAGED_PREFIX)
@@ -179,6 +187,19 @@ impl RestoreJournal {
             read_local_file(folder, &folder.join(&comments.original), MANIFEST_LIMIT)?,
             read_local_file(folder, &folder.join(&comments.staged), MANIFEST_LIMIT)?,
         )))
+    }
+
+    pub(super) fn record_rollback_comment_paths(
+        &mut self,
+        folder: &Path,
+        affected: BTreeSet<String>,
+    ) -> io::Result<&BTreeSet<String>> {
+        let old_len = self.record.rollback_comment_paths.len();
+        self.record.rollback_comment_paths.extend(affected);
+        if self.record.rollback_comment_paths.len() != old_len {
+            self.write(folder, false)?;
+        }
+        Ok(&self.record.rollback_comment_paths)
     }
 
     pub(super) fn stage(

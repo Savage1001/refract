@@ -98,23 +98,29 @@ pub fn recover_project_restore(
     if journal.single_file().is_some() {
         return recover_single_file_restore(projects_dir, &folder, &mut journal).map(Some);
     }
-    // Settle comments before rolling any files back, so unreadable journaled
-    // copies fail recovery before mutation. Settling is idempotent: if a
-    // later recovery retries, the live comments already match the side
-    // selected here. Only paths the rollback actually changes can make
-    // diverged anchors stale.
-    let comment_warning = if journal.comments_pending() {
+    let target = ArchivedProject::open(&folder, journal.recovery_id())?;
+    let comment_recovery = if let Some((original, staged)) = journal.read_comments(&folder)? {
+        // Validate the copies and remember affected paths before changing
+        // any files. A retry may find that some paths already rolled back.
+        comments::commented_files(&original)?;
+        comments::commented_files(&staged)?;
         let affected = paths_changed_from_version(&folder, journal.recovery_id())?;
-        settle_whole_project_comments(&folder, &journal, &affected)?
+        let affected = journal
+            .record_rollback_comment_paths(&folder, affected)?
+            .clone();
+        Some((original, staged, affected))
     } else {
         None
     };
-    let target = ArchivedProject::open(&folder, journal.recovery_id())?;
     let current = read_metadata(&folder)?.1;
     let before = snapshot_project(projects_dir, &current)?;
     let mut restored =
         complete_restore(projects_dir, &folder, &before, target, &mut journal, true)?;
-    restored.comment_warning = comment_warning;
+    if let Some((original, staged, affected)) = comment_recovery {
+        restored.comment_warning =
+            settle_journaled_comments(&folder, &original, &staged, false, &affected)?;
+        restored.cleanup_pending = journal.finish(&folder)?;
+    }
     Ok(Some(restored))
 }
 
@@ -179,10 +185,8 @@ fn complete_restore(
         });
     match apply {
         Ok(project) => {
-            // A fresh restore with journaled comments defers finishing the
-            // journal to the caller, after the comments themselves persist,
-            // so a crash in between is recoverable on the next open.
-            let cleanup_pending = if !recovering && journal.comments_pending() {
+            // Keep the journal until the caller has settled the comments.
+            let cleanup_pending = if journal.comments_pending() {
                 0
             } else {
                 journal.finish(folder)?
@@ -223,17 +227,6 @@ fn complete_restore(
             }
         }
     }
-}
-
-fn settle_whole_project_comments(
-    folder: &Path,
-    journal: &RestoreJournal,
-    orphan_files: &BTreeSet<String>,
-) -> io::Result<Option<String>> {
-    let Some((original, staged)) = journal.read_comments(folder)? else {
-        return Ok(None);
-    };
-    settle_journaled_comments(folder, &original, &staged, false, orphan_files)
 }
 
 /// Project paths whose live content differs from the given version: paths
@@ -1163,6 +1156,16 @@ mod tests {
             // they were not. Either way the journal remains next open.
             if persisted {
                 staged.persist(&comments_path).unwrap();
+                // The rollback needs this path as a file. A directory with
+                // hidden content blocks it and must leave live anchors alone.
+                let blocker = fixture.folder.join("paper.tex");
+                fs::create_dir(&blocker).unwrap();
+                fs::write(blocker.join(".keep"), "Private").unwrap();
+                let live_comments = fs::read(&comments_path).unwrap();
+                assert!(recover_project_restore(fixture.root.path(), &fixture.current).is_err());
+                assert_eq!(fs::read(&comments_path).unwrap(), live_comments);
+                fs::remove_file(blocker.join(".keep")).unwrap();
+                fs::remove_dir(blocker).unwrap();
             }
             drop(journal);
             let recovered = recover_project_restore(fixture.root.path(), &fixture.current)
@@ -1291,6 +1294,19 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+
+        // Interrupt recovery after the files roll back and before comments
+        // settle. On retry, the live tree no longer reveals the changed paths.
+        let mut journal = RestoreJournal::read(&folder).unwrap().unwrap();
+        let affected = paths_changed_from_version(&folder, journal.recovery_id()).unwrap();
+        journal
+            .record_rollback_comment_paths(&folder, affected)
+            .unwrap();
+        let current = read_metadata(&folder).unwrap().1;
+        let partial = snapshot_project(root.path(), &current).unwrap();
+        let rollback = ArchivedProject::open(&folder, journal.recovery_id()).unwrap();
+        complete_restore(root.path(), &folder, &partial, rollback, &mut journal, true).unwrap();
+        drop(journal);
 
         let recovered = recover_project_restore(root.path(), &project)
             .unwrap()
