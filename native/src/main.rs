@@ -14,8 +14,8 @@ use gpui_component::{
 use refract_native::comments::{Comment, read_comments};
 use refract_native::project_catalog::matches_query;
 use refract_native::versions::{
-    Version, list_versions, recover_project_restore, restore_project_version, restore_version_file,
-    retry_retained_restore_stages, snapshot_project,
+    Version, list_versions, recover_startup_projects, restore_project_version,
+    restore_version_file, retry_retained_restore_stages, snapshot_project,
 };
 use refract_native::workspace_layout::{
     Divider, Pane, PaneVisibility, WORKSPACE_HEADER_HEIGHT, WorkspaceLayout,
@@ -330,16 +330,14 @@ impl Library {
                     error.kind()
                 );
             }
-            let mut projects = list_projects(&path)?;
-            for project in &mut projects {
-                if let Some(recovered) = recover_project_restore(&path, project)? {
-                    *project = recovered.project;
-                }
-            }
-            Ok(projects)
+            let projects = list_projects(&path)?;
+            Ok(recover_startup_projects(&path, projects))
         });
         cx.spawn_in(window, async move |library, cx| {
-            let projects = load.await;
+            let (projects, recovery_warnings) = match load.await {
+                Ok(recovery) => (Ok(recovery.projects), recovery.warnings),
+                Err(error) => (Err(error), Vec::new()),
+            };
             let _ = library.update_in(cx, |library, window, cx| {
                 library.catalog.reload_preferences(window, cx);
                 library.outline.reload_height();
@@ -349,6 +347,21 @@ impl Library {
                         .with_file_name(".refract-native-workspace.json"),
                 );
                 library.set_projects(projects, cx);
+                if !recovery_warnings.is_empty() {
+                    for warning in &recovery_warnings {
+                        eprintln!("{warning}");
+                    }
+                    let message = if recovery_warnings.len() == 1 {
+                        recovery_warnings.into_iter().next().expect("one warning")
+                    } else {
+                        format!(
+                            "{} interrupted restores needed attention at startup: {}",
+                            recovery_warnings.len(),
+                            recovery_warnings.join(" ")
+                        )
+                    };
+                    library.show_toast(message, true, window, cx);
+                }
                 library.resume_navigation(window, cx);
                 cx.notify();
             });
