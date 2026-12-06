@@ -841,7 +841,18 @@ fn snapshot_project_inner(
             .is_ok_and(|info| info.is_file())
         && (!verify_existing || open_version(&folder, &latest.id).is_ok())
     {
-        return Ok((latest.clone(), RetentionOutcome::default()));
+        // Even a deduplicated snapshot runs retention (unless this is a
+        // restore backup): history already over the limit — legacy
+        // projects, or excess accumulated while pruning paused under a
+        // restore journal — would otherwise never prune until the next
+        // distinct edit. `retention_pass` pauses under an active journal
+        // and is best-effort, so this cannot fail the snapshot.
+        let outcome = if verify_existing {
+            RetentionOutcome::default()
+        } else {
+            retention_pass(&folder, crate::retention::VERSION_HISTORY_LIMIT)
+        };
+        return Ok((latest.clone(), outcome));
     }
     let sequence = versions
         .first()
@@ -901,12 +912,11 @@ fn snapshot_project_inner(
         let _ = fs::remove_file(&target);
         return Err(error.error);
     }
-    // Retention (RF-043) runs only here: after a brand-new version was
-    // published by an ordinary snapshot. Publishing is the only moment
-    // history grows, so this choke point bounds it without mutating on
-    // read/list paths, and the deduplicated and restore-backup returns
-    // above never prune. `retention_pass` itself refuses to run while a
-    // restore journal is active and never fails the snapshot.
+    // Retention (RF-043) runs here after a brand-new version was
+    // published, and on the deduplicated return above: ordinary snapshot
+    // paths only, never restore backups, never on read/list paths.
+    // `retention_pass` itself refuses to run while a restore journal is
+    // active and never fails the snapshot.
     let outcome = if verify_existing {
         RetentionOutcome::default()
     } else {
@@ -1020,11 +1030,12 @@ fn remove_verified_file(path: &Path) -> bool {
 /// no manifest to verify an orphan against, deletion requires all of:
 /// the `{uuid}.zip` naming pattern inside `.refract-versions`, no
 /// manifest file for that ID, no journal/cleanup reference, a verified
-/// regular non-linked file, and a modification time strictly older than
-/// the newest manifest in the same folder. That last guard is what makes
-/// the pass safe against a publish in flight in another process: its
-/// archive is always newer than the last completed manifest. A folder
-/// with no manifests at all collects nothing.
+/// regular non-linked file, a modification time strictly older than the
+/// newest manifest in the same folder, and an age of at least
+/// `retention::ORPHAN_ARCHIVE_MIN_AGE`. The age grace covers a concurrent
+/// publisher whose archive predates another publisher's manifest but
+/// whose own manifest has not landed yet. A folder with no manifests at
+/// all collects nothing.
 fn collect_orphan_archives(folder: &Path, referenced: &BTreeSet<String>) -> usize {
     let Ok(versions_dir) = version_folder(folder, false) else {
         return 0;
@@ -1057,6 +1068,11 @@ fn collect_orphan_archives(folder: &Path, referenced: &BTreeSet<String>) -> usiz
     let Some(newest_manifest) = newest_manifest else {
         return 0;
     };
+    let Some(grace_cutoff) =
+        SystemTime::now().checked_sub(crate::retention::ORPHAN_ARCHIVE_MIN_AGE)
+    else {
+        return 0;
+    };
     let mut removed = 0;
     for name in &names {
         let Some(id) = name
@@ -1083,7 +1099,7 @@ fn collect_orphan_archives(folder: &Path, referenced: &BTreeSet<String>) -> usiz
         let Ok(modified) = first.modified() else {
             continue;
         };
-        if modified >= newest_manifest {
+        if modified >= newest_manifest || modified > grace_cutoff {
             continue;
         }
         let Ok(second) = checked_info(&path) else {
@@ -1894,6 +1910,57 @@ mod tests {
     }
 
     #[test]
+    fn deduplicated_snapshot_prunes_excess_accumulated_while_journal_blocked() {
+        let limit = crate::retention::VERSION_HISTORY_LIMIT;
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().canonicalize().unwrap().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join(".refract.json"),
+            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+        )
+        .unwrap();
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+        // An active restore journal pauses retention while history grows
+        // past the limit.
+        let journal = folder.join(".refract-restore-journal.json");
+        fs::write(&journal, "{}").unwrap();
+        let mut latest = None;
+        for index in 0..limit + 3 {
+            fs::write(folder.join("main.tex"), format!("content {index}\n")).unwrap();
+            latest = Some(snapshot_project(root.path(), &project).unwrap());
+        }
+        let latest = latest.unwrap();
+        assert_eq!(
+            list_versions(root.path(), &project).unwrap().len(),
+            limit + 3
+        );
+        fs::remove_file(&journal).unwrap();
+        let orphan_id = "66666666-6666-6666-6666-666666666666";
+        let orphan = folder
+            .join(".refract-versions")
+            .join(format!("{orphan_id}.zip"));
+        fs::write(&orphan, b"stale").unwrap();
+        File::options()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+
+        // Content is unchanged, so this snapshot deduplicates — yet it
+        // must still prune the accumulated excess and collect the orphan.
+        let (version, outcome) = snapshot_project_with_retention(root.path(), &project).unwrap();
+
+        assert_eq!(version.id, latest.id);
+        assert_eq!(outcome.pruned_versions, 3);
+        assert_eq!(outcome.removed_orphan_archives, 1);
+        assert_eq!(list_versions(root.path(), &project).unwrap().len(), limit);
+        assert!(!orphan.exists());
+    }
+
+    #[test]
     fn cleanup_references_exempt_old_versions_and_an_active_journal_blocks_pruning() {
         let (_root, folder, _project, versions) = retention_project(6);
         // A retained cleanup stage still needs its target and
@@ -2000,6 +2067,12 @@ mod tests {
         let fresh = versions_dir.join(format!("{fresh_id}.zip"));
         fs::write(&fresh, b"fresh orphan").unwrap();
         backdate(&fresh, 3600);
+        // Older than the newest manifest but younger than the 60-second
+        // grace: preserved for a concurrent publisher still in flight.
+        let young_id = "12345678-1234-1234-1234-123456789abc";
+        let young = versions_dir.join(format!("{young_id}.zip"));
+        fs::write(&young, b"young orphan").unwrap();
+        backdate(&young, -30);
         // Not snapshot archives at all: preserved whatever their age.
         let odd = versions_dir.join("notes.zip");
         fs::write(&odd, b"keep me").unwrap();
@@ -2012,6 +2085,7 @@ mod tests {
         assert_eq!(outcome.removed_orphan_archives, 1);
         assert!(!stale.exists());
         assert!(fresh.exists());
+        assert!(young.exists());
         assert!(odd.exists());
         assert!(odd_dir.is_dir());
         let listed = list_versions(root.path(), &project).unwrap();

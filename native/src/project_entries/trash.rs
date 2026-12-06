@@ -179,11 +179,22 @@ fn expire_entry(trash: &Path, record: &DeletedEntry, expected_bytes: &[u8]) -> i
         ProjectEntryKind::File => fs::remove_file(&source)?,
         ProjectEntryKind::Folder => fs::remove_dir_all(&source)?,
     }
-    remove_matching_record(
-        trash,
-        &trash.join(format!("{}.json", record.id)),
-        expected_bytes,
-    );
+    // Remove the verified record, propagating failure (mirroring
+    // deleted-project expiry): silently keeping it would leave an
+    // invisible orphan that is skipped forever while the expiry already
+    // counted. A record that no longer matches the verified bytes is an
+    // interruption, not a successful expiry.
+    let record_path = trash.join(format!("{}.json", record.id));
+    let matches = check_entry(&record_path, ProjectEntryKind::File)
+        .and_then(|()| read_local_file(trash, &record_path, METADATA_LIMIT))
+        .is_ok_and(|current| current == expected_bytes);
+    if !matches {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Deleted file changed during cleanup",
+        ));
+    }
+    fs::remove_file(&record_path)?;
     Ok(())
 }
 
