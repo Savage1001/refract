@@ -63,11 +63,11 @@ pub fn forward(
     line: u32,
     cancel: &AtomicBool,
 ) -> io::Result<PdfPosition> {
-    let file = file.replace('\\', "/");
-    if !file.split('/').all(valid_project_component)
-        || file.contains(['\r', '\n'])
-        || !(1..=10_000_000).contains(&line)
-    {
+    let file = match crate::ProjectFilePath::new(file) {
+        Ok(path) if !path.is_root() => path.to_string(),
+        _ => return Err(invalid("Invalid source position")),
+    };
+    if file.contains(['\r', '\n']) || !(1..=10_000_000).contains(&line) {
         return Err(invalid("Invalid source position"));
     }
     let dir = checked_project_directory(projects_dir, project)?;

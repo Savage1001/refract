@@ -141,7 +141,7 @@ impl Library {
             });
         self.write_comment(
             CommentUpdate::Create {
-                file,
+                file: file.to_string(),
                 text: text.to_string(),
                 selection: selected,
             },

@@ -3,7 +3,7 @@ use super::{
     relocate::{check_entry, checked_target},
     rename_without_replacement,
 };
-use crate::{Project, project_management::is_link, valid_project_component};
+use crate::{MAX_PROJECT_FILE_DEPTH, Project, ProjectFilePath, project_management::is_link};
 use std::{
     fs::{self, File},
     io,
@@ -15,7 +15,7 @@ pub fn upload_project_files(
     project: &Project,
     parent: &str,
     sources: &[PathBuf],
-) -> io::Result<Vec<String>> {
+) -> io::Result<Vec<ProjectFilePath>> {
     let root = checked_project_directory(projects_dir, project)?;
     let (parent, destination) = upload_destination(&root, parent)?;
     let mut copied = Vec::new();
@@ -42,7 +42,7 @@ pub fn upload_project_folder(
     project: &Project,
     parent: &str,
     source: &Path,
-) -> io::Result<String> {
+) -> io::Result<ProjectFilePath> {
     let name = upload_name(source)?;
     let root = checked_project_directory(projects_dir, project)?;
     let (parent, destination) = upload_destination(&root, parent)?;
@@ -56,23 +56,23 @@ pub fn upload_project_folder(
     }
     let target = destination.join(name);
     ensure_upload_available(&target, name)?;
+    let joined = parent
+        .join_component(name)
+        .map_err(|_| invalid_destination())?;
     let stage = tempfile::Builder::new()
         .prefix(".refract-upload-")
         .tempdir_in(&destination)?;
     copy_folder(&source, stage.path())?;
     rename_without_replacement(stage.path(), &target)?;
     let _ = stage.keep();
-    Ok(upload_path(&parent, name))
+    Ok(joined)
 }
 
-fn upload_destination(root: &Path, parent: &str) -> io::Result<(String, PathBuf)> {
-    let parent = parent.replace('\\', "/");
-    let destination = if parent.is_empty() {
+fn upload_destination(root: &Path, parent: &str) -> io::Result<(ProjectFilePath, PathBuf)> {
+    let parent = ProjectFilePath::new(parent).map_err(|_| invalid_destination())?;
+    let destination = if parent.is_root() {
         root.to_owned()
     } else {
-        if !parent.split('/').all(valid_project_component) {
-            return Err(invalid_destination());
-        }
         let path = checked_target(root, &parent)?;
         check_entry(&path, ProjectEntryKind::Folder)?;
         path
@@ -80,10 +80,17 @@ fn upload_destination(root: &Path, parent: &str) -> io::Result<(String, PathBuf)
     Ok((parent, destination))
 }
 
-fn upload_file(source: &Path, parent: &str, destination: &Path) -> io::Result<String> {
+fn upload_file(
+    source: &Path,
+    parent: &ProjectFilePath,
+    destination: &Path,
+) -> io::Result<ProjectFilePath> {
     let name = upload_name(source)?;
     let target = destination.join(name);
     ensure_upload_available(&target, name)?;
+    let joined = parent
+        .join_component(name)
+        .map_err(|_| invalid_destination())?;
     let mut output = tempfile::Builder::new()
         .prefix(".refract-upload-")
         .tempfile_in(destination)?;
@@ -91,7 +98,7 @@ fn upload_file(source: &Path, parent: &str, destination: &Path) -> io::Result<St
     output
         .persist_noclobber(target)
         .map_err(|error| error.error)?;
-    Ok(upload_path(parent, name))
+    Ok(joined)
 }
 
 fn upload_name(source: &Path) -> io::Result<&str> {
@@ -99,18 +106,10 @@ fn upload_name(source: &Path) -> io::Result<&str> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(invalid_destination)?;
-    if !valid_project_component(name) {
+    if ProjectFilePath::validate_component(name).is_err() {
         return Err(invalid_destination());
     }
     Ok(name)
-}
-
-fn upload_path(parent: &str, name: &str) -> String {
-    if parent.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{parent}/{name}")
-    }
 }
 
 fn ensure_upload_available(target: &Path, name: &str) -> io::Result<()> {
@@ -125,48 +124,68 @@ fn ensure_upload_available(target: &Path, name: &str) -> io::Result<()> {
 }
 
 fn copy_folder(source: &Path, destination: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(".refract") {
+    // Iterative walk with an explicit depth cap: deeply nested folders are a
+    // visible error, never a stack overflow.
+    let mut pending = vec![(source.to_path_buf(), destination.to_path_buf(), 0usize)];
+    while let Some((source, destination, depth)) = pending.pop() {
+        if depth > MAX_PROJECT_FILE_DEPTH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Reserved file name in folder",
+                "Folder is nested too deeply",
             ));
         }
-        let source = entry.path();
-        let output = destination.join(name);
-        let info = source.symlink_metadata()?;
-        if is_link(&info) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Folders containing links cannot be imported",
-            ));
-        }
-        if info.is_dir() {
-            fs::create_dir(&output)?;
-            copy_folder(&source, &output)?;
-        } else if info.is_file() {
-            copy_file_to(&source, &mut File::create_new(output)?)?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Unsupported file in folder",
-            ));
+        for entry in fs::read_dir(&source)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if ProjectFilePath::is_refract_reserved(&name.to_string_lossy()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Reserved file name in folder",
+                ));
+            }
+            let source = entry.path();
+            let output = destination.join(&name);
+            let info = source.symlink_metadata()?;
+            if is_link(&info) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Folders containing links cannot be imported",
+                ));
+            }
+            if info.is_dir() {
+                fs::create_dir(&output)?;
+                pending.push((source, output, depth + 1));
+            } else if info.is_file() {
+                copy_file_to(&source, &mut File::create_new(output)?)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Unsupported file in folder",
+                ));
+            }
         }
     }
     Ok(())
 }
 
 fn copy_file_to(path: &Path, output: &mut File) -> io::Result<()> {
-    if !fs::metadata(path)?.is_file() {
+    let info = fs::symlink_metadata(path)?;
+    if is_link(&info) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Linked files cannot be uploaded",
+        ));
+    }
+    if !info.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Only regular files can be uploaded",
         ));
     }
     let mut source = File::open(path)?;
-    let permissions = source.metadata()?.permissions();
+    let mut permissions = source.metadata()?.permissions();
+    // A read-only source must not produce an unsavable upload.
+    permissions.set_readonly(false);
     io::copy(&mut source, output)?;
     output.set_permissions(permissions)?;
     output.sync_all()
@@ -252,5 +271,92 @@ mod tests {
                 .kind(),
             io::ErrorKind::AlreadyExists
         );
+    }
+
+    #[test]
+    fn rejects_case_insensitive_refract_names_inside_uploaded_folders() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let assets = profile.path().join("assets");
+        fs::create_dir_all(assets.join("nested")).unwrap();
+        fs::write(assets.join("nested/.REFRACT-settings"), "Private").unwrap();
+        fs::write(assets.join("image.png"), [1, 255]).unwrap();
+        assert!(upload_project_folder(&projects, &project, "", &assets).is_err());
+        assert!(!projects.join(&project.id).join("assets").exists());
+    }
+
+    #[test]
+    fn single_file_upload_rejects_links_and_clears_readonly() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let real = profile.path().join("real.tex");
+        fs::write(&real, "Real").unwrap();
+        let link = profile.path().join("link.tex");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&real, &link) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(1314) =>
+            {
+                return;
+            }
+            Err(error) => panic!("Could not create test link. {error}"),
+        }
+        assert!(upload_project_files(&projects, &project, "", &[link]).is_err());
+        assert!(!projects.join(&project.id).join("link.tex").exists());
+
+        let readonly = profile.path().join("locked.tex");
+        fs::write(&readonly, "Locked").unwrap();
+        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions).unwrap();
+        let copied = upload_project_files(&projects, &project, "", &[readonly]).unwrap();
+        assert_eq!(copied, [crate::ProjectFilePath::new("locked.tex").unwrap()]);
+        let uploaded = projects.join(&project.id).join("locked.tex");
+        assert_eq!(fs::read_to_string(&uploaded).unwrap(), "Locked");
+        assert!(!fs::metadata(&uploaded).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn upload_into_a_depth_capped_parent_fails_before_copying() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let deep_parent = "a/".repeat(127) + "a";
+        #[cfg(windows)]
+        let base =
+            Path::new(&format!(r"\\?\{}", projects.join(&project.id).display())).to_path_buf();
+        #[cfg(not(windows))]
+        let base = projects.join(&project.id);
+        fs::create_dir_all(base.join(&deep_parent)).unwrap();
+        let source = profile.path().join("notes.tex");
+        fs::write(&source, "Notes").unwrap();
+        let error = upload_project_files(&projects, &project, &deep_parent, &[source]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!base.join(&deep_parent).join("notes.tex").exists());
+        fs::remove_dir_all(base.join("a")).unwrap();
+    }
+
+    #[test]
+    fn copy_folder_rejects_excessive_depth() {
+        let profile = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let base = Path::new(&format!(r"\\?\{}", profile.path().display())).to_path_buf();
+        #[cfg(not(windows))]
+        let base = profile.path().to_path_buf();
+        let source = base.join("src");
+        let deep = source.join("a").join("a/".repeat(150));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.tex"), "Leaf").unwrap();
+        let destination = base.join("dest");
+        fs::create_dir(&destination).unwrap();
+        let error = copy_folder(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(source.join("a")).unwrap();
     }
 }

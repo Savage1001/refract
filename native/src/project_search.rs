@@ -1,6 +1,6 @@
 use crate::{
-    Project, file_preview::is_text_asset, open_local_file, project_directory, project_management,
-    valid_project_component,
+    Project, ProjectFilePath, file_preview::is_text_asset, open_local_file, project_directory,
+    project_management,
 };
 use regex::{Regex, RegexBuilder};
 use std::{
@@ -17,7 +17,7 @@ const MAX_EXCERPT_UNITS: usize = 240;
 
 #[derive(Clone)]
 pub struct SearchHit {
-    pub file: String,
+    pub file: ProjectFilePath,
     pub line: u32,
     pub column: usize,
     pub length: usize,
@@ -52,7 +52,7 @@ pub fn search_project(
         results: Vec::new(),
         bytes: Vec::new(),
     };
-    search.visit(&root, "")?;
+    search.visit(&root, &ProjectFilePath::ROOT)?;
     Ok(search.results)
 }
 
@@ -68,46 +68,52 @@ impl Search<'_> {
         self.results.len() == MAX_RESULTS || self.cancelled.load(Ordering::Relaxed)
     }
 
-    fn visit(&mut self, root: &Path, folder: &str) -> io::Result<()> {
-        for entry in fs::read_dir(root.join(folder))? {
+    fn visit(&mut self, root: &Path, folder: &ProjectFilePath) -> io::Result<()> {
+        // Iterative walk: folders beyond the depth cap implied by
+        // `ProjectFilePath` are skipped instead of recursing without bound.
+        let mut pending = vec![folder.clone()];
+        while let Some(folder) = pending.pop() {
+            for entry in fs::read_dir(root.join(&folder))? {
+                if self.finished() {
+                    break;
+                }
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name
+                    .to_str()
+                    .filter(|name| ProjectFilePath::validate_component(name).is_ok())
+                else {
+                    continue;
+                };
+                let info = match entry.metadata() {
+                    Ok(info) => info,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                if project_management::is_link(&info) {
+                    continue;
+                }
+                let Ok(path) = folder.join_component(name) else {
+                    continue;
+                };
+                if info.is_dir() {
+                    pending.push(path);
+                } else if info.is_file() && info.len() <= MAX_SEARCH_BYTES {
+                    if let Err(error) = self.search_file(root, &path)
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(error);
+                    }
+                }
+            }
             if self.finished() {
                 break;
-            }
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|name| valid_project_component(name)) else {
-                continue;
-            };
-            let info = match entry.metadata() {
-                Ok(info) => info,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if project_management::is_link(&info) {
-                continue;
-            }
-            let path = if folder.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{folder}/{name}")
-            };
-            let result = if info.is_dir() {
-                self.visit(root, &path)
-            } else if info.is_file() && info.len() <= MAX_SEARCH_BYTES {
-                self.search_file(root, &path)
-            } else {
-                continue;
-            };
-            if let Err(error) = result
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                return Err(error);
             }
         }
         Ok(())
     }
 
-    fn search_file(&mut self, root: &Path, path: &str) -> io::Result<()> {
+    fn search_file(&mut self, root: &Path, path: &ProjectFilePath) -> io::Result<()> {
         self.bytes.clear();
         open_local_file(root, &root.join(path))?
             .take(MAX_SEARCH_BYTES + 1)
@@ -134,7 +140,7 @@ impl Search<'_> {
             let highlight = (found.start() < excerpt.len())
                 .then(|| found.start()..found.end().min(excerpt.len()));
             self.results.push(SearchHit {
-                file: path.to_owned(),
+                file: path.clone(),
                 line: index as u32 + 1,
                 column: line[..start + found.start()].encode_utf16().count(),
                 length: found.as_str().encode_utf16().count(),
@@ -231,5 +237,30 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn skips_folders_beyond_the_depth_cap_without_overflowing() {
+        let projects = tempfile::tempdir().unwrap();
+        let project = create_project(projects.path(), "Paper").unwrap();
+        let folder = projects.path().join(&project.id);
+        fs::write(folder.join("main.tex"), "needle at the root\n").unwrap();
+        #[cfg(windows)]
+        let deep_folder = Path::new(&format!(r"\\?\{}", folder.display())).join("a");
+        #[cfg(not(windows))]
+        let deep_folder = folder.join("a");
+        let deep_parent = deep_folder.join("a/".repeat(149));
+        fs::create_dir_all(&deep_parent).unwrap();
+        fs::write(deep_parent.join("deep.tex"), "needle far below\n").unwrap();
+        let cancelled = AtomicBool::new(false);
+
+        let hits = search_project(projects.path(), &project, "needle", &cancelled).unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "deep hits: {:?}",
+            hits.iter().map(|h| h.file.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(hits[0].file, "main.tex");
     }
 }

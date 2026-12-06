@@ -1,6 +1,7 @@
 use crate::EditorDocument;
 use gpui::{App, Entity};
 use gpui_component::input::EditorState;
+use refract_native::ProjectFilePath;
 use std::collections::VecDeque;
 
 const MAX_VIEWS: usize = 32;
@@ -13,7 +14,7 @@ pub(super) struct EditorViews {
 
 struct EditorView {
     project: String,
-    file: String,
+    file: ProjectFilePath,
     state: Entity<EditorState>,
     bytes: usize,
 }
@@ -22,7 +23,7 @@ impl EditorViews {
     pub(super) fn remember(
         &mut self,
         project: &str,
-        file: String,
+        file: ProjectFilePath,
         editor: EditorDocument,
         cx: &App,
     ) {
@@ -53,7 +54,7 @@ impl EditorViews {
     pub(super) fn restore(
         &mut self,
         project: &str,
-        file: &str,
+        file: &ProjectFilePath,
         source: &str,
         cx: &App,
     ) -> Option<Entity<EditorState>> {

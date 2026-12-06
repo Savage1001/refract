@@ -3,8 +3,8 @@ use super::{
     relocate::{check_entry, checked_target},
 };
 use crate::{
-    Project, ProjectEntry, open_local_file, project_management::is_link, read_project_entries,
-    valid_project_component,
+    MAX_PROJECT_FILE_DEPTH, Project, ProjectEntry, ProjectFilePath, open_local_file,
+    project_management::is_link, read_project_entries,
 };
 use std::{fs::File, io, path::Path};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -16,7 +16,7 @@ pub fn download_project_file(
     destination: &Path,
 ) -> io::Result<()> {
     let folder = checked_project_directory(projects_dir, project)?;
-    let source = source.replace('\\', "/");
+    let source = ProjectFilePath::new(source).map_err(|_| invalid_destination())?;
     let mut file = open_project_file(&folder, &source)?;
     write_transfer(destination, true, |output| {
         io::copy(&mut file, output).map(|_| ())
@@ -29,7 +29,7 @@ pub fn export_project_zip(
     destination: &Path,
 ) -> io::Result<()> {
     let folder = checked_project_directory(projects_dir, project)?;
-    let entries = read_project_entries(&folder, "")?;
+    let entries = read_project_entries(&folder, &ProjectFilePath::ROOT)?;
     write_transfer(destination, true, |output| {
         let mut zip = ZipWriter::new(output);
         zip_entries(&folder, &entries, &mut zip)?;
@@ -38,10 +38,7 @@ pub fn export_project_zip(
     })
 }
 
-fn open_project_file(folder: &Path, name: &str) -> io::Result<File> {
-    if !name.split('/').all(valid_project_component) {
-        return Err(invalid_destination());
-    }
+fn open_project_file(folder: &Path, name: &ProjectFilePath) -> io::Result<File> {
     let path = checked_target(folder, name)?;
     check_entry(&path, ProjectEntryKind::File)?;
     open_local_file(folder, &path)
@@ -52,20 +49,29 @@ fn zip_entries(
     entries: &[ProjectEntry],
     zip: &mut ZipWriter<&mut File>,
 ) -> io::Result<()> {
-    for entry in entries {
+    // Iterative walk preserving entry order, with the same depth cap as the
+    // tree reader so a hand-built entry list cannot overflow the stack.
+    let mut pending: Vec<&ProjectEntry> = entries.iter().rev().collect();
+    while let Some(entry) = pending.pop() {
+        if entry.path.depth() > MAX_PROJECT_FILE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Project folder is nested too deeply",
+            ));
+        }
         if let Some(children) = &entry.children {
             let path = checked_target(folder, &entry.path)?;
             check_entry(&path, ProjectEntryKind::Folder)?;
             zip.add_directory(format!("{}/", entry.path), SimpleFileOptions::default())
                 .map_err(io::Error::other)?;
-            zip_entries(folder, children, zip)?;
+            pending.extend(children.iter().rev());
         } else {
             let mut file = open_project_file(folder, &entry.path)?;
             let options = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .compression_level(Some(3))
                 .large_file(file.metadata()?.len() >= u64::from(u32::MAX));
-            zip.start_file(&entry.path, options)
+            zip.start_file(entry.path.as_str(), options)
                 .map_err(io::Error::other)?;
             io::copy(&mut file, zip)?;
         }

@@ -23,17 +23,19 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
     select::{Select, SelectItem, SelectState},
 };
-use refract_native::{Project, project_catalog::save_catalog};
+use refract_native::{Project, ProjectFilePath, project_catalog::save_catalog};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
+    io::Read as _,
     path::{Path, PathBuf},
     rc::Rc,
     time::Instant,
 };
 
+const MAX_PROJECT_FOLDERS_BYTES: u64 = 2 * 1024 * 1024;
 const FOLDER_BORDER: f32 = 1.;
 const FOLDER_BODY_INDENT: f32 = 16.;
 const FOLDER_GRID_END_PADDING: f32 = 12.;
@@ -56,7 +58,14 @@ impl ProjectFolders {
     pub(super) fn read(projects: &Path) -> Self {
         let mut folders: Self = File::open(Self::path(projects))
             .ok()
-            .and_then(|file| serde_json::from_reader(file).ok())
+            .and_then(|mut file| {
+                let mut bytes = Vec::new();
+                file.take(MAX_PROJECT_FOLDERS_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()
+                    .filter(|_| (bytes.len() as u64) <= MAX_PROJECT_FOLDERS_BYTES)
+                    .and_then(|_| serde_json::from_slice(&bytes).ok())
+            })
             .unwrap_or_default();
         folders
             .members
@@ -566,6 +575,8 @@ impl Library {
                                     Some("The parent folder no longer exists.")
                                 } else if name.is_empty() {
                                     Some("Enter a folder name.")
+                                } else if ProjectFilePath::validate_component(&name).is_err() {
+                                    Some("Enter a valid folder name.")
                                 } else if library.catalog.folders.names.iter().any(
                                     |(other_id, other_name)| {
                                         *other_id != id
@@ -3035,5 +3046,28 @@ mod tests {
         assert!(stored.parents.is_empty());
         assert!(stored.members.is_empty());
         assert_eq!(list_projects(&projects).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn project_folders_read_falls_back_when_the_file_is_oversized() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let path = ProjectFolders::path(&projects);
+        std::fs::write(&path, vec![b'x'; (MAX_PROJECT_FOLDERS_BYTES + 1) as usize]).unwrap();
+        assert!(ProjectFolders::read(&projects).names.is_empty());
+        // A valid object followed by trailing content past the limit is also
+        // oversized, not a truncated-but-valid read.
+        let mut padded =
+            br#"{"names":{"folder-a":"Research"},"members":{},"order":[],"parents":{}}"#.to_vec();
+        padded.resize((MAX_PROJECT_FOLDERS_BYTES + 1) as usize, b' ');
+        std::fs::write(&path, &padded).unwrap();
+        assert!(ProjectFolders::read(&projects).names.is_empty());
+        std::fs::write(
+            &path,
+            r#"{"names":{"folder-a":"Research"},"members":{},"order":[],"parents":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(ProjectFolders::read(&projects).names.len(), 1);
     }
 }

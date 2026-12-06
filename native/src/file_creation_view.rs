@@ -11,7 +11,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use refract_native::{
-    Project, ProjectEntry, ProjectEntryKind, create_project_entry, project_tree,
+    Project, ProjectEntry, ProjectEntryKind, ProjectFilePath, create_project_entry, project_tree,
     upload_project_files, upload_project_folder,
 };
 use std::{
@@ -39,20 +39,20 @@ pub(super) fn init(cx: &mut App) {
 }
 
 #[derive(Clone)]
-struct FolderChoice(String);
+struct FolderChoice(ProjectFilePath);
 
 impl SelectItem for FolderChoice {
-    type Value = String;
+    type Value = ProjectFilePath;
 
     fn title(&self) -> SharedString {
-        if self.0.is_empty() {
+        if self.0.is_root() {
             "Project root".into()
         } else {
-            self.0.clone().into()
+            self.0.as_str().into()
         }
     }
 
-    fn value(&self) -> &String {
+    fn value(&self) -> &ProjectFilePath {
         &self.0
     }
 }
@@ -65,7 +65,7 @@ pub(super) struct EntryDraft {
 }
 
 impl EntryDraft {
-    fn selected_folder(&self, cx: &App) -> String {
+    fn selected_folder(&self, cx: &App) -> ProjectFilePath {
         self.destination
             .read(cx)
             .selected_value()
@@ -92,11 +92,13 @@ impl Upload {
         self,
         projects: &Path,
         project: &Project,
-        folder: &str,
+        folder: &ProjectFilePath,
         paths: &[PathBuf],
     ) -> io::Result<()> {
         match self {
-            Self::Files => upload_project_files(projects, project, folder, paths).map(|_| ()),
+            Self::Files => {
+                upload_project_files(projects, project, folder.as_str(), paths).map(|_| ())
+            }
             Self::Folder => match paths.first() {
                 Some(path) => upload_project_folder(projects, project, folder, path).map(|_| ()),
                 None => Ok(()),
@@ -166,12 +168,13 @@ impl Library {
         let Some(Ok(tree)) = &selection.tree else {
             return;
         };
-        let mut choices = vec![FolderChoice(String::new())];
+        let mut choices = vec![FolderChoice(ProjectFilePath::ROOT)];
         collect_folders(tree, &mut choices);
+        let folder = ProjectFilePath::new(folder).unwrap_or_default();
         let folder = if choices.iter().any(|choice| choice.0 == folder) {
-            folder.to_owned()
+            folder
         } else {
-            String::new()
+            ProjectFilePath::ROOT
         };
         let destination = cx.new(|cx| {
             let mut select = SelectState::new(choices, None, window, cx);
@@ -319,11 +322,28 @@ impl Library {
             cx.notify();
             return false;
         }
+        if name.contains(['/', '\\']) {
+            *draft.error.borrow_mut() = Some("Enter a file or folder name without a slash.".into());
+            cx.notify();
+            return false;
+        }
+        if ProjectFilePath::validate_component(name).is_err() {
+            *draft.error.borrow_mut() = Some(if name.starts_with('.') {
+                "Choose a name that begins with a character other than a dot.".into()
+            } else {
+                "Choose a valid file or folder name.".into()
+            });
+            cx.notify();
+            return false;
+        }
         let destination = draft.selected_folder(cx);
-        let path = if destination.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{destination}/{name}")
+        let path = match destination.join_component(name) {
+            Ok(path) => path,
+            Err(_) => {
+                *draft.error.borrow_mut() = Some("Choose a valid file or folder name.".into());
+                cx.notify();
+                return false;
+            }
         };
         let project = selection.project.clone();
         if self.busy(WriteLane::ENTRY_READY) {
@@ -348,10 +368,7 @@ impl Library {
                     match result {
                         Ok(path) => {
                             selection.build.invalidate();
-                            selection.expanded_folders.extend(
-                                path.match_indices('/')
-                                    .map(|(index, _)| path[..index].to_owned()),
-                            );
+                            selection.expanded_folders.extend(path.ancestors());
                             if kind == ProjectEntryKind::File {
                                 library.open_file(path, window, cx);
                             }
@@ -584,7 +601,7 @@ mod tests {
                     .destination
                     .read(app)
                     .selected_value()
-                    .map(String::as_str),
+                    .map(|path| path.as_str()),
                 Some("sections")
             );
         });
