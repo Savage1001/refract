@@ -202,7 +202,7 @@ pub fn restore_version_file(
         }
     }
 
-    let recovery = snapshot_project(projects_dir, project)?;
+    let recovery = snapshot_restore_backup(projects_dir, project)?;
     if let Some(expected) = &before {
         let (_, mut backup) = open_version(&folder, &recovery.id)?;
         let entry = version_file(&mut backup, &name)?;
@@ -448,13 +448,9 @@ fn integrity_error(version_id: &str, detail: String) -> io::Error {
 /// the raw contents) instead, so that digest is accepted as a fallback;
 /// a tampered archive matches neither.
 ///
-/// Legacy manifests are not digest-checked — entry-set verification only —
-/// as a compatibility behavior: manifests with an empty digest, and the
-/// oldest manifests that lack `directories`/`rootFile` layout fields (their
-/// writer hashed framed file contents without layout JSON), carry no
-/// v1/v2 layout preimage to recompute. A complete manifest whose digest
-/// matches neither construction is always rejected; verification never
-/// silently proceeds.
+/// The earliest Electron writer omitted layout metadata and hashed the same
+/// file frames without a layout prefix. A manifest with no digest can only
+/// be checked against the ZIP entry set.
 fn verify_version_archive(version: &Version, archive: &mut ZipArchive<File>) -> io::Result<()> {
     if archive.has_duplicate_names() {
         return Err(integrity_error(
@@ -501,61 +497,29 @@ fn verify_version_archive(version: &Version, archive: &mut ZipArchive<File>) -> 
         }
     }
 
-    let Some(directories) = version.directories.as_ref() else {
-        return Ok(());
-    };
-    let Some(manifest_root) = version.root_file.as_ref() else {
-        return Ok(());
-    };
     if version.digest.is_empty() {
         return Ok(());
     }
-    // Hash the manifest's exact `rootFile` value: normalizing it here
-    // would let a manifest edited to `""` keep a matching digest while
-    // changing which document a whole-project restore selects.
-    let layout =
-        serde_json::json!({ "directories": directories, "rootFile": manifest_root.as_str() });
-    let mut digest = Sha256::new();
-    digest.update(b"refract-snapshot-v2:");
-    digest.update(
-        serde_json::to_vec(&layout)
-            .map_err(|error| integrity_error(&version.id, format!("invalid layout: {error}")))?,
-    );
-    for name in &version.files {
-        let fingerprint = {
-            let entry = version_file(archive, name).map_err(|error| {
-                integrity_error(&version.id, format!("cannot read entry {name}: {error}"))
-            })?;
-            let size = entry.size();
-            let fingerprint = copy_and_hash(entry.take(size.saturating_add(1)), &mut io::sink())
-                .map_err(|error| {
-                    integrity_error(&version.id, format!("cannot read entry {name}: {error}"))
-                })?;
-            if fingerprint.0 != size {
-                return Err(integrity_error(
-                    &version.id,
-                    format!("entry {name} has an invalid size"),
-                ));
-            }
-            fingerprint
-        };
-        digest.update(
-            serde_json::to_vec(&(name, fingerprint.0, &fingerprint.1))
-                .map_err(|error| integrity_error(&version.id, format!("invalid entry: {error}")))?,
-        );
-    }
-    if format!("{:x}", digest.finalize()) == version.digest {
-        return Ok(());
-    }
-    // Electron 0.1.x/0.2.x snapshots carry the v1 digest instead of v2.
-    // Recompute it from the archive contents (in manifest order, with the
-    // same layout JSON but no version prefix and raw per-file framing)
-    // and accept only an exact match.
     let mut legacy = Sha256::new();
-    legacy.update(
-        serde_json::to_vec(&layout)
-            .map_err(|error| integrity_error(&version.id, format!("invalid layout: {error}")))?,
-    );
+    match (&version.directories, &version.root_file) {
+        (Some(directories), Some(root_file)) => {
+            let layout = serde_json::to_vec(
+                &serde_json::json!({ "directories": directories, "rootFile": root_file }),
+            )
+            .map_err(|error| integrity_error(&version.id, format!("invalid layout: {error}")))?;
+            if matches_v2_digest(version, archive, &layout)? {
+                return Ok(());
+            }
+            legacy.update(layout);
+        }
+        (None, None) => {}
+        _ => {
+            return Err(integrity_error(
+                &version.id,
+                "incomplete snapshot layout".into(),
+            ));
+        }
+    }
     for name in &version.files {
         let mut entry = version_file(archive, name).map_err(|error| {
             integrity_error(&version.id, format!("cannot read entry {name}: {error}"))
@@ -592,6 +556,37 @@ fn verify_version_archive(version: &Version, archive: &mut ZipArchive<File>) -> 
         return Err(integrity_error(&version.id, "digest mismatch".into()));
     }
     Ok(())
+}
+
+fn matches_v2_digest(
+    version: &Version,
+    archive: &mut ZipArchive<File>,
+    layout: &[u8],
+) -> io::Result<bool> {
+    let mut digest = Sha256::new();
+    digest.update(b"refract-snapshot-v2:");
+    digest.update(layout);
+    for name in &version.files {
+        let entry = version_file(archive, name).map_err(|error| {
+            integrity_error(&version.id, format!("cannot read entry {name}: {error}"))
+        })?;
+        let size = entry.size();
+        let (actual_size, fingerprint) =
+            copy_and_hash(entry.take(size.saturating_add(1)), &mut io::sink()).map_err(
+                |error| integrity_error(&version.id, format!("cannot read entry {name}: {error}")),
+            )?;
+        if actual_size != size {
+            return Err(integrity_error(
+                &version.id,
+                format!("entry {name} has an invalid size"),
+            ));
+        }
+        digest.update(
+            serde_json::to_vec(&(name, size, fingerprint))
+                .map_err(|error| integrity_error(&version.id, format!("invalid entry: {error}")))?,
+        );
+    }
+    Ok(format!("{:x}", digest.finalize()) == version.digest)
 }
 
 fn valid_version_path(name: &str) -> bool {
@@ -732,6 +727,18 @@ fn read_manifest(folder: &Path, id: &str) -> io::Result<Version> {
 }
 
 pub fn snapshot_project(projects_dir: &Path, project: &Project) -> io::Result<Version> {
+    snapshot_project_inner(projects_dir, project, false)
+}
+
+fn snapshot_restore_backup(projects_dir: &Path, project: &Project) -> io::Result<Version> {
+    snapshot_project_inner(projects_dir, project, true)
+}
+
+fn snapshot_project_inner(
+    projects_dir: &Path,
+    project: &Project,
+    verify_existing: bool,
+) -> io::Result<Version> {
     let folder = project_directory(projects_dir, project)?;
     let versions = list_project_versions(&folder)?;
     let tree = VersionTree::from_project(&folder)?;
@@ -754,6 +761,7 @@ pub fn snapshot_project(projects_dir: &Path, project: &Project) -> io::Result<Ve
             .join(format!("{}.zip", latest.id))
             .symlink_metadata()
             .is_ok_and(|info| info.is_file())
+        && (!verify_existing || open_version(&folder, &latest.id).is_ok())
     {
         return Ok(latest.clone());
     }
@@ -1361,6 +1369,51 @@ mod tests {
         assert_eq!(
             fs::read_to_string(folder.join("main.tex")).unwrap(),
             "Keep this edit\n"
+        );
+    }
+
+    #[test]
+    fn verifies_the_oldest_digest_without_layout_fields() {
+        let (_, folder, _, mut version) = integrity_fixture();
+        let path = version_zip(&folder, &version.id);
+        let mut entries = archive_entries(&path);
+        let mut digest = Sha256::new();
+        for (name, bytes) in &entries {
+            digest.update(format!(
+                "{}:{}:{}:",
+                name.encode_utf16().count(),
+                name,
+                bytes.len()
+            ));
+            digest.update(bytes);
+        }
+        version.digest = format!("{:x}", digest.finalize());
+        version.directories = None;
+        version.root_file = None;
+        fs::write(
+            path.with_extension("json"),
+            serde_json::to_vec(&version).unwrap(),
+        )
+        .unwrap();
+        assert!(open_version(&folder, &version.id).is_ok());
+
+        entries[0].1[0] ^= 1;
+        write_archive(&path, &entries);
+        assert!(open_version(&folder, &version.id).is_err());
+    }
+
+    #[test]
+    fn restore_backup_replaces_a_corrupt_deduplicated_archive() {
+        let (root, folder, project, version) = integrity_fixture();
+        fs::write(version_zip(&folder, &version.id), b"corrupt").unwrap();
+
+        let backup = snapshot_restore_backup(root.path(), &project).unwrap();
+        assert_ne!(backup.id, version.id);
+        assert_eq!(backup.digest, version.digest);
+        assert!(open_version(&folder, &backup.id).is_ok());
+        assert_eq!(
+            fs::read(version_zip(&folder, &version.id)).unwrap(),
+            b"corrupt"
         );
     }
 
