@@ -157,7 +157,7 @@ impl AccountWorkspace {
                 .starts_with(&account)
             {
                 return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::InvalidInput,
                     "The project directory overlaps ChatGPT account data.",
                 ));
             }

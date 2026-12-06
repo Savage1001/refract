@@ -101,10 +101,15 @@ pub(crate) fn discover(
     providers
         .into_iter()
         .take_while(|_| !cancel.load(Ordering::Acquire))
-        .filter_map(|backend| {
-            load_models(&backend, workspace, cancel)
-                .ok()
-                .map(|models| (backend.kind(), backend.mode(), models))
+        .filter_map(|backend| match load_models(&backend, workspace, cancel) {
+            Ok(models) => Some((backend.kind(), backend.mode(), models)),
+            Err(super::models::DiscoveryError::Catalog(error)) => {
+                if error.diagnostics().is_some() {
+                    let _ = append_provider_diagnostic(profile, backend.kind().as_str(), &error);
+                }
+                None
+            }
+            Err(_) => None,
         })
         .collect()
 }
