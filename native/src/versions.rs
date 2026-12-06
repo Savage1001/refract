@@ -1546,7 +1546,7 @@ mod tests {
 
     #[test]
     fn verifies_the_oldest_digest_without_layout_fields() {
-        let (_, folder, _, mut version) = integrity_fixture();
+        let (_root, folder, _, mut version) = integrity_fixture();
         let path = version_zip(&folder, &version.id);
         let mut entries = archive_entries(&path);
         let mut digest = Sha256::new();
@@ -1567,7 +1567,7 @@ mod tests {
             serde_json::to_vec(&version).unwrap(),
         )
         .unwrap();
-        assert!(open_version(&folder, &version.id).is_ok());
+        open_version(&folder, &version.id).unwrap();
 
         entries[0].1[0] ^= 1;
         write_archive(&path, &entries);
