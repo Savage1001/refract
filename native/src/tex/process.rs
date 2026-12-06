@@ -93,9 +93,23 @@ pub(super) fn query_process(
         Some(0) => Ok(output.bytes.into()),
         _ => Err(io::Error::other(format!(
             "SyncTeX query failed. {}",
-            String::from_utf8_lossy(output.bytes.make_contiguous()).trim()
+            error_excerpt(&String::from_utf8_lossy(output.bytes.make_contiguous()))
         ))),
     }
+}
+
+/// The first ~500 bytes of a failed tool's output, on a char boundary.
+/// The captured output itself can be far larger than a useful message.
+fn error_excerpt(output: &str) -> &str {
+    let output = output.trim();
+    if output.len() <= 500 {
+        return output;
+    }
+    let mut end = 500;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output[..end].trim_end()
 }
 
 fn capture_process(
@@ -443,6 +457,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output.code, Some(0));
+    }
+
+    #[test]
+    fn error_excerpts_stay_within_about_500_bytes() {
+        let long = "x".repeat(5000);
+        assert!(error_excerpt(&long).len() <= 500);
+        assert_eq!(error_excerpt(&long).len(), 500);
+        // A multi-byte character straddling the cut is left out whole.
+        let text = format!("{}é{}", "a".repeat(499), "b".repeat(100));
+        let excerpt = error_excerpt(&text);
+        assert_eq!(excerpt.len(), 499);
+        assert_eq!(error_excerpt("  brief  "), "brief");
     }
 
     #[test]
