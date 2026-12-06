@@ -294,15 +294,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_required_fields_and_defaults_invalid_optional_fields() {
-        assert!(parse_model(&model("ok", json!([{"effort": "high"}]))).is_err());
-        assert!(
-            parse_model(&model(
-                "ok",
-                json!([{"reasoningEffort": false, "effort": "high", "description": ""}])
-            ))
-            .is_err()
+    fn retains_valid_efforts_when_other_efforts_are_malformed() {
+        let row = model(
+            "ok",
+            json!([
+                {"effort": "minimal"},
+                {"reasoningEffort": false, "effort": "low", "description": ""},
+                {"effort": "high", "description": "Thorough"}
+            ]),
         );
+        let row = parse_model(&row).unwrap().unwrap();
+        assert_eq!(row.supported_reasoning_efforts.len(), 1);
+        assert_eq!(row.supported_reasoning_efforts[0].effort, "high");
+    }
+
+    #[test]
+    fn defaults_invalid_optional_fields() {
         let mut row = model("ok", json!([]));
         row["description"] = json!(null);
         row["defaultReasoningEffort"] = json!(0);
