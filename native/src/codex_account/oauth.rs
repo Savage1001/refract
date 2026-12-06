@@ -123,7 +123,7 @@ impl Challenge {
 fn random_challenge() -> Result<String, Error> {
     let mut bytes = Zeroizing::new([0_u8; 32]);
     getrandom::fill(&mut *bytes).map_err(|_| SIGN_IN_FAILED)?;
-    Ok(URL_SAFE_NO_PAD.encode(&*bytes))
+    Ok(URL_SAFE_NO_PAD.encode(*bytes))
 }
 
 pub fn authorize(

@@ -172,7 +172,7 @@ pub(super) fn attachment_extension(token: &str) -> Option<&str> {
 
 pub(super) fn open_attachment(root: &Path, token: &str) -> io::Result<(PathBuf, File)> {
     attachment_extension(token).ok_or_else(|| invalid("Invalid attachment"))?;
-    let dir = private_directory(&root, ATTACHMENTS_DIRECTORY, false)?;
+    let dir = private_directory(root, ATTACHMENTS_DIRECTORY, false)?;
     let path = dir.join(token);
     let metadata = path.symlink_metadata()?;
     if !metadata.is_file() || is_link(&metadata) {

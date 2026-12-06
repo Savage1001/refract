@@ -506,21 +506,6 @@ struct ParagraphBuilder {
     rendered: usize,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_real_math_after_escaped_currency_and_code() {
-        let source = r"Pay \$5 for `$code` and let $x_1$ or \(y^2\).";
-        let code = source.find('`').unwrap();
-        let code_end = code + source[code + 1..].find('`').unwrap() + 2;
-        let protected = [code..code_end];
-        let formulas: Vec<_> = candidates(source, &protected).map(|(_, tex)| tex).collect();
-        assert_eq!(formulas, ["x_1", "y^2"]);
-    }
-}
-
 impl ParagraphBuilder {
     fn finish_word(&mut self) {
         if !self.word.is_empty() {
@@ -630,5 +615,22 @@ impl ParagraphBuilder {
             self.node(child, &next, formulas, definitions)?;
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_real_math_after_escaped_currency_and_code() {
+        let source = r"Pay \$5 for `$code` and let $x_1$ or \(y^2\).";
+        let code = source.find('`').unwrap();
+        let code_end = code + source[code + 1..].find('`').unwrap() + 2;
+        // One protected span, not a span containing every index in it.
+        #[allow(clippy::single_range_in_vec_init)]
+        let protected = [code..code_end];
+        let formulas: Vec<_> = candidates(source, &protected).map(|(_, tex)| tex).collect();
+        assert_eq!(formulas, ["x_1", "y^2"]);
     }
 }

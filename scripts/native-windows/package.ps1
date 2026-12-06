@@ -18,6 +18,10 @@ $isPrerelease = [bool] $Matches[2]
 $env:REFRACT_SETUP_VERSION = $version
 $env:REFRACT_SETUP_APP = (Resolve-Path -LiteralPath $Application).Path
 $env:REFRACT_SETUP_HELPER = (Resolve-Path -LiteralPath $DependencyHelper).Path
+# Fail before compiling the installer if the generated Rust crate notices
+# are missing; installer.nsi ships this exact file (RF-044).
+$crateNotices = Join-Path $repo 'native/licenses/THIRD-PARTY-NOTICES.txt'
+if (!(Test-Path -LiteralPath $crateNotices)) { throw "Missing generated crate notices: $crateNotices" }
 $output = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $prefix = if ($ReleaseAssets) { 'Refract-Setup' } else { 'Refract-Native-Setup' }
 $installer = "$prefix-$version.exe"

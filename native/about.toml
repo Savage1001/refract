@@ -1,0 +1,32 @@
+# cargo-about configuration for generating native/licenses/THIRD-PARTY-NOTICES.txt
+# with the pinned cargo-about from .github/workflows/supply-chain.yml, e.g.
+#   cargo about generate --manifest-path native/Cargo.toml --locked \
+#     --output-file native/licenses/THIRD-PARTY-NOTICES.txt
+#
+# The accepted list mirrors native/deny.toml (kept in sync by hand): it is
+# the priority order cargo-about uses to satisfy each crate's SPDX
+# expression, and every identifier the current lockfile needs is listed.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT-0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "0BSD",
+]
+
+# No targets filter on purpose: the notices cover the union of target
+# dependencies in the lockfile, so the file generated on any host OS is
+# identical and the CI freshness diff compares like with like.
+# The workspace crate itself (publish = false) is excluded; its MIT text
+# ships separately as the top-level LICENSE.
+private = { ignore = true }

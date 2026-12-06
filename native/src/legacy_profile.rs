@@ -359,8 +359,10 @@ fn decode_storage_string(bytes: &[u8], limit: usize) -> Option<String> {
         1 => Some(bytes.iter().map(|&byte| char::from(byte)).collect()),
         0 if bytes.len().is_multiple_of(2) => {
             let units: Vec<_> = bytes
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|unit| u16::from_le_bytes(*unit))
                 .collect();
             String::from_utf16(&units).ok()
         }

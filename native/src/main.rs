@@ -788,15 +788,15 @@ impl Library {
             state,
             window,
             move |library, editor, event: &InputEvent, window, cx| {
-                library.update_commands_for_input(&editor, event, window, cx);
+                library.update_commands_for_input(editor, event, window, cx);
                 if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                     source_theme::set_editor_focus(matches!(event, InputEvent::Focus), cx);
                     cx.notify();
                 }
                 if matches!(event, InputEvent::Change) {
                     library.queue_save(&file, false, window, cx);
-                    library.sync_find_selection(&editor, true, window, cx);
-                    library.refresh_outline(&editor, window, cx);
+                    library.sync_find_selection(editor, true, window, cx);
+                    library.refresh_outline(editor, window, cx);
                 }
             },
         )
@@ -1744,10 +1744,10 @@ impl Library {
                 return;
             }
         }
-        if navigation.exits() {
-            if let Err(error) = save_window_maximized(&self.profile, window.is_maximized()) {
-                eprintln!("Couldn't save the Refract window state: {error}");
-            }
+        if navigation.exits()
+            && let Err(error) = save_window_maximized(&self.profile, window.is_maximized())
+        {
+            eprintln!("Couldn't save the Refract window state: {error}");
         }
         match navigation {
             Navigation::CloseFile(file) => self.close_file(&file, window, cx),

@@ -8,10 +8,12 @@ on:
       - native/Cargo.toml
       - native/Cargo.lock
       - VERSION
+      - rust-toolchain.toml
       - .github/workflows/native-windows.yml
   pull_request:
     paths:
       - native/**
+      - rust-toolchain.toml
       - VERSION
       - resources/**
       - .github/workflows/native-windows.yml
@@ -65,20 +67,39 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Check formatting
         if: ${{ !inputs.captures-only }}
-        run: cargo +stable fmt --all -- --check
+        run: cargo fmt --all -- --check
+      # Clippy denies warnings on every feature set this job builds (RF-044).
+      # The default, installer, and ui-tests sets must be warning-free. The
+      # library-subset set (latex-syntax,legacy-profile) additionally allows
+      # dead_code for that invocation only: items used solely by the
+      # desktop/updater features are legitimately dead without them, while
+      # every other lint still denies there.
+      - name: Lint with Clippy (default features)
+        if: ${{ !inputs.captures-only }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Lint with Clippy (library test features)
+        if: ${{ !inputs.captures-only }}
+        run: cargo clippy --locked --no-default-features --features latex-syntax,legacy-profile --all-targets -- -D warnings -A dead_code
+      - name: Lint with Clippy (installer features)
+        if: ${{ !inputs.captures-only }}
+        run: cargo clippy --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
+      - name: Lint with Clippy (UI tests)
+        if: ${{ !inputs.captures-only }}
+        run: cargo clippy --locked --bin refract-native --features ui-tests --all-targets -- -D warnings
       - name: Test project library
         if: ${{ !inputs.captures-only }}
-        run: cargo +stable test --locked --no-default-features --features latex-syntax,legacy-profile
+        run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile
       - name: Test the assistant tool server over loopback
         if: ${{ !inputs.captures-only }}
-        run: cargo +stable test --locked --no-default-features --lib assistant_tools::server::tests::serves_an_authenticated_turn_and_releases_its_listener -- --ignored
+        run: cargo test --locked --no-default-features --lib assistant_tools::server::tests::serves_an_authenticated_turn_and_releases_its_listener -- --ignored
       - name: Build GPUI app
         id: desktop-build
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: cargo +stable build --locked
+        run: cargo build --locked
+      # Pinned Chocolatey version (RF-044): bump deliberately with the feed.
       - name: Install FFmpeg for sidebar recordings
         if: ${{ inputs.sidebar-drags && steps.desktop-build.outcome == 'success' }}
-        run: choco install ffmpeg --yes --no-progress
+        run: choco install ffmpeg --version 9.1.0 --yes --no-progress
       - name: Capture desktop visuals and verify Windows UI Automation
         id: desktop-capture
         if: ${{ !cancelled() && steps.desktop-build.outcome == 'success' }}
@@ -98,9 +119,9 @@ jobs:
       - name: Install managed TeX and verify automatic discovery
         if: ${{ !cancelled() && !inputs.captures-only }}
         run: |
-          cargo +stable test --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --lib
+          cargo test --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable build --locked --no-default-features --features installer --bin refract-install-dependencies
+          cargo build --locked --no-default-features --features installer --bin refract-install-dependencies
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tools = Join-Path $env:LOCALAPPDATA 'Refract/dependencies/TinyTeX/bin/windows'
           if (Test-Path -LiteralPath $tools) { throw 'Expected a fresh dependency directory' }
@@ -111,10 +132,10 @@ jobs:
           & ./target/debug/refract-install-dependencies.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path -LiteralPath $marker)) { throw 'Expected to reuse the complete TeX setup' }
-          cargo +stable test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
+          cargo test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
       - name: Test GPUI keyboard interaction
         if: ${{ !cancelled() && !inputs.captures-only }}
-        run: cargo +stable test --locked --bin refract-native --features ui-tests
+        run: cargo test --locked --bin refract-native --features ui-tests
   unix:
     if: ${{ !inputs.captures-only }}
     name: native (${{ matrix.os }})
@@ -123,7 +144,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        # ubuntu-24.04, not ubuntu-latest (RF-044): pin the runner image so
+        # builds do not drift when the floating alias rolls. macos-15 is
+        # likewise a versioned image.
+        os: [ubuntu-24.04, macos-15]
     defaults:
       run:
         working-directory: native
@@ -142,7 +166,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Test project library and PDF rendering
-        run: cargo +stable test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
+        run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -173,16 +197,16 @@ jobs:
           printf 'REFRACT_CAPTURE_PDF=%s\nREFRACT_TEX_BIN=%s\n' "$fixture/document.pdf" "$fixture/tex" >> "$GITHUB_ENV"
       - name: Check the native application
         if: runner.os == 'macOS'
-        run: cargo +stable check --locked --bin refract-native
+        run: cargo check --locked --bin refract-native
       - name: Check the macOS dependency installer
         if: runner.os == 'macOS'
         run: |
-          cargo +stable build --locked --no-default-features --features installer --bin refract-install-dependencies
-          cargo +stable test --locked --no-default-features --features installer --lib managed_tex
+          cargo build --locked --no-default-features --features installer --bin refract-install-dependencies
+          cargo test --locked --no-default-features --features installer --lib managed_tex
       - name: Check macOS native typography and layout offscreen
         if: runner.os == 'macOS'
         run: |
-          cargo +stable build --locked --features ui-tests --bin refract-native
+          cargo build --locked --features ui-tests --bin refract-native
           fixture=$(mktemp -d "$RUNNER_TEMP/refract-macos-fixture.XXXXXX")
           target/debug/refract-native --capture-macos "$fixture" "$RUNNER_TEMP/refract-macos-captures"
       - name: Upload macOS captures
@@ -195,8 +219,8 @@ jobs:
       - name: Build for visual verification
         if: runner.os == 'Linux'
         run: |
-          cargo +stable build --locked --bin refract-native
-          cargo +stable build --locked --no-default-features --example capture_versions
+          cargo build --locked --bin refract-native
+          cargo build --locked --no-default-features --example capture_versions
       - name: Capture the native library and workspace offscreen
         if: runner.os == 'Linux'
         run: |

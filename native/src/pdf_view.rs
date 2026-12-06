@@ -714,6 +714,9 @@ impl PdfViewport {
     }
 }
 
+// One page slot's paint inputs, supplied together by the viewport render
+// loop; grouping them would not be reused anywhere else.
+#[allow(clippy::too_many_arguments)]
 fn render_page_slot(
     index: u32,
     slot: &PageSlot,

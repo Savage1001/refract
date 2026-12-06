@@ -77,7 +77,7 @@ impl CachedBuild {
         }
         let dependency = self.dependencies.get(&key.executable)?;
         if key.executable.canonicalize().ok()?.as_path() != dependency.resolved
-            || &file_stamp(&build_file(&dependency.resolved).ok()?).ok()? != &dependency.stamp
+            || file_stamp(&build_file(&dependency.resolved).ok()?).ok()? != dependency.stamp
         {
             return None;
         }

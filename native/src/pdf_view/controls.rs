@@ -526,9 +526,8 @@ impl Library {
             .get()
             .filter(|motion| !cx.reduce_motion() && window.is_visible() && motion.to == target)
             .and_then(|motion| motion.width(cx.background_executor().now()))
-            .map(|width| {
+            .inspect(|_width| {
                 window.request_animation_frame();
-                width
             })
             .unwrap_or_else(|| {
                 view.page_number_motion.set(None);

@@ -5,7 +5,7 @@ use gpui::{
 };
 use gpui_component::{
     Selectable, WindowExt,
-    button::{Button, ButtonVariants},
+    button::Button,
     input::{Input, InputEvent, InputState},
     select::{Select, SelectItem, SelectState},
     tooltip::Tooltip,

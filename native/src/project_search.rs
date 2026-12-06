@@ -98,12 +98,12 @@ impl Search<'_> {
                 };
                 if info.is_dir() {
                     pending.push(path);
-                } else if info.is_file() && info.len() <= MAX_SEARCH_BYTES {
-                    if let Err(error) = self.search_file(root, &path)
-                        && error.kind() != io::ErrorKind::NotFound
-                    {
-                        return Err(error);
-                    }
+                } else if info.is_file()
+                    && info.len() <= MAX_SEARCH_BYTES
+                    && let Err(error) = self.search_file(root, &path)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(error);
                 }
             }
             if self.finished() {

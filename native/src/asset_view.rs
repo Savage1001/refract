@@ -3,7 +3,7 @@ use super::{
 };
 use gpui::{Context, ObjectFit, RenderImage, Window, div, img, prelude::*, px, rgb};
 use refract_native::{
-    Project, ProjectFilePath,
+    Project,
     file_preview::{Preview, inspect_file},
 };
 use std::{io, path::Path, sync::Arc};
@@ -243,7 +243,7 @@ mod tests {
     use super::*;
     use crate::{Root, initialize_app};
     use gpui::TestAppContext;
-    use refract_native::create_project;
+    use refract_native::{ProjectFilePath, create_project};
     use std::fs;
 
     #[gpui::test]

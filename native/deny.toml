@@ -1,0 +1,79 @@
+# cargo-deny policy for native/Cargo.toml (RF-044).
+#
+# Run with the pinned cargo-deny from .github/workflows/supply-chain.yml, e.g.
+#   cargo deny --manifest-path native/Cargo.toml check
+# Every allowance below was derived from the licenses and advisories present
+# in the committed native/Cargo.lock at the time RF-044 landed. Adding a new
+# license or ignoring a new advisory needs a comment here saying why.
+
+[licenses]
+# cargo-deny 0.22 denies every license that is not explicitly allowed and
+# refuses the removed unlicensed/deny/copyleft fields, so the allow list
+# below is the whole license policy. Unused entries fail so this list stays
+# pruned to licenses the lockfile actually contains.
+unused-allowed-license = "deny"
+confidence-threshold = 0.8
+# SPDX identifiers (and the one WITH expression) in use by crates in the
+# current lockfile. Dual-licensed crates such as "MIT OR Apache-2.0" are
+# satisfied when every side of an AND is listed here, or any side of an OR.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    # ring ships under Apache-2.0 with the LLVM exception in its expression.
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    # MPL-2.0 (file-level weak copyleft) is used by a handful of transitive
+    # crates; their license texts ship in THIRD-PARTY-NOTICES.txt and their
+    # sources remain available from crates.io.
+    "MPL-2.0",
+    # OFL-1.1 covers font data of one transitive crate (MIT AND OFL-1.1).
+    "OFL-1.1",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# GPL/LGPL appear only as the non-chosen side of OR expressions in the
+# current graph (for example "Apache-2.0 OR GPL-2.0-only"); the permissive
+# side above is the one satisfied, so the copyleft identifiers are
+# deliberately absent from the allow list (unlisted licenses are denied).
+
+[advisories]
+# cargo-deny 0.22 always errors on vulnerability advisories (the old
+# vulnerability/severity-threshold fields were removed), and unsound and
+# unmaintained advisories are scope errors. Unsound is "all"; unmaintained
+# is "workspace" because the lockfile already contains transitive
+# unmaintained crates inherited from the GPUI stack (instant, paste,
+# rustls-pemfile, ttf-parser, rustybuzz, zvariant and friends) that this
+# PR cannot replace - a new direct unmaintained dependency still fails.
+# The one current direct exception is the explicit ignore below; unused
+# ignores fail so it cannot go stale.
+unmaintained = "workspace"
+unsound = "all"
+unused-ignored-advisory = "deny"
+yanked = "deny"
+# The lockfile was updated in RF-044 to move off the two yanked transitive
+# pins (pin-project-lite, sha2 0.11) it previously contained, so a yanked
+# crate now fails the check instead of passing as a warning.
+
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is a direct dependency and RUSTSEC-2026-0543 is an unmaintained-only notice (no vulnerability in the entry); migrating off chrono is separate from the RF-044 CI hardening." },
+]
+
+[bans]
+# Transitive duplicates (e.g. several windows/windows-sys and getrandom
+# majors pulled in by GPUI and platform crates) are expected in this graph;
+# they warn so new duplicates stay visible without failing on the legacy
+# set RF-044 inherited.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

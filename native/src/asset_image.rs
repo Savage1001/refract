@@ -161,7 +161,7 @@ pub(super) fn frame_image(mut buffer: RgbaImage) -> Arc<RenderImage> {
 }
 
 fn to_render_order(buffer: &mut RgbaImage) {
-    for pixel in buffer.chunks_exact_mut(4) {
+    for pixel in buffer.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 }

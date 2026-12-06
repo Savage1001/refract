@@ -1055,8 +1055,12 @@ mod tests {
         let fixture = changed_project();
         let before = snapshot_project(fixture.root.path(), &fixture.current).unwrap();
         let mut target = ArchivedProject::open(&fixture.folder, &fixture.initial.id).unwrap();
-        let mut journal = RestoreJournal::create(&fixture.folder, before.id.clone()).unwrap();
-        assert!(RestoreJournal::create(&fixture.folder, fixture.initial.id.clone()).is_err());
+        let mut journal =
+            RestoreJournal::create_with(&fixture.folder, before.id.clone(), None, None).unwrap();
+        assert!(
+            RestoreJournal::create_with(&fixture.folder, fixture.initial.id.clone(), None, None)
+                .is_err()
+        );
         let mut modified = false;
         target
             .apply(&fixture.folder, &before, &mut journal, &mut modified)

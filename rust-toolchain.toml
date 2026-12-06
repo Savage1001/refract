@@ -1,0 +1,14 @@
+# Pinned Rust toolchain for Refract (RF-044).
+#
+# 1.100.1 is the stable release on the current CI runner images when this
+# pin landed (the workflows previously floated on `cargo +stable` / the
+# runner's default; an older local toolchain proved too old for current
+# GPUI dependencies, which is how the effective CI version was confirmed).
+# rustup selects this toolchain automatically for any cargo command run
+# from the repository root or below, so workflows must not pass `+stable`
+# - plain `cargo` honors this file. Bump deliberately: update this
+# channel (and the Linux container pin), then let CI prove the compiler.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

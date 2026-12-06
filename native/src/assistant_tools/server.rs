@@ -42,7 +42,7 @@ impl AssistantToolServer {
             write!(token, "{byte:02x}").expect("string writes succeed");
         }
         let token = Zeroizing::new(token);
-        let authorization = Zeroizing::new(format!("Bearer {}", &*token));
+        let authorization = Zeroizing::new(format!("Bearer {}", *token));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let cancel = tools.cancel.clone();

@@ -39,6 +39,9 @@ pub(super) enum InstalledProvider {
     OpenCode(OpenCodeCli),
 }
 
+// Built once per turn and consumed immediately; boxing the Codex variant
+// would churn every provider call site for a 224-byte transient.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PreparedProvider<'a> {
     Codex(&'a CodexCli),
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -375,10 +378,9 @@ impl Library {
             .selection
             .as_ref()
             .and_then(|selection| selection.conversation.running.as_ref())
+            && !assistant.cancel.swap(true, Ordering::AcqRel)
         {
-            if !assistant.cancel.swap(true, Ordering::AcqRel) {
-                cx.notify();
-            }
+            cx.notify();
         }
     }
 

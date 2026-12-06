@@ -15,6 +15,7 @@ pub(crate) fn https_builder(
 /// Builder for credentials-bearing loopback calls (for example the local
 /// OpenCode catalog server): never use a proxy and never follow redirects,
 /// so a stray environment proxy or redirect cannot divert the request.
+#[cfg(feature = "desktop")]
 pub(crate) fn loopback_builder(connect_timeout: Duration) -> zed_reqwest::blocking::ClientBuilder {
     zed_reqwest::blocking::Client::builder()
         .no_proxy()

@@ -8,10 +8,12 @@ on:
       - native/Cargo.toml
       - native/Cargo.lock
       - VERSION
+      - rust-toolchain.toml
       - .github/workflows/native-macos-package.yml
   pull_request:
     paths:
       - native/**
+      - rust-toolchain.toml
       - scripts/native-macos/**
       - VERSION
       - resources/logo.png
@@ -59,8 +61,8 @@ jobs:
       - name: Build the app and the dependency installer
         working-directory: native
         run: |
-          cargo +stable build --locked --release --bin refract-native
-          cargo +stable build --locked --release --no-default-features --features installer --bin refract-install-dependencies
+          cargo build --locked --release --bin refract-native
+          cargo build --locked --release --no-default-features --features installer --bin refract-install-dependencies
       - name: Stage and package Refract
         run: bash scripts/native-macos/package.sh --release-assets
       - name: Verify installation and replacement without launching the app
@@ -101,10 +103,10 @@ jobs:
           codesign --verify --deep --strict "$bundle"
       - name: Test native updater selection and installer handoff
         working-directory: native
-        run: cargo +stable test --locked --no-default-features --features windows-updater --lib updates
+        run: cargo test --locked --no-default-features --features windows-updater --lib updates
       - name: Exercise automatic TeX discovery and SyncTeX
         working-directory: native
-        run: cargo +stable test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
+        run: cargo test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.release-ref == ''
         with:

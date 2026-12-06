@@ -214,7 +214,12 @@ impl RetainedPdf {
 /// An app-owned snapshot of a PDF that is too large to keep in the heap.
 #[derive(Debug)]
 pub struct PreviewFile {
-    // Drop the handle before TempPath attempts to remove the Windows snapshot.
+    // Keep the snapshot open even in builds without PDF mapping, and release
+    // the handle before TempPath attempts to remove the snapshot on Windows.
+    #[cfg_attr(
+        not(any(feature = "portable-pdf", feature = "pdf-links", feature = "pdf-text")),
+        allow(dead_code)
+    )]
     file: File,
     len: u64,
     digest: [u8; 32],
@@ -526,6 +531,9 @@ fn build(
     result
 }
 
+// The build paths, toolchain, cancellation flag, and test runner are all
+// independent inputs; grouping them would only obscure the call sites.
+#[allow(clippy::too_many_arguments)]
 fn execute_build(
     dir: &Path,
     output: &Path,

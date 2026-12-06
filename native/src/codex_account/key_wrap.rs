@@ -397,10 +397,7 @@ pub(crate) mod tests {
             WrappedKeyRef::parse(&wrapped_ref.render()),
             Some(wrapped_ref)
         );
-        assert_eq!(
-            WrappedKeyRef::parse("macos-keychain:abc123\n").is_some(),
-            true
-        );
+        assert!(WrappedKeyRef::parse("macos-keychain:abc123\n").is_some());
         for garbage in ["", "nocolon", ":id", "backend:", "backend:has space", "b:"] {
             assert_eq!(WrappedKeyRef::parse(garbage), None, "{garbage:?}");
         }
@@ -494,8 +491,10 @@ pub(crate) mod tests {
 
     #[test]
     fn wrapped_only_key_never_falls_back_to_a_fresh_key() {
-        let mut files = FakeFiles::default();
-        files.wrapped_ref = Some(WrappedKeyRef::new("fake-os-store", "gone".into()));
+        let mut files = FakeFiles {
+            wrapped_ref: Some(WrappedKeyRef::new("fake-os-store", "gone".into())),
+            ..FakeFiles::default()
+        };
         // Backend reachable but entry deleted.
         assert!(matches!(
             load_existing_key(&mut files, &FakeBackend::available()),
@@ -536,8 +535,10 @@ pub(crate) mod tests {
         assert_eq!(wrapped_ref.backend, "fake-os-store");
         assert_eq!(backend.entry(&wrapped_ref.id).unwrap(), key(23));
 
-        let mut files = FakeFiles::default();
-        files.wrapped_ref = Some(WrappedKeyRef::new("macos-keychain", "elsewhere".into()));
+        let mut files = FakeFiles {
+            wrapped_ref: Some(WrappedKeyRef::new("macos-keychain", "elsewhere".into())),
+            ..FakeFiles::default()
+        };
         assert!(matches!(
             load_existing_key(&mut files, &backend),
             Err(ResolveError::Unavailable)
