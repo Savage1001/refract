@@ -102,6 +102,36 @@ fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext)
             assert!(!library.busy(WriteLane::ENTRY_READY));
             library.entry_delete_prompt = None;
 
+            // The build task gates every project lane and the save/snapshot
+            // executors, but not the entry-ready lane.
+            library.open_project(
+                refract_native::create_project(&library.projects_dir, "Held build").unwrap(),
+                window,
+                cx,
+            );
+            // Opening the project starts a snapshot; park it so only the
+            // held build gates the lanes below.
+            library.snapshot_task = None;
+            library.snapshot_timer = None;
+            library.snapshot_needed = false;
+            library.hold_test_build(cx);
+            assert!(library.busy(WriteLane::PROJECT_READY));
+            assert!(library.busy(WriteLane::PROJECT_IDLE));
+            assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+            assert!(library.busy(WriteLane::NAVIGATION));
+            assert!(!library.busy(WriteLane::ENTRY_READY));
+            library.build_task = None;
+            library.return_to_projects(window, cx);
+
+            // The sync task gates entry/project readiness and navigation,
+            // but not the save/snapshot executors.
+            library.hold_test_sync(cx);
+            assert!(library.busy(WriteLane::ENTRY_READY));
+            assert!(library.busy(WriteLane::PROJECT_READY));
+            assert!(library.busy(WriteLane::NAVIGATION));
+            assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+            library.sync_task = None;
+
             library.save_queue.push_back(SourceSave {
                 file: "main.tex".into(),
                 explicit: false,

@@ -326,6 +326,15 @@ impl Navigation {
     }
 }
 
+/// Outcome of dispatching a navigation: handled now, deferred until the
+/// write lane drains, or blocked by a prompt/draft guard. The caller owns
+/// re-queueing deferred/blocked requests so FIFO order is preserved.
+enum DispatchOutcome {
+    Done,
+    Deferred(Navigation),
+    Blocked(Navigation),
+}
+
 #[derive(Clone, Copy)]
 enum RestoreKind {
     File,
@@ -1479,7 +1488,9 @@ impl Library {
     fn resume_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_pending_project_setting(window, cx);
         loop {
-            if self.busy(WriteLane::NAVIGATION) || (self.preparing_exit() && !self.ready_to_exit())
+            if self.discard_prompt.is_some()
+                || self.busy(WriteLane::NAVIGATION)
+                || (self.preparing_exit() && !self.ready_to_exit())
             {
                 break;
             }
@@ -1487,9 +1498,18 @@ impl Library {
                 break;
             };
             let closing_window = navigation.exits();
-            self.dispatch_navigation(navigation, window, cx);
-            if closing_window {
-                return;
+            match self.dispatch_navigation(navigation, window, cx) {
+                DispatchOutcome::Done => {
+                    if closing_window {
+                        return;
+                    }
+                }
+                DispatchOutcome::Deferred(navigation) | DispatchOutcome::Blocked(navigation) => {
+                    // Keep the front request at the front: items queued
+                    // behind it must not overtake it once the lane drains.
+                    self.pending_navigations.push_front(navigation);
+                    break;
+                }
             }
         }
         if self.pending_navigations.is_empty() {
@@ -1593,7 +1613,10 @@ impl Library {
             self.queue_navigation(navigation);
             return;
         }
-        self.dispatch_navigation(navigation, window, cx);
+        match self.dispatch_navigation(navigation, window, cx) {
+            DispatchOutcome::Done | DispatchOutcome::Blocked(_) => {}
+            DispatchOutcome::Deferred(navigation) => self.queue_navigation(navigation),
+        }
     }
 
     fn dispatch_navigation(
@@ -1601,13 +1624,14 @@ impl Library {
         navigation: Navigation,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> DispatchOutcome {
         if self.discard_prompt.is_some()
             || self.project_action_prompt.is_some()
             || self.entry_delete_prompt.is_some()
-            || (self.busy(WriteLane::DRAFTS_ONLY) && !navigation.exits())
+            || ((self.busy(WriteLane::DRAFTS_ONLY) || self.deleted_projects_dialog.is_some())
+                && !navigation.exits())
         {
-            return;
+            return DispatchOutcome::Blocked(navigation);
         }
         if navigation.exits() {
             self.settings.prepare_exit();
@@ -1616,23 +1640,20 @@ impl Library {
             && !matches!(navigation, Navigation::CloseFile(_))
         {
             self.stop_build();
-            self.queue_navigation(navigation);
-            return;
+            return DispatchOutcome::Deferred(navigation);
         }
         if self.busy(WriteLane::NAVIGATION_QUEUE) || navigation.exits() && !self.ready_to_exit() {
-            self.queue_navigation(navigation);
-            return;
+            return DispatchOutcome::Deferred(navigation);
         }
         if !matches!(navigation, Navigation::CloseFile(_))
             && (self.snapshot_needed || self.snapshot_task.is_some())
         {
-            self.queue_navigation(navigation);
             self.start_snapshot(window, cx);
-            return;
+            return DispatchOutcome::Deferred(navigation);
         }
         if !self.has_unsaved_changes(&navigation, cx) {
             self.navigate(navigation, window, cx);
-            return;
+            return DispatchOutcome::Done;
         }
         let answer = prompt_view::open(
             window,
@@ -1648,15 +1669,26 @@ impl Library {
             let should_discard = answer.recv().await.unwrap_or(false);
             let _ = library.update_in(cx, |library, window, cx| {
                 library.discard_prompt = None;
+                let closing_window = navigation.exits();
+                let mut closed = false;
                 if should_discard {
                     if library.save_task.is_some() {
                         library.queue_navigation(navigation);
                     } else {
+                        closed = closing_window;
                         library.navigate(navigation, window, cx);
                     }
                 }
+                // Drain whatever queued behind this navigation (also when
+                // the user chose to keep editing and this request was
+                // abandoned) unless the window just closed.
+                if !closed {
+                    library.resume_navigation(window, cx);
+                }
+                cx.notify();
             });
         }));
+        DispatchOutcome::Done
     }
 
     fn navigate(&mut self, navigation: Navigation, window: &mut Window, cx: &mut Context<Self>) {
