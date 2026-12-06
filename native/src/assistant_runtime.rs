@@ -921,7 +921,7 @@ mod tests {
         assert_eq!(error.kind(), ProviderErrorKind::Protocol);
         assert_eq!(error.exit_code(), Some(3));
         let diagnostics = error.diagnostics().expect("failure carries diagnostics");
-        assert!(diagnostics.contains("exit code: 3"), "{diagnostics}");
+        assert!(diagnostics.contains("exit code 3"), "{diagnostics}");
         assert!(diagnostics.contains("[redacted]"), "{diagnostics}");
         assert!(!diagnostics.contains("fixture-secret-token"));
         assert!(!error.message().contains("fixture-secret-token"));

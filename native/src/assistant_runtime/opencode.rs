@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(error.history_message(), "OpenCode exited with code 3");
         assert_eq!(error.exit_code(), Some(3));
         let diagnostics = error.diagnostics().expect("failure carries diagnostics");
-        assert!(diagnostics.contains("exit code: 3"), "{diagnostics}");
+        assert!(diagnostics.contains("exit code 3"), "{diagnostics}");
         assert!(diagnostics.contains("provider exploded"), "{diagnostics}");
         assert!(!diagnostics.contains("fixture-token"));
         assert!(!diagnostics.contains("abc123"));

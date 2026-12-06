@@ -270,6 +270,13 @@ pub(crate) fn bounded_tail_text(bytes: &[u8], limit: usize) -> String {
     String::from_utf8_lossy(tail).trim().to_owned()
 }
 
+fn exit_label(status: &ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => format!("exit status: {status}"),
+    }
+}
+
 /// Build bounded, redacted diagnostics from an exit status and stderr tail.
 pub(crate) fn diagnostics_text(
     status: Option<&ExitStatus>,
@@ -278,7 +285,7 @@ pub(crate) fn diagnostics_text(
 ) -> String {
     let mut diagnostics = String::new();
     if let Some(status) = status {
-        diagnostics.push_str(&format!("exit status: {status}\n"));
+        diagnostics.push_str(&format!("exit status: {}\n", exit_label(status)));
     }
     let tail = bounded_tail_text(stderr, DIAGNOSTICS_LIMIT);
     if !tail.is_empty() {
