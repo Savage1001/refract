@@ -62,7 +62,7 @@ The [Linux package workflow](.github/workflows/native-linux-packages.yml) verifi
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and verification guidance. Refract is available under the [MIT License](LICENSE); third-party components have their own licenses.
 
-Use stable Rust with the MSVC toolchain. See [native development and verification](native/README.md) for the build, tests, and platform setup.
+Use the pinned Rust toolchain in `rust-toolchain.toml` (plain `cargo` selects it automatically) with the MSVC toolchain. See [native development and verification](native/README.md) for the build, tests, and platform setup.
 
 ```powershell
 cargo run --locked --manifest-path native/Cargo.toml --bin refract-native
