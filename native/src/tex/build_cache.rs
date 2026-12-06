@@ -120,6 +120,7 @@ pub(super) fn try_reuse(
         log: saved.log,
         pdf: Some(output.join("main.pdf")),
         cached: true,
+        cancelled: false,
     })
 }
 

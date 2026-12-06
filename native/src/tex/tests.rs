@@ -293,6 +293,42 @@ fn success(log: &str) -> ProcessOutput {
 }
 
 #[test]
+fn a_timed_out_step_fails_the_build_without_more_passes() {
+    // The subprocess kill itself is covered in tex::process tests; here the
+    // fake runner returns the timeout the real runner produces.
+    let project = Fixture::new();
+    let mut passes = 0;
+    let result = project.build(&AtomicBool::new(false), |_, _| {
+        passes += 1;
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TeX step timed out",
+        ))
+    });
+    let error = result.err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(passes, 1);
+}
+
+#[test]
+fn inspect_aux_stops_scanning_at_the_byte_cap() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.output).unwrap();
+    let path = fixture.output.join("main.aux");
+    let mut bytes = vec![b'x'; 8 * 1024 * 1024];
+    bytes.extend_from_slice(br"\bibdata{references}");
+    fs::write(&path, &bytes).unwrap();
+    let info = inspect_aux(&path).unwrap();
+    assert!(
+        !info.bibliography,
+        "needle past the scan cap must not be found"
+    );
+    assert!(!info.single_pass_candidate);
+    fs::write(&path, b"\\relax\n\\bibdata{references}").unwrap();
+    assert!(inspect_aux(&path).unwrap().bibliography);
+}
+
+#[test]
 fn reads_only_the_compiled_pdf_for_the_library_thumbnail() {
     let fixture = Fixture::new();
     let read = || compiled_pdf_for_thumbnail(&fixture.projects, &fixture.project);
@@ -503,10 +539,38 @@ fn removes_pdf_and_synctex_output_from_failed_or_cancelled_builds() {
             })
             .unwrap();
         assert!(result.pdf.is_none());
+        assert_eq!(result.cancelled, cancelled);
         assert!(result.log.contains("Compilation stopped"));
         assert!(!project.output.join("main.pdf").exists());
         assert!(!project.output.join("main.synctex.gz").exists());
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_cleanup_failure_does_not_mask_the_step_error() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let project = Fixture::new();
+    let pdf = project.output.join("main.pdf");
+    let mut locked = None;
+    let result = project.build(&AtomicBool::new(false), |_, _| {
+        fs::write(&pdf, b"%PDF-partial")?;
+        locked = Some(
+            File::options()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&pdf)?,
+        );
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TeX step timed out",
+        ))
+    });
+    let error = result.err().unwrap();
+    drop(locked);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "TeX step timed out");
 }
 
 #[test]

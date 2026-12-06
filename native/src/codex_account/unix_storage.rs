@@ -23,6 +23,7 @@ const KEY_FILE: &str = "connection.key";
 const DATA_HEADER: &[u8] = b"v10";
 const KEY_BYTES: usize = 32;
 const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_ENCRYPTED_BYTES: u64 = MAX_BYTES + (DATA_HEADER.len() + NONCE_LEN + 16) as u64;
 
 pub(super) fn load(profile: &Path) -> io::Result<Option<AccountData>> {
     let account = profile.join("codex-account");
@@ -67,7 +68,7 @@ pub(super) fn save(profile: &Path, data: &AccountData) -> io::Result<()> {
     let _lock = lock_directory(&directory)?;
     // Preserve an existing connection that cannot be authenticated and decoded,
     // whether it is the encrypted file or a not-yet-migrated legacy one.
-    let encrypted = read_optional_file(&directory.join(CONNECTION), MAX_BYTES)?;
+    let encrypted = read_optional_file(&directory.join(CONNECTION), MAX_ENCRYPTED_BYTES)?;
     let legacy = read_optional_file(&directory.join(LEGACY_CONNECTION), MAX_BYTES)?;
     let key = if let Some(current) = &encrypted {
         let key = load_key(&directory)?;
@@ -90,13 +91,13 @@ pub(super) fn save(profile: &Path, data: &AccountData) -> io::Result<()> {
 
 fn read_encrypted(directory: &Path) -> io::Result<AccountData> {
     let key = load_key(directory)?;
-    let bytes =
-        read_optional_file(&directory.join(CONNECTION), MAX_BYTES)?.ok_or_else(unavailable)?;
+    let bytes = read_optional_file(&directory.join(CONNECTION), MAX_ENCRYPTED_BYTES)?
+        .ok_or_else(unavailable)?;
     decrypt_account(&bytes, &key)
 }
 
 fn load_locked(directory: &Path) -> io::Result<Option<AccountData>> {
-    let encrypted = read_optional_file(&directory.join(CONNECTION), MAX_BYTES)?;
+    let encrypted = read_optional_file(&directory.join(CONNECTION), MAX_ENCRYPTED_BYTES)?;
     let legacy = read_optional_file(&directory.join(LEGACY_CONNECTION), MAX_BYTES)?;
     match (encrypted, legacy) {
         (None, None) => Ok(None),
@@ -181,6 +182,9 @@ fn encrypt_account(data: &AccountData, key: &LessSafeKey) -> io::Result<Vec<u8>>
     let mut nonce = [0_u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| unavailable())?;
     let mut bytes = Zeroizing::new(serde_json::to_vec(data).map_err(|_| unavailable())?);
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(unavailable());
+    }
     key.seal_in_place_append_tag(
         Nonce::assume_unique_for_key(nonce),
         Aad::empty(),
@@ -190,9 +194,6 @@ fn encrypt_account(data: &AccountData, key: &LessSafeKey) -> io::Result<Vec<u8>>
     let mut result = DATA_HEADER.to_vec();
     result.extend_from_slice(&nonce);
     result.extend_from_slice(&bytes);
-    if result.len() as u64 > MAX_BYTES {
-        return Err(unavailable());
-    }
     Ok(result)
 }
 
@@ -216,8 +217,12 @@ fn read_optional_file(path: &Path, limit: u64) -> io::Result<Option<Zeroizing<Ve
     if !private_file(path)? {
         return Ok(None);
     }
-    let file = File::open(path)?;
-    if !has_one_link(&file)? {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.permissions().mode() & 0o077 != 0 || !has_one_link(&file)? {
         return Err(unavailable());
     }
     let mut bytes = Zeroizing::new(Vec::new());
@@ -252,7 +257,7 @@ fn remove_legacy(directory: &Path) -> io::Result<()> {
     // swapped after validation from redirecting the wipe to another file.
     let mut file = OpenOptions::new()
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)?;
     let info = file.metadata()?;
     if !info.is_file() || info.permissions().mode() & 0o077 != 0 || !has_one_link(&file)? {
@@ -386,5 +391,30 @@ mod tests {
         assert!(!contains(&stored, b"fixture-refresh"));
         let loaded = load(profile.path()).unwrap().unwrap();
         assert_eq!(loaded.session.unwrap().refresh_token, "fixture-refresh");
+    }
+    #[test]
+    fn migrates_a_legacy_connection_at_the_plaintext_size_limit() {
+        let profile = tempfile::tempdir().unwrap();
+        let account = profile.path().join("codex-account");
+        DirBuilder::new().mode(0o700).create(&account).unwrap();
+        let directory = account.join(PRIVATE_ACCOUNT_DIRECTORY);
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        let legacy = directory.join(LEGACY_CONNECTION);
+        let mut data = fixture();
+        let remaining = MAX_BYTES as usize - serde_json::to_vec(&data).unwrap().len();
+        data.host_id.push_str(&"a".repeat(remaining));
+        let bytes = serde_json::to_vec(&data).unwrap();
+        assert_eq!(bytes.len() as u64, MAX_BYTES);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&legacy)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        assert_eq!(load(profile.path()).unwrap().unwrap().host_id, data.host_id);
+        assert!(!legacy.exists());
+        assert_eq!(load(profile.path()).unwrap().unwrap().host_id, data.host_id);
     }
 }
