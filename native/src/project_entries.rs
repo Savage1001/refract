@@ -1,4 +1,4 @@
-use crate::{Project, project_directory, project_management::is_link, valid_project_component};
+use crate::{Project, ProjectFilePath, project_directory, project_management::is_link};
 use std::{
     fs::{self, File},
     io,
@@ -42,15 +42,15 @@ pub fn create_project_entry(
     project: &Project,
     path: &str,
     kind: ProjectEntryKind,
-) -> io::Result<String> {
-    let path = path.replace('\\', "/");
-    if !path.split('/').all(valid_project_component) {
+) -> io::Result<ProjectFilePath> {
+    let path = ProjectFilePath::new(path).map_err(|_| invalid_destination())?;
+    if path.is_root() {
         return Err(invalid_destination());
     }
     let folder = project_directory(projects_dir, project)?;
     let mut new_parent = CreatedFolders::new(&folder)?;
-    let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
-    let destination = new_parent.ensure(parent)?.join(name);
+    let parent = path.parent().expect("non-root path has a parent");
+    let destination = new_parent.ensure(&parent)?.join(path.name());
     match kind {
         ProjectEntryKind::File => {
             File::create_new(destination)?;
@@ -78,15 +78,12 @@ impl<'a> CreatedFolders<'a> {
         })
     }
 
-    pub(crate) fn ensure(&mut self, relative: &str) -> io::Result<PathBuf> {
+    pub(crate) fn ensure(&mut self, relative: &ProjectFilePath) -> io::Result<PathBuf> {
         let mut folder = self.root.to_path_buf();
-        if relative.is_empty() {
+        if relative.is_root() {
             return Ok(folder);
         }
-        if !relative.split('/').all(valid_project_component) {
-            return Err(invalid_destination());
-        }
-        for name in relative.split('/') {
+        for name in relative.components() {
             folder.push(name);
             match fs::create_dir(&folder) {
                 Ok(()) => self.created.push(folder.clone()),

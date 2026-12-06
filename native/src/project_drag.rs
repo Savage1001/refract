@@ -46,7 +46,7 @@ impl ProjectDrag {
         palette: Palette,
     ) -> Self {
         Self {
-            id: entry.path.clone(),
+            id: entry.path.to_string(),
             card: DragCard {
                 name: entry.name.clone(),
                 thumbnail,

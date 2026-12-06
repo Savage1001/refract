@@ -609,6 +609,8 @@ fn write_height(path: &Path, height: Pixels) -> std::io::Result<()> {
     fs::create_dir_all(directory)?;
     let mut stage = tempfile::NamedTempFile::new_in(directory)?;
     writeln!(stage, "{}", f32::from(height))?;
+    stage.flush()?;
+    stage.as_file().sync_all()?;
     stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 

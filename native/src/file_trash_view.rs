@@ -10,8 +10,8 @@ use gpui::{
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::{
-    DeletedEntry, ProjectEntryKind, list_deleted_entries, list_deleted_entries_with_expiry,
-    project_tree, restore_deleted_entry, trash_project_entry,
+    DeletedEntry, ProjectEntryKind, ProjectFilePath, list_deleted_entries,
+    list_deleted_entries_with_expiry, project_tree, restore_deleted_entry, trash_project_entry,
 };
 use std::{cell::RefCell, io, rc::Rc};
 
@@ -87,7 +87,7 @@ impl DeletedFilesDialog {
 impl Library {
     pub(super) fn confirm_entry_delete(
         &mut self,
-        path: String,
+        path: ProjectFilePath,
         kind: ProjectEntryKind,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -122,7 +122,7 @@ impl Library {
     fn delete_entry(
         &mut self,
         project_id: &str,
-        path: String,
+        path: ProjectFilePath,
         kind: ProjectEntryKind,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -193,13 +193,13 @@ impl Library {
                 return;
             }
         };
-        let removed = |path: &str| entry_contains(&entry.path, entry.kind(), path);
+        let removed = |path: &ProjectFilePath| entry_contains(&entry.path, entry.kind(), path);
         self.tree_task = None;
         selection.set_tree(tree);
         selection.build.invalidate();
         selection.expanded_folders.retain(|path| !removed(path));
         selection.tabs.retain(|tab| !removed(&tab.path));
-        if selection.file.as_deref().is_some_and(removed) {
+        if selection.file.as_ref().is_some_and(removed) {
             self.preview_task = None;
             selection.file = None;
             selection.pending_comment = None;
@@ -424,9 +424,12 @@ impl Library {
         self.tree_task = None;
         selection.set_tree(tree);
         selection.build.invalidate();
-        let root = selection.project.root_file().replace('\\', "/");
+        let root = selection
+            .project
+            .root_path()
+            .unwrap_or_else(|| ProjectFilePath::new("main.tex").expect("valid fallback root"));
         let open = match entry.kind() {
-            ProjectEntryKind::File => Some(entry.path),
+            ProjectEntryKind::File => Some(entry.path.clone()),
             ProjectEntryKind::Folder
                 if selection.file.is_none() && entry_contains(&entry.path, entry.kind(), &root) =>
             {
@@ -435,10 +438,7 @@ impl Library {
             ProjectEntryKind::Folder => None,
         };
         if let Some(open) = open {
-            selection.expanded_folders.extend(
-                open.match_indices('/')
-                    .map(|(index, _)| open[..index].to_owned()),
-            );
+            selection.expanded_folders.extend(open.ancestors());
             self.open_file(open, window, cx);
         }
         self.refresh_file_thumbnails(window, cx);
@@ -454,7 +454,11 @@ impl Library {
     }
 }
 
-fn entry_contains(path: &str, kind: ProjectEntryKind, candidate: &str) -> bool {
+fn entry_contains(
+    path: &ProjectFilePath,
+    kind: ProjectEntryKind,
+    candidate: &ProjectFilePath,
+) -> bool {
     match kind {
         ProjectEntryKind::File => path == candidate,
         ProjectEntryKind::Folder => {
@@ -497,7 +501,7 @@ fn deleted_files_contents(
                 .map(|(index, (record, focus))| {
                     let library = library.clone();
                     let (name, kind) = match record.kind() {
-                        ProjectEntryKind::File => (record.path.clone(), "File"),
+                        ProjectEntryKind::File => (record.path.to_string(), "File"),
                         ProjectEntryKind::Folder => (format!("{}/", record.path), "Folder"),
                     };
                     let detail = match record.deleted_at() {

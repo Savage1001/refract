@@ -193,7 +193,7 @@ pub(super) fn build_key(
     cancel: &AtomicBool,
 ) -> Option<BuildKey> {
     let environment = tracked_environment(env::vars_os());
-    let entries = read_project_entries(dir, "").ok()?;
+    let entries = read_project_entries(dir, &crate::ProjectFilePath::ROOT).ok()?;
     let mut files = BTreeMap::new();
     let mut remaining = MAX_SOURCE_BYTES;
     read_sources(dir, &entries, &mut files, &mut remaining, cancel).ok()?;
@@ -285,7 +285,10 @@ fn read_sources(
         if before != file_stamp(&build_file(&path)?)? {
             return Err(invalid("A project input changed during verification"));
         }
-        files.insert(entry.path.clone(), (before, *hash.finalize().as_bytes()));
+        files.insert(
+            entry.path.to_string(),
+            (before, *hash.finalize().as_bytes()),
+        );
     }
     Ok(())
 }
@@ -555,7 +558,7 @@ fn resolve_bibliography_input(
     // Styles skip this search: the project directory is not in BSTINPUTS.
     if !style && !Path::new(&name).is_absolute() {
         let mut leaves = Vec::new();
-        if let Ok(entries) = read_project_entries(dir, "") {
+        if let Ok(entries) = read_project_entries(dir, &crate::ProjectFilePath::ROOT) {
             collect_project_leaves(&entries, &mut leaves);
         }
         let mut matches = Vec::new();
@@ -621,7 +624,7 @@ fn collect_project_leaves(entries: &[ProjectEntry], leaves: &mut Vec<String>) {
     for entry in entries {
         match &entry.children {
             Some(children) => collect_project_leaves(children, leaves),
-            None => leaves.push(entry.path.clone()),
+            None => leaves.push(entry.path.to_string()),
         }
     }
 }
