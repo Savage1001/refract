@@ -16,7 +16,7 @@ pdf-text = ["dep:hayro-interpret", "dep:hayro-syntax", "dep:memmap2"]
 ui-tests = ["desktop", "gpui/test-support", "gpui-component/test-support"]
 installer = ["dep:zed-reqwest", "zed-reqwest/rustls-tls-native-roots"]
 windows-updater = ["dep:zed-reqwest", "zed-reqwest/rustls-tls-native-roots"]
-codex-account = ["dep:base64", "dep:ring", "dep:url", "dep:zed-reqwest", "dep:zeroize", "windows-sys/Win32_Security_Cryptography", "zed-reqwest/rustls-tls-native-roots"]
+codex-account = ["dep:base64", "dep:ring", "dep:url", "dep:zed-reqwest", "windows-sys/Win32_Security_Cryptography", "zed-reqwest/rustls-tls-native-roots"]
 
 [[bin]]
 name = "refract-native"
@@ -63,7 +63,7 @@ tree-sitter-language = { version = "0.1", optional = true }
 url = { version = "=2.5.9", optional = true }
 uuid = { version = "1", features = ["v4"] }
 zed-reqwest = { version = "=0.12.15-zed", default-features = false, features = ["blocking"], optional = true }
-zeroize = { version = "=1.9.2", optional = true }
+zeroize = "=1.9.2"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
@@ -80,6 +80,7 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Globalization", "Win32_S
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 hayro = { version = "=0.9.0", optional = true }
+libc = "=0.2.189"
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_BODY: usize = 6 * MAX_BYTES;
@@ -21,7 +22,7 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct AssistantToolServer {
     address: SocketAddr,
     url: String,
-    token: String,
+    token: Zeroizing<String>,
     stop: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     worker: Option<JoinHandle<Project>>,
@@ -33,14 +34,15 @@ impl AssistantToolServer {
         let address = listener.local_addr()?;
         let host = address.to_string();
         let url = format!("http://{host}/mcp");
-        let mut random = [0_u8; 32];
-        getrandom::fill(&mut random)
+        let mut random = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut *random)
             .map_err(|_| io::Error::other("Couldn’t create an assistant tool capability"))?;
         let mut token = String::with_capacity(64);
-        for byte in random {
+        for byte in random.iter() {
             write!(token, "{byte:02x}").expect("string writes succeed");
         }
-        let authorization = format!("Bearer {token}");
+        let token = Zeroizing::new(token);
+        let authorization = Zeroizing::new(format!("Bearer {}", &*token));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let cancel = tools.cancel.clone();
