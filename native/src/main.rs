@@ -1,9 +1,10 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, Pixels,
-    RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb, size, svg,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight, KeyBinding,
+    Pixels, RenderImage, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _,
+    Window, WindowBounds, WindowOptions, actions, canvas, div, img, point, prelude::*, px, rgb,
+    size, svg,
 };
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode,
@@ -347,7 +348,7 @@ impl Library {
                 library.outline.reload_height();
                 library.workspace_layout.panes =
                     PaneVisibility::read(&library.profile.workspace_layout_file());
-                library.set_projects(projects, cx);
+                library.set_projects(projects, window, cx);
                 if !recovery_warnings.is_empty() {
                     for warning in &recovery_warnings {
                         eprintln!("{warning}");
@@ -392,13 +393,17 @@ impl Library {
                 }
             });
         });
-        cx.observe_window_bounds(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_bounds(window, |view, window, cx| {
+            view.sync_pdf_visibility(window);
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 let slides = view.catalog.folder_slides.get_mut();
                 let folder_slide = !slides.is_empty();
                 slides.clear();
+                view.queue_file_drag_return(window, cx);
                 if view.settle_sidebar_disclosure() || folder_slide {
                     cx.notify();
                 }
@@ -406,8 +411,12 @@ impl Library {
         })
         .detach();
         gpui_component::Theme::sync_system_appearance(Some(window), cx);
-        cx.observe_window_appearance(window, |_, window, cx| {
+        cx.observe_window_appearance(window, |view, window, cx| {
             gpui_component::Theme::sync_system_appearance(Some(window), cx);
+            let editor_focused = view
+                .active_editor()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+            source_theme::set_editor_focus(editor_focused, cx);
             cx.notify();
         })
         .detach();
@@ -576,17 +585,18 @@ impl Library {
                 retry_retained_restore_stages(&path, &project).is_ok_and(|count| count > 0);
             (project_tree(&path, &project), retained)
         });
-        self.tree_task = Some(cx.spawn(async move |library, cx| {
+        self.tree_task = Some(cx.spawn_in(window, async move |library, cx| {
             let (tree, retained) = load.await;
-            let _ = library.update(cx, |library, cx| {
+            let _ = library.update_in(cx, |library, window, cx| {
                 if let Some(selection) = &mut library.selection {
                     if let Ok(entries) = &tree {
                         collect_expanded_folders(entries, &mut selection.expanded_folders);
                     }
                     selection.set_tree(tree);
                     selection.retained_restore_stages = retained;
-                    cx.notify();
                 }
+                library.refresh_file_thumbnails(window, cx);
+                cx.notify();
             });
         }));
         self.load_project_conversation(Default::default(), window, cx);
@@ -750,6 +760,7 @@ impl Library {
             move |library, editor, event: &InputEvent, window, cx| {
                 library.update_commands_for_input(&editor, event, window, cx);
                 if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    source_theme::set_editor_focus(matches!(event, InputEvent::Focus), cx);
                     cx.notify();
                 }
                 if matches!(event, InputEvent::Change) {
@@ -848,7 +859,7 @@ impl Library {
             }
         }
         self.refresh_project_edits(cx);
-        self.refresh_project_thumbnails(cx);
+        self.refresh_project_thumbnails(window, cx);
         cx.notify();
     }
 
@@ -1035,6 +1046,7 @@ impl Library {
                         library.load_comments(cx);
                     }
                 }
+                library.refresh_file_thumbnails(window, cx);
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
@@ -1472,6 +1484,66 @@ impl Library {
         }
     }
 
+    /// Schedule clearing of finished landing/reorder motions. The timer
+    /// re-checks the same finished predicates render used to apply inline;
+    /// a newer motion is left alone because it is not finished yet.
+    pub(crate) fn schedule_landing_expiry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The longest landing motion runs 240 ms (layout motions: 200 ms);
+        // fire just after every motion has finished so the finished
+        // predicates in `clear_finished_landings` hold.
+        let expiry = cx.background_executor().timer(Duration::from_millis(245));
+        cx.spawn_in(window, async move |library, cx| {
+            expiry.await;
+            let _ = library.update_in(cx, |library, _, cx| {
+                if library.clear_finished_landings(cx) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_finished_landings(&mut self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        let mut cleared = false;
+        if self.selection.is_some()
+            || self
+                .catalog
+                .project_landing
+                .as_ref()
+                .is_some_and(|landing| cx.reduce_motion() || landing.finished(now))
+        {
+            cleared |= self.catalog.project_landing.take().is_some();
+        }
+        if self.selection.is_some()
+            || self.catalog.folder_landing.as_ref().is_some_and(|landing| {
+                cx.reduce_motion()
+                    || workspace_motion::layout_progress(landing.start, now).is_none()
+            })
+        {
+            cleared |= self.catalog.folder_landing.take().is_some();
+        }
+        if let Some(selection) = &mut self.selection {
+            if selection
+                .entry_reorder
+                .as_ref()
+                .is_some_and(|reorder| cx.reduce_motion() || reorder.progress(now).is_none())
+            {
+                selection.entry_reorder = None;
+                cleared = true;
+            }
+            if selection
+                .entry_landing
+                .as_ref()
+                .is_some_and(|(motion, _, _)| cx.reduce_motion() || motion.finished(now))
+            {
+                selection.entry_landing = None;
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
     fn ready_to_exit(&self) -> bool {
         self.projects.is_some()
             && self.project_library_task.is_none()
@@ -1764,54 +1836,17 @@ impl Palette {
 
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use gpui::Focusable as _;
-
-        let editor_focused = self
-            .active_editor()
-            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
-        source_theme::set_editor_focus(editor_focused, cx);
-        if self.selection.is_some()
-            || self
-                .catalog
-                .project_landing
-                .as_ref()
-                .is_some_and(|landing| {
-                    cx.reduce_motion() || landing.finished(cx.background_executor().now())
-                })
-        {
-            self.catalog.project_landing = None;
-        }
-        if self.selection.is_some()
-            || self.catalog.folder_landing.as_ref().is_some_and(|landing| {
-                cx.reduce_motion()
-                    || workspace_motion::layout_progress(
-                        landing.start,
-                        cx.background_executor().now(),
-                    )
-                    .is_none()
-            })
-        {
-            self.catalog.folder_landing = None;
-        }
-        self.thumbnails.release_replaced(window);
-        self.refresh_file_thumbnails(window, cx);
-        if !self.pdf_is_visible(window)
-            && let Some(selection) = &mut self.selection
-        {
-            selection.build.preview.hide(window);
-        }
-        if !cx.has_active_drag() {
-            self.return_file_drag(window, cx);
-        }
         let palette = Palette::for_theme(cx);
-        if let Some(selection) = &mut self.selection
+        // Pure projection: expired landing/reorder motions are cleared by
+        // expiry timers scheduled when they start (see
+        // `schedule_landing_expiry`), thumbnails refresh on tree-change
+        // completions, and the PDF preview hides on pane-visibility events.
+        if let Some(selection) = &self.selection
             && let Some(reorder) = &selection.entry_reorder
+            && !cx.reduce_motion()
+            && reorder.progress(cx.background_executor().now()).is_some()
         {
-            if cx.reduce_motion() || reorder.progress(cx.background_executor().now()).is_none() {
-                selection.entry_reorder = None;
-            } else {
-                window.request_animation_frame();
-            }
+            window.request_animation_frame();
         }
         let view = match &self.selection {
             Some(selection) => self
@@ -1822,17 +1857,8 @@ impl Render for Library {
         let now = cx.background_executor().now();
         let entry_landing = self
             .selection
-            .as_mut()
-            .and_then(|selection| {
-                if selection
-                    .entry_landing
-                    .as_ref()
-                    .is_some_and(|(motion, _, _)| cx.reduce_motion() || motion.finished(now))
-                {
-                    selection.entry_landing = None;
-                }
-                selection.entry_landing.as_ref()
-            })
+            .as_ref()
+            .and_then(|selection| selection.entry_landing.as_ref())
             .map(|(motion, bounds, _)| {
                 div()
                     .absolute()

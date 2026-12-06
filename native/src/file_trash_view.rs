@@ -214,6 +214,7 @@ impl Library {
                 }
             }
         }
+        self.refresh_file_thumbnails(window, cx);
         window.focus(&self.deleted_files_focus, cx);
     }
 
@@ -435,6 +436,7 @@ impl Library {
             );
             self.open_file(open, window, cx);
         }
+        self.refresh_file_thumbnails(window, cx);
     }
 
     fn resume_after_trash_write(&mut self, window: &mut Window, cx: &mut Context<Self>) {

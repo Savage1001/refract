@@ -634,6 +634,7 @@ impl Library {
         if let Some(id) = title_id {
             self.generate_chat_title(id, true, window, cx);
         }
+        self.refresh_file_thumbnails(window, cx);
     }
 
     pub(super) fn assistant_controls(

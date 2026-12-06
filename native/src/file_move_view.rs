@@ -962,7 +962,7 @@ impl Library {
     pub(super) fn finish_file_drop(
         &mut self,
         drag: &FileTreeDrag,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(motion) = self
@@ -990,7 +990,7 @@ impl Library {
         }
     }
 
-    pub(super) fn queue_file_drag_return(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn queue_file_drag_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .selection
             .as_ref()
@@ -1008,7 +1008,7 @@ impl Library {
         });
     }
 
-    pub(super) fn return_file_drag(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn return_file_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -1045,6 +1045,7 @@ impl Library {
                 start: now,
                 offsets,
             });
+            self.schedule_landing_expiry(window, cx);
         }
         cx.notify();
     }
@@ -1055,7 +1056,7 @@ impl Library {
         target: &str,
         side: FileDropZone,
         bounds: gpui::Bounds<Pixels>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.busy(WriteLane::ENTRY_IDLE) {
@@ -1177,9 +1178,13 @@ impl Library {
         if let Some(Ok(tree)) = &mut selection.tree {
             selection.file_order.apply("", tree);
         }
+        let landed = motion.is_some();
         if let Some((reorder, landing)) = motion {
             selection.entry_reorder = Some(reorder);
             selection.entry_landing = landing;
+        }
+        if landed {
+            self.schedule_landing_expiry(window, cx);
         }
         cx.notify();
     }
@@ -1457,6 +1462,7 @@ impl Library {
                 .match_indices('/')
                 .map(|(index, _)| target[..index].to_owned()),
         );
+        let mut landed = false;
         if let Some(drop) = drop
             && let Some(mut motion) = drop.landing
             && let Some((top, height)) = file_row_geometry(selection, entry.destination(), window)
@@ -1469,6 +1475,7 @@ impl Library {
             );
             motion.restart(cx.background_executor().now());
             selection.entry_landing = Some((motion, bounds, entry.destination().to_owned().into()));
+            landed = true;
         }
         let destination_focus = cx.focus_handle();
         selection.entry_action_focus =
@@ -1513,6 +1520,10 @@ impl Library {
             self.load_comments(cx);
         }
         self.refresh_file_search(window, cx);
+        if landed {
+            self.schedule_landing_expiry(window, cx);
+        }
+        self.refresh_file_thumbnails(window, cx);
         if let Some(error) = order_error {
             self.show_toast(
                 format!("Couldn’t save file order: {error}"),

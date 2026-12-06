@@ -658,7 +658,7 @@ impl Library {
         }));
     }
 
-    fn switch_project_sidebar(&mut self, chats: bool, window: &Window, cx: &mut Context<Self>) {
+    fn switch_project_sidebar(&mut self, chats: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selection) = &mut self.selection {
             if selection.conversation.sidebar_open != chats {
                 selection.sidebar_disclosure.settle();
@@ -670,6 +670,7 @@ impl Library {
                 self.refresh_conversation_list(cx);
             } else {
                 self.refresh_file_search(window, cx);
+                self.refresh_file_thumbnails(window, cx);
             }
             cx.notify();
         }
@@ -1725,8 +1726,8 @@ impl Library {
                     .child("Conversation"),
             )
             .child(
-                chat_button("expand-chat", palette, cx, move |library, _, cx| {
-                    library.expand_workspace_chat(editor_shown, cx)
+                chat_button("expand-chat", palette, cx, move |library, window, cx| {
+                    library.expand_workspace_chat(editor_shown, window, cx)
                 })
                 .aria_label(if editor_shown {
                     "Expand chat"

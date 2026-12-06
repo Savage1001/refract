@@ -371,6 +371,7 @@ impl Library {
                         }
                     }
                 }
+                library.refresh_file_thumbnails(window, cx);
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
@@ -448,6 +449,7 @@ impl Library {
                         library.show_toast(format!("Couldn’t {action}. {error}"), true, window, cx);
                     }
                 }
+                library.refresh_file_thumbnails(window, cx);
                 library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
