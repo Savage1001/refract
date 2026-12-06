@@ -12,6 +12,6 @@ Validation (`AssistantPreferences::validate`, per connection):
 
 - `model` and each favorite must be a valid identifier: non-empty, at most 200 UTF-16 code units, unchanged by JS-whitespace trimming, and free of ASCII control characters. Favorites are capped at 500 and must be unique.
 - For Codex connections, `reasoningEffort` must be one of `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` when set.
-- For OpenCode, `reasoningEffort` is the model variant and must contain no whitespace, ASCII control characters, `#`, or `/`; `fastMode` must be absent for OpenCode.
+- For OpenCode, `reasoningEffort` is the model variant and must be non-empty, at most 200 UTF-16 code units, and contain no whitespace, ASCII control characters, `#`, or `/`; `fastMode` must be absent for OpenCode.
 
 A null `model` or `reasoningEffort` uses the catalog default for the selected connection (see [codex-picker.md](codex-picker.md)). Because saves replace the whole snapshot, any other writer must coordinate updates to avoid lost changes.

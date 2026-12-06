@@ -10,7 +10,7 @@ Refract 0.4.0 rebuilds the desktop application in Rust and GPUI, adding nested p
 - ChatGPT account sign-in on Windows, Linux, and macOS, including managed Unix account support.
 - Automatic updates for installed Windows x64 and Apple Silicon macOS builds, with Stable/Pre-release track selection (desktop auto-updates, #165).
 - Faster LaTeX recompilation through verified-reference reuse and bounded cache fingerprinting (#181, #203).
-- Library, dialog, PDF toolbar/preview, and animation polish across Home, Files, Settings, and the workspace (#255, #257).
+- Matched library dialog entrances to Settings, and unified the Deleted files and Deleted projects dialogs (#255, #257).
 
 ## Release assets
 
