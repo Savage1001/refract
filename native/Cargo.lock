@@ -6415,6 +6415,7 @@ dependencies = [
  "icu_locale_core",
  "image",
  "katex-native",
+ "libc",
  "markdown",
  "memmap2",
  "notify 7.0.0",
