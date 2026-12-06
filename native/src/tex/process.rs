@@ -8,6 +8,9 @@ use std::{
 };
 
 const PROCESS_LOG_LIMIT: usize = 100_000;
+/// Generous wall-clock bound for one LaTeX/BibTeX/Biber step. A build may run
+/// several steps, each bounded separately; Cancel remains available meanwhile.
+pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(900);
 
 pub(crate) struct ProcessOutput {
     pub(crate) code: Option<i32>,
@@ -15,23 +18,39 @@ pub(crate) struct ProcessOutput {
 }
 
 pub(crate) fn run_process(command: Command, cancel: &AtomicBool) -> io::Result<ProcessOutput> {
+    run_process_with_timeout(command, cancel, STEP_TIMEOUT)
+}
+
+pub(crate) fn run_process_with_timeout(
+    command: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<ProcessOutput> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(ProcessOutput {
             code: None,
             log: "Compilation cancelled.".into(),
         });
     }
-    let (code, mut output) =
-        capture_process(command, cancel, None, PROCESS_LOG_LIMIT).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "A local LaTeX installation with pdflatex is required.",
-                )
-            } else {
-                error
-            }
-        })?;
+    // Only a missing executable is flattened to the install hint; a timeout
+    // keeps its TimedOut kind and message so a hung step is not misreported.
+    let (code, mut output) = capture_process(
+        command,
+        cancel,
+        Some(timeout),
+        PROCESS_LOG_LIMIT,
+        "TeX step timed out",
+    )
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "A local LaTeX installation with pdflatex is required.",
+            )
+        } else {
+            error
+        }
+    })?;
     let mut log = String::from_utf8_lossy(output.bytes.make_contiguous()).into_owned();
     if cancel.load(Ordering::Relaxed) {
         log.push_str("\nCompilation cancelled.");
@@ -51,7 +70,13 @@ pub(super) fn query_process(
             "SyncTeX query cancelled",
         ));
     }
-    let (code, mut output) = capture_process(command, cancel, Some(timeout), limit)?;
+    let (code, mut output) = capture_process(
+        command,
+        cancel,
+        Some(timeout),
+        limit,
+        "SyncTeX query timed out",
+    )?;
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -78,6 +103,7 @@ fn capture_process(
     cancel: &AtomicBool,
     timeout: Option<Duration>,
     limit: usize,
+    timeout_message: &'static str,
 ) -> io::Result<(Option<i32>, CapturedOutput)> {
     let (mut reader, writer) = io::pipe()?;
     command
@@ -113,10 +139,7 @@ fn capture_process(
                     .expect("running process tree")
                     .stop(&mut child);
                 let _ = child.wait();
-                break Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "SyncTeX query timed out",
-                ));
+                break Err(io::Error::new(io::ErrorKind::TimedOut, timeout_message));
             }
             match try_finish_process(&mut child, &mut tree) {
                 Ok(Some(status)) => break Ok(status.code()),
@@ -312,6 +335,59 @@ mod tests {
         let result = query_process(command, &AtomicBool::new(false), Duration::from_secs(4), 32);
         assert_eq!(result.unwrap(), b"done\n");
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    fn sleeping_command(seconds: u32) -> Command {
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("powershell");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Start-Sleep -Seconds {seconds}"),
+            ]);
+            command
+        }
+        #[cfg(unix)]
+        {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("sleep {seconds}")]);
+            command
+        }
+    }
+
+    #[test]
+    fn a_never_exiting_step_times_out_and_is_killed() {
+        let start = Instant::now();
+        let error = run_process_with_timeout(
+            sleeping_command(30),
+            &AtomicBool::new(false),
+            Duration::from_millis(200),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "TeX step timed out");
+        assert!(
+            !error.to_string().contains("pdflatex is required"),
+            "a timeout must not be flattened to the missing-install hint"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the hung process tree should be killed at the timeout, not run to completion"
+        );
+    }
+
+    #[test]
+    fn a_step_within_its_timeout_still_completes() {
+        let output = run_process_with_timeout(
+            sleeping_command(0),
+            &AtomicBool::new(false),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(output.code, Some(0));
     }
 
     #[test]
