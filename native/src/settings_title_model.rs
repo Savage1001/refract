@@ -96,7 +96,6 @@ impl Controls {
                 if let Some(menu) = &controls.menu {
                     menu.update(cx, |_, cx| cx.notify());
                 }
-                library.settings.refresh_dialog();
                 cx.notify();
             });
         });
@@ -310,7 +309,6 @@ impl Library {
                 controls.fields.message = Some(format!("Couldn’t save the title model. {error}"))
             }
         }
-        self.settings.refresh_dialog();
         cx.notify();
     }
 }

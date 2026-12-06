@@ -1839,7 +1839,6 @@ impl Render for Library {
                     .inset_0()
                     .child(motion.render(window, now, *bounds))
             });
-        self.settings.refresh_dialog();
         let root = Self::find_shortcuts(cx)
             .id("library")
             .track_focus(&self.focus_handle)
