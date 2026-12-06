@@ -81,6 +81,7 @@ mod window_chrome;
 mod workspace_layout_view;
 mod workspace_motion;
 mod workspace_tools;
+mod write_lane;
 use asset_view::{AssetPreview, LoadedFile, load_file};
 use build_log_view::BuildLogView;
 use commands_view::Commands;
@@ -112,6 +113,7 @@ use version_view::Comparison;
 use workspace_layout_view::DividerDrag;
 use workspace_motion::{LayoutFade, PaneSizes, SidebarSlide, Surface, WorkspaceMotion};
 use workspace_tools::{ToolsExpansion, WorkspaceTool};
+use write_lane::WriteLane;
 
 actions!(editor, [SaveSource]);
 
@@ -205,7 +207,7 @@ struct Library {
     snapshot_timer: Option<Task<()>>,
     snapshot_needed: bool,
     restore_task: Option<Task<()>>,
-    navigation_after_save: Option<Navigation>,
+    pending_navigations: VecDeque<Navigation>,
     discard_prompt: Option<Task<()>>,
     focus_handle: FocusHandle,
     project_focus: HashMap<String, ProjectFocus>,
@@ -481,7 +483,7 @@ impl Library {
             snapshot_timer: None,
             snapshot_needed: false,
             restore_task: None,
-            navigation_after_save: None,
+            pending_navigations: VecDeque::new(),
             discard_prompt: None,
             focus_handle,
             project_focus: HashMap::new(),
@@ -908,43 +910,14 @@ impl Library {
     fn file_to_restore<'a>(&'a self, version: &Version, cx: &App) -> Option<&'a str> {
         let selection = self.selection.as_ref()?;
         let file = selection.file.as_deref()?;
-        (self.project_writes_idle()
+        (!self.busy(WriteLane::PROJECT_IDLE)
             && !self.has_unsaved_changes(&Navigation::CloseFile(file.to_owned()), cx)
             && version.files.iter().any(|name| name == file))
         .then_some(file)
     }
 
-    fn project_writes_idle(&self) -> bool {
-        self.build_task.is_none() && self.entry_writes_idle()
-    }
-
-    fn entry_writes_idle(&self) -> bool {
-        self.entry_writes_ready()
-            && self.rename_draft.is_none()
-            && self.entry_draft.is_none()
-            && self.move_draft.is_none()
-            && self.entry_delete_prompt.is_none()
-            && self.deleted_files_dialog.is_none()
-    }
-
-    fn project_writes_ready(&self) -> bool {
-        self.build_task.is_none() && self.entry_writes_ready()
-    }
-
-    fn entry_writes_ready(&self) -> bool {
-        self.restore_task.is_none()
-            && self.sync_task.is_none()
-            && self.comment_write_task.is_none()
-            && self.project_rename_task.is_none()
-            && self.entry_write_task.is_none()
-            && self.save_task.is_none()
-            && self.save_queue.is_empty()
-            && self.snapshot_task.is_none()
-            && self.discard_prompt.is_none()
-    }
-
     fn can_restore_project(&self, cx: &App) -> bool {
-        self.project_writes_idle() && !self.has_unsaved_changes(&Navigation::Projects, cx)
+        !self.busy(WriteLane::PROJECT_IDLE) && !self.has_unsaved_changes(&Navigation::Projects, cx)
     }
 
     fn request_version_restore(
@@ -1136,13 +1109,7 @@ impl Library {
     }
 
     fn start_next_save(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.save_task.is_some()
-            || self.build_task.is_some()
-            || self.snapshot_task.is_some()
-            || self.restore_task.is_some()
-            || self.comment_write_task.is_some()
-            || self.entry_write_task.is_some()
-        {
+        if self.busy(WriteLane::SAVE_SNAPSHOT) {
             return;
         }
         let (project, file, explicit, expected, edited) = loop {
@@ -1452,14 +1419,7 @@ impl Library {
     }
 
     fn start_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.snapshot_needed
-            || self.build_task.is_some()
-            || self.save_task.is_some()
-            || self.snapshot_task.is_some()
-            || self.restore_task.is_some()
-            || self.comment_write_task.is_some()
-            || self.entry_write_task.is_some()
-        {
+        if !self.snapshot_needed || self.busy(WriteLane::SAVE_SNAPSHOT) {
             return;
         }
         let Some(selection) = &self.selection else {
@@ -1493,32 +1453,23 @@ impl Library {
 
     fn resume_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_pending_project_setting(window, cx);
-        if self.save_task.is_none()
-            && self.build_task.is_none()
-            && self.sync_task.is_none()
-            && self.snapshot_task.is_none()
-            && self.restore_task.is_none()
-            && self.comment_write_task.is_none()
-            && self.project_rename_task.is_none()
-            && self.entry_write_task.is_none()
-            && (!self.preparing_exit() || self.ready_to_exit())
-            && let Some(navigation) = self.navigation_after_save.take()
-        {
+        loop {
+            if self.busy(WriteLane::NAVIGATION) || (self.preparing_exit() && !self.ready_to_exit())
+            {
+                break;
+            }
+            let Some(navigation) = self.pending_navigations.pop_front() else {
+                break;
+            };
             let closing_window = navigation.exits();
-            self.request_navigation(navigation, window, cx);
+            self.dispatch_navigation(navigation, window, cx);
             if closing_window {
                 return;
             }
         }
-        if self.navigation_after_save.is_none() {
+        if self.pending_navigations.is_empty() {
             self.start_queued_build(window, cx);
         }
-    }
-
-    fn preparing_exit(&self) -> bool {
-        self.navigation_after_save
-            .as_ref()
-            .is_some_and(Navigation::exits)
     }
 
     fn ready_to_exit(&self) -> bool {
@@ -1551,16 +1502,25 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preparing_exit()
-            || self.discard_prompt.is_some()
+        if self.preparing_exit() {
+            // An exit is already pending: queue behind it instead of
+            // dropping or overwriting either request.
+            self.queue_navigation(navigation);
+            return;
+        }
+        self.dispatch_navigation(navigation, window, cx);
+    }
+
+    fn dispatch_navigation(
+        &mut self,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.discard_prompt.is_some()
             || self.project_action_prompt.is_some()
             || self.entry_delete_prompt.is_some()
-            || (self.rename_draft.is_some()
-                || self.deleted_projects_dialog.is_some()
-                || self.entry_draft.is_some()
-                || self.move_draft.is_some()
-                || self.deleted_files_dialog.is_some())
-                && !navigation.exits()
+            || (self.busy(WriteLane::DRAFTS_ONLY) && !navigation.exits())
         {
             return;
         }
@@ -1571,24 +1531,17 @@ impl Library {
             && !matches!(navigation, Navigation::CloseFile(_))
         {
             self.stop_build();
-            self.navigation_after_save = Some(navigation);
+            self.queue_navigation(navigation);
             return;
         }
-        if self.save_task.is_some()
-            || !self.save_queue.is_empty()
-            || self.restore_task.is_some()
-            || self.comment_write_task.is_some()
-            || self.project_rename_task.is_some()
-            || self.entry_write_task.is_some()
-            || navigation.exits() && !self.ready_to_exit()
-        {
-            self.navigation_after_save = Some(navigation);
+        if self.busy(WriteLane::NAVIGATION_QUEUE) || navigation.exits() && !self.ready_to_exit() {
+            self.queue_navigation(navigation);
             return;
         }
         if !matches!(navigation, Navigation::CloseFile(_))
             && (self.snapshot_needed || self.snapshot_task.is_some())
         {
-            self.navigation_after_save = Some(navigation);
+            self.queue_navigation(navigation);
             self.start_snapshot(window, cx);
             return;
         }
@@ -1612,7 +1565,7 @@ impl Library {
                 library.discard_prompt = None;
                 if should_discard {
                     if library.save_task.is_some() {
-                        library.navigation_after_save = Some(navigation);
+                        library.queue_navigation(navigation);
                     } else {
                         library.navigate(navigation, window, cx);
                     }
@@ -4315,6 +4268,102 @@ mod tests {
             initial_window_bounds(&Profile::new(profile.path()), bounds),
             WindowBounds::Windowed(_)
         ));
+    }
+
+    #[gpui::test]
+    fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                let pending = |cx: &mut Context<Library>, window: &mut Window| {
+                    cx.spawn_in(window, async |_, _| {
+                        std::future::pending::<()>().await;
+                    })
+                };
+                let lanes = [
+                    WriteLane::ENTRY_READY,
+                    WriteLane::ENTRY_IDLE,
+                    WriteLane::PROJECT_READY,
+                    WriteLane::PROJECT_IDLE,
+                    WriteLane::SAVE_SNAPSHOT,
+                    WriteLane::NAVIGATION,
+                    WriteLane::NAVIGATION_QUEUE,
+                ];
+                for lane in lanes {
+                    assert!(!library.busy(lane), "idle library must not be busy");
+                }
+
+                library.save_task = Some(pending(cx, window));
+                for lane in lanes {
+                    assert!(library.busy(lane), "save_task must gate {lane:?}");
+                }
+                library.save_task = None;
+
+                library.snapshot_task = Some(pending(cx, window));
+                assert!(library.busy(WriteLane::ENTRY_READY));
+                assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+                assert!(library.busy(WriteLane::NAVIGATION));
+                assert!(!library.busy(WriteLane::NAVIGATION_QUEUE));
+                library.snapshot_task = None;
+
+                library.restore_task = Some(pending(cx, window));
+                assert!(library.busy(WriteLane::ENTRY_READY));
+                assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+                assert!(library.busy(WriteLane::NAVIGATION_QUEUE));
+                library.restore_task = None;
+
+                library.comment_write_task = Some(pending(cx, window));
+                assert!(library.busy(WriteLane::ENTRY_READY));
+                assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+                library.comment_write_task = None;
+
+                library.entry_write_task = Some(pending(cx, window));
+                assert!(library.busy(WriteLane::ENTRY_READY));
+                assert!(library.busy(WriteLane::SAVE_SNAPSHOT));
+                library.entry_write_task = None;
+
+                library.project_rename_task = Some(pending(cx, window));
+                assert!(library.busy(WriteLane::ENTRY_READY));
+                assert!(library.busy(WriteLane::NAVIGATION));
+                assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+                library.project_rename_task = None;
+
+                library.discard_prompt = Some(pending(cx, window));
+                assert!(library.busy(WriteLane::ENTRY_READY));
+                assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+                assert!(!library.busy(WriteLane::NAVIGATION));
+                library.discard_prompt = None;
+
+                library.entry_delete_prompt = Some(pending(cx, window));
+                assert!(library.busy(WriteLane::ENTRY_IDLE));
+                assert!(library.busy(WriteLane::PROJECT_IDLE));
+                assert!(!library.busy(WriteLane::ENTRY_READY));
+                library.entry_delete_prompt = None;
+
+                library.save_queue.push_back(SourceSave {
+                    file: "main.tex".into(),
+                    explicit: false,
+                });
+                assert!(library.busy(WriteLane::ENTRY_READY));
+                assert!(library.busy(WriteLane::NAVIGATION_QUEUE));
+                assert!(!library.busy(WriteLane::SAVE_SNAPSHOT));
+                library.save_queue.clear();
+
+                for lane in lanes {
+                    assert!(!library.busy(lane), "cleared library must not be busy");
+                }
+            });
+        });
     }
 
     fn click(cx: &mut VisualTestContext, selector: &'static str) {

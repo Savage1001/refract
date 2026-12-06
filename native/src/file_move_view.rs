@@ -1,4 +1,6 @@
-use super::{FileDropZone, FileTreeDrag, Library, Palette, ProjectEntry, Selection, entry_parent};
+use super::{
+    FileDropZone, FileTreeDrag, Library, Palette, ProjectEntry, Selection, WriteLane, entry_parent,
+};
 use gpui::{
     Bounds, Context, Div, Entity, FocusHandle, KeyDownEvent, Keystroke, MouseButton, Pixels, Point,
     SharedString, Stateful, Subscription, Window, anchored, canvas, deferred, div, point,
@@ -736,7 +738,10 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selection.is_none() || !self.entry_writes_idle() || window.has_active_dialog(cx) {
+        if self.selection.is_none()
+            || self.busy(WriteLane::ENTRY_IDLE)
+            || window.has_active_dialog(cx)
+        {
             return;
         }
         let (initial, title, label, action) = match kind {
@@ -1053,7 +1058,7 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.entry_writes_idle() {
+        if self.busy(WriteLane::ENTRY_IDLE) {
             return;
         }
         let Some(selection) = self
@@ -1238,7 +1243,7 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if !self.entry_writes_ready() {
+        if self.busy(WriteLane::ENTRY_READY) {
             return Err("Wait for the current project operation to finish.");
         }
         let Some(selection) = &self.selection else {

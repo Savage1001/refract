@@ -1,5 +1,5 @@
 use super::{
-    Library, Palette, Selection, asset_image,
+    Library, Palette, Selection, WriteLane, asset_image,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
@@ -676,7 +676,7 @@ impl Library {
     }
 
     fn change_conversation(&mut self, change: Change, window: &Window, cx: &mut Context<Self>) {
-        let writable = self.project_writes_ready() && self.navigation_after_save.is_none();
+        let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -1542,7 +1542,7 @@ impl Library {
     }
 
     fn delete_chat(&mut self, id: ConversationId, window: &mut Window, cx: &mut Context<Self>) {
-        let writable = self.project_writes_ready() && self.navigation_after_save.is_none();
+        let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
         let Some(selection) = &mut self.selection else {
             return;
         };

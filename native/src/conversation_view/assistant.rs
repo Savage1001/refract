@@ -1,5 +1,5 @@
 use super::{
-    ConversationPane, Library, Palette, chat_button_base,
+    ConversationPane, Library, Palette, WriteLane, chat_button_base,
     models::{CHECKING_MODELS, ModelSelection},
 };
 use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
@@ -403,7 +403,7 @@ impl Library {
     }
 
     pub(super) fn send_assistant_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.project_writes_idle() || self.navigation_after_save.is_some() {
+        if self.busy(WriteLane::PROJECT_IDLE) || self.has_pending_navigation() {
             return;
         }
         let has_edits = self.has_unsaved_changes(&super::super::Navigation::Projects, cx);
@@ -695,7 +695,7 @@ impl Library {
                 && provider.is_some()
                 && pane.load_task.is_none()
                 && model_issue.is_none()
-                && self.project_writes_idle();
+                && !self.busy(WriteLane::PROJECT_IDLE);
             actions.child(
                 chat_button_base("send", palette, cx, move |library, window, cx| {
                     if enabled {

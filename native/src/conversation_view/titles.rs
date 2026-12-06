@@ -1,6 +1,6 @@
 use super::assistant::PreparedProvider;
 use super::{
-    Change, InstalledProvider, Library,
+    Change, InstalledProvider, Library, WriteLane,
     models::{ModelPicker, ModelSelection},
 };
 use gpui::{App, Context, Entity, Task, Window};
@@ -213,8 +213,8 @@ impl Library {
                     });
                     if matches!(result, Some(Ok(Some(_))))
                         && (renaming
-                            || library.navigation_after_save.is_some()
-                            || !library.project_writes_ready())
+                            || library.has_pending_navigation()
+                            || library.busy(WriteLane::PROJECT_READY))
                     {
                         return true;
                     }
