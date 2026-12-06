@@ -133,7 +133,7 @@ fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext)
             library.sync_task = None;
 
             library.save_queue.push_back(SourceSave {
-                file: "main.tex".into(),
+                file: ProjectFilePath::new("main.tex").unwrap(),
                 explicit: false,
             });
             assert!(library.busy(WriteLane::ENTRY_READY));
