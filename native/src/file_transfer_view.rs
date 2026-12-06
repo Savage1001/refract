@@ -1,4 +1,4 @@
-use super::{Library, Navigation, Palette};
+use super::{Library, Navigation, Palette, WriteLane};
 use gpui::{Context, KeyDownEvent, Window, div, prelude::*, px, rgb, svg};
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::{
@@ -116,7 +116,7 @@ impl Library {
         if window.has_active_dialog(cx) {
             return;
         }
-        let ready = self.project_writes_idle();
+        let ready = !self.busy(WriteLane::PROJECT_IDLE);
         let scope = match &transfer {
             Transfer::File(path) => Navigation::CloseFile(path.clone()),
             Transfer::Zip | Transfer::Pdf(_) => Navigation::Projects,

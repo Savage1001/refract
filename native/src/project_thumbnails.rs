@@ -115,7 +115,11 @@ impl ProjectThumbnails {
 }
 
 impl Library {
-    pub(super) fn refresh_project_thumbnails(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_project_thumbnails(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.thumbnails.cancel();
         if self.selection.is_some() {
             return;
@@ -125,7 +129,8 @@ impl Library {
         };
         let projects = projects.clone();
         let root = self.projects_dir.clone();
-        let path = root.with_file_name(".refract-native-thumbnails.json");
+        let path = refract_native::profile_path::Profile::from_projects_dir(&root)
+            .project_thumbnails_file();
         let existing = self
             .thumbnails
             .loaded
@@ -133,7 +138,7 @@ impl Library {
         let cancel = Arc::new(AtomicBool::new(false));
         let executor = cx.background_executor().clone();
         let guard = cancel.clone();
-        let task = cx.spawn(async move |library, cx| {
+        let task = cx.spawn_in(window, async move |library, cx| {
             let existing = match existing {
                 Some(existing) => existing,
                 None => {
@@ -142,8 +147,9 @@ impl Library {
                     if guard.load(Ordering::Relaxed) {
                         return;
                     }
-                    let _ = library.update(cx, |library, cx| {
+                    let _ = library.update_in(cx, |library, window, cx| {
                         library.thumbnails.set_entries(cached.clone());
+                        library.thumbnails.release_replaced(window);
                         cx.notify();
                     });
                     cached
@@ -162,8 +168,9 @@ impl Library {
                 })
                 .await;
             if !guard.load(Ordering::Relaxed) {
-                let _ = library.update(cx, |library, cx| {
+                let _ = library.update_in(cx, |library, window, cx| {
                     library.thumbnails.set_entries(entries);
+                    library.thumbnails.release_replaced(window);
                     library.thumbnails.scan = None;
                     cx.notify();
                 });

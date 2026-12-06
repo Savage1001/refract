@@ -1,4 +1,4 @@
-use super::{DESKTOP_SCROLLBAR_WIDTH, Library, Palette, Selection, desktop_scrollbar};
+use super::{DESKTOP_SCROLLBAR_WIDTH, Library, Palette, Selection, WriteLane, desktop_scrollbar};
 use chrono::{DateTime, Local};
 use gpui::{
     App, Context, DragMoveEvent, EmptyView, Entity, EntityInputHandler, FontWeight, KeyBinding,
@@ -126,7 +126,7 @@ impl Library {
         };
         let input = drafts.new_comment.clone();
         let text = input.read(cx).value();
-        if text.trim().is_empty() || !self.project_writes_idle() {
+        if text.trim().is_empty() || self.busy(WriteLane::PROJECT_IDLE) {
             return;
         }
         let selected = selection
@@ -183,7 +183,7 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.project_writes_idle() {
+        if self.busy(WriteLane::PROJECT_IDLE) {
             return;
         }
         let Some(selection) = &mut self.selection else {
@@ -252,7 +252,7 @@ impl Library {
             return panel.child(div().p(px(24.)).child(crate::tool_heading("All Comments")));
         };
         let query = drafts.search.read(cx).value().to_lowercase();
-        let ready = self.project_writes_idle();
+        let ready = !self.busy(WriteLane::PROJECT_IDLE);
         let list = div().id("comment-list").w_full();
         let list = match &selection.comments {
             None => list.child("Loading comments…"),
