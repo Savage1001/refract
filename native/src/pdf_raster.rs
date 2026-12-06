@@ -2,6 +2,9 @@ use std::io;
 
 const MAX_RASTER_DIMENSION: f64 = 4096.;
 pub const MAX_RASTER_PIXELS: u32 = 8_000_000;
+/// PDFs with more pages than this are refused by the preview instead of
+/// materializing an unbounded page list and layout.
+pub const MAX_PDF_PAGES: usize = 20_000;
 
 #[derive(Clone, Copy)]
 pub struct PageRequest {

@@ -345,16 +345,332 @@ fn reads_only_the_compiled_pdf_for_the_library_thumbnail() {
 }
 
 #[test]
-fn loads_engine_root_and_draft_mode_from_current_metadata() {
+fn loops_until_rerun_warnings_clear_and_stops_at_the_pass_cap() {
+    // Converges on the third pass: the second pass still asks for a rerun
+    // and changes the reference files, the third is clean.
+    let project = Fixture::new();
+    let mut passes = 0;
+    let result = project
+        .build(&AtomicBool::new(false), |_, _| {
+            passes += 1;
+            let version = passes.min(2);
+            fs::write(
+                project.output.join("main.aux"),
+                format!(
+                    "\\relax\n\\newlabel{{s}}{{{version}}}{{1}}\n\\gdef \\@abspage@last{{1}}\n"
+                ),
+            )?;
+            fs::write(
+                project.output.join("main.toc"),
+                format!("contents-{version}"),
+            )?;
+            fs::write(
+                project.output.join("main.fls"),
+                "INPUT main.tex\nOUTPUT .refract-build/main.aux\nOUTPUT .refract-build/main.toc\n",
+            )?;
+            fs::write(project.output.join("main.synctex.gz"), "Sync data")?;
+            fs::write(project.output.join("main.log"), "Build log")?;
+            fs::write(project.output.join("main.pdf"), b"%PDF-fixture")?;
+            Ok(success(if passes < 3 {
+                "LaTeX Warning: Rerun to get cross-references right."
+            } else {
+                "rendered"
+            }))
+        })
+        .unwrap();
+    assert_eq!(passes, 3);
+    assert!(result.pdf.is_some());
+
+    // Never converges: reference files keep changing under a persistent
+    // rerun warning, so the build stops at the five-pass cap.
+    let project = Fixture::new();
+    let mut passes = 0;
+    let result = project
+        .build(&AtomicBool::new(false), |_, _| {
+            passes += 1;
+            fs::write(
+                project.output.join("main.aux"),
+                format!("\\relax\n\\newlabel{{s}}{{{passes}}}{{1}}\n\\gdef \\@abspage@last{{1}}\n"),
+            )?;
+            fs::write(
+                project.output.join("main.fls"),
+                "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+            )?;
+            fs::write(project.output.join("main.synctex.gz"), "Sync data")?;
+            fs::write(project.output.join("main.log"), "Build log")?;
+            fs::write(project.output.join("main.pdf"), b"%PDF-fixture")?;
+            Ok(success(
+                "LaTeX Warning: Rerun to get cross-references right.",
+            ))
+        })
+        .unwrap();
+    assert_eq!(passes, MAX_LATEX_PASSES);
+    assert!(result.pdf.is_some());
+
+    // An extra recorder OUTPUT (hyperref's main.out) makes recorded_pass
+    // return None, but the loop must still stop at the fixed point instead
+    // of running to the cap under a persistent warning. main.out lags the
+    // aux by a pass: it changes on the second pass and stabilizes on the
+    // third, so the loop owes that third pass even though the aux was
+    // already stable after the second.
+    let project = Fixture::new();
+    let mut passes = 0;
+    let result = project
+        .build(&AtomicBool::new(false), |_, _| {
+            passes += 1;
+            fs::write(
+                project.output.join("main.aux"),
+                "\\relax\n\\newlabel{s}{{1}{1}}\n\\gdef \\@abspage@last{1}\n",
+            )?;
+            fs::write(
+                project.output.join("main.out"),
+                format!("bookmarks-v{}", passes.min(2)),
+            )?;
+            fs::write(
+                project.output.join("main.fls"),
+                "INPUT main.tex\nOUTPUT .refract-build/main.aux\nOUTPUT .refract-build/main.out\n",
+            )?;
+            fs::write(project.output.join("main.synctex.gz"), "Sync data")?;
+            fs::write(project.output.join("main.log"), "Build log")?;
+            fs::write(project.output.join("main.pdf"), b"%PDF-fixture")?;
+            Ok(success(
+                "LaTeX Warning: Rerun to get cross-references right.",
+            ))
+        })
+        .unwrap();
+    assert_eq!(passes, 3);
+    assert!(result.pdf.is_some());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn draft_roots_with_literal_backslashes_are_unsafe_off_windows() {
+    assert!(draft_root_is_safe(Path::new("/tmp/paper/main.tex")));
+    assert!(!draft_root_is_safe(Path::new("/tmp/pa\\per/main.tex")));
+    assert!(!draft_root_is_safe(Path::new("/tmp/paper/re%port.tex")));
+}
+
+#[test]
+fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
+    for bibliography in ["bibtex", "biber"] {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.toolchain.bin()).unwrap();
+        for tool in ["pdflatex", "bibtex", "biber"] {
+            fs::write(fixture.toolchain.executable(tool), "engine").unwrap();
+        }
+        fs::write(fixture.dir.join("references.bib"), "bib v1").unwrap();
+        fs::write(fixture.dir.join("local.bst"), "bst v1").unwrap();
+        let compile = |may_run: bool, runs: &mut Vec<String>| {
+            fixture
+                .build(&AtomicBool::new(false), |command, _| {
+                    assert!(
+                        may_run,
+                        "the bibliography build ran despite a current cache"
+                    );
+                    let tool = tool_name(&command);
+                    if tool == "pdflatex" {
+                        let aux = if bibliography == "bibtex" {
+                            "\\relax\n\\bibdata{references}\n\\bibstyle{local}\n\
+                             \\gdef \\@abspage@last{1}\n"
+                        } else {
+                            "\\relax\n\\gdef \\@abspage@last{1}\n"
+                        };
+                        fs::write(fixture.output.join("main.aux"), aux)?;
+                        if bibliography == "bibtex" {
+                            // BibTeX runs in the output directory, which is
+                            // where its `.` BSTINPUTS entry finds the style.
+                            fs::write(fixture.output.join("local.bst"), "bst v1")?;
+                        }
+                        if bibliography == "biber" {
+                            fs::write(
+                                fixture.output.join("main.bcf"),
+                                "<bcf:controlfile><bcf:section>\
+                                 <bcf:datasource type=\"bibdata\">references.bib\
+                                 </bcf:datasource></bcf:section></bcf:controlfile>",
+                            )?;
+                        }
+                        fs::write(
+                            fixture.output.join("main.fls"),
+                            "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+                        )?;
+                        fs::write(fixture.output.join("main.synctex.gz"), "Sync data")?;
+                        fs::write(fixture.output.join("main.log"), "Build log")?;
+                        fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
+                    } else {
+                        assert_eq!(tool, bibliography);
+                        fs::write(fixture.output.join("main.bbl"), "bibliography")?;
+                    }
+                    runs.push(tool);
+                    Ok(success("rendered"))
+                })
+                .unwrap()
+        };
+        let mut runs = Vec::new();
+        let first = compile(true, &mut runs);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        assert!(!first.cached);
+        assert!(first.pdf.is_some());
+        runs.clear();
+        let second = compile(false, &mut runs);
+        assert!(second.cached, "{bibliography} build was not reused");
+        assert!(runs.is_empty());
+        fs::write(fixture.dir.join("references.bib"), "bib v2 changed").unwrap();
+        let third = compile(true, &mut runs);
+        assert!(!third.cached, "{bibliography} build ignored a .bib change");
+        assert!(!runs.is_empty());
+        if bibliography == "bibtex" {
+            // The style BibTeX reads lives in the output directory; changing
+            // only that copy must invalidate (a project-first resolution
+            // would keep reusing the cached build here).
+            runs.clear();
+            fs::write(
+                fixture.output.join("local.bst"),
+                "bst v2 with a different length",
+            )
+            .unwrap();
+            let fourth = compile(true, &mut runs);
+            assert!(!fourth.cached, "build ignored an output .bst change");
+            assert!(!runs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn toc_tampering_and_same_size_pdf_replacement_invalidate_reuse() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.toolchain.bin()).unwrap();
+    fs::write(fixture.toolchain.executable("pdflatex"), "engine").unwrap();
+    let compile = |may_run: bool| {
+        fixture
+            .build(&AtomicBool::new(false), |_, _| {
+                assert!(may_run, "a tampered output was reused from cache");
+                fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
+                fs::write(fixture.output.join("main.log"), "Build log")?;
+                fs::write(fixture.output.join("main.synctex.gz"), "Sync data")?;
+                fs::write(
+                    fixture.output.join("main.aux"),
+                    "\\relax\n\\gdef \\@abspage@last{1}\n",
+                )?;
+                fs::write(fixture.output.join("main.toc"), "Contents v1")?;
+                fs::write(
+                    fixture.output.join("main.fls"),
+                    "INPUT main.tex\nOUTPUT .refract-build/main.aux\n\
+                     OUTPUT .refract-build/main.toc\n",
+                )?;
+                Ok(success("rendered"))
+            })
+            .unwrap()
+    };
+    assert!(!compile(true).cached);
+    assert!(compile(false).cached);
+    fs::write(fixture.output.join("main.toc"), "Tampered contents").unwrap();
+    assert!(!compile(true).cached);
+    assert!(compile(false).cached);
+    // Same length, different bytes: the replacement must miss. (Rewriting
+    // also moves the stamp times, so this does not isolate the content
+    // hash; it proves same-size replacements are never reused.)
+    let pdf = fixture.output.join("main.pdf");
+    let mut replaced = fs::read(&pdf).unwrap();
+    replaced[10] = b'X';
+    fs::write(&pdf, &replaced).unwrap();
+    assert!(!compile(true).cached);
+}
+
+#[test]
+fn oversized_pdf_snapshots_are_refused() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.output).unwrap();
+    let path = fixture.output.join("main.pdf");
+    let file = File::create(&path).unwrap();
+    file.set_len(MAX_SNAPSHOT_PDF_BYTES + 1).unwrap();
+    let error = snapshot_pdf(file, IN_MEMORY_PDF_LIMIT, &AtomicBool::new(false))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("too large"), "{error}");
+}
+
+#[test]
+fn retained_snapshots_compare_by_content_across_variants() {
+    let bytes = b"%PDF-1.4\nsame content";
+    let memory = RetainedPdf::Bytes(Arc::new(bytes.to_vec()));
+    let disk = disk_pdf_fixture(bytes).unwrap();
+    assert!(memory.same_content(&disk));
+    assert!(disk.same_content(&memory));
+    let other = disk_pdf_fixture(b"%PDF-1.4\ndifferent!!").unwrap();
+    assert!(!memory.same_content(&other));
+}
+
+#[test]
+fn live_pdf_readers_take_the_build_lock() {
+    let fixture = Fixture::new();
+    fs::create_dir(&fixture.output).unwrap();
+    let pdf = fixture.output.join("main.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nbody").unwrap();
+    let destination = fixture._profile.path().join("downloaded.pdf");
+    let lock = lock_build_directory(&fixture.output).unwrap();
+    assert_eq!(
+        save_compiled_pdf(&pdf, &destination).err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        compiled_pdf_for_thumbnail(&fixture.projects, &fixture.project)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(lock);
+    save_compiled_pdf(&pdf, &destination).unwrap();
+    assert!(fs::read(&destination).unwrap().starts_with(b"%PDF-"));
+    assert_eq!(
+        compiled_pdf_for_thumbnail(&fixture.projects, &fixture.project)
+            .unwrap()
+            .as_deref(),
+        Some(b"%PDF-1.4\nbody".as_slice())
+    );
+}
+
+#[test]
+fn draft_mode_falls_back_for_tex_special_root_names() {
     let project = Fixture::new();
     let metadata = project.dir.join(".refract.json");
     let mut properties: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
-    properties["engine"] = "xelatex".into();
     properties["rootFile"] = r"sections\report%2026.tex".into();
     properties["draftMode"] = true.into();
     fs::write(&metadata, properties.to_string()).unwrap();
     fs::create_dir(project.dir.join("sections")).unwrap();
     fs::write(project.dir.join("sections/report%2026.tex"), "Report").unwrap();
+    let result = project
+        .build(&AtomicBool::new(false), |command, _| {
+            assert_eq!(
+                command.get_args().last().unwrap(),
+                "./sections/report%2026.tex"
+            );
+            fs::write(project.output.join("main.pdf"), b"%PDF-fixture")?;
+            Ok(success("rendered"))
+        })
+        .unwrap();
+    assert!(result.pdf.is_some());
+    assert!(
+        result.log.contains("Draft mode is unavailable"),
+        "{}",
+        result.log
+    );
+    assert!(!project.output.join("refract-internal/draft.tex").exists());
+}
+
+#[test]
+fn loads_engine_root_and_draft_mode_from_current_metadata() {
+    let project = Fixture::new();
+    let metadata = project.dir.join(".refract.json");
+    let mut properties: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    properties["engine"] = "xelatex".into();
+    properties["rootFile"] = r"sections\report2026.tex".into();
+    properties["draftMode"] = true.into();
+    fs::write(&metadata, properties.to_string()).unwrap();
+    fs::create_dir(project.dir.join("sections")).unwrap();
+    fs::write(project.dir.join("sections/report2026.tex"), "Report").unwrap();
     let build = project
         .build(&AtomicBool::new(false), |command, _| {
             assert_eq!(tool_name(&command), "xelatex");
@@ -369,7 +685,7 @@ fn loads_engine_root_and_draft_mode_from_current_metadata() {
             assert!(wrapper.contains(r"\readline\refractrootstream"));
             let root =
                 fs::read_to_string(project.output.join("refract-internal/draft-root.txt")).unwrap();
-            assert!(root.ends_with("/sections/report%2026.tex\n"));
+            assert!(root.ends_with("/sections/report2026.tex\n"));
             fs::write(project.output.join("main.pdf"), b"%PDF-fixture").unwrap();
             Ok(success("rendered"))
         })

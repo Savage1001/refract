@@ -1,4 +1,4 @@
-use super::{PageLayout, PageRequest, PageSize, page_layout};
+use super::{MAX_PDF_PAGES, PageLayout, PageRequest, PageSize, page_layout};
 use crate::tex::RetainedPdf;
 use hayro::{
     RenderCache, RenderSettings,
@@ -36,6 +36,12 @@ fn read_page_sizes_from_data(data: PdfData) -> io::Result<Vec<PageSize>> {
 
 fn read_sizes(data: PdfData) -> io::Result<Vec<PageSize>> {
     let pdf = open_pdf(data)?;
+    if pdf.pages().len() > MAX_PDF_PAGES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The PDF has too many pages to preview.",
+        ));
+    }
     Ok(pdf
         .pages()
         .iter()
