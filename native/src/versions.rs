@@ -11,6 +11,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -22,12 +23,22 @@ pub use project_restore::{
     ProjectRestore, StartupRecovery, recover_project_restore, recover_startup_projects,
     restore_project_version,
 };
-use restore_stage::RestoreJournal;
 pub use restore_stage::retry_retained_restore_stages;
+use restore_stage::{
+    JOURNAL_FILE, RestoreJournal, checked_info, restore_referenced_version_ids, same_entry,
+};
 
 const MANIFEST_LIMIT: usize = 4 * 1024 * 1024;
 const COMPARISON_LIMIT: u64 = 100_000;
 const LINE_ALIGNMENT_LIMIT: usize = 1_000_000;
+
+/// What one retention pass removed, so callers can surface it in the UI
+/// instead of pruning silently (RF-043).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionOutcome {
+    pub pruned_versions: usize,
+    pub removed_orphan_archives: usize,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -783,18 +794,29 @@ fn read_manifest(folder: &Path, id: &str) -> io::Result<Version> {
 }
 
 pub fn snapshot_project(projects_dir: &Path, project: &Project) -> io::Result<Version> {
+    snapshot_project_inner(projects_dir, project, false).map(|(version, _)| version)
+}
+
+/// Like [`snapshot_project`], but also reports what the RF-043 retention
+/// pass removed so the caller can surface the counts.
+pub fn snapshot_project_with_retention(
+    projects_dir: &Path,
+    project: &Project,
+) -> io::Result<(Version, RetentionOutcome)> {
     snapshot_project_inner(projects_dir, project, false)
 }
 
 fn snapshot_restore_backup(projects_dir: &Path, project: &Project) -> io::Result<Version> {
-    snapshot_project_inner(projects_dir, project, true)
+    // Restore backups never prune: the version about to be restored may
+    // itself be old, and retention runs on the next ordinary publish.
+    snapshot_project_inner(projects_dir, project, true).map(|(version, _)| version)
 }
 
 fn snapshot_project_inner(
     projects_dir: &Path,
     project: &Project,
     verify_existing: bool,
-) -> io::Result<Version> {
+) -> io::Result<(Version, RetentionOutcome)> {
     let folder = project_directory(projects_dir, project)?;
     let versions = list_project_versions(&folder)?;
     let tree = VersionTree::from_project(&folder)?;
@@ -819,7 +841,7 @@ fn snapshot_project_inner(
             .is_ok_and(|info| info.is_file())
         && (!verify_existing || open_version(&folder, &latest.id).is_ok())
     {
-        return Ok(latest.clone());
+        return Ok((latest.clone(), RetentionOutcome::default()));
     }
     let sequence = versions
         .first()
@@ -879,7 +901,18 @@ fn snapshot_project_inner(
         let _ = fs::remove_file(&target);
         return Err(error.error);
     }
-    Ok(version)
+    // Retention (RF-043) runs only here: after a brand-new version was
+    // published by an ordinary snapshot. Publishing is the only moment
+    // history grows, so this choke point bounds it without mutating on
+    // read/list paths, and the deduplicated and restore-backup returns
+    // above never prune. `retention_pass` itself refuses to run while a
+    // restore journal is active and never fails the snapshot.
+    let outcome = if verify_existing {
+        RetentionOutcome::default()
+    } else {
+        retention_pass(&folder, crate::retention::VERSION_HISTORY_LIMIT)
+    };
+    Ok((version, outcome))
 }
 
 fn project_changed() -> io::Error {
@@ -887,6 +920,186 @@ fn project_changed() -> io::Error {
         io::ErrorKind::Interrupted,
         "Project files changed while a version was being captured",
     )
+}
+
+/// One RF-043 retention pass for a project folder: prune versions beyond
+/// the newest `limit` and garbage-collect orphan archives. Best-effort by
+/// contract — every failure leaves data in place and reports zero for
+/// that part, so retention can never fail (or roll back) the snapshot or
+/// restore that triggered it.
+///
+/// Safety discipline, mirroring restore cleanup:
+/// - While a restore journal exists a restore is in flight (or crashed
+///   mid-restore), so nothing is pruned or collected at all.
+/// - Versions referenced by a retained cleanup stage are exempt; if any
+///   journal/cleanup record cannot be read or verified, nothing runs.
+/// - The newest `limit` versions (list order, newest first — always
+///   including the latest) are kept; referenced versions are kept in
+///   addition to the limit.
+/// - Every file removed is re-verified as a regular, non-linked file
+///   inside `.refract-versions` immediately before removal.
+fn retention_pass(folder: &Path, limit: usize) -> RetentionOutcome {
+    let mut outcome = RetentionOutcome::default();
+    if folder.join(JOURNAL_FILE).symlink_metadata().is_ok() {
+        return outcome;
+    }
+    let referenced = match restore_referenced_version_ids(folder) {
+        Ok(ids) => ids,
+        Err(_) => return outcome,
+    };
+    let versions = match list_project_versions(folder) {
+        Ok(versions) => versions,
+        Err(_) => return outcome,
+    };
+    outcome.pruned_versions = prune_excess_versions(folder, &versions, &referenced, limit);
+    outcome.removed_orphan_archives = collect_orphan_archives(folder, &referenced);
+    outcome
+}
+
+fn prune_excess_versions(
+    folder: &Path,
+    versions: &[Version],
+    referenced: &BTreeSet<String>,
+    limit: usize,
+) -> usize {
+    let Ok(versions_dir) = version_folder(folder, false) else {
+        return 0;
+    };
+    let keep = limit.max(1);
+    let mut pruned = 0;
+    for (index, version) in versions.iter().enumerate() {
+        if index < keep || referenced.contains(&version.id) {
+            continue;
+        }
+        if remove_version_pair(&versions_dir, &version.id) {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+/// Remove one version's manifest and archive together. The manifest goes
+/// first: a crash in between leaves a manifestless archive, which the
+/// orphan collector owns, instead of a listed version with no archive.
+/// An already-missing archive (or a locked one) is tolerated — the
+/// manifest removal still counts as pruned.
+fn remove_version_pair(versions_dir: &Path, id: &str) -> bool {
+    // Re-verify the manifest still names this version before deleting.
+    if read_manifest(versions_dir, id).is_err() {
+        return false;
+    }
+    if !remove_verified_file(&versions_dir.join(format!("{id}.json"))) {
+        return false;
+    }
+    let archive = versions_dir.join(format!("{id}.zip"));
+    if archive.symlink_metadata().is_ok() {
+        let _ = remove_verified_file(&archive);
+    }
+    true
+}
+
+fn remove_verified_file(path: &Path) -> bool {
+    let Ok(first) = checked_info(path) else {
+        return false;
+    };
+    if !first.is_file() {
+        return false;
+    }
+    let Ok(second) = checked_info(path) else {
+        return false;
+    };
+    if !same_entry(&first, &second) {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
+}
+
+/// Delete `{id}.zip` archives that have no manifest. Such archives are
+/// leaked when a publish crashes between the archive and manifest writes
+/// (or between prune's manifest and archive removals). Because there is
+/// no manifest to verify an orphan against, deletion requires all of:
+/// the `{uuid}.zip` naming pattern inside `.refract-versions`, no
+/// manifest file for that ID, no journal/cleanup reference, a verified
+/// regular non-linked file, and a modification time strictly older than
+/// the newest manifest in the same folder. That last guard is what makes
+/// the pass safe against a publish in flight in another process: its
+/// archive is always newer than the last completed manifest. A folder
+/// with no manifests at all collects nothing.
+fn collect_orphan_archives(folder: &Path, referenced: &BTreeSet<String>) -> usize {
+    let Ok(versions_dir) = version_folder(folder, false) else {
+        return 0;
+    };
+    let Ok(entries) = fs::read_dir(&versions_dir) else {
+        return 0;
+    };
+    let names: Vec<std::ffi::OsString> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    let mut newest_manifest: Option<SystemTime> = None;
+    for name in &names {
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| is_project_id(id))
+        else {
+            continue;
+        };
+        if let Ok(info) = versions_dir.join(format!("{id}.json")).symlink_metadata()
+            && let Ok(modified) = info.modified()
+        {
+            newest_manifest = Some(match newest_manifest {
+                Some(current) => current.max(modified),
+                None => modified,
+            });
+        }
+    }
+    let Some(newest_manifest) = newest_manifest else {
+        return 0;
+    };
+    let mut removed = 0;
+    for name in &names {
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".zip"))
+            .filter(|id| is_project_id(id))
+        else {
+            continue;
+        };
+        if referenced.contains(id) {
+            continue;
+        }
+        let manifest = versions_dir.join(format!("{id}.json"));
+        if manifest.symlink_metadata().is_ok() {
+            continue;
+        }
+        let path = versions_dir.join(name);
+        let Ok(first) = checked_info(&path) else {
+            continue;
+        };
+        if !first.is_file() {
+            continue;
+        }
+        let Ok(modified) = first.modified() else {
+            continue;
+        };
+        if modified >= newest_manifest {
+            continue;
+        }
+        let Ok(second) = checked_info(&path) else {
+            continue;
+        };
+        if !same_entry(&first, &second) {
+            continue;
+        }
+        if manifest.symlink_metadata().is_ok() {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn copy_and_hash(mut input: impl Read, output: &mut impl Write) -> io::Result<(u64, String)> {
@@ -1608,6 +1821,247 @@ mod tests {
             fs::read_to_string(folder.join("main.tex")).unwrap(),
             "Draft\n"
         );
+    }
+
+    fn retention_project(count: usize) -> (tempfile::TempDir, PathBuf, Project, Vec<Version>) {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        // Retention deletions re-verify canonical paths (like restore
+        // cleanup), so fixtures use the canonical folder production
+        // paths use.
+        let folder = root.path().canonicalize().unwrap().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join(".refract.json"),
+            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+        )
+        .unwrap();
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+        let mut versions = Vec::new();
+        for index in 0..count {
+            fs::write(folder.join("main.tex"), format!("content {index}\n")).unwrap();
+            versions.push(snapshot_project(root.path(), &project).unwrap());
+        }
+        (root, folder, project, versions)
+    }
+
+    fn version_manifest(folder: &Path, version_id: &str) -> PathBuf {
+        folder
+            .join(".refract-versions")
+            .join(format!("{version_id}.json"))
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_versions_and_tolerates_a_missing_archive() {
+        let (_root, folder, project, versions) = retention_project(6);
+        // The oldest version's archive is already gone: pruning its
+        // manifest must still succeed and count it as pruned.
+        fs::remove_file(version_zip(&folder, &versions[0].id)).unwrap();
+
+        let outcome = retention_pass(&folder, 3);
+
+        assert_eq!(outcome.pruned_versions, 3);
+        assert_eq!(outcome.removed_orphan_archives, 0);
+        let listed = list_versions(_root.path(), &project).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|version| version.id.as_str())
+                .collect::<Vec<_>>(),
+            [&versions[5].id, &versions[4].id, &versions[3].id]
+        );
+        for pruned in &versions[..3] {
+            assert!(!version_manifest(&folder, &pruned.id).exists());
+            assert!(!version_zip(&folder, &pruned.id).exists());
+        }
+        for kept in &versions[3..] {
+            assert!(open_version(&folder, &kept.id).is_ok());
+        }
+    }
+
+    #[test]
+    fn snapshot_publishing_prunes_to_the_newest_fifty_versions() {
+        let limit = crate::retention::VERSION_HISTORY_LIMIT;
+        let (root, folder, project, versions) = retention_project(limit + 3);
+
+        let listed = list_versions(root.path(), &project).unwrap();
+        assert_eq!(listed.len(), limit);
+        assert_eq!(listed[0].id, versions.last().unwrap().id);
+        for pruned in &versions[..3] {
+            assert!(!version_manifest(&folder, &pruned.id).exists());
+            assert!(!version_zip(&folder, &pruned.id).exists());
+        }
+    }
+
+    #[test]
+    fn cleanup_references_exempt_old_versions_and_an_active_journal_blocks_pruning() {
+        let (_root, folder, _project, versions) = retention_project(6);
+        // A retained cleanup stage still needs its target and
+        // pre-restore versions; both are exempt from pruning.
+        fs::write(
+            folder.join(".refract-cleanup-33333333-3333-3333-3333-333333333333.json"),
+            serde_json::json!({
+                "recoveryId": versions[1].id,
+                "stages": [{
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "owner": "22222222-2222-2222-2222-222222222222",
+                    "targetId": versions[2].id,
+                    "beforeId": versions[0].id,
+                    "files": ["main.tex"],
+                    "blockers": []
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let outcome = retention_pass(&folder, 3);
+
+        // Only versions[1] is beyond the limit and unreferenced.
+        assert_eq!(outcome.pruned_versions, 1);
+        assert!(!version_manifest(&folder, &versions[1].id).exists());
+        assert!(version_manifest(&folder, &versions[0].id).exists());
+        assert!(version_manifest(&folder, &versions[2].id).exists());
+
+        // With an active restore journal nothing is pruned at all, even
+        // versions far beyond the limit.
+        fs::write(
+            folder.join(".refract-restore-journal.json"),
+            serde_json::json!({
+                "recoveryId": versions[3].id,
+                "stages": [],
+                "singleFile": {"file": "main.tex", "targetId": versions[2].id}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(retention_pass(&folder, 1), RetentionOutcome::default());
+        assert!(version_manifest(&folder, &versions[0].id).exists());
+        assert!(version_manifest(&folder, &versions[2].id).exists());
+    }
+
+    #[test]
+    fn journal_references_cover_the_rf036_journal_format() {
+        let (_root, folder, _project, versions) = retention_project(4);
+        fs::write(
+            folder.join(".refract-restore-journal.json"),
+            serde_json::json!({
+                "recoveryId": versions[0].id,
+                "stages": [{
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "owner": "22222222-2222-2222-2222-222222222222",
+                    "targetId": versions[1].id,
+                    "beforeId": versions[2].id,
+                    "files": ["main.tex"],
+                    "blockers": []
+                }],
+                "comments": {
+                    "original": ".refract-restore-comments-original-44444444-4444-4444-4444-444444444444.json",
+                    "staged": ".refract-restore-comments-staged-55555555-5555-5555-5555-555555555555.json"
+                },
+                "singleFile": {"file": "main.tex", "targetId": versions[3].id},
+                "rollbackCommentPaths": ["main.tex"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ids = restore_referenced_version_ids(&folder).unwrap();
+
+        assert_eq!(
+            ids,
+            versions
+                .iter()
+                .map(|version| version.id.clone())
+                .collect::<BTreeSet<_>>()
+        );
+    }
+
+    #[test]
+    fn orphan_gc_removes_only_stale_manifestless_archives() {
+        let (root, folder, project, versions) = retention_project(2);
+        let versions_dir = folder.join(".refract-versions");
+        let backdate = |path: &Path, seconds: i64| {
+            let file = File::options().write(true).open(path).unwrap();
+            let stamp = if seconds >= 0 {
+                SystemTime::now() + std::time::Duration::from_secs(seconds as u64)
+            } else {
+                SystemTime::now() - std::time::Duration::from_secs(seconds.unsigned_abs())
+            };
+            file.set_modified(stamp).unwrap();
+        };
+
+        let stale_id = "66666666-6666-6666-6666-666666666666";
+        let stale = versions_dir.join(format!("{stale_id}.zip"));
+        fs::write(&stale, b"stale orphan").unwrap();
+        backdate(&stale, -3600);
+        // Newer than the newest manifest: possibly a publish in flight.
+        let fresh_id = "77777777-7777-7777-7777-777777777777";
+        let fresh = versions_dir.join(format!("{fresh_id}.zip"));
+        fs::write(&fresh, b"fresh orphan").unwrap();
+        backdate(&fresh, 3600);
+        // Not snapshot archives at all: preserved whatever their age.
+        let odd = versions_dir.join("notes.zip");
+        fs::write(&odd, b"keep me").unwrap();
+        backdate(&odd, -3600);
+        let odd_dir = versions_dir.join("88888888-8888-8888-8888-888888888888.zip");
+        fs::create_dir(&odd_dir).unwrap();
+
+        let outcome = retention_pass(&folder, 50);
+
+        assert_eq!(outcome.removed_orphan_archives, 1);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(odd.exists());
+        assert!(odd_dir.is_dir());
+        let listed = list_versions(root.path(), &project).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(open_version(&folder, &versions[0].id).is_ok());
+    }
+
+    #[test]
+    fn orphan_gc_preserves_referenced_orphans_and_folders_without_manifests() {
+        let (_root, folder, _project, _versions) = retention_project(1);
+        let versions_dir = folder.join(".refract-versions");
+        let referenced_id = "99999999-9999-9999-9999-999999999999";
+        let referenced = versions_dir.join(format!("{referenced_id}.zip"));
+        fs::write(&referenced, b"still needed").unwrap();
+        File::options()
+            .write(true)
+            .open(&referenced)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+        fs::write(
+            folder.join(".refract-cleanup-33333333-3333-3333-3333-333333333333.json"),
+            serde_json::json!({
+                "recoveryId": referenced_id,
+                "stages": [{
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "owner": "22222222-2222-2222-2222-222222222222",
+                    "targetId": referenced_id,
+                    "beforeId": referenced_id,
+                    "files": ["main.tex"],
+                    "blockers": []
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(retention_pass(&folder, 50).removed_orphan_archives, 0);
+        assert!(referenced.exists());
+
+        // No manifests anywhere: the newest-manifest guard cannot pass,
+        // so even a stale manifestless archive is preserved.
+        let lonely_root = tempfile::tempdir().unwrap();
+        let lonely = lonely_root.path().canonicalize().unwrap().join("lonely");
+        let lonely_versions = lonely.join(".refract-versions");
+        fs::create_dir_all(&lonely_versions).unwrap();
+        let lonely_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let lonely_orphan = lonely_versions.join(format!("{lonely_id}.zip"));
+        fs::write(&lonely_orphan, b"orphan").unwrap();
+        assert_eq!(retention_pass(&lonely, 50), RetentionOutcome::default());
+        assert!(lonely_orphan.exists());
     }
 
     #[test]

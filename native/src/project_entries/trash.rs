@@ -6,7 +6,7 @@ use crate::{
     METADATA_LIMIT, Project, is_project_id, project_management::is_link, read_local_file,
     valid_project_component,
 };
-use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
+use chrono::{DateTime, FixedOffset, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -34,6 +34,24 @@ impl DeletedEntry {
 
     pub fn deleted_at(&self) -> Option<DateTime<FixedOffset>> {
         DateTime::parse_from_rfc3339(self.deleted.as_deref()?).ok()
+    }
+
+    /// Mirrors `DeletedProject::days_remaining` so both trash views show
+    /// the same countdown. Legacy records without a deletion timestamp
+    /// report `None` and never expire.
+    pub fn days_remaining(&self, now: DateTime<Utc>) -> Option<i64> {
+        let elapsed = now.signed_duration_since(self.deleted_at()?);
+        let remaining = (crate::retention::DELETED_RETENTION - elapsed)
+            .num_milliseconds()
+            .max(0);
+        let day = TimeDelta::days(1).num_milliseconds();
+        Some(remaining.saturating_add(day - 1) / day)
+    }
+
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        self.deleted_at().is_some_and(|date| {
+            now.signed_duration_since(date) >= crate::retention::DELETED_RETENTION
+        })
     }
 }
 
@@ -89,22 +107,43 @@ pub fn list_deleted_entries(
     projects_dir: &Path,
     project: &Project,
 ) -> io::Result<Vec<DeletedEntry>> {
+    list_deleted_entries_with_expiry(projects_dir, project).map(|(entries, _)| entries)
+}
+
+/// List restorable deleted entries, permanently removing every entry
+/// whose deletion is at least `retention::DELETED_RETENTION` old (the
+/// same rule deleted projects use). Returns the surviving entries and
+/// how many expired during this pass so callers can surface the removal
+/// instead of expiring silently. Records that cannot be verified
+/// (missing payload, invalid path) are skipped and preserved, matching
+/// the previous listing behavior.
+pub fn list_deleted_entries_with_expiry(
+    projects_dir: &Path,
+    project: &Project,
+) -> io::Result<(Vec<DeletedEntry>, usize)> {
     let trash = checked_project_directory(projects_dir, project)?.join(TRASH_DIR);
     match check_trash_directory(&trash) {
         Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(error) => return Err(error),
     }
+    let now = Utc::now();
     let mut records = Vec::new();
+    let mut expired = 0;
     for entry in fs::read_dir(&trash)? {
         let name = entry?.file_name();
         if let Some(id) = name
             .to_str()
             .and_then(|name| name.strip_suffix(".json"))
             .filter(|id| is_project_id(id))
-            && let Some((record, _)) = read_record(&trash, id)?
+            && let Some((record, bytes)) = read_record(&trash, id)?
         {
-            records.push(record);
+            if record.expired(now) {
+                expire_entry(&trash, &record, &bytes)?;
+                expired += 1;
+            } else {
+                records.push(record);
+            }
         }
     }
     records.sort_by(|left, right| {
@@ -113,7 +152,39 @@ pub fn list_deleted_entries(
             .cmp(&left.deleted)
             .then_with(|| left.id.cmp(&right.id))
     });
-    Ok(records)
+    Ok((records, expired))
+}
+
+/// Remove one expired entry and its record. The record and payload are
+/// re-verified immediately before removal, mirroring deleted-project
+/// expiry: a record or payload that changed since the listing scan is
+/// left alone and reported as interrupted.
+fn expire_entry(trash: &Path, record: &DeletedEntry, expected_bytes: &[u8]) -> io::Result<()> {
+    check_trash_directory(trash)?;
+    let (current, current_bytes) = read_record(trash, &record.id)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Deleted file changed during cleanup",
+        )
+    })?;
+    if current != *record || current_bytes != expected_bytes || !current.expired(Utc::now()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Deleted file changed during cleanup",
+        ));
+    }
+    let source = trash.join(&record.id);
+    check_entry(&source, current.kind())?;
+    match current.kind() {
+        ProjectEntryKind::File => fs::remove_file(&source)?,
+        ProjectEntryKind::Folder => fs::remove_dir_all(&source)?,
+    }
+    remove_matching_record(
+        trash,
+        &trash.join(format!("{}.json", record.id)),
+        expected_bytes,
+    );
+    Ok(())
 }
 
 pub fn restore_deleted_entry(
@@ -132,6 +203,13 @@ pub fn restore_deleted_entry(
     check_trash_directory(&trash)?;
     let (record, bytes) = read_record(&trash, id)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Deleted file not found"))?;
+    if record.expired(Utc::now()) {
+        expire_entry(&trash, &record, &bytes)?;
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Deleted file not found",
+        ));
+    }
     let source = trash.join(id);
     if record.kind() == ProjectEntryKind::Folder {
         check_children(&source)?;
@@ -308,6 +386,92 @@ mod tests {
             fs::read_to_string(folder.join(entry.path)).unwrap(),
             "Deleted notes"
         );
+    }
+
+    #[test]
+    fn expires_deleted_files_after_thirty_days_but_preserves_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        for name in ["keep.tex", "expire.tex"] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        fs::create_dir_all(folder.join("gone")).unwrap();
+        fs::write(folder.join("gone/inside.tex"), "inside").unwrap();
+        let keep =
+            trash_project_entry(root.path(), &project, "keep.tex", ProjectEntryKind::File).unwrap();
+        let expire =
+            trash_project_entry(root.path(), &project, "expire.tex", ProjectEntryKind::File)
+                .unwrap();
+        let gone =
+            trash_project_entry(root.path(), &project, "gone", ProjectEntryKind::Folder).unwrap();
+
+        let trash = folder.join(TRASH_DIR);
+        let backdate = |id: &str, days: i64| {
+            let record = trash.join(format!("{id}.json"));
+            let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            value["deleted"] = json!(
+                (Utc::now() - TimeDelta::days(days)).to_rfc3339_opts(SecondsFormat::Millis, true)
+            );
+            fs::write(&record, value.to_string()).unwrap();
+        };
+        backdate(&keep.id, 29);
+        backdate(&expire.id, 31);
+        backdate(&gone.id, 31);
+
+        // A legacy record with no deletion timestamp never expires.
+        fs::write(trash.join(LEGACY_ID), "Legacy notes").unwrap();
+        let legacy_record = trash.join(format!("{LEGACY_ID}.json"));
+        fs::write(
+            &legacy_record,
+            json!({"id": LEGACY_ID, "name": "legacy.tex"}).to_string(),
+        )
+        .unwrap();
+        // An expired record whose payload is missing cannot be verified:
+        // it stays invisible and its record file is preserved untouched.
+        let unverified_record =
+            trash.join(format!("{}.json", "55555555-5555-5555-5555-555555555555"));
+        fs::write(
+            &unverified_record,
+            json!({
+                "id": "55555555-5555-5555-5555-555555555555",
+                "name": "ghost.tex",
+                "deleted": (Utc::now() - TimeDelta::days(31)).to_rfc3339_opts(SecondsFormat::Millis, true)
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (entries, expired) = list_deleted_entries_with_expiry(root.path(), &project).unwrap();
+        assert_eq!(expired, 2);
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, [keep.id.as_str(), LEGACY_ID]);
+        assert!(trash.join(&keep.id).exists());
+        assert!(trash.join(format!("{}.json", keep.id)).exists());
+        assert!(!trash.join(&expire.id).exists());
+        assert!(!trash.join(format!("{}.json", expire.id)).exists());
+        assert!(!trash.join(&gone.id).exists());
+        assert!(legacy_record.exists());
+        assert!(unverified_record.exists());
+        assert_eq!(
+            restore_deleted_entry(root.path(), &project, &expire.id)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        // The 29-day entry is still judged by the same boundary: at
+        // exactly 30 days it expires too.
+        backdate(&keep.id, 30);
+        let (entries, expired) = list_deleted_entries_with_expiry(root.path(), &project).unwrap();
+        assert_eq!(expired, 1);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            [LEGACY_ID]
+        );
+        assert!(!trash.join(&keep.id).exists());
     }
 
     #[test]
