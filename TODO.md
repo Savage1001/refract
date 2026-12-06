@@ -2,7 +2,7 @@
 
 Refract is a desktop LaTeX workspace built around local projects. Projects, editing, and compilation must work offline; the Codex CLI may use the internet. Follow the Windows light/dark theme and use Refract branding.
 
-Task IDs: **RF-001** through **RF-045** have been allocated. Next task ID: **RF-046**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
+Task IDs: **RF-001** through **RF-046** have been allocated. Next task ID: **RF-047**. Keep IDs stable when tasks move or change status; never reuse an allocated ID, including after a task is removed. Allocate each new ID from this counter and advance it. For parallel work, reserve IDs through a serialized update to the latest main branch before assigning them.
 
 Reserved 2026-12-06 for the remaining full-codebase-audit tasks; each entry is owned by its own PR thread and stays unchecked until that PR lands:
 
@@ -14,6 +14,7 @@ Reserved 2026-12-06 for the remaining full-codebase-audit tasks; each entry is o
 - [ ] **RF-043** Retention policies: prune version history with a quota/retention rule (recovery versions exempt), garbage-collect orphan snapshot ZIPs, and expire deleted files in `.refract-trash` like deleted projects (30 days), with the policy visible in the UI.
 - [ ] **RF-044** CI hardening: add clippy and `cargo audit`/deny with crate notices (`cargo about`) shipped in installers, pin the Rust toolchain, add a tree-sitter grammar↔generated drift check, pin floating CI inputs (choco/apt/containers), and document the `ui-tests` feature in the standard test command.
 - [ ] **RF-045** Docs and TODO repair: tombstone the missing RF-029, refresh the stale latest-release verification block and RF-021 bundled-TeX wording, add root release notes for current versions, rewrite or retire the Electron-era `docs/codex-*.md`, remove the BOM from `docs/tex-source-manifest.json`, and move PR screenshot/video media out of tracked `docs/`.
+- [ ] **RF-046** Complete RF-034: wrap the Unix Codex account encryption key with the macOS Keychain and Linux Secret Service, migrating the separate private key file shipped in #264 (tokens stay AES-256-GCM encrypted at rest throughout; Windows DPAPI path unchanged).
 
 Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audit; each entry is owned by its own PR thread and stays unchecked until that PR lands. (Originally reserved as RF-032…RF-036, renumbered +1 after #262 landed RF-032 first; scopes unchanged.)
 
