@@ -19,6 +19,7 @@ pub enum AssistantConnection {
     CodexCli,
     CodexAccount,
     OpenCode,
+    Antigravity,
 }
 
 impl AssistantConnection {
@@ -27,6 +28,7 @@ impl AssistantConnection {
             Self::CodexCli => "codex-preferences.json",
             Self::CodexAccount => "codex-account-preferences.json",
             Self::OpenCode => "opencode-preferences.json",
+            Self::Antigravity => "antigravity-preferences.json",
         }
     }
 }
@@ -51,9 +53,13 @@ impl AssistantPreferences {
     pub fn validate(&self, connection: AssistantConnection) -> io::Result<()> {
         let valid_effort = match connection {
             AssistantConnection::OpenCode => valid_opencode_variant,
+            AssistantConnection::Antigravity => valid_model_id,
             AssistantConnection::CodexCli | AssistantConnection::CodexAccount => valid_codex_effort,
         };
-        if (connection == AssistantConnection::OpenCode && self.fast_mode.is_some())
+        if (matches!(
+            connection,
+            AssistantConnection::OpenCode | AssistantConnection::Antigravity
+        ) && self.fast_mode.is_some())
             || self
                 .model
                 .as_deref()

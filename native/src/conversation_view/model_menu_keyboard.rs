@@ -40,7 +40,7 @@ pub(super) struct EffortFocus {
 }
 
 pub(super) struct Keyboard {
-    pub filters: [FocusHandle; 3],
+    pub filters: [FocusHandle; FILTERS.len()],
     pub rows: Vec<ResultFocus>,
     pub efforts: Vec<EffortFocus>,
     pub current: Option<ModelKey>,
@@ -193,14 +193,13 @@ impl ModelMenu {
             return true;
         }
         let activate = matches!(key, "enter" | "space");
-        if let Some(index) = self
-            .keyboard
-            .filters
+        let filters = self.visible_filters();
+        if let Some(index) = self.keyboard.filters[..filters.len()]
             .iter()
             .position(|focus| focus.is_focused(window))
         {
             if activate {
-                self.switch_scope(FILTERS[index], window, cx);
+                self.switch_scope(filters[index], window, cx);
                 return true;
             }
             if key == "right" {
@@ -208,7 +207,7 @@ impl ModelMenu {
                 return true;
             }
             if matches!(key, "up" | "down" | "home" | "end")
-                && let Some(next) = adjacent(key, Some(index), self.keyboard.filters.len())
+                && let Some(next) = adjacent(key, Some(index), filters.len())
             {
                 window.focus(&self.keyboard.filters[next], cx);
                 return true;

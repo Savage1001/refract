@@ -143,6 +143,38 @@ pub fn discover_codex_cli() -> io::Result<CodexCli> {
     CliPaths::current().codex()
 }
 
+#[cfg(feature = "desktop")]
+#[derive(Clone)]
+pub struct AntigravityCli {
+    program: PathBuf,
+}
+
+#[cfg(feature = "desktop")]
+impl AntigravityCli {
+    pub(crate) fn acp_command(&self, cwd: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .current_dir(cwd)
+            .args(["acp", "--process-per-session"]);
+        command
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub fn discover_antigravity_cli() -> io::Result<AntigravityCli> {
+    let paths = CliPaths::current();
+    let program = match paths.platform {
+        Platform::Windows => absolute_env_path("LOCALAPPDATA")
+            .map(|local| local.join("agy/bin/agy.exe"))
+            .filter(|file| paths.executable(file))
+            .or_else(|| paths.find_in_path("agy.exe")),
+        Platform::Unix => paths.find_in_path("agy"),
+    };
+    program
+        .map(|program| AntigravityCli { program })
+        .ok_or_else(|| missing("Google Antigravity"))
+}
+
 pub fn discover_opencode_cli() -> io::Result<OpenCodeCli> {
     CliPaths::current().opencode()
 }

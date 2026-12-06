@@ -42,11 +42,19 @@ pub(crate) struct Model {
     legacy_ids: Vec<String>,
     description: String,
     pub(super) efforts: Vec<String>,
+    effort_labels: Vec<(String, String)>,
     pub(super) default_effort: Option<String>,
     is_default: bool,
 }
 
 impl Model {
+    fn effort_label(&self, value: &str) -> String {
+        self.effort_labels
+            .iter()
+            .find(|(id, _)| value == id)
+            .map_or_else(|| title_case(value), |(_, label)| label.clone())
+    }
+
     fn matches_search(&self, provider: &str, terms: &[&str]) -> bool {
         if terms.is_empty() {
             return true;
@@ -150,11 +158,13 @@ impl Catalog {
             Err(_) => Some(match provider {
                 Provider::Codex => "Retry loading Codex models",
                 Provider::OpenCode => "Retry loading OpenCode models",
+                Provider::Antigravity => "Retry loading Antigravity models",
             }),
             Ok(_) => match self.selected() {
                 None => Some(match provider {
                     Provider::Codex => "Choose an available Codex model",
                     Provider::OpenCode => "Choose an available OpenCode model",
+                    Provider::Antigravity => "Choose an available Antigravity model",
                 }),
                 Some(model)
                     if self
@@ -166,6 +176,7 @@ impl Catalog {
                     Some(match provider {
                         Provider::Codex => "Choose an available reasoning effort",
                         Provider::OpenCode => "Choose an available model variant",
+                        Provider::Antigravity => "Choose an available thinking level",
                     })
                 }
                 Some(_) => None,
@@ -195,6 +206,7 @@ struct SaveFailure {
 }
 
 struct ModelLoad {
+    signing_in: bool,
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -276,7 +288,11 @@ impl ModelPicker {
         Some(self.catalog()?.selected()?.name.clone())
     }
 
-    fn load(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load(&mut self, cx: &mut Context<Self>) {
+        self.load_catalog(false, cx);
+    }
+
+    fn load_catalog(&mut self, sign_in_with_google: bool, cx: &mut Context<Self>) {
         if self.loading.is_some() {
             return;
         }
@@ -295,10 +311,20 @@ impl ModelPicker {
             let options = provider.as_ref().map_or_else(
                 || {
                     Err(DiscoveryError::Connection(ProviderError::other(
-                        "Install and authenticate this provider to use it.",
+                        if mode == AssistantConnection::Antigravity {
+                            "Install the official Antigravity CLI and reopen the project."
+                        } else {
+                            "Install and authenticate this provider to use it."
+                        },
                     )))
                 },
-                |provider| load_models(provider, &project, &job_cancel),
+                |provider| {
+                    if sign_in_with_google && let InstalledProvider::Antigravity(cli) = provider {
+                        cli.sign_in_with_google(&project, &job_cancel)
+                            .map_err(DiscoveryError::Connection)?;
+                    }
+                    load_models(provider, &project, &job_cancel)
+                },
             );
             if let Err(DiscoveryError::Catalog(error)) = &options
                 && error.diagnostics().is_some()
@@ -324,6 +350,7 @@ impl ModelPicker {
             });
         });
         self.loading = Some(ModelLoad {
+            signing_in: sign_in_with_google,
             cancel,
             _task: task,
         });
@@ -483,7 +510,10 @@ impl ModelPicker {
     }
 
     fn needs_account_setup(mode: AssistantConnection, error: &DiscoveryError) -> bool {
-        mode == AssistantConnection::CodexAccount && error.is_auth_required()
+        matches!(
+            mode,
+            AssistantConnection::CodexAccount | AssistantConnection::Antigravity
+        ) && error.is_auth_required()
     }
 
     pub(super) fn send_issue(&self) -> Option<&'static str> {
@@ -526,6 +556,23 @@ pub(super) fn load_models(
             models
         }
         Provider::OpenCode => open_code_models(catalog),
+        Provider::Antigravity => catalog
+            .into_iter()
+            .map(|model| Model {
+                id: model.id,
+                name: model.display_name,
+                source: None,
+                disambiguator: None,
+                legacy_ids: Vec::new(),
+                description: model.description,
+                default_effort: model
+                    .default_effort
+                    .filter(|current| model.efforts.contains(current)),
+                efforts: model.efforts,
+                effort_labels: model.effort_labels,
+                is_default: model.is_default,
+            })
+            .collect(),
     })
 }
 
@@ -556,6 +603,7 @@ fn codex_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
             description: model.description,
             default_effort,
             efforts,
+            effort_labels: model.effort_labels,
             is_default: model.is_default,
         });
     }
@@ -593,6 +641,7 @@ fn open_code_models(catalog: Vec<CatalogModel>) -> Vec<Model> {
             description: String::new(),
             default_effort: preferred_effort(&model.efforts, None),
             efforts: model.efforts,
+            effort_labels: model.effort_labels,
             is_default: false,
         })
         .collect();
@@ -714,6 +763,7 @@ impl Library {
         let mode = provider.as_ref().map_or_else(
             || match kind {
                 Provider::OpenCode => AssistantConnection::OpenCode,
+                Provider::Antigravity => AssistantConnection::Antigravity,
                 Provider::Codex if CodexMode::load(&profile) == CodexMode::Account => {
                     AssistantConnection::CodexAccount
                 }
@@ -755,6 +805,7 @@ mod tests {
                 legacy_ids: Vec::new(),
                 description: String::new(),
                 efforts: vec!["low".into(), "high".into()],
+                effort_labels: Vec::new(),
                 default_effort: Some("low".into()),
                 is_default: true,
             }]),
@@ -789,6 +840,7 @@ mod tests {
             canonical_id: id.into(),
             display_name: name.into(),
             efforts: vec!["high".into(), "low".into()],
+            effort_labels: Vec::new(),
             description: String::new(),
             default_effort: None,
             is_default: false,
@@ -944,6 +996,7 @@ mod tests {
             display_name: canonical_id.into(),
             description: String::new(),
             efforts: vec!["high".into()],
+            effort_labels: Vec::new(),
             default_effort: Some("high".into()),
             is_default: false,
         };

@@ -638,6 +638,10 @@ mod tests {
                 updates.push(match update {
                     OpenCodeUpdate::Session(id) => id.to_owned(),
                     OpenCodeUpdate::Progress(progress) => progress.to_owned(),
+                    #[cfg(feature = "desktop")]
+                    OpenCodeUpdate::Permission(_) => {
+                        unreachable!("OpenCode does not request ACP permissions")
+                    }
                 });
             })
             .unwrap();

@@ -3,13 +3,18 @@ use super::{
     models::{CHECKING_MODELS, ModelSelection},
 };
 use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{Sizable, button::Button, tooltip::Tooltip};
 use refract_native::{
     Project, ProjectEntry,
-    assistant_launch::{CodexCli, OpenCodeCli, discover_codex_cli, discover_opencode_cli},
+    assistant_launch::{
+        AntigravityCli, CodexCli, OpenCodeCli, discover_antigravity_cli, discover_codex_cli,
+        discover_opencode_cli,
+    },
     assistant_preferences::AssistantConnection,
     assistant_protocol::ToolConnection,
-    assistant_runtime::{AssistantProvider, CodexUpdate, TurnRequest},
+    assistant_runtime::{
+        AssistantProvider, CodexUpdate, TurnRequest, antigravity::PermissionRequest,
+    },
     assistant_tools::{AssistantToolServer, AssistantTools, claims_successful_build},
     codex_connection::CodexMode,
     conversation::{
@@ -17,7 +22,7 @@ use refract_native::{
         begin_conversation_turn,
     },
     project_tree,
-    provider_error::{ProviderError, append_provider_diagnostic},
+    provider_error::{ProviderError, ProviderErrorKind, append_provider_diagnostic},
     versions::{Version, list_versions, snapshot_project},
 };
 use std::{
@@ -37,6 +42,7 @@ pub(super) enum InstalledProvider {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     CodexAccount,
     OpenCode(OpenCodeCli),
+    Antigravity(AntigravityCli),
 }
 
 // Built once per turn and consumed immediately; boxing the Codex variant
@@ -47,6 +53,7 @@ pub(super) enum PreparedProvider<'a> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Account(refract_native::codex_account::CodexConnection),
     OpenCode(&'a OpenCodeCli),
+    Antigravity(&'a AntigravityCli),
 }
 
 impl PreparedProvider<'_> {
@@ -56,6 +63,7 @@ impl PreparedProvider<'_> {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Account(connection) => connection,
             Self::OpenCode(cli) => *cli,
+            Self::Antigravity(cli) => *cli,
         }
     }
 }
@@ -69,6 +77,7 @@ impl InstalledProvider {
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => Provider::Codex,
             Self::OpenCode(_) => Provider::OpenCode,
+            Self::Antigravity(_) => Provider::Antigravity,
         }
     }
 
@@ -80,6 +89,7 @@ impl InstalledProvider {
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => AssistantConnection::CodexAccount,
             Self::OpenCode(_) => AssistantConnection::OpenCode,
+            Self::Antigravity(_) => AssistantConnection::Antigravity,
         }
     }
 
@@ -91,7 +101,7 @@ impl InstalledProvider {
                 .is_ok_and(|status| status.installed && status.signed_in),
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             Self::CodexAccount => false,
-            Self::Codex(_) | Self::OpenCode(_) => true,
+            Self::Codex(_) | Self::OpenCode(_) | Self::Antigravity(_) => true,
         }
     }
 
@@ -113,6 +123,7 @@ impl InstalledProvider {
                 refract_native::managed_codex::UNSUPPORTED_PLATFORM,
             )),
             Self::OpenCode(cli) => Ok(PreparedProvider::OpenCode(cli)),
+            Self::Antigravity(cli) => Ok(PreparedProvider::Antigravity(cli)),
         }
     }
 }
@@ -148,6 +159,9 @@ pub(super) fn installed_providers(
             providers.push(opencode);
         }
     }
+    if let Ok(cli) = discover_antigravity_cli() {
+        providers.push(InstalledProvider::Antigravity(cli));
+    }
     providers
 }
 
@@ -155,6 +169,7 @@ pub(super) struct RunningTurn {
     cancel: Arc<AtomicBool>,
     progress: &'static str,
     stop_focus: FocusHandle,
+    permission: Option<PermissionRequest>,
     pub(super) pending: Option<PendingPrompt>,
 }
 
@@ -165,6 +180,12 @@ pub(super) struct PendingPrompt {
 }
 
 impl RunningTurn {
+    pub(super) fn pending_permission(&self) -> Option<&PermissionRequest> {
+        self.permission
+            .as_ref()
+            .filter(|_| !self.cancel.load(Ordering::Acquire))
+    }
+
     pub(super) fn pending_message(&self) -> Option<Message> {
         self.pending.clone().map(PendingPrompt::into_message)
     }
@@ -211,6 +232,8 @@ fn check_turn_cancellation(cancel: &AtomicBool) -> io::Result<()> {
 enum TurnNotice {
     Saved,
     Progress(&'static str),
+    Permission(PermissionRequest),
+    ReloadAntigravityModels,
 }
 
 struct TurnWork {
@@ -283,6 +306,9 @@ fn run_turn(
         CodexUpdate::Progress(progress) => {
             let _ = notices.try_send(TurnNotice::Progress(progress));
         }
+        CodexUpdate::Permission(request) => {
+            let _ = notices.send_blocking(TurnNotice::Permission(request));
+        }
     };
     let mut execute = |prompt: &str, session_id: Option<&str>, images: &[PathBuf]| match runtime
         .run_turn(
@@ -342,6 +368,18 @@ fn run_turn(
         if unverified_claim(&result) {
             result = Ok("I couldn’t verify a successful Refract build for this turn.".into());
         }
+    }
+    if work.provider.kind() == Provider::Antigravity
+        && result.as_ref().is_err_and(ProviderError::is_auth_required)
+    {
+        let _ = notices.send_blocking(TurnNotice::ReloadAntigravityModels);
+    }
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == ProviderErrorKind::SessionMissing)
+    {
+        turn.clear_session();
+        session = None;
     }
     // Only the history-safe message is persisted; diagnostics were logged
     // above and never reach the chat file.
@@ -449,6 +487,7 @@ impl Library {
             cancel,
             progress: "Preparing…",
             stop_focus: cx.focus_handle(),
+            permission: None,
             pending: Some(pending),
         });
         composer
@@ -491,6 +530,17 @@ impl Library {
                         TurnNotice::Progress(progress) => {
                             if let Some(running) = &mut pane.running {
                                 running.progress = progress;
+                                running.permission = None;
+                            }
+                        }
+                        TurnNotice::Permission(request) => {
+                            if let Some(running) = &mut pane.running {
+                                running.permission = Some(request);
+                            }
+                        }
+                        TurnNotice::ReloadAntigravityModels => {
+                            if let Some(picker) = pane.models.get(&Provider::Antigravity) {
+                                picker.update(cx, |picker, cx| picker.load(cx));
                             }
                         }
                     }
@@ -733,6 +783,89 @@ impl Library {
 }
 
 impl ConversationPane {
+    pub(super) fn assistant_permission(
+        &self,
+        palette: Palette,
+        cx: &Context<Library>,
+    ) -> Option<impl IntoElement> {
+        let request = self
+            .running
+            .as_ref()
+            .and_then(RunningTurn::pending_permission)?;
+        let request_id = request.id;
+        Some(
+            div()
+                .id("antigravity-permission")
+                .debug_selector(|| "antigravity-permission".into())
+                .test_support()
+                .w_full()
+                .min_h(px(54.))
+                .flex()
+                .flex_col()
+                .flex_shrink_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .p_1()
+                .child(
+                    div()
+                        .id("antigravity-permission-details")
+                        .min_h(px(16.))
+                        .max_h(px(100.))
+                        .flex_shrink_1()
+                        .overflow_y_scroll()
+                        .text_color(rgb(palette.text))
+                        .child(request.description.clone()),
+                )
+                .child(
+                    div()
+                        .id("antigravity-permission-actions")
+                        .debug_selector(|| "antigravity-permission-actions".into())
+                        .test_support()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .child("Antigravity requests permission"),
+                        )
+                        .children(
+                            [
+                                ("deny-antigravity-action", "Deny", false),
+                                ("allow-antigravity-action", "Allow once", true),
+                            ]
+                            .map(|(id, label, allow)| {
+                                Button::new(id).small().outline().label(label).on_click(
+                                    cx.listener(move |library, _, _, cx| {
+                                        if let Some(request) = library
+                                            .selection
+                                            .as_mut()
+                                            .and_then(|selection| {
+                                                selection.conversation.running.as_mut()
+                                            })
+                                            .filter(|turn| !turn.cancel.load(Ordering::Acquire))
+                                            .filter(|turn| {
+                                                turn.permission
+                                                    .as_ref()
+                                                    .is_some_and(|pending| pending.id == request_id)
+                                            })
+                                            .and_then(|turn| turn.permission.take())
+                                        {
+                                            request.respond(allow);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                            }),
+                        ),
+                ),
+        )
+    }
+
     pub(super) fn assistant_status(&self, palette: Palette) -> impl IntoElement {
         let progress = self.running.as_ref().map(RunningTurn::status);
         div()
@@ -771,7 +904,9 @@ mod tests {
     use refract_native::{conversation::load_conversation_draft, create_project};
 
     #[gpui::test]
-    fn keyboard_stop_recovers_the_draft_and_exposes_assistant_status(cx: &mut TestAppContext) {
+    fn keyboard_stop_recovers_the_draft_and_keeps_stop_visible_during_antigravity_permission(
+        cx: &mut TestAppContext,
+    ) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -817,6 +952,7 @@ mod tests {
                     cancel: cancel.clone(),
                     progress: "Preparing…",
                     stop_focus,
+                    permission: None,
                     pending: Some(PendingPrompt {
                         text: "First prompt".into(),
                         attachments: Vec::new(),
@@ -836,6 +972,70 @@ mod tests {
             px(380.)
         );
 
+        let (permission, _response) = PermissionRequest::new("Proposed edit\n".repeat(60));
+        let mut screenshot = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut screenshot, image::ImageFormat::Png)
+            .unwrap();
+        let screenshot = refract_native::conversation::attach_conversation_image(
+            &projects,
+            &project,
+            screenshot.get_ref(),
+        )
+        .unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(650.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.workspace_layout.resize(
+                    refract_native::workspace_layout::Divider::Chat,
+                    190.,
+                    650.,
+                );
+                let pane = &mut view.selection.as_mut().unwrap().conversation;
+                pane.running.as_mut().unwrap().permission = Some(permission);
+                let composer = pane.composer.as_mut().unwrap();
+                composer.attachments.push(screenshot);
+                composer.sync_attachment_focus(cx);
+                composer.input.update(cx, |input, cx| {
+                    input.set_value(
+                        "A multiline draft\nSecond line\nThird line\nFourth line\nFifth line",
+                        window,
+                        cx,
+                    );
+                });
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        let chat = cx.debug_bounds("conversation").unwrap();
+        let permission = cx.debug_bounds("antigravity-permission").unwrap();
+        let actions = cx.debug_bounds("antigravity-permission-actions").unwrap();
+        let stop = cx.debug_bounds("stop-chat").unwrap();
+        assert_eq!(chat.size.height, px(190.));
+        assert!(actions.bottom() <= permission.bottom());
+        assert!(permission.bottom() <= stop.top());
+        assert!(stop.bottom() <= chat.bottom());
+
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.workspace_layout.resize(
+                    refract_native::workspace_layout::Divider::Chat,
+                    380.,
+                    900.,
+                );
+                let pane = &mut view.selection.as_mut().unwrap().conversation;
+                pane.running.as_mut().unwrap().permission = None;
+                let composer = pane.composer.as_mut().unwrap();
+                composer.attachments.clear();
+                composer.sync_attachment_focus(cx);
+                composer
+                    .input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                composer.focus(window, cx);
+                cx.notify();
+            });
+        });
         cx.simulate_input("Second draft");
         cx.update(|window, app| {
             library.update(app, |view, cx| {

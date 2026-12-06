@@ -38,6 +38,7 @@ pub struct CatalogModel {
     pub display_name: String,
     pub description: String,
     pub efforts: Vec<String>,
+    pub effort_labels: Vec<(String, String)>,
     pub default_effort: Option<String>,
     pub is_default: bool,
 }
@@ -130,6 +131,7 @@ fn codex_models(
                         .into_iter()
                         .map(|effort| effort.effort)
                         .collect(),
+                    effort_labels: Vec::new(),
                     default_effort: model.default_reasoning_effort,
                     is_default: model.is_default,
                 })
@@ -236,6 +238,7 @@ impl AssistantProvider for OpenCodeCli {
                         display_name: model.name,
                         description: String::new(),
                         efforts: model.variants,
+                        effort_labels: Vec::new(),
                         default_effort: None,
                         is_default: false,
                     })

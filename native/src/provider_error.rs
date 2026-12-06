@@ -25,6 +25,7 @@ pub enum ProviderErrorKind {
     /// sign-in, ended session, unsupported platform). This is the typed
     /// replacement for matching human-readable setup messages.
     AuthRequired,
+    SessionMissing,
     Timeout,
     Protocol,
     Spawn,
@@ -36,6 +37,7 @@ impl ProviderErrorKind {
         match self {
             Self::Cancelled => "cancelled",
             Self::AuthRequired => "auth_required",
+            Self::SessionMissing => "session_missing",
             Self::Timeout => "timeout",
             Self::Protocol => "protocol",
             Self::Spawn => "spawn",
@@ -187,6 +189,7 @@ impl ProviderError {
         let kind = self.io_kind.unwrap_or(match self.kind {
             ProviderErrorKind::Cancelled => io::ErrorKind::Interrupted,
             ProviderErrorKind::AuthRequired => io::ErrorKind::PermissionDenied,
+            ProviderErrorKind::SessionMissing => io::ErrorKind::NotFound,
             ProviderErrorKind::Timeout => io::ErrorKind::TimedOut,
             ProviderErrorKind::Protocol | ProviderErrorKind::Spawn | ProviderErrorKind::Other => {
                 io::ErrorKind::Other
