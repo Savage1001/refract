@@ -58,7 +58,7 @@ impl ProjectFolders {
     pub(super) fn read(projects: &Path) -> Self {
         let mut folders: Self = File::open(Self::path(projects))
             .ok()
-            .and_then(|mut file| {
+            .and_then(|file| {
                 let mut bytes = Vec::new();
                 file.take(MAX_PROJECT_FOLDERS_BYTES + 1)
                     .read_to_end(&mut bytes)

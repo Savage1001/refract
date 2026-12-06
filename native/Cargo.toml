@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:ashpd", "dep:async-channel", "dep:block2", "dep:futures-util", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:base64", "dep:gpui", "dep:gpui-component", "dep:icu_collator", "dep:icu_locale_core", "dep:image", "dep:katex-native", "dep:markdown", "dep:notify", "dep:raw-window-handle", "dep:resvg", "dep:sys-locale", "dep:url", "dep:windows", "dep:zed-reqwest", "latex-syntax", "portable-pdf", "pdf-links", "pdf-text", "windows-updater", "codex-account", "legacy-profile"]
+desktop = ["dep:embed-resource", "dep:ashpd", "dep:async-channel", "dep:block2", "dep:futures-util", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:base64", "dep:gpui", "dep:gpui-component", "dep:icu_collator", "dep:icu_locale_core", "dep:image", "dep:katex-native", "dep:markdown", "dep:notify", "dep:raw-window-handle", "dep:resvg", "dep:sys-locale", "dep:url", "dep:windows", "dep:zed-reqwest", "latex-syntax", "portable-pdf", "pdf-links", "pdf-text", "windows-updater", "codex-account", "legacy-profile"]
 latex-syntax = ["dep:cc", "dep:tree-sitter", "dep:tree-sitter-language"]
 legacy-profile = ["dep:rusty-leveldb"]
 portable-pdf = ["dep:hayro", "dep:hayro-syntax", "dep:memmap2"]
@@ -70,7 +70,7 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 cc = { version = "1", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
-embed-resource = "=3.0.12"
+embed-resource = { version = "=3.0.12", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 dunce = "=1.0.5"

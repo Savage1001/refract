@@ -183,11 +183,15 @@ fn copy_file_to(path: &Path, output: &mut File) -> io::Result<()> {
         ));
     }
     let mut source = File::open(path)?;
-    let mut permissions = source.metadata()?.permissions();
-    // A read-only source must not produce an unsavable upload.
-    permissions.set_readonly(false);
     io::copy(&mut source, output)?;
-    output.set_permissions(permissions)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = source.metadata()?.permissions();
+        // Keep the source mode and give only the owner additional write access.
+        permissions.set_mode(permissions.mode() | 0o200);
+        output.set_permissions(permissions)?;
+    }
     output.sync_all()
 }
 
@@ -287,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn single_file_upload_rejects_links_and_clears_readonly() {
+    fn single_file_upload_rejects_links() {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -309,17 +313,40 @@ mod tests {
         }
         assert!(upload_project_files(&projects, &project, "", &[link]).is_err());
         assert!(!projects.join(&project.id).join("link.tex").exists());
+    }
 
+    #[test]
+    fn uploads_an_editable_copy_of_a_readonly_source() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
         let readonly = profile.path().join("locked.tex");
         fs::write(&readonly, "Locked").unwrap();
-        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        let original_permissions = fs::metadata(&readonly).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o400);
+        }
+        #[cfg(windows)]
         permissions.set_readonly(true);
         fs::set_permissions(&readonly, permissions).unwrap();
-        let copied = upload_project_files(&projects, &project, "", &[readonly]).unwrap();
+        let copied = upload_project_files(&projects, &project, "", std::slice::from_ref(&readonly));
+        let source_still_readonly = fs::metadata(&readonly).unwrap().permissions().readonly();
+        fs::set_permissions(&readonly, original_permissions).unwrap();
+        let copied = copied.unwrap();
+        assert!(source_still_readonly);
         assert_eq!(copied, [crate::ProjectFilePath::new("locked.tex").unwrap()]);
         let uploaded = projects.join(&project.id).join("locked.tex");
         assert_eq!(fs::read_to_string(&uploaded).unwrap(), "Locked");
-        assert!(!fs::metadata(&uploaded).unwrap().permissions().readonly());
+        let permissions = fs::metadata(&uploaded).unwrap().permissions();
+        assert!(!permissions.readonly());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(permissions.mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

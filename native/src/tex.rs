@@ -215,7 +215,7 @@ impl RetainedPdf {
 #[derive(Debug)]
 pub struct PreviewFile {
     // Drop the handle before TempPath attempts to remove the Windows snapshot.
-    file: File,
+    _file: File,
     len: u64,
     digest: [u8; 32],
     #[cfg(windows)]
@@ -232,7 +232,7 @@ impl PreviewFile {
     fn map(self: &Arc<Self>) -> io::Result<MappedPreview> {
         // Unix keeps an anonymous file with no public writable handles. Windows holds
         // a read-only file handle that denies concurrent writes and deletion.
-        let bytes = unsafe { memmap2::Mmap::map(&self.file) }?;
+        let bytes = unsafe { memmap2::Mmap::map(&self._file) }?;
         Ok(MappedPreview {
             bytes,
             _file: self.clone(),
@@ -319,7 +319,7 @@ fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::R
         let digest = copy(&mut snapshot)?;
         let path = snapshot.into_temp_path();
         PreviewFile {
-            file: open_preview_read_only(&path)?,
+            _file: open_preview_read_only(&path)?,
             len: length,
             digest,
             path,
@@ -330,7 +330,7 @@ fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::R
         let mut file = tempfile::tempfile()?;
         let digest = copy(&mut file)?;
         PreviewFile {
-            file,
+            _file: file,
             len: length,
             digest,
         }
