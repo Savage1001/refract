@@ -4,17 +4,21 @@ use crate::{
         CodexResult, CodexServerRequest, CodexThreadOptions,
     },
     provider_error::{diagnostics_text, read_bounded_tail},
-    tex::process::{ProcessTree, configure_process},
+    tex::process::ManagedProcess,
 };
 
 pub use crate::provider_error::{ProviderError, ProviderErrorKind};
 
 pub mod codex_catalog;
 pub mod opencode;
+#[cfg(feature = "desktop")]
+mod provider;
+#[cfg(feature = "desktop")]
+pub use provider::*;
 use std::{
     io::{self, BufReader, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -73,7 +77,7 @@ const INITIALIZE_REQUEST: u64 = 1;
 const THREAD_REQUEST: u64 = 2;
 const TURN_REQUEST: u64 = 3;
 const INTERRUPT_REQUEST: u64 = 4;
-const UNSUBSCRIBE_REQUEST: u64 = 5;
+pub(super) const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 
 pub struct CodexTurnRequest<'a> {
     pub account_connection: bool,
@@ -142,24 +146,10 @@ fn with_connection<T>(
         // Stderr is captured as a bounded, redacted tail for diagnostics;
         // it is never persisted into chat history.
         .stderr(Stdio::piped());
-    configure_process(&mut command);
-    let mut child = command.spawn().map_err(|error| {
+    let process = ManagedProcess::spawn(command).map_err(|error| {
         ProviderError::new(ProviderErrorKind::Spawn, "Could not start Codex app server")
             .with_io_kind(error.kind())
     })?;
-    let tree = match ProcessTree::attach(&child) {
-        Ok(tree) => tree,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ProviderError::new(
-                ProviderErrorKind::Other,
-                "Could not manage the Codex app-server process",
-            )
-            .with_io_kind(error.kind()));
-        }
-    };
-    let process = AssistantProcess { child, tree };
     let (result, status, stderr) = thread::scope(move |scope| {
         // The process must be stopped before the scope tries to join workers
         // that may still be waiting on its pipes.
@@ -201,10 +191,8 @@ fn with_connection<T>(
         drop(connection);
         // Stop the process so its pipes close, then record the exit status
         // that used to be discarded with the child.
-        let status = {
-            process.tree.stop(&mut process.child);
-            process.child.wait().ok()
-        };
+        process.stop();
+        let status = process.child.wait().ok();
         let stderr = diagnostics
             .join()
             .ok()
@@ -225,18 +213,6 @@ fn with_connection<T>(
             }
             Err(error)
         }
-    }
-}
-
-struct AssistantProcess {
-    child: Child,
-    tree: ProcessTree,
-}
-
-impl Drop for AssistantProcess {
-    fn drop(&mut self) {
-        self.tree.stop(&mut self.child);
-        let _ = self.child.wait();
     }
 }
 
@@ -430,7 +406,6 @@ fn run_connection_with_deadline(
     *session_id = Some(thread.clone());
     update(CodexUpdate::Session(&thread));
     if cancelled(cancel) {
-        unsubscribe(connection, &thread);
         return Err(ProviderError::cancelled());
     }
 
@@ -443,11 +418,7 @@ fn run_connection_with_deadline(
         request.options.reasoning_effort,
     ))?;
     let mut turn = TurnState::default();
-    let result = run_turn_with_deadline(connection, &thread, &mut turn, cancel, update, deadline);
-    if turn.outcome.is_some() {
-        unsubscribe(connection, &thread);
-    }
-    result
+    run_turn_with_deadline(connection, &thread, &mut turn, cancel, update, deadline)
 }
 
 #[derive(Default)]
@@ -471,7 +442,13 @@ impl TurnState {
                 if matches!(item.kind, CodexItemKind::AgentMessage) =>
             {
                 if let Some(text) = item.text {
-                    self.text = text;
+                    if text.len() > REPLY_LIMIT {
+                        self.outcome = Some(Err(ProviderError::protocol(
+                            "Codex response exceeds the chat history limit",
+                        )));
+                    } else {
+                        self.text = text;
+                    }
                 }
             }
             CodexEventKind::TurnCompleted(turn) => {
@@ -569,46 +546,6 @@ fn run_turn_with_deadline(
             {
                 turn.observe(event, update);
             }
-            _ => {}
-        }
-    }
-}
-
-fn unsubscribe(connection: &Connection, thread_id: &str) {
-    if connection
-        .request(CodexRequest::unsubscribe(UNSUBSCRIBE_REQUEST, thread_id))
-        .is_err()
-    {
-        return;
-    }
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    let mut closed = false;
-    let mut replied = false;
-    while Instant::now() < deadline && !(closed && replied) {
-        match connection.poll(Some(deadline)) {
-            Ok((
-                _,
-                Some(CodexMessage::Reply {
-                    id: UNSUBSCRIBE_REQUEST,
-                    result: Ok(result),
-                }),
-            )) => {
-                replied = true;
-                closed |= result.status.as_deref() == Some("notLoaded");
-            }
-            Ok((_, Some(CodexMessage::Notification(event))))
-                if event.thread_id.as_deref() == Some(thread_id) =>
-            {
-                closed |= matches!(event.kind, CodexEventKind::ThreadClosed);
-            }
-            Ok((
-                _,
-                Some(CodexMessage::Reply {
-                    id: UNSUBSCRIBE_REQUEST,
-                    result: Err(_),
-                }),
-            ))
-            | Err(_) => return,
             _ => {}
         }
     }
@@ -772,8 +709,7 @@ mod tests {
                 "initialized",
                 "thread/start",
                 "turn/start",
-                "deny",
-                "thread/unsubscribe"
+                "deny"
             ]
         );
     }

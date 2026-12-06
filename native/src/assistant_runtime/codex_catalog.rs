@@ -161,19 +161,18 @@ fn parse_model(value: &Value) -> Result<Option<CodexCatalogModel>, &'static str>
         .ok_or(INVALID_CATALOG)?;
     let supported_reasoning_efforts = efforts
         .iter()
-        .map(|option| {
+        .filter_map(|option| {
             let effort = option
                 .get("reasoningEffort")
                 .filter(|effort| !effort.is_null())
                 .or_else(|| option.get("effort"))
-                .and_then(Value::as_str)
-                .ok_or(INVALID_CATALOG)?;
-            Ok(CodexCatalogEffort {
+                .and_then(Value::as_str)?;
+            Some(CodexCatalogEffort {
                 effort: effort.into(),
-                description: required_string(option, "description")?.into(),
+                description: required_string(option, "description").ok()?.into(),
             })
         })
-        .collect::<Result<Vec<_>, &'static str>>()?;
+        .collect();
     if !valid_model_id(id) || !valid_model_id(model) {
         return Ok(None);
     }
@@ -295,15 +294,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_required_fields_and_defaults_invalid_optional_fields() {
-        assert!(parse_model(&model("ok", json!([{"effort": "high"}]))).is_err());
-        assert!(
-            parse_model(&model(
-                "ok",
-                json!([{"reasoningEffort": false, "effort": "high", "description": ""}])
-            ))
-            .is_err()
+    fn retains_valid_efforts_when_other_efforts_are_malformed() {
+        let row = model(
+            "ok",
+            json!([
+                {"effort": "minimal"},
+                {"reasoningEffort": false, "effort": "low", "description": ""},
+                {"effort": "high", "description": "Thorough"}
+            ]),
         );
+        let row = parse_model(&row).unwrap().unwrap();
+        assert_eq!(row.supported_reasoning_efforts.len(), 1);
+        assert_eq!(row.supported_reasoning_efforts[0].effort, "high");
+    }
+
+    #[test]
+    fn defaults_invalid_optional_fields() {
         let mut row = model("ok", json!([]));
         row["description"] = json!(null);
         row["defaultReasoningEffort"] = json!(0);

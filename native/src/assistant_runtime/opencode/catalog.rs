@@ -62,7 +62,7 @@ pub fn discover_opencode_models(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let process = ManagedProcess::spawn(command, cancel).map_err(|error| {
+    let process = ManagedProcess::spawn(command).map_err(|error| {
         ProviderError::new(
             ProviderErrorKind::Spawn,
             "Could not start OpenCode model discovery",
@@ -152,10 +152,7 @@ fn request_catalog(
     let directory = workspace
         .to_str()
         .ok_or_else(|| ProviderError::other("OpenCode requires a Unicode project path"))?;
-    let client = zed_reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(zed_reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3))
+    let client = crate::http_client::loopback_builder(Duration::from_secs(3))
         .build()
         .map_err(|_| ProviderError::other("Could not start the OpenCode catalog client"))?;
     let get = |path, deadline: Instant| {

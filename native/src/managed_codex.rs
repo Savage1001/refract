@@ -23,7 +23,10 @@ struct ReleaseAsset {
     sha256: &'static str,
 }
 
-const VERSION: &str = "0.170.0";
+/// Pinned managed Codex app-server runtime version. This is the server
+/// version; the `clientInfo.version` Refract reports to it is the separate
+/// `assistant_protocol::CODEX_CLIENT_VERSION` constant.
+pub(crate) const VERSION: &str = "0.170.0";
 const X64: ReleaseAsset = ReleaseAsset {
     architecture: "x64",
     target: "x86_64-pc-windows-msvc",

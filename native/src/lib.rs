@@ -20,6 +20,13 @@ pub mod comments;
 pub mod conversation;
 pub mod editor_find;
 pub mod file_preview;
+#[cfg(any(
+    feature = "desktop",
+    feature = "installer",
+    feature = "codex-account",
+    feature = "windows-updater"
+))]
+pub(crate) mod http_client;
 pub mod latex_commands;
 #[cfg(feature = "latex-syntax")]
 pub mod latex_syntax;
