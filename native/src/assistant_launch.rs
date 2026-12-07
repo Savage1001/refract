@@ -161,11 +161,23 @@ impl AntigravityCli {
 }
 
 #[cfg(feature = "desktop")]
+mod antigravity_install;
+
+#[cfg(feature = "desktop")]
+fn default_antigravity_path(paths: &CliPaths) -> Option<PathBuf> {
+    match paths.platform {
+        Platform::Windows => {
+            absolute_env_path("LOCALAPPDATA").map(|local| local.join("agy/bin/agy.exe"))
+        }
+        Platform::Unix => paths.home.as_ref().map(|home| home.join(".local/bin/agy")),
+    }
+}
+
+#[cfg(feature = "desktop")]
 pub fn discover_antigravity_cli() -> io::Result<AntigravityCli> {
     let paths = CliPaths::current();
     let program = match paths.platform {
-        Platform::Windows => absolute_env_path("LOCALAPPDATA")
-            .map(|local| local.join("agy/bin/agy.exe"))
+        Platform::Windows => default_antigravity_path(&paths)
             .filter(|file| paths.executable(file))
             .or_else(|| paths.find_in_path("agy.exe")),
         Platform::Unix => paths.find_in_path("agy"),
@@ -173,6 +185,33 @@ pub fn discover_antigravity_cli() -> io::Result<AntigravityCli> {
     program
         .map(|program| AntigravityCli { program })
         .ok_or_else(|| missing("Google Antigravity"))
+}
+
+#[cfg(feature = "desktop")]
+pub fn install_antigravity_cli(
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: impl FnMut(String),
+) -> io::Result<AntigravityCli> {
+    if let Ok(cli) = discover_antigravity_cli() {
+        return Ok(cli);
+    }
+    let destination = default_antigravity_path(&CliPaths::current()).ok_or_else(|| {
+        io::Error::other("Could not locate the Antigravity CLI installation directory")
+    })?;
+    let path_conflict = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "The existing file at {} is not a usable Antigravity CLI. Rename or repair it, then retry.",
+                destination.display()
+            ),
+        )
+    };
+    if destination.try_exists()? {
+        return discover_antigravity_cli().map_err(|_| path_conflict());
+    }
+    antigravity_install::install(&destination, cancel, progress)?;
+    discover_antigravity_cli().map_err(|_| path_conflict())
 }
 
 pub fn discover_opencode_cli() -> io::Result<OpenCodeCli> {
