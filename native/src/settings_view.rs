@@ -1116,7 +1116,7 @@ mod tests {
         let actions = cx.debug_bounds("settings-actions").unwrap();
         cx.simulate_event(ScrollEvent {
             position: compact.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), px(-250.))),
+            delta: ScrollDelta::Pixels(point(px(0.), -compact.size.height)),
             ..ScrollEvent::default()
         });
         cx.refresh().unwrap();
