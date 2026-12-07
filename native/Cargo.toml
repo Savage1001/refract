@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:embed-resource", "dep:ashpd", "dep:async-channel", "dep:block2", "dep:futures-util", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:base64", "dep:gpui", "dep:gpui-component", "dep:icu_collator", "dep:icu_locale_core", "dep:image", "dep:katex-native", "dep:markdown", "dep:notify", "dep:raw-window-handle", "dep:resvg", "dep:sys-locale", "dep:url", "dep:windows", "dep:zed-reqwest", "latex-syntax", "portable-pdf", "pdf-links", "pdf-text", "windows-updater", "codex-account", "legacy-profile"]
+desktop = ["dep:embed-resource", "dep:ashpd", "dep:async-channel", "dep:block2", "dep:futures-util", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:base64", "dep:gpui", "dep:gpui-component", "dep:icu_collator", "dep:icu_locale_core", "dep:image", "dep:katex-native", "dep:markdown", "dep:notify", "dep:raw-window-handle", "dep:resvg", "dep:sys-locale", "dep:url", "dep:windows", "dep:zed-reqwest", "latex-syntax", "portable-pdf", "pdf-links", "pdf-text", "windows-updater", "codex-account", "legacy-profile", "windows-sys/Wdk_System_SystemServices", "windows-sys/Win32_Foundation", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_UI_HiDpi", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_UI_WindowsAndMessaging"]
 latex-syntax = ["dep:cc", "dep:tree-sitter", "dep:tree-sitter-language"]
 legacy-profile = ["dep:rusty-leveldb"]
 portable-pdf = ["dep:hayro", "dep:hayro-syntax", "dep:memmap2"]
@@ -76,7 +76,7 @@ embed-resource = { version = "=3.0.12", optional = true }
 dunce = "=1.0.5"
 raw-window-handle = { version = "=0.6.2", optional = true }
 windows = { version = "=0.61.3", optional = true, features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Storage_Streams", "Win32_System_WinRT"] }
-windows-sys = { version = "=0.61.2", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 hayro = { version = "=0.9.0", optional = true }

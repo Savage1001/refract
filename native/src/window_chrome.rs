@@ -408,7 +408,7 @@ mod tests {
         }
         assert_eq!(updates.try_recv(), Ok(()));
         assert_eq!(updates.try_recv(), Err(async_channel::TryRecvError::Empty));
-        unsafe { DestroyWindow(handle) };
+        assert_ne!(unsafe { DestroyWindow(handle) }, 0, "DestroyWindow failed");
         assert_eq!(updates.try_recv(), Err(async_channel::TryRecvError::Closed));
     }
 }
