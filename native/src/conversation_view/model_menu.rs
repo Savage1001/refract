@@ -287,14 +287,6 @@ impl ModelMenu {
         cx.notify();
     }
 
-    fn visible_filters(&self) -> &'static [Scope] {
-        if self.title {
-            &FILTERS[..FILTERS.len() - 1]
-        } else {
-            &FILTERS
-        }
-    }
-
     fn rail(&self, colors: &MenuColors, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let focus = colors.focus;
         let hover = colors.selected;
@@ -310,7 +302,8 @@ impl ModelMenu {
             .border_color(rgb(colors.divider))
             .bg(rgb(colors.rail))
             .children(
-                self.visible_filters()
+                FILTERS
+                    .as_slice()
                     .iter()
                     .copied()
                     .enumerate()
@@ -407,9 +400,7 @@ impl ModelMenu {
                 .into_iter()
                 .filter(|provider| *provider != self.first),
         ) {
-            if (self.title && provider == Provider::Antigravity)
-                || matches!(scope, Scope::Provider(only) if only != provider)
-            {
+            if matches!(scope, Scope::Provider(only) if only != provider) {
                 continue;
             }
             let Some((_, source)) = sources.iter().find(|(kind, _)| *kind == provider) else {

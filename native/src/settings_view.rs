@@ -1107,6 +1107,40 @@ mod tests {
             assert!(settings.account.focus_handle(app).is_focused(window));
             assert!(settings.updater.is_none());
         });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            use crate::conversation_view::models::{Model, ModelPicker};
+            use refract_native::{
+                assistant_preferences::AssistantConnection, conversation::Provider,
+            };
+
+            library.update(app, |library, cx| {
+                let provider = Provider::Antigravity;
+                let picker = ModelPicker::title_catalog(
+                    provider,
+                    AssistantConnection::Antigravity,
+                    vec![Model {
+                        id: "gemini-title".into(),
+                        name: "Gemini Title".into(),
+                        source: None,
+                        disambiguator: None,
+                        legacy_ids: Vec::new(),
+                        description: String::new(),
+                        efforts: vec!["low".into(), "high".into()],
+                        effort_labels: Vec::new(),
+                        default_effort: Some("low".into()),
+                        is_default: true,
+                    }],
+                    profile.path(),
+                    None,
+                    cx,
+                );
+                library.settings.title_controls.as_mut().unwrap().sources =
+                    vec![(provider, picker)];
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
         let title_model = cx.debug_bounds("settings-chat-title-model").unwrap();
         cx.simulate_click(title_model.center(), Modifiers::none());
         cx.refresh().unwrap();
@@ -1133,6 +1167,20 @@ mod tests {
                     .order
             };
             assert!(draw_order(menu) > draw_order(surface));
+        });
+        let filter = cx.debug_bounds("filter-antigravity").unwrap();
+        cx.simulate_click(filter.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let model = cx.debug_bounds("model/antigravity/gemini-title").unwrap();
+        cx.simulate_click(model.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let selected =
+            crate::conversation_view::titles::TitleSettings::load(profile.path()).unwrap();
+        assert_eq!(selected.provider, "antigravity");
+        assert_eq!(selected.model, "gemini-title");
+        assert_eq!(selected.effort.as_deref(), Some("low"));
+        cx.update(|_, app| {
+            library.update(app, |library, cx| library.save_title_settings(None, cx))
         });
         cx.simulate_keystrokes("escape");
         cx.refresh().unwrap();
