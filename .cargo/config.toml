@@ -1,0 +1,16 @@
+# Fast local linking on Windows MSVC only.
+#
+# "rust-lld" is resolved by rustc from the rustup toolchain sysroot
+# (lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe), so it needs no
+# separate LLVM/lld install and works in a plain checkout. It is much
+# faster than link.exe for large debug binaries.
+#
+# Scoped to the MSVC Windows target only: no Linux/macOS linker is set
+# here, so those platforms keep their default linker (mold etc. is not
+# guaranteed to be installed there).
+#
+# To opt out locally and use MSVC link.exe instead, set the environment
+# variable CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe (the env
+# var overrides this config value).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
