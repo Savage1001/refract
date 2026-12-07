@@ -1912,7 +1912,13 @@ mod tests {
     fn antigravity_logo_renders_in_color_at_menu_size() {
         let logo = crate::asset_image::render_svg_icon(ANTIGRAVITY_LOGO, 16.).unwrap();
         let pixels = logo.as_bytes(0).unwrap();
-        let opaque = || pixels.chunks_exact(4).filter(|pixel| pixel[3] >= 200);
+        let opaque = || {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[3] >= 200)
+        };
         assert!(opaque().any(|pixel| pixel[0].saturating_sub(pixel[2]) > 30));
         assert!(opaque().any(|pixel| pixel[2].saturating_sub(pixel[0]) > 30));
     }
