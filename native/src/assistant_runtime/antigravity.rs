@@ -58,7 +58,7 @@ impl PermissionRequest {
 
 impl AntigravityCli {
     pub fn is_signed_in(&self, cwd: &Path, cancel: &AtomicBool) -> Result<bool, ProviderError> {
-        with_agent(self.acp_command(cwd), cancel, |agent, cwd| {
+        with_agent(self.acp_command(cwd, false), cancel, |agent, cwd| {
             agent.initialize(cancel)?;
             match agent.session("session/new", cwd, None, None, cancel) {
                 Ok(session) => session_id(&session).map(|_| true),
@@ -69,7 +69,7 @@ impl AntigravityCli {
     }
 
     pub fn sign_out(&self, cwd: &Path, cancel: &AtomicBool) -> Result<(), ProviderError> {
-        with_agent(self.acp_command(cwd), cancel, |agent, _| {
+        with_agent(self.acp_command(cwd, false), cancel, |agent, _| {
             agent.logout(cancel)
         })
     }
@@ -79,7 +79,7 @@ impl AntigravityCli {
         cwd: &Path,
         cancel: &AtomicBool,
     ) -> Result<(), ProviderError> {
-        with_agent(self.acp_command(cwd), cancel, |agent, _| {
+        with_agent(self.acp_command(cwd, false), cancel, |agent, _| {
             let init = agent.initialize(cancel)?;
             let mut methods = init["authMethods"].as_array().into_iter().flatten();
             if !methods.any(|method| {
@@ -107,7 +107,7 @@ impl AssistantProvider for AntigravityCli {
         workspace: &Path,
         cancel: &AtomicBool,
     ) -> Result<Vec<CatalogModel>, CatalogError> {
-        with_agent(self.acp_command(workspace), cancel, |agent, cwd| {
+        with_agent(self.acp_command(workspace, false), cancel, |agent, cwd| {
             agent.initialize(cancel)?;
             let session = agent.session("session/new", cwd, None, None, cancel)?;
             let id = session_id(&session)?;
@@ -167,7 +167,8 @@ impl AssistantProvider for AntigravityCli {
         cancel: &AtomicBool,
         update: &mut dyn FnMut(CodexUpdate<'_>),
     ) -> Result<TurnReply, ProviderError> {
-        with_agent(self.acp_command(request.cwd), cancel, |agent, cwd| {
+        let command = self.acp_command(request.cwd, !request.title_only);
+        with_agent(command, cancel, |agent, cwd| {
             run_turn(agent, cwd, request, cancel, update)
         })
     }
