@@ -427,6 +427,8 @@ impl SettingsDialog {
                     .child(
                         div()
                             .text_size(px(12.))
+                            .line_height(px(18.))
+                            .min_h(px(36.))
                             .child(match self.antigravity_signed_in {
                                 Some(true) => "Connected through the installed Antigravity CLI. Signing out disconnects the shared Antigravity account.",
                                 Some(false) => {
@@ -438,7 +440,7 @@ impl SettingsDialog {
                                 None => "Refract connects through the installed Antigravity CLI.",
                             }),
                     )
-                    .children(antigravity_action)
+                    .child(div().min_h(px(36.)).children(antigravity_action))
                     .children(
                         self.antigravity_status
                             .clone()
@@ -999,6 +1001,14 @@ mod tests {
         };
 
         cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let settings = cx.debug_bounds("dialog-0").unwrap();
+        cx.simulate_event(ScrollEvent {
+            position: settings.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            ..ScrollEvent::default()
+        });
         cx.refresh().unwrap();
         let close = cx.debug_bounds("close-settings").unwrap();
         cx.update(|window, app| window.simulate_mouse_move(close.center(), app));
@@ -1012,8 +1022,10 @@ mod tests {
             cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone()),
             serde_json::json!(gpui::CursorStyle::PointingHand),
         );
+        let close = cx.debug_bounds("close-settings").unwrap();
         cx.update(|window, app| window.simulate_mouse_move(close.center(), app));
         cx.simulate_click(close.center(), Modifiers::none());
+        cx.run_until_parked();
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("settings-dialog").is_none());
         assert!(!cx.update(is_highlighted));
