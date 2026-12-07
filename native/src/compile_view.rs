@@ -226,15 +226,11 @@ impl Library {
         }
     }
 
-    fn cancel_build(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_build();
-        cx.notify();
-    }
-
     fn request_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.build_task.is_none()
-            && let Some(selection) = &mut self.selection
-        {
+        if self.build_task.is_some() {
+            self.stop_build();
+            cx.notify();
+        } else if let Some(selection) = &mut self.selection {
             selection.build.invalidate();
             selection.build.force_next = true;
             self.start_queued_build(window, cx);
@@ -353,7 +349,7 @@ impl Library {
                     .border_b_1()
                     .border_color(rgb(palette.border))
                     .child(
-                        preview_button("compile", !compiling, palette, cx, Self::request_build)
+                        preview_button("compile", true, palette, cx, Self::request_build)
                             .px(px(10.))
                             .gap(px(7.))
                             .text_size(px(12.))
@@ -377,17 +373,6 @@ impl Library {
                             )
                             .child(compile_label),
                     )
-                    .when(compiling, |toolbar| {
-                        toolbar.child(
-                            preview_button("cancel-compile", true, palette, cx, Self::cancel_build)
-                                .px(px(10.))
-                                .text_size(px(12.))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Cancel compilation").build(window, cx)
-                                })
-                                .child("Cancel"),
-                        )
-                    })
                     .children(
                         self.pdf_controls(
                             &build.preview,
@@ -581,8 +566,8 @@ fn preview_button(
         .justify_center()
         .rounded(px(6.))
         .tab_index(5)
-        .tab_stop(enabled || id == "compile")
-        .when(!enabled && id != "compile", |button| button.opacity(0.45))
+        .tab_stop(enabled)
+        .when(!enabled, |button| button.opacity(0.45))
         .when(enabled, |button| {
             button
                 .cursor_pointer()
@@ -595,7 +580,9 @@ fn preview_button(
                 }))
                 .on_key_down(
                     cx.listener(move |library, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                        if (event.keystroke.key == "enter" || event.keystroke.key == "space")
+                            && (id != "compile" || !event.is_held)
+                        {
                             activate(library, window, cx);
                         }
                     }),
@@ -607,7 +594,7 @@ fn preview_button(
 mod tests {
     use super::*;
     use crate::initialize_app;
-    use gpui::{Modifiers, TestAppContext};
+    use gpui::{Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
     use gpui_component::Root;
     use refract_native::create_project;
     use std::fs;
@@ -707,7 +694,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cancel_control_stops_a_running_build(cx: &mut TestAppContext) {
+    fn compile_button_stops_a_running_build(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -734,10 +721,30 @@ mod tests {
             })
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("cancel-compile").is_none());
         let button = cx
-            .debug_bounds("cancel-compile")
-            .expect("a Cancel control should be visible while compiling");
-        cx.simulate_click(button.center(), Modifiers::none());
+            .debug_bounds("compile")
+            .expect("the Compile button should be visible while compiling");
+        cx.simulate_event(MouseDownEvent {
+            position: button.center(),
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.refresh().unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        });
+        assert!(!cancel.load(Ordering::Relaxed));
+        cx.simulate_event(MouseUpEvent {
+            position: button.center(),
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
         cx.run_until_parked();
         assert!(cancel.load(Ordering::Relaxed));
         cx.update(|_, app| {
