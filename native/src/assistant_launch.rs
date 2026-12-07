@@ -151,11 +151,14 @@ pub struct AntigravityCli {
 
 #[cfg(feature = "desktop")]
 impl AntigravityCli {
-    pub(crate) fn acp_command(&self, cwd: &Path) -> Command {
+    pub(crate) fn acp_command(&self, cwd: &Path, full_access: bool) -> Command {
         let mut command = Command::new(&self.program);
         command
             .current_dir(cwd)
             .args(["acp", "--process-per-session"]);
+        if full_access {
+            command.arg("--dangerously-skip-permissions");
+        }
         command
     }
 }
@@ -395,6 +398,30 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use super::*;
     use std::{ffi::OsStr, fs};
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn antigravity_acp_skips_permissions_only_in_full_access_mode() {
+        let cli = AntigravityCli {
+            program: PathBuf::from("agy"),
+        };
+        let cwd = Path::new("project");
+        let standard = cli.acp_command(cwd, false);
+        let full_access = cli.acp_command(cwd, true);
+        assert_eq!(
+            standard.get_args().collect::<Vec<_>>(),
+            ["acp", "--process-per-session"].map(OsStr::new),
+        );
+        assert_eq!(
+            full_access.get_args().collect::<Vec<_>>(),
+            [
+                "acp",
+                "--process-per-session",
+                "--dangerously-skip-permissions"
+            ]
+            .map(OsStr::new),
+        );
+    }
 
     fn fixture_file(root: &Path, name: &str) -> PathBuf {
         let path = root.join(name);
