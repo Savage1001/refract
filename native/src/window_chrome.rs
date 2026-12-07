@@ -8,7 +8,7 @@ use gpui_component::tooltip::Tooltip;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use refract_native::workspace_layout::WORKSPACE_HEADER_HEIGHT;
 use std::sync::OnceLock;
-use windows::{
+use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -57,9 +57,9 @@ fn motion_setting_notifications(handle: HWND) -> Option<async_channel::Receiver<
     let (changed, updates) = async_channel::bounded::<()>(1);
     let sender = Box::into_raw(Box::new(changed));
     // Install on the window's UI thread. The subclass takes ownership until WM_NCDESTROY.
-    if !unsafe { SetWindowSubclass(handle, Some(motion_settings_changed), 0, sender as usize) }
-        .as_bool()
-    {
+    let installed =
+        unsafe { SetWindowSubclass(handle, Some(motion_settings_changed), 0, sender as usize) };
+    if installed == 0 {
         unsafe { drop(Box::from_raw(sender)) };
         return None;
     }
@@ -67,19 +67,18 @@ fn motion_setting_notifications(handle: HWND) -> Option<async_channel::Receiver<
 }
 
 fn sync_motion_preference(cx: &mut App) {
-    let mut enabled = windows::core::BOOL(0);
+    let mut enabled: windows_sys::core::BOOL = 0;
     // SPI_GETCLIENTAREAANIMATION writes a BOOL to the supplied pointer.
-    if unsafe {
+    let succeeded = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
             0,
-            Some((&mut enabled as *mut windows::core::BOOL).cast()),
-            Default::default(),
+            (&mut enabled as *mut windows_sys::core::BOOL).cast(),
+            0,
         )
-    }
-    .is_ok()
-    {
-        cx.set_reduce_motion(!enabled.as_bool());
+    };
+    if succeeded != 0 {
+        cx.set_reduce_motion(enabled == 0);
     }
 }
 
@@ -266,7 +265,7 @@ impl CaptionButton {
             // WM_CLOSE goes through the existing on_window_should_close handler.
             Self::Close => (WM_CLOSE, 0),
         };
-        let _ = unsafe { PostMessageW(Some(handle), message, WPARAM(command as usize), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(handle, message, command as WPARAM, 0) };
     }
 
     fn paint_symbol(self, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -348,7 +347,9 @@ fn caption_corner(scale: f32) -> Pixels {
             dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
             ..Default::default()
         };
-        unsafe { RtlGetVersion(&mut version) }.is_ok() && version.dwBuildNumber >= 22_000
+        // RtlGetVersion returns an NTSTATUS; STATUS_SUCCESS is 0.
+        let succeeded = unsafe { RtlGetVersion(&mut version) };
+        succeeded == 0 && version.dwBuildNumber >= 22_000
     });
     px(if rounded {
         (1.5 * scale).floor() / scale
@@ -363,7 +364,7 @@ fn hwnd(window: &Window) -> Option<HWND> {
     else {
         return None;
     };
-    Some(HWND(handle.hwnd.get() as *mut _))
+    Some(handle.hwnd.get() as *mut _)
 }
 
 #[cfg(test)]
@@ -375,11 +376,9 @@ fn hwnd(_: &Window) -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::{
-        Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW,
-        },
-        core::{PCWSTR, w},
+    use std::ptr;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW,
     };
 
     #[test]
@@ -388,28 +387,28 @@ mod tests {
         let handle = unsafe {
             CreateWindowExW(
                 Default::default(),
-                w!("STATIC"),
-                PCWSTR::null(),
+                windows_sys::w!("STATIC"),
+                ptr::null::<u16>(),
                 Default::default(),
                 0,
                 0,
                 0,
                 0,
-                Some(HWND_MESSAGE),
-                None,
-                None,
-                None,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
             )
-        }
-        .unwrap();
+        };
+        assert!(!handle.is_null(), "CreateWindowExW failed");
         let updates = motion_setting_notifications(handle).unwrap();
         unsafe {
-            let _ = SendMessageW(handle, WM_SETTINGCHANGE, None, None);
-            let _ = SendMessageW(handle, WM_SETTINGCHANGE, None, None);
+            let _ = SendMessageW(handle, WM_SETTINGCHANGE, 0, 0);
+            let _ = SendMessageW(handle, WM_SETTINGCHANGE, 0, 0);
         }
         assert_eq!(updates.try_recv(), Ok(()));
         assert_eq!(updates.try_recv(), Err(async_channel::TryRecvError::Empty));
-        unsafe { DestroyWindow(handle) }.unwrap();
+        assert_ne!(unsafe { DestroyWindow(handle) }, 0, "DestroyWindow failed");
         assert_eq!(updates.try_recv(), Err(async_channel::TryRecvError::Closed));
     }
 }
