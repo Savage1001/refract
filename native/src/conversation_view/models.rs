@@ -32,6 +32,8 @@ mod menu;
 pub(crate) use menu::ModelMenu;
 pub(crate) use menu::provider_logo;
 
+const ANTIGRAVITY_SETUP: &str = "Return to the project library, then choose Sign in with Google under Antigravity connection in Settings. Reopen the project after signing in.";
+
 pub(super) const CHECKING_MODELS: &str = "Checking model availability…";
 
 pub(crate) struct Model {
@@ -48,6 +50,22 @@ pub(crate) struct Model {
 }
 
 impl Model {
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(crate) fn antigravity_title_fixture() -> Self {
+        Self {
+            id: "gemini-title".into(),
+            name: "Gemini Title".into(),
+            source: None,
+            disambiguator: None,
+            legacy_ids: Vec::new(),
+            description: String::new(),
+            efforts: vec!["low".into(), "high".into()],
+            effort_labels: Vec::new(),
+            default_effort: Some("low".into()),
+            is_default: true,
+        }
+    }
+
     fn effort_label(&self, value: &str) -> String {
         self.effort_labels
             .iter()
@@ -312,7 +330,7 @@ impl ModelPicker {
                 || {
                     Err(DiscoveryError::Connection(ProviderError::other(
                         if mode == AssistantConnection::Antigravity {
-                            "Install the official Antigravity CLI and reopen the project."
+                            ANTIGRAVITY_SETUP
                         } else {
                             "Install and authenticate this provider to use it."
                         },

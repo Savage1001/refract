@@ -193,13 +193,14 @@ impl ModelMenu {
             return true;
         }
         let activate = matches!(key, "enter" | "space");
-        let filters = self.visible_filters();
-        if let Some(index) = self.keyboard.filters[..filters.len()]
+        if let Some(index) = self
+            .keyboard
+            .filters
             .iter()
             .position(|focus| focus.is_focused(window))
         {
             if activate {
-                self.switch_scope(filters[index], window, cx);
+                self.switch_scope(FILTERS[index], window, cx);
                 return true;
             }
             if key == "right" {
@@ -207,7 +208,7 @@ impl ModelMenu {
                 return true;
             }
             if matches!(key, "up" | "down" | "home" | "end")
-                && let Some(next) = adjacent(key, Some(index), filters.len())
+                && let Some(next) = adjacent(key, Some(index), FILTERS.len())
             {
                 window.focus(&self.keyboard.filters[next], cx);
                 return true;
