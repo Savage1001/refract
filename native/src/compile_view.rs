@@ -594,7 +594,7 @@ fn preview_button(
 mod tests {
     use super::*;
     use crate::initialize_app;
-    use gpui::{Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
+    use gpui::{Keystroke, Modifiers, TestAppContext};
     use gpui_component::Root;
     use refract_native::create_project;
     use std::fs;
@@ -713,6 +713,9 @@ mod tests {
             });
         });
         cx.run_until_parked();
+        let button = cx.debug_bounds("compile").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
         let (cancel, release) = cx.update(|_, app| {
             library.update(app, |view, cx| {
                 let held = view.hold_test_build(cx);
@@ -725,26 +728,13 @@ mod tests {
         let button = cx
             .debug_bounds("compile")
             .expect("the Compile button should be visible while compiling");
-        cx.simulate_event(MouseDownEvent {
-            position: button.center(),
-            modifiers: Modifiers::none(),
-            button: MouseButton::Left,
-            click_count: 1,
-            first_mouse: false,
-        });
-        cx.refresh().unwrap();
         cx.simulate_event(KeyDownEvent {
             keystroke: Keystroke::parse("enter").unwrap(),
             is_held: true,
             prefer_character_input: false,
         });
         assert!(!cancel.load(Ordering::Relaxed));
-        cx.simulate_event(MouseUpEvent {
-            position: button.center(),
-            modifiers: Modifiers::none(),
-            button: MouseButton::Left,
-            click_count: 1,
-        });
+        cx.simulate_click(button.center(), Modifiers::none());
         cx.run_until_parked();
         assert!(cancel.load(Ordering::Relaxed));
         cx.update(|_, app| {
