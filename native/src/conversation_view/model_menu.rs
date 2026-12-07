@@ -89,6 +89,8 @@ pub(super) fn provider_label(provider: Provider) -> &'static str {
     }
 }
 
+const ANTIGRAVITY_LOGO: &[u8] = include_bytes!("../../../resources/provider-logos/antigravity.svg");
+
 pub(crate) fn provider_logo(provider: Provider, size: f32, palette: Palette) -> gpui::Div {
     type Icon = LazyLock<Option<Arc<RenderImage>>>;
     fn asset(bytes: &[u8]) -> Option<Arc<RenderImage>> {
@@ -115,24 +117,14 @@ pub(crate) fn provider_logo(provider: Provider, size: f32, palette: Palette) -> 
         ))
     });
 
-    static ANTIGRAVITY_LIGHT: Icon = LazyLock::new(|| {
-        asset(include_bytes!(
-            "../../../resources/provider-logos/antigravity.svg"
-        ))
-    });
-    static ANTIGRAVITY_DARK: Icon = LazyLock::new(|| {
-        asset(include_bytes!(
-            "../../../resources/provider-logos/antigravity-dark.svg"
-        ))
-    });
+    static ANTIGRAVITY: Icon = LazyLock::new(|| asset(ANTIGRAVITY_LOGO));
     let dark = palette.canvas == 0x0a0a0a;
     let art = match (provider, dark) {
         (Provider::Codex, false) => &CODEX_LIGHT,
         (Provider::Codex, true) => &CODEX_DARK,
         (Provider::OpenCode, false) => &OPENCODE_LIGHT,
         (Provider::OpenCode, true) => &OPENCODE_DARK,
-        (Provider::Antigravity, false) => &ANTIGRAVITY_LIGHT,
-        (Provider::Antigravity, true) => &ANTIGRAVITY_DARK,
+        (Provider::Antigravity, _) => &ANTIGRAVITY,
     };
     let diameter = px(if provider == Provider::Codex {
         size * 2.
@@ -144,16 +136,22 @@ pub(crate) fn provider_logo(provider: Provider, size: f32, palette: Palette) -> 
             .size(diameter)
             .flex_none()
             .into_any_element(),
-        None => svg()
-            .path(match provider {
-                Provider::Codex => "refract/openai.svg",
-                Provider::OpenCode => "refract/opencode.svg",
-                Provider::Antigravity => "refract/antigravity.svg",
-            })
-            .size(diameter)
-            .flex_none()
-            .text_color(rgb(palette.text))
-            .into_any_element(),
+        None => {
+            let fallback = match provider {
+                Provider::Codex => Some("refract/openai.svg"),
+                Provider::OpenCode => Some("refract/opencode.svg"),
+                Provider::Antigravity => None,
+            };
+            div()
+                .children(fallback.map(|path| {
+                    svg()
+                        .path(path)
+                        .size(diameter)
+                        .flex_none()
+                        .text_color(rgb(palette.text))
+                }))
+                .into_any_element()
+        }
     };
     div()
         .size(px(size))
@@ -420,7 +418,7 @@ impl ModelMenu {
                         status(
                             format!("{} unavailable", provider_label(provider)),
                             if provider == Provider::Antigravity {
-                                "Install the official Antigravity CLI and reopen the project."
+                                super::ANTIGRAVITY_SETUP
                             } else {
                                 "Install and authenticate this provider to use it."
                             },
@@ -678,19 +676,7 @@ impl ModelMenu {
                 format!("{} unavailable", provider_label(picker.kind)),
                 error.message().to_owned(),
                 colors,
-            )
-            .when(picker.kind == Provider::Antigravity, |notice| {
-                notice.child(
-                    Button::new("antigravity-install")
-                        .small()
-                        .outline()
-                        .cursor_pointer()
-                        .label("Install Antigravity CLI")
-                        .on_click(|_, _, app| {
-                            app.open_url("https://antigravity.google/docs/cli/getting-started/")
-                        }),
-                )
-            }),
+            ),
             Some(Ok(Catalog {
                 options: Err(error),
                 ..
@@ -954,7 +940,10 @@ impl ModelMenu {
                                 }
                             }))
                     })
-                    .child(provider_logo(key.0, 16., colors.base).opacity(0.72))
+                    .child(
+                        provider_logo(key.0, 16., colors.base)
+                            .when(key.0 != Provider::Antigravity, |logo| logo.opacity(0.72)),
+                    )
                     .child(
                         div()
                             .min_w(px(0.))
@@ -1919,6 +1908,15 @@ mod tests {
         assert_eq!(bounds, size(px(400.), px(380.)));
     }
 
+    #[test]
+    fn antigravity_logo_renders_in_color_at_menu_size() {
+        let logo = crate::asset_image::render_svg_icon(ANTIGRAVITY_LOGO, 16.).unwrap();
+        let pixels = logo.as_bytes(0).unwrap();
+        let opaque = || pixels.chunks_exact(4).filter(|pixel| pixel[3] >= 200);
+        assert!(opaque().any(|pixel| pixel[0].saturating_sub(pixel[2]) > 30));
+        assert!(opaque().any(|pixel| pixel[2].saturating_sub(pixel[0]) > 30));
+    }
+
     #[cfg(feature = "ui-tests")]
     #[gpui::test]
     fn searches_providers_and_selects_antigravity_only_when_a_model_is_chosen(
@@ -1928,12 +1926,6 @@ mod tests {
         use crate::{Root, initialize_app};
         use gpui::{KeyUpEvent, Keystroke, Modifiers, VisualTestContext};
 
-        for svg in [
-            include_bytes!("../../../resources/provider-logos/antigravity.svg").as_slice(),
-            include_bytes!("../../../resources/provider-logos/antigravity-dark.svg").as_slice(),
-        ] {
-            assert!(crate::asset_image::render_svg_icon(svg, 128.).is_ok());
-        }
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = refract_native::create_project(&projects, "Model picker").unwrap();

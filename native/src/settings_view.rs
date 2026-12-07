@@ -18,7 +18,11 @@ use gpui_component::{
 use refract_native::updates::{
     CHECK_INTERVAL, DesktopUpdater, PreparedUpdate, UpdateTrack, installed_version,
 };
-use refract_native::{assistant_launch::discover_antigravity_cli, profile_path::Profile};
+use refract_native::{
+    assistant_launch::{discover_antigravity_cli, install_antigravity_cli},
+    profile_path::Profile,
+    provider_error::ProviderError,
+};
 use std::{
     cell::Cell,
     path::Path,
@@ -434,7 +438,7 @@ impl SettingsDialog {
                                 Some(false) => {
                                     "Sign in with Google or use the Antigravity CLI to connect."
                                 }
-                                None if self.antigravity_busy => {
+                                None if self.antigravity_busy && self.antigravity_status.is_none() => {
                                     "Checking the installed Antigravity CLI..."
                                 }
                                 None => "Refract connects through the installed Antigravity CLI.",
@@ -638,13 +642,14 @@ impl Library {
         if self.preparing_exit() || self.settings.antigravity_work.is_some() {
             return;
         }
-        let Ok(cli) = discover_antigravity_cli() else {
+        let cli = discover_antigravity_cli().ok();
+        if cli.is_none() && action != AntigravityAction::SignIn {
             self.settings.antigravity_signed_in = None;
             self.settings.antigravity_status =
-                Some("Install the official Antigravity CLI to connect.".into());
+                Some("Sign in to download and install the Antigravity CLI.".into());
             cx.notify();
             return;
-        };
+        }
         let cwd = self.settings.profile.dir().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
@@ -652,10 +657,34 @@ impl Library {
         self.settings.antigravity_work = Some(cancel);
         self.settings.antigravity_status = match action {
             AntigravityAction::Check => None,
+            AntigravityAction::SignIn if cli.is_none() => {
+                Some("Downloading Antigravity CLI...".into())
+            }
             AntigravityAction::SignIn => Some("Complete Google sign-in in your browser.".into()),
             AntigravityAction::SignOut => Some("Signing out of Antigravity...".into()),
         };
+        let (progress, updates) = async_channel::bounded(8);
         let operation = cx.background_executor().spawn(async move {
+            let cli = match cli {
+                Some(cli) => cli,
+                None => match install_antigravity_cli(&job_cancel, |message| {
+                    let _ = progress.send_blocking(message);
+                }) {
+                    Ok(cli) => cli,
+                    Err(error) => {
+                        return (
+                            Err(ProviderError::other(format!(
+                                "Could not install Antigravity CLI. {error}"
+                            ))),
+                            None,
+                        );
+                    }
+                },
+            };
+            if action == AntigravityAction::SignIn {
+                let _ = progress.send_blocking("Complete Google sign-in in your browser.".into());
+            }
+            drop(progress);
             let action_result = match action {
                 AntigravityAction::Check => Ok(()),
                 AntigravityAction::SignIn => cli.sign_in_with_google(&cwd, &job_cancel),
@@ -670,6 +699,12 @@ impl Library {
             }
         });
         cx.spawn_in(window, async move |library, cx| {
+            while let Ok(status) = updates.recv().await {
+                let _ = library.update_in(cx, |library, _, cx| {
+                    library.settings.antigravity_status = Some(status);
+                    cx.notify();
+                });
+            }
             let (result, previous_connection) = operation.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.settings.antigravity_work = None;
