@@ -1,16 +1,29 @@
-# Fast local linking on Windows MSVC only.
+# Fast linking on Windows MSVC (all profiles).
 #
 # "rust-lld" is resolved by rustc from the rustup toolchain sysroot
-# (lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe), so it needs no
-# separate LLVM/lld install and works in a plain checkout. It is much
-# faster than link.exe for large debug binaries.
+# (lib/rustlib/<target>/bin/rust-lld.exe), so it needs no separate
+# LLVM/lld install and works in a plain checkout. It is much faster
+# than link.exe for large binaries.
 #
-# Scoped to the MSVC Windows target only: no Linux/macOS linker is set
+# Scope: this applies to every build that uses the MSVC Windows target
+# from this repo -- dev, test, clippy, AND --release packaging -- not
+# just local dev builds. That is intentional: lld-link handles the
+# embedded Refract.rc resources (icon/version manifest) the same way
+# link.exe does, and the release packaging CI (silent install/upgrade/
+# uninstall verification) runs against binaries linked this way.
+#
+# Scoped to MSVC Windows targets only: no Linux/macOS linker is set
 # here, so those platforms keep their default linker (mold etc. is not
 # guaranteed to be installed there).
+#
+# aarch64-pc-windows-msvc is included for symmetry even though no
+# workflow builds that target today; the entry is inert until one does.
 #
 # To opt out locally and use MSVC link.exe instead, set the environment
 # variable CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe (the env
 # var overrides this config value).
 [target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+[target.aarch64-pc-windows-msvc]
 linker = "rust-lld"
