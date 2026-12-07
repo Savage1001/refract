@@ -80,6 +80,12 @@ jobs:
       - name: Lint with Clippy (library test features)
         if: ${{ !inputs.captures-only }}
         run: cargo clippy --locked --no-default-features --features latex-syntax,legacy-profile --all-targets -- -D warnings -A dead_code
+      # refract-latex-syntax is a workspace member, but the root-package
+      # default excludes it from the refract-native invocations above, so
+      # lint it explicitly or its lib, tests, and build script go unchecked.
+      - name: Lint with Clippy (refract-latex-syntax)
+        if: ${{ !inputs.captures-only }}
+        run: cargo clippy --locked -p refract-latex-syntax --all-targets -- -D warnings
       - name: Lint with Clippy (installer features)
         if: ${{ !inputs.captures-only }}
         run: cargo clippy --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
@@ -89,6 +95,9 @@ jobs:
       - name: Test project library
         if: ${{ !inputs.captures-only }}
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile
+      - name: Test refract-latex-syntax
+        if: ${{ !inputs.captures-only }}
+        run: cargo test --locked -p refract-latex-syntax
       - name: Test the assistant tool server over loopback
         if: ${{ !inputs.captures-only }}
         run: cargo test --locked --no-default-features --lib assistant_tools::server::tests::serves_an_authenticated_turn_and_releases_its_listener -- --ignored
@@ -167,6 +176,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Test project library and PDF rendering
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
+      - name: Test refract-latex-syntax
+        run: cargo test --locked -p refract-latex-syntax
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |

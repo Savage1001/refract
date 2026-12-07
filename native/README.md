@@ -75,7 +75,7 @@ Run the project-library tests without building GPUI or opening a window.
 cargo test --locked --no-default-features --manifest-path native/Cargo.toml
 ```
 
-Add `--features latex-syntax` to include the native lexer tests. To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.
+Add `--features latex-syntax` to enable the `refract_native::latex_syntax` re-export in the main crate. The lexer itself now lives in the `refract-latex-syntax` workspace crate (`crates/refract-latex-syntax`), whose tests are not run by that feature-gated invocation, so run them explicitly with `cargo test --locked -p refract-latex-syntax --manifest-path native/Cargo.toml`. To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.
 
 On macOS and Linux, add `--features portable-pdf` to exercise PDF rasterization without opening a window.
 
