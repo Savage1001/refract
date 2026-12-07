@@ -10624,7 +10624,7 @@ SOFTWARE.
 MIT License (MIT)
 Crates:
 - tracing-core 0.1.36
-- zip 9.8.2
+- zip 9.9.0
 License text:
 --------------------------------------------------------------------------------
 The MIT License (MIT)
