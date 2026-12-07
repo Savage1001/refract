@@ -4,7 +4,7 @@
 
 # Refract
 
-Refract is a desktop workspace for local LaTeX writing. Projects, editing, compilation, and displayed chat history are local. Connect a ChatGPT account or use a separately installed Codex or OpenCode CLI.
+Refract is a desktop workspace for local LaTeX writing. Projects, editing, compilation, and displayed chat history are local. Connect a ChatGPT account or use a separately installed Codex, OpenCode, or Google Antigravity CLI.
 
 ## Local execution
 
@@ -17,6 +17,10 @@ Refract supports local project creation, file editing, project ZIP import/export
 **ChatGPT account** is the default Codex connection. On the home screen, open **Settings** and choose **Download Codex** to download and verify the runtime. Once the download finishes, choose **Continue with ChatGPT** and approve Refract’s access to your ChatGPT plan in your browser. Refract reuses the installed runtime. ChatGPT manages [plan usage and limits](https://chatgpt.com/settings/usage).
 
 To use a separately installed and authenticated CLI, set **Codex connection** to **Codex CLI** in Settings. OpenCode uses its own separately configured CLI, default model, and credentials. Switch providers or Codex connections to continue a conversation with its saved messages and attachment paths. Use **New chat** to start a separate conversation. Image support depends on the selected model.
+
+**Google Antigravity** uses the official Antigravity CLI. [Install or update the CLI](https://antigravity.google/docs/cli/getting-started/), open a project, and select **Antigravity** in the conversation model picker. Choose **Sign in with Google** under **Antigravity connection** in **Settings** or in the model picker and complete sign-in in your browser. If you already signed in through the CLI, Settings shows that connection and offers **Sign out** for the shared Antigravity account. The models and thinking levels come from your Antigravity account. Refract uses Google's [Agent Client Protocol interface](https://antigravity.google/docs/cli/acp/) and displays tool permission requests in the conversation. Google manages account credentials and plan usage. [Google Antigravity terms](https://antigravity.google/terms/).
+
+Google Antigravity and its icon are trademarks of Google LLC.
 
 Selected UTF-8 text attachments (`.txt`, `.md`, `.tex`, `.bib`, and `.csv`) include a quoted preview in the assistant request, up to 16 KiB per file and 32 KiB in total. This lets small text attachments work without starting a provider shell. Previews explicitly mark truncation; larger files, binary documents, and any remaining content require the provider's file tools. Full attachment copies and their paths remain available. Preview text is not added to Refract's displayed chat history; the provider receives it as part of the request.
 

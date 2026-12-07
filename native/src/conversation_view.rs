@@ -1930,6 +1930,7 @@ impl Library {
                     .child(pane.assistant_status(palette))
                     .child(div().h(px(16.)).flex_none()),
             )
+            .children(pane.assistant_permission(palette, cx))
             .children(pane.composer.as_ref().map(|composer| {
                 self.conversation_composer(pane, composer, &previews, palette, window, cx)
             }))

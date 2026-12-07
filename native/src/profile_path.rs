@@ -135,6 +135,7 @@ fn contents(profile: &Path) -> ProfileContents {
         "codex-preferences.json",
         "codex-account-preferences.json",
         "opencode-preferences.json",
+        "antigravity-preferences.json",
         "update-settings.json",
         ".refract-native-library.json",
         ".refract-native-workspace.json",

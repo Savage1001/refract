@@ -619,14 +619,18 @@ impl<R: BufRead> OpenCodeEvents<R> {
     }
 }
 
-enum Frame {
+pub(crate) enum Frame {
     Line,
     Partial,
     Oversized,
     End,
 }
 
-fn read_frame(input: &mut impl BufRead, frame: &mut Vec<u8>, limit: usize) -> io::Result<Frame> {
+pub(crate) fn read_frame(
+    input: &mut impl BufRead,
+    frame: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<Frame> {
     frame.clear();
     let mut oversized = false;
     loop {

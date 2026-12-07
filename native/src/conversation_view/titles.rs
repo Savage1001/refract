@@ -95,6 +95,7 @@ pub(crate) fn discover(
     providers
         .into_iter()
         .take_while(|_| !cancel.load(Ordering::Acquire))
+        .filter(|provider| provider.kind() != Provider::Antigravity)
         .filter_map(|backend| match load_models(&backend, workspace, cancel) {
             Ok(models) => Some((backend.kind(), backend.mode(), models)),
             Err(super::models::DiscoveryError::Catalog(error)) => {
@@ -122,6 +123,9 @@ pub(super) fn selection(
         Some(settings) => Provider::parse(&settings.provider).ok()?,
         None => fallback?,
     };
+    if kind == Provider::Antigravity {
+        return None;
+    }
     let backend = providers
         .iter()
         .find(|candidate| candidate.kind() == kind)?

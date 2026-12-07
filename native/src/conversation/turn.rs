@@ -18,6 +18,7 @@ const TEXT_PREVIEW_TOTAL: usize = 32 * 1024;
 pub enum Provider {
     Codex,
     OpenCode,
+    Antigravity,
 }
 
 impl Provider {
@@ -25,6 +26,7 @@ impl Provider {
         match self {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -32,6 +34,7 @@ impl Provider {
         match value {
             "codex" => Ok(Self::Codex),
             "opencode" => Ok(Self::OpenCode),
+            "antigravity" => Ok(Self::Antigravity),
             _ => Err(invalid("Invalid chat provider")),
         }
     }
@@ -200,6 +203,10 @@ impl ConversationTurn {
             self.checkpoint_pending = false;
         }
         Ok(())
+    }
+
+    pub fn clear_session(&mut self) {
+        self.record.insert("sessionId".into(), Value::Null);
     }
 
     pub fn finish(
@@ -383,6 +390,43 @@ mod tests {
         create_project,
     };
     use std::fs;
+
+    #[test]
+    fn restores_refract_context_after_antigravity_loses_a_session() {
+        let projects = tempfile::tempdir().unwrap();
+        let projects = projects.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let begin = |prompt| {
+            begin_conversation_turn(
+                projects,
+                &project,
+                &id,
+                StartTurn {
+                    provider: Provider::Antigravity,
+                    prompt,
+                    attachments: &[],
+                    codex_account: None,
+                    build_instructions: None,
+                },
+            )
+            .unwrap()
+        };
+        let (mut turn, _) = begin("Check the introduction");
+        turn.checkpoint_session("missing-session").unwrap();
+        turn.finish(Ok("The introduction is ready."), None).unwrap();
+
+        let (mut turn, context) = begin("Check the next section");
+        assert_eq!(context.session_id.as_deref(), Some("missing-session"));
+        turn.clear_session();
+        turn.finish(Err("Antigravity session unavailable"), None)
+            .unwrap();
+
+        let (_, context) = begin("Continue");
+        assert!(context.session_id.is_none());
+        assert!(context.prompt.contains("The introduction is ready."));
+        assert!(context.prompt.contains("Check the next section"));
+    }
 
     #[test]
     fn resumes_existing_sessions_and_checkpoints_a_provider_handoff() {

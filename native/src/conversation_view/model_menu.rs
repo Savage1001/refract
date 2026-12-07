@@ -1,6 +1,5 @@
 use super::{
     CHECKING_MODELS, Catalog, Library, ModelPicker, Provider, format_model_name, open_code_source,
-    title_case,
 };
 use crate::{Palette, account_settings_view::AccountAction, conversation_view::ConversationPane};
 use gpui::{
@@ -17,11 +16,12 @@ use gpui_component::{
 };
 use std::sync::{Arc, LazyLock};
 
-const PROVIDERS: [Provider; 2] = [Provider::Codex, Provider::OpenCode];
-const FILTERS: [Scope; 3] = [
+const PROVIDERS: [Provider; 3] = [Provider::Codex, Provider::OpenCode, Provider::Antigravity];
+const FILTERS: [Scope; 4] = [
     Scope::Favorites,
     Scope::Provider(Provider::Codex),
     Scope::Provider(Provider::OpenCode),
+    Scope::Provider(Provider::Antigravity),
 ];
 
 #[path = "model_menu_keyboard.rs"]
@@ -85,6 +85,7 @@ pub(super) fn provider_label(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "Codex",
         Provider::OpenCode => "OpenCode",
+        Provider::Antigravity => "Antigravity",
     }
 }
 
@@ -114,12 +115,24 @@ pub(crate) fn provider_logo(provider: Provider, size: f32, palette: Palette) -> 
         ))
     });
 
+    static ANTIGRAVITY_LIGHT: Icon = LazyLock::new(|| {
+        asset(include_bytes!(
+            "../../../resources/provider-logos/antigravity.svg"
+        ))
+    });
+    static ANTIGRAVITY_DARK: Icon = LazyLock::new(|| {
+        asset(include_bytes!(
+            "../../../resources/provider-logos/antigravity-dark.svg"
+        ))
+    });
     let dark = palette.canvas == 0x0a0a0a;
     let art = match (provider, dark) {
         (Provider::Codex, false) => &CODEX_LIGHT,
         (Provider::Codex, true) => &CODEX_DARK,
         (Provider::OpenCode, false) => &OPENCODE_LIGHT,
         (Provider::OpenCode, true) => &OPENCODE_DARK,
+        (Provider::Antigravity, false) => &ANTIGRAVITY_LIGHT,
+        (Provider::Antigravity, true) => &ANTIGRAVITY_DARK,
     };
     let diameter = px(if provider == Provider::Codex {
         size * 2.
@@ -135,6 +148,7 @@ pub(crate) fn provider_logo(provider: Provider, size: f32, palette: Palette) -> 
             .path(match provider {
                 Provider::Codex => "refract/openai.svg",
                 Provider::OpenCode => "refract/opencode.svg",
+                Provider::Antigravity => "refract/antigravity.svg",
             })
             .size(diameter)
             .flex_none()
@@ -275,6 +289,14 @@ impl ModelMenu {
         cx.notify();
     }
 
+    fn visible_filters(&self) -> &'static [Scope] {
+        if self.title {
+            &FILTERS[..FILTERS.len() - 1]
+        } else {
+            &FILTERS
+        }
+    }
+
     fn rail(&self, colors: &MenuColors, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let focus = colors.focus;
         let hover = colors.selected;
@@ -289,58 +311,74 @@ impl ModelMenu {
             .border_r_1()
             .border_color(rgb(colors.divider))
             .bg(rgb(colors.rail))
-            .children(FILTERS.into_iter().enumerate().map(|(index, scope)| {
-                let (id, label, accessible_label) = match scope {
-                    Scope::Favorites => ("filter-favorites", "Favorites", "Favorite models"),
-                    Scope::Provider(Provider::Codex) => ("filter-codex", "Codex", "Codex models"),
-                    _ => ("filter-opencode", "OpenCode", "OpenCode models"),
-                };
-                div()
-                    .id(id)
-                    .role(gpui::Role::Button)
-                    .aria_label(accessible_label)
-                    .aria_toggled((self.scope == scope).into())
-                    .debug_selector(move || id.into())
-                    .relative()
-                    .tab_index(1)
-                    .track_focus(&self.keyboard.filters[index])
-                    .size(px(34.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(hover)))
-                    .focus(move |style| style.border_1().border_color(rgb(focus)))
-                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                    .when(self.scope == scope, |button| {
-                        button.child(
-                            div()
-                                .absolute()
-                                .right_0()
-                                .top(px(7.))
-                                .bottom(px(7.))
-                                .w(px(3.))
-                                .rounded(px(2.))
-                                .bg(rgb(focus)),
-                        )
-                    })
-                    .child(match scope {
-                        Scope::Provider(provider) => {
-                            provider_logo(provider, 18., colors.base).into_any_element()
-                        }
-                        _ => svg()
-                            .path("refract/favorite-star.svg")
-                            .size(px(20.))
-                            .text_color(rgb(colors.base.text))
-                            .into_any_element(),
-                    })
-                    .on_click(cx.listener(move |menu, event: &ClickEvent, window, cx| {
-                        if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
-                            menu.switch_scope(scope, window, cx);
-                        }
-                    }))
-            }))
+            .children(
+                self.visible_filters()
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(index, scope)| {
+                        let (id, label, accessible_label) = match scope {
+                            Scope::Favorites => {
+                                ("filter-favorites", "Favorites", "Favorite models")
+                            }
+                            Scope::Provider(Provider::Codex) => {
+                                ("filter-codex", "Codex", "Codex models")
+                            }
+                            Scope::Provider(Provider::OpenCode) => {
+                                ("filter-opencode", "OpenCode", "OpenCode models")
+                            }
+                            Scope::Provider(Provider::Antigravity) => {
+                                ("filter-antigravity", "Antigravity", "Antigravity models")
+                            }
+                            Scope::All => unreachable!("All providers is not a rail filter"),
+                        };
+                        div()
+                            .id(id)
+                            .role(gpui::Role::Button)
+                            .aria_label(accessible_label)
+                            .aria_toggled((self.scope == scope).into())
+                            .debug_selector(move || id.into())
+                            .relative()
+                            .tab_index(1)
+                            .track_focus(&self.keyboard.filters[index])
+                            .size(px(34.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(rgb(hover)))
+                            .focus(move |style| style.border_1().border_color(rgb(focus)))
+                            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                            .when(self.scope == scope, |button| {
+                                button.child(
+                                    div()
+                                        .absolute()
+                                        .right_0()
+                                        .top(px(7.))
+                                        .bottom(px(7.))
+                                        .w(px(3.))
+                                        .rounded(px(2.))
+                                        .bg(rgb(focus)),
+                                )
+                            })
+                            .child(match scope {
+                                Scope::Provider(provider) => {
+                                    provider_logo(provider, 18., colors.base).into_any_element()
+                                }
+                                _ => svg()
+                                    .path("refract/favorite-star.svg")
+                                    .size(px(20.))
+                                    .text_color(rgb(colors.base.text))
+                                    .into_any_element(),
+                            })
+                            .on_click(cx.listener(move |menu, event: &ClickEvent, window, cx| {
+                                if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
+                                    menu.switch_scope(scope, window, cx);
+                                }
+                            }))
+                    }),
+            )
     }
 
     // Render helper over the picker's live state; a parameter struct would
@@ -363,16 +401,17 @@ impl ModelMenu {
         } else {
             Scope::All
         };
-        let second = if self.first == Provider::Codex {
-            Provider::OpenCode
-        } else {
-            Provider::Codex
-        };
         let mut entries = Vec::new();
         let mut groups = 0;
         let mut count = 0;
-        for provider in [self.first, second] {
-            if matches!(scope, Scope::Provider(only) if only != provider) {
+        for provider in std::iter::once(self.first).chain(
+            PROVIDERS
+                .into_iter()
+                .filter(|provider| *provider != self.first),
+        ) {
+            if (self.title && provider == Provider::Antigravity)
+                || matches!(scope, Scope::Provider(only) if only != provider)
+            {
                 continue;
             }
             let Some((_, source)) = sources.iter().find(|(kind, _)| *kind == provider) else {
@@ -380,7 +419,11 @@ impl ModelMenu {
                     entries.push(ResultItem::Element(
                         status(
                             format!("{} unavailable", provider_label(provider)),
-                            "Install and authenticate this provider to use it.",
+                            if provider == Provider::Antigravity {
+                                "Install the official Antigravity CLI and reopen the project."
+                            } else {
+                                "Install and authenticate this provider to use it."
+                            },
                             colors,
                         )
                         .into_any_element(),
@@ -511,7 +554,7 @@ impl ModelMenu {
                 )),
                 Scope::All => Some((
                     "No providers found",
-                    "Install and authenticate Codex or OpenCode to use the assistant.",
+                    "Install and authenticate an assistant provider to use it.",
                 )),
                 Scope::Provider(_) => None,
             };
@@ -596,6 +639,28 @@ impl ModelMenu {
             );
         }
         let notice = match picker.catalog.as_ref() {
+            _ if picker.loading.as_ref().is_some_and(|load| load.signing_in) => {
+                let source = source.downgrade();
+                status(
+                    "Connecting Antigravity",
+                    "Complete Google sign-in in your browser.",
+                    colors,
+                )
+                .child(
+                    Button::new("cancel-antigravity-sign-in")
+                        .small()
+                        .outline()
+                        .label("Cancel sign-in")
+                        .on_click(move |_, _, app| {
+                            let _ = source.update(app, |picker, _| {
+                                if let Some(load) = &picker.loading {
+                                    load.cancel
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                            });
+                        }),
+                )
+            }
             _ if picker.loading.is_some() => status(
                 "Loading models…",
                 format!(
@@ -613,7 +678,39 @@ impl ModelMenu {
                 format!("{} unavailable", provider_label(picker.kind)),
                 error.message().to_owned(),
                 colors,
-            ),
+            )
+            .when(picker.kind == Provider::Antigravity, |notice| {
+                notice.child(
+                    Button::new("antigravity-install")
+                        .small()
+                        .outline()
+                        .cursor_pointer()
+                        .label("Install Antigravity CLI")
+                        .on_click(|_, _, app| {
+                            app.open_url("https://antigravity.google/docs/cli/getting-started/")
+                        }),
+                )
+            }),
+            Some(Ok(Catalog {
+                options: Err(error),
+                ..
+            })) if picker.mode
+                == refract_native::assistant_preferences::AssistantConnection::Antigravity
+                && (error.is_auth_required()
+                    || matches!(error, super::DiscoveryError::Connection(_))) =>
+            {
+                let source = source.downgrade();
+                status("Connect Antigravity", error.message().to_owned(), colors).child(
+                    Button::new("antigravity-google-sign-in")
+                        .small()
+                        .outline()
+                        .cursor_pointer()
+                        .label("Sign in with Google")
+                        .on_click(move |_, _, app| {
+                            let _ = source.update(app, |picker, cx| picker.load_catalog(true, cx));
+                        }),
+                )
+            }
             Some(Ok(Catalog {
                 options: Err(error),
                 ..
@@ -995,7 +1092,6 @@ impl ModelMenu {
                 colors,
             ));
         };
-        let codex = picker.kind == Provider::Codex;
         let provider = picker.kind;
         let ring = colors.focus;
         let selection = colors.selected;
@@ -1031,7 +1127,11 @@ impl ModelMenu {
                         .flex_none()
                         .text_size(px(13.))
                         .font_weight(FontWeight(520.))
-                        .child(if codex { "Reasoning" } else { "Variant" }),
+                        .child(match provider {
+                            Provider::Codex => "Reasoning",
+                            Provider::OpenCode => "Variant",
+                            Provider::Antigravity => "Thinking level",
+                        }),
                 )
                 .child(
                     div()
@@ -1059,10 +1159,10 @@ impl ModelMenu {
                     .mt(px(6.))
                     .text_size(px(12.))
                     .text_color(rgb(colors.muted))
-                    .child(if codex {
-                        "Reasoning is configured by this model."
-                    } else {
-                        "This model offers no variants."
+                    .child(match provider {
+                        Provider::Codex => "Reasoning is configured by this model.",
+                        Provider::OpenCode => "This model offers no variants.",
+                        Provider::Antigravity => "This model has no adjustable thinking level.",
                     }),
             );
         }
@@ -1075,7 +1175,10 @@ impl ModelMenu {
             .chain(model.efforts.iter().map(Some));
         for effort in efforts {
             let value = effort.cloned();
-            let label = effort.map_or_else(|| "Model default".into(), |effort| title_case(effort));
+            let label = effort.map_or_else(
+                || "Model default".into(),
+                |effort| model.effort_label(effort),
+            );
             let selected = catalog.preferences.reasoning_effort.as_ref() == effort;
             let default = effort.is_some() && model.default_effort.as_ref() == effort;
             let focus = previous
@@ -1635,7 +1738,7 @@ impl Library {
                     .reasoning_effort
                     .as_ref()
                     .filter(|effort| model.efforts.contains(*effort))
-                    .map(|effort| title_case(effort));
+                    .map(|effort| model.effort_label(effort));
                 let fast = (pane.provider == Some(Provider::Codex)
                     && catalog.preferences.fast_mode.unwrap_or_default())
                 .then(|| "Fast".to_owned());
@@ -1818,13 +1921,19 @@ mod tests {
 
     #[cfg(feature = "ui-tests")]
     #[gpui::test]
-    fn searches_both_providers_and_changes_provider_only_when_a_model_is_chosen(
+    fn searches_providers_and_selects_antigravity_only_when_a_model_is_chosen(
         cx: &mut gpui::TestAppContext,
     ) {
         use super::super::{AssistantConnection, AssistantPreferences, Model};
         use crate::{Root, initialize_app};
         use gpui::{KeyUpEvent, Keystroke, Modifiers, VisualTestContext};
 
+        for svg in [
+            include_bytes!("../../../resources/provider-logos/antigravity.svg").as_slice(),
+            include_bytes!("../../../resources/provider-logos/antigravity-dark.svg").as_slice(),
+        ] {
+            assert!(crate::asset_image::render_svg_icon(svg, 128.).is_ok());
+        }
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = refract_native::create_project(&projects, "Model picker").unwrap();
@@ -1859,6 +1968,12 @@ mod tests {
                         "openai/research",
                         "openai/research",
                     ),
+                    (
+                        Provider::Antigravity,
+                        AssistantConnection::Antigravity,
+                        "gemini-research",
+                        "retired-antigravity",
+                    ),
                 ] {
                     let model = cx.new(|_| {
                         let mut picker = ModelPicker::new(
@@ -1878,13 +1993,18 @@ mod tests {
                                 legacy_ids: Vec::new(),
                                 description: String::new(),
                                 efforts: vec!["low".into(), "high".into()],
+                                effort_labels: Vec::new(),
                                 default_effort: Some("low".into()),
                                 is_default: true,
                             }]),
                             preferences: AssistantPreferences {
                                 model: Some(id.into()),
                                 reasoning_effort: Some("low".into()),
-                                favorites: vec![favorite.into()],
+                                favorites: if kind == Provider::Antigravity {
+                                    Vec::new()
+                                } else {
+                                    vec![favorite.into()]
+                                },
                                 ..Default::default()
                             },
                         }));
@@ -1995,7 +2115,7 @@ mod tests {
                     .iter()
                     .map(|row| row.key.0)
                     .collect::<Vec<_>>(),
-                vec![Provider::Codex, Provider::OpenCode]
+                vec![Provider::Codex, Provider::OpenCode, Provider::Antigravity]
             );
         });
 
@@ -2048,6 +2168,20 @@ mod tests {
             let query = menu.query.read(app);
             assert!(query.value().is_empty());
             assert!(query.focus_handle(app).is_focused(window));
+        });
+        click(cx, "filter-antigravity");
+        assert!(
+            cx.debug_bounds("model/antigravity/gemini-research")
+                .is_some()
+        );
+        cx.update(|_, app| {
+            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            assert_eq!(pane.provider, Some(Provider::OpenCode));
+        });
+        click(cx, "model/antigravity/gemini-research");
+        cx.update(|_, app| {
+            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            assert_eq!(pane.provider, Some(Provider::Antigravity));
         });
         cx.simulate_keystrokes("escape");
         cx.update(|window, app| {

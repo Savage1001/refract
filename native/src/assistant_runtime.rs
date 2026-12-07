@@ -9,6 +9,8 @@ use crate::{
 
 pub use crate::provider_error::{ProviderError, ProviderErrorKind};
 
+#[cfg(feature = "desktop")]
+pub mod antigravity;
 pub mod codex_catalog;
 pub mod opencode;
 #[cfg(feature = "desktop")]
@@ -90,6 +92,8 @@ pub struct CodexTurnRequest<'a> {
 pub enum CodexUpdate<'a> {
     Session(&'a str),
     Progress(&'static str),
+    #[cfg(feature = "desktop")]
+    Permission(antigravity::PermissionRequest),
 }
 
 #[derive(Debug)]
@@ -695,6 +699,10 @@ mod tests {
                 updates.push(match update {
                     CodexUpdate::Session(id) => id.to_owned(),
                     CodexUpdate::Progress(status) => status.to_owned(),
+                    #[cfg(feature = "desktop")]
+                    CodexUpdate::Permission(_) => {
+                        unreachable!("Codex does not request permissions")
+                    }
                 })
             },
         )
