@@ -137,16 +137,12 @@ jobs:
           # without them, while every other lint still denies there.
           - set: default features
             command: cargo clippy --locked --all-targets -- -D warnings
-            save: true
           - set: library test features
             command: cargo clippy --locked --no-default-features --features latex-syntax,legacy-profile --all-targets -- -D warnings -A dead_code
-            save: false
           - set: installer features
             command: cargo clippy --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
-            save: false
           - set: ui-tests
             command: cargo clippy --locked --bin refract-native --features ui-tests --all-targets -- -D warnings
-            save: false
     defaults:
       run:
         working-directory: native
@@ -157,20 +153,39 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Cache: every leg restores the shared windows-desktop key, but only
-      # the designated default-features leg may save it on main (matrix.save),
-      # so the four legs never race to save the same key concurrently. The
-      # main windows job above keeps its own save-if on main as before; under
-      # Swatinem/rust-cache an attempt to save an existing key is a no-op.
+      # Cache: every leg restores the shared windows-desktop key but none
+      # of them saves it (save-if: false). Only the main windows job above
+      # saves that key on main: Swatinem/rust-cache treats saving an
+      # existing key as a no-op, so a clippy leg finishing first on main
+      # would otherwise preempt the windows job's full build cache with a
+      # clippy-only (.rmeta) one.
       - name: Restore Rust build dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
           shared-key: windows-desktop
           cache-bin: false
-          save-if: ${{ matrix.save && github.ref == 'refs/heads/main' && !inputs.captures-only }}
+          save-if: ${{ false }}
       - name: Lint with Clippy (${{ matrix.set }})
         run: ${{ matrix.command }}
+  # Aggregator for the matrix legs above: one stable check name that fails
+  # unless every windows-clippy leg passed, so clippy results stay readable
+  # (and gateable) now that they no longer run inside the windows job.
+  clippy-gate:
+    # !cancelled() overrides the implicit success() requirement so this
+    # gate still runs (and fails) when a clippy leg failed or was cancelled.
+    if: ${{ !inputs.captures-only && !cancelled() }}
+    name: windows clippy gate
+    needs: windows-clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all clippy legs to pass
+        if: ${{ !cancelled() }}
+        run: |
+          result='${{ needs.windows-clippy.result }}'
+          echo "windows-clippy result: $result"
+          test "$result" = success
   unix:
     if: ${{ !inputs.captures-only }}
     name: native (${{ matrix.os }})
