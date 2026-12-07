@@ -68,24 +68,8 @@ jobs:
       - name: Check formatting
         if: ${{ !inputs.captures-only }}
         run: cargo fmt --all -- --check
-      # Clippy denies warnings on every feature set this job builds (RF-044).
-      # The default, installer, and ui-tests sets must be warning-free. The
-      # library-subset set (latex-syntax,legacy-profile) additionally allows
-      # dead_code for that invocation only: items used solely by the
-      # desktop/updater features are legitimately dead without them, while
-      # every other lint still denies there.
-      - name: Lint with Clippy (default features)
-        if: ${{ !inputs.captures-only }}
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Lint with Clippy (library test features)
-        if: ${{ !inputs.captures-only }}
-        run: cargo clippy --locked --no-default-features --features latex-syntax,legacy-profile --all-targets -- -D warnings -A dead_code
-      - name: Lint with Clippy (installer features)
-        if: ${{ !inputs.captures-only }}
-        run: cargo clippy --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
-      - name: Lint with Clippy (UI tests)
-        if: ${{ !inputs.captures-only }}
-        run: cargo clippy --locked --bin refract-native --features ui-tests --all-targets -- -D warnings
+      # Clippy runs in the parallel windows-clippy matrix job below; this job
+      # (and its captures/build steps) deliberately does not depend on it.
       - name: Test project library
         if: ${{ !inputs.captures-only }}
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile
@@ -136,6 +120,57 @@ jobs:
       - name: Test GPUI keyboard interaction
         if: ${{ !cancelled() && !inputs.captures-only }}
         run: cargo test --locked --bin refract-native --features ui-tests
+  windows-clippy:
+    if: ${{ !inputs.captures-only }}
+    name: windows clippy (${{ matrix.set }})
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Clippy denies warnings on every feature set this job builds
+          # (RF-044). The default, installer, and ui-tests sets must be
+          # warning-free. The library-subset set (latex-syntax,legacy-profile)
+          # additionally allows dead_code for that invocation only: items used
+          # solely by the desktop/updater features are legitimately dead
+          # without them, while every other lint still denies there.
+          - set: default features
+            command: cargo clippy --locked --all-targets -- -D warnings
+            save: true
+          - set: library test features
+            command: cargo clippy --locked --no-default-features --features latex-syntax,legacy-profile --all-targets -- -D warnings -A dead_code
+            save: false
+          - set: installer features
+            command: cargo clippy --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
+            save: false
+          - set: ui-tests
+            command: cargo clippy --locked --bin refract-native --features ui-tests --all-targets -- -D warnings
+            save: false
+    defaults:
+      run:
+        working-directory: native
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Cache: every leg restores the shared windows-desktop key, but only
+      # the designated default-features leg may save it on main (matrix.save),
+      # so the four legs never race to save the same key concurrently. The
+      # main windows job above keeps its own save-if on main as before; under
+      # Swatinem/rust-cache an attempt to save an existing key is a no-op.
+      - name: Restore Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native
+          shared-key: windows-desktop
+          cache-bin: false
+          save-if: ${{ matrix.save && github.ref == 'refs/heads/main' && !inputs.captures-only }}
+      - name: Lint with Clippy (${{ matrix.set }})
+        run: ${{ matrix.command }}
   unix:
     if: ${{ !inputs.captures-only }}
     name: native (${{ matrix.os }})

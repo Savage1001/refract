@@ -64,11 +64,16 @@ jobs:
           }
           if (!(Test-Path -LiteralPath "$nsis/makensis.exe")) { throw 'NSIS is not installed.' }
           $nsis >> $env:GITHUB_PATH
+      # One union-features build for both bins instead of recompiling the lib
+      # under a second feature set for the installer. Default features already
+      # enable windows-updater/codex-account, which select the same
+      # zed-reqwest/rustls-tls-native-roots as installer, so the app's TLS
+      # provider is unchanged; the installer bin only calls
+      # managed_tex::{setup, write_setup_error}.
       - name: Build native application and dependency installer
         run: |
-          cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
+          cargo build --locked --release --manifest-path native/Cargo.toml --features installer --bin refract-native --bin refract-install-dependencies
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked --release --manifest-path native/Cargo.toml --no-default-features --features installer --bin refract-install-dependencies
       - name: Package Windows update assets
         run: |
           ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows-release-assets -ReleaseAssets
