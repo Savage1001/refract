@@ -50,6 +50,22 @@ pub(crate) struct Model {
 }
 
 impl Model {
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(crate) fn antigravity_title_fixture() -> Self {
+        Self {
+            id: "gemini-title".into(),
+            name: "Gemini Title".into(),
+            source: None,
+            disambiguator: None,
+            legacy_ids: Vec::new(),
+            description: String::new(),
+            efforts: vec!["low".into(), "high".into()],
+            effort_labels: Vec::new(),
+            default_effort: Some("low".into()),
+            is_default: true,
+        }
+    }
+
     fn effort_label(&self, value: &str) -> String {
         self.effort_labels
             .iter()
