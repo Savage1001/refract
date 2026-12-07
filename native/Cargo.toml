@@ -5,10 +5,14 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[workspace]
+members = [".", "crates/refract-latex-syntax"]
+resolver = "2"
+
 [features]
 default = ["desktop"]
 desktop = ["dep:embed-resource", "dep:ashpd", "dep:async-channel", "dep:block2", "dep:futures-util", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:base64", "dep:gpui", "dep:gpui-component", "dep:icu_collator", "dep:icu_locale_core", "dep:image", "dep:katex-native", "dep:markdown", "dep:notify", "dep:raw-window-handle", "dep:resvg", "dep:sys-locale", "dep:url", "dep:windows", "dep:zed-reqwest", "latex-syntax", "portable-pdf", "pdf-links", "pdf-text", "windows-updater", "codex-account", "legacy-profile", "windows-sys/Wdk_System_SystemServices", "windows-sys/Win32_Foundation", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_UI_HiDpi", "windows-sys/Win32_UI_Shell", "windows-sys/Win32_UI_WindowsAndMessaging"]
-latex-syntax = ["dep:cc", "dep:tree-sitter", "dep:tree-sitter-language"]
+latex-syntax = ["dep:refract-latex-syntax"]
 legacy-profile = ["dep:rusty-leveldb"]
 portable-pdf = ["dep:hayro", "dep:hayro-syntax", "dep:memmap2"]
 pdf-links = ["dep:hayro-syntax", "dep:memmap2", "dep:url"]
@@ -54,6 +58,7 @@ markdown = { version = "=1.0.0", optional = true }
 memmap2 = { version = "=0.9.12", optional = true }
 notify = { version = "=7.0.0", optional = true }
 regex = "1"
+refract-latex-syntax = { path = "crates/refract-latex-syntax", optional = true }
 resvg = { version = "=0.45.1", optional = true }
 rusty-leveldb = { version = "=4.0.2", default-features = false, optional = true }
 semver = "=1.0.28"
@@ -64,16 +69,11 @@ sha2 = "0.10"
 subtle = "=2.6.1"
 sys-locale = { version = "=0.3.2", optional = true }
 tempfile = "3"
-tree-sitter = { version = "=0.26.13", optional = true }
-tree-sitter-language = { version = "0.1", optional = true }
 url = { version = "=2.5.9", optional = true }
 uuid = { version = "1", features = ["v4"] }
 zed-reqwest = { version = "=0.12.15-zed", default-features = false, features = ["blocking"], optional = true }
 zeroize = "=1.9.2"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-[build-dependencies]
-cc = { version = "1", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = { version = "=3.0.12", optional = true }

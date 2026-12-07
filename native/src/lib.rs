@@ -29,7 +29,7 @@ pub mod file_preview;
 pub(crate) mod http_client;
 pub mod latex_commands;
 #[cfg(feature = "latex-syntax")]
-pub mod latex_syntax;
+pub use refract_latex_syntax as latex_syntax;
 #[cfg(feature = "legacy-profile")]
 pub mod legacy_profile;
 #[cfg(any(feature = "desktop", feature = "codex-account", test))]

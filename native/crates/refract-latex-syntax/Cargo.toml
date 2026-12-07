@@ -1,0 +1,13 @@
+[package]
+name = "refract-latex-syntax"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+tree-sitter = "=0.26.13"
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1"

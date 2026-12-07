@@ -73,6 +73,9 @@ jobs:
       - name: Test project library
         if: ${{ !inputs.captures-only }}
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile
+      - name: Test refract-latex-syntax
+        if: ${{ !inputs.captures-only }}
+        run: cargo test --locked -p refract-latex-syntax
       - name: Test the assistant tool server over loopback
         if: ${{ !inputs.captures-only }}
         run: cargo test --locked --no-default-features --lib assistant_tools::server::tests::serves_an_authenticated_turn_and_releases_its_listener -- --ignored
@@ -143,6 +146,13 @@ jobs:
             command: cargo clippy --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
           - set: ui-tests
             command: cargo clippy --locked --bin refract-native --features ui-tests --all-targets -- -D warnings
+          # refract-latex-syntax is a workspace member; the root-package
+          # default excludes it from the refract-native invocations above,
+          # so lint it explicitly or its lib, tests, and build script go
+          # unchecked. Like every leg here it restores the shared cache
+          # but never saves it (see the cache step below).
+          - set: refract-latex-syntax
+            command: cargo clippy --locked -p refract-latex-syntax --all-targets -- -D warnings
     defaults:
       run:
         working-directory: native
@@ -217,6 +227,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Test project library and PDF rendering
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
+      - name: Test refract-latex-syntax
+        run: cargo test --locked -p refract-latex-syntax
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |

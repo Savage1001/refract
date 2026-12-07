@@ -2,7 +2,7 @@ use tree_sitter::Language;
 use tree_sitter_language::LanguageFn;
 
 pub const NAME: &str = "refract-latex";
-pub const HIGHLIGHTS: &str = include_str!("../latex-syntax/highlights.scm");
+pub const HIGHLIGHTS: &str = include_str!("../../../latex-syntax/highlights.scm");
 
 unsafe extern "C" {
     fn tree_sitter_refract_latex() -> *const ();
