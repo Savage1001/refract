@@ -57,6 +57,23 @@ impl PermissionRequest {
 }
 
 impl AntigravityCli {
+    pub fn is_signed_in(&self, cwd: &Path, cancel: &AtomicBool) -> Result<bool, ProviderError> {
+        with_agent(self.acp_command(cwd), cancel, |agent, cwd| {
+            agent.initialize(cancel)?;
+            match agent.session("session/new", cwd, None, None, cancel) {
+                Ok(session) => session_id(&session).map(|_| true),
+                Err(error) if error.is_auth_required() => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
+    pub fn sign_out(&self, cwd: &Path, cancel: &AtomicBool) -> Result<(), ProviderError> {
+        with_agent(self.acp_command(cwd), cancel, |agent, _| {
+            agent.logout(cancel)
+        })
+    }
+
     pub fn sign_in_with_google(
         &self,
         cwd: &Path,
@@ -447,6 +464,17 @@ impl Agent {
         Ok(result)
     }
 
+    fn logout(&self, cancel: &AtomicBool) -> Result<(), ProviderError> {
+        let init = self.initialize(cancel)?;
+        if !init["agentCapabilities"]["auth"]["logout"].is_object() {
+            return Err(ProviderError::other(
+                "Run /logout in the Antigravity CLI to sign out, then reopen Settings.",
+            ));
+        }
+        self.call("logout", json!({}), cancel, RPC_TIMEOUT)?;
+        Ok(())
+    }
+
     fn session(
         &self,
         method: &str,
@@ -785,6 +813,42 @@ fn request_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signs_out_only_when_the_cli_advertises_logout() {
+        for supported in [false, true] {
+            let (requests, outgoing) = mpsc::sync_channel(2);
+            let (incoming, replies) = mpsc::sync_channel(2);
+            let capabilities = if supported {
+                json!({"auth": {"logout": {}}})
+            } else {
+                json!({})
+            };
+            incoming
+                .send(Ok(json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {"protocolVersion": 1, "agentCapabilities": capabilities}
+                })))
+                .unwrap();
+            if supported {
+                incoming
+                    .send(Ok(json!({"jsonrpc": "2.0", "id": 2, "result": {}})))
+                    .unwrap();
+            }
+            let agent = Agent {
+                requests,
+                replies,
+                next_id: Cell::new(1),
+            };
+
+            assert_eq!(agent.logout(&AtomicBool::new(false)).is_ok(), supported);
+            assert_eq!(outgoing.try_recv().unwrap()["method"], "initialize");
+            if supported {
+                assert_eq!(outgoing.try_recv().unwrap()["method"], "logout");
+            }
+            assert!(outgoing.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn resumes_without_replaying_history_and_uses_the_advertised_permission_option() {

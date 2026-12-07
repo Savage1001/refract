@@ -59,12 +59,20 @@ impl SelectItem for TrackChoice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum AntigravityAction {
+    Check,
+    SignIn,
+    SignOut,
+}
+
 pub(super) struct SettingsView {
     pub(crate) profile: Profile,
     pub(crate) title_controls: Option<title_model::Controls>,
     pub(super) account: AccountControls,
     antigravity_sign_in_focus: FocusHandle,
-    antigravity_sign_in: Option<Arc<AtomicBool>>,
+    antigravity_work: Option<Arc<AtomicBool>>,
+    antigravity_signed_in: Option<bool>,
     antigravity_status: Option<String>,
     track: UpdateTrack,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
@@ -89,7 +97,8 @@ pub(super) struct SettingsView {
 struct SettingsDialog {
     account: AccountSection,
     antigravity_sign_in_focus: FocusHandle,
-    antigravity_signing_in: bool,
+    antigravity_busy: bool,
+    antigravity_signed_in: Option<bool>,
     antigravity_status: Option<String>,
     titles: Option<title_model::Fields>,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
@@ -269,7 +278,8 @@ impl SettingsView {
             title_controls: None,
             account,
             antigravity_sign_in_focus: cx.focus_handle().tab_stop(true),
-            antigravity_sign_in: None,
+            antigravity_work: None,
+            antigravity_signed_in: None,
             antigravity_status: None,
             track,
             track_select: selector,
@@ -295,7 +305,8 @@ impl SettingsView {
         SettingsDialog {
             account: self.account.section(),
             antigravity_sign_in_focus: self.antigravity_sign_in_focus.clone(),
-            antigravity_signing_in: self.antigravity_sign_in.is_some(),
+            antigravity_busy: self.antigravity_work.is_some(),
+            antigravity_signed_in: self.antigravity_signed_in,
             antigravity_status: self.antigravity_status.clone(),
             titles: self
                 .title_controls
@@ -321,7 +332,7 @@ impl SettingsView {
 
     pub(super) fn prepare_exit(&self) {
         self.account.cancel_setup();
-        if let Some(cancel) = &self.antigravity_sign_in {
+        if let Some(cancel) = &self.antigravity_work {
             cancel.store(true, Ordering::Relaxed);
         }
         if let Some(work) = &self.work {
@@ -333,7 +344,7 @@ impl SettingsView {
         self.work.is_none()
             && self.save.is_none()
             && !self.account.busy()
-            && self.antigravity_sign_in.is_none()
+            && self.antigravity_work.is_none()
     }
 }
 
@@ -345,7 +356,54 @@ impl SettingsDialog {
         width: Pixels,
         reveal_antigravity: Option<ScrollHandle>,
     ) -> AnyElement {
-        let sign_in = library.clone();
+        let antigravity = library.clone();
+        let antigravity_connected = self.antigravity_signed_in == Some(true);
+        let antigravity_action = (!self.antigravity_busy).then(|| {
+            let (id, label) = if antigravity_connected {
+                ("settings-antigravity-sign-out", "Sign out")
+            } else {
+                ("settings-antigravity-sign-in", "Sign in with Google")
+            };
+            let action = settings_action(
+                id,
+                label,
+                &self.antigravity_sign_in_focus,
+                palette,
+                false,
+                true,
+                move |window, app| {
+                    let _ = antigravity.update(app, |library, cx| {
+                        let action = if antigravity_connected {
+                            AntigravityAction::SignOut
+                        } else {
+                            AntigravityAction::SignIn
+                        };
+                        library.update_antigravity_connection(action, window, cx);
+                    });
+                },
+            );
+            div()
+                .child(action)
+                .when_some(reveal_antigravity, |button, scroll| {
+                    button.on_children_prepainted(move |children, window, app| {
+                        let Some(bounds) = children.first() else {
+                            return;
+                        };
+                        let viewport = scroll.bounds();
+                        let delta = if bounds.bottom() > viewport.bottom() {
+                            viewport.bottom() - bounds.bottom()
+                        } else {
+                            (viewport.top() - bounds.top()).max(px(0.))
+                        };
+                        if delta != px(0.) {
+                            let offset = scroll.offset();
+                            let y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+                            scroll.set_offset(point(offset.x, y));
+                            window.defer(app, |window, _| window.refresh());
+                        }
+                    })
+                })
+        });
         let check = library.clone();
         let restart = library.clone();
         div()
@@ -367,42 +425,25 @@ impl SettingsDialog {
                             .child("Antigravity connection"),
                     )
                     .child(
-                        div().text_size(px(12.)).child(
-                            "Refract uses your existing Antigravity CLI sign-in. You can also sign in with Google here.",
-                        ),
+                        div()
+                            .text_size(px(12.))
+                            .child(match self.antigravity_signed_in {
+                                Some(true) => "Connected through the installed Antigravity CLI. Signing out disconnects the shared Antigravity account.",
+                                Some(false) => {
+                                    "Sign in with Google or use the Antigravity CLI to connect."
+                                }
+                                None if self.antigravity_busy => {
+                                    "Checking the installed Antigravity CLI..."
+                                }
+                                None => "Refract connects through the installed Antigravity CLI.",
+                            }),
                     )
-                    .child(div().when_some(reveal_antigravity, |button, scroll| {
-                        button.on_children_prepainted(move |children, window, app| {
-                            let Some(bounds) = children.first() else { return };
-                            let viewport = scroll.bounds();
-                            let delta = if bounds.bottom() > viewport.bottom() {
-                                viewport.bottom() - bounds.bottom()
-                            } else {
-                                (viewport.top() - bounds.top()).max(px(0.))
-                            };
-                            if delta != px(0.) {
-                                let offset = scroll.offset();
-                                let y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
-                                scroll.set_offset(point(offset.x, y));
-                                window.defer(app, |window, _| window.refresh());
-                            }
-                        })
-                    }).child(settings_action(
-                        "settings-antigravity-sign-in",
-                        "Sign in with Google",
-                        &self.antigravity_sign_in_focus,
-                        palette,
-                        false,
-                        !self.antigravity_signing_in,
-                        move |window, app| {
-                            let _ = sign_in.update(app, |library, cx| {
-                                library.sign_in_to_antigravity(window, cx);
-                            });
-                        },
-                    )))
-                    .children(self.antigravity_status.clone().map(|status| {
-                        div().text_size(px(12.)).child(status)
-                    })),
+                    .children(antigravity_action)
+                    .children(
+                        self.antigravity_status
+                            .clone()
+                            .map(|status| div().text_size(px(12.)).child(status)),
+                    ),
             )
             .children(
                 self.titles
@@ -586,11 +627,17 @@ fn settings_action(
 }
 
 impl Library {
-    fn sign_in_to_antigravity(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.preparing_exit() || self.settings.antigravity_sign_in.is_some() {
+    fn update_antigravity_connection(
+        &mut self,
+        action: AntigravityAction,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preparing_exit() || self.settings.antigravity_work.is_some() {
             return;
         }
         let Ok(cli) = discover_antigravity_cli() else {
+            self.settings.antigravity_signed_in = None;
             self.settings.antigravity_status =
                 Some("Install the official Antigravity CLI to connect.".into());
             cx.notify();
@@ -599,22 +646,43 @@ impl Library {
         let cwd = self.settings.profile.dir().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
-        self.settings.antigravity_sign_in = Some(cancel);
-        self.settings.antigravity_status = Some("Complete Google sign-in in your browser.".into());
-        let operation = cx
-            .background_executor()
-            .spawn(async move { cli.sign_in_with_google(&cwd, &job_cancel) });
+        self.settings.antigravity_signed_in = None;
+        self.settings.antigravity_work = Some(cancel);
+        self.settings.antigravity_status = match action {
+            AntigravityAction::Check => None,
+            AntigravityAction::SignIn => Some("Complete Google sign-in in your browser.".into()),
+            AntigravityAction::SignOut => Some("Signing out of Antigravity...".into()),
+        };
+        let operation = cx.background_executor().spawn(async move {
+            let action_result = match action {
+                AntigravityAction::Check => Ok(()),
+                AntigravityAction::SignIn => cli.sign_in_with_google(&cwd, &job_cancel),
+                AntigravityAction::SignOut => cli.sign_out(&cwd, &job_cancel),
+            };
+            match action_result {
+                Ok(()) => (cli.is_signed_in(&cwd, &job_cancel), None),
+                Err(error) => (
+                    Err(error),
+                    (action == AntigravityAction::SignOut).then_some(true),
+                ),
+            }
+        });
         cx.spawn_in(window, async move |library, cx| {
-            let result = operation.await;
+            let (result, previous_connection) = operation.await;
             let _ = library.update_in(cx, |library, window, cx| {
-                library.settings.antigravity_sign_in = None;
-                library.settings.antigravity_status = Some(match result {
-                    Ok(()) => {
-                        "Signed in to Antigravity. Choose an Antigravity model in your project."
-                            .into()
+                library.settings.antigravity_work = None;
+                match result {
+                    Ok(signed_in) => {
+                        library.settings.antigravity_signed_in = Some(signed_in);
+                        library.settings.antigravity_status = (signed_in
+                            && action == AntigravityAction::SignOut)
+                            .then(|| "The Antigravity CLI still reports a connection.".into());
                     }
-                    Err(error) => error.message().to_owned(),
-                });
+                    Err(error) => {
+                        library.settings.antigravity_signed_in = previous_connection;
+                        library.settings.antigravity_status = Some(error.message().to_owned());
+                    }
+                }
                 library.resume_navigation(window, cx);
                 cx.notify();
             });
@@ -661,6 +729,7 @@ impl Library {
         }
         self.dismiss_project_menu(cx);
         self.refresh_account_settings(window, cx);
+        self.update_antigravity_connection(AntigravityAction::Check, window, cx);
         self.settings.title_controls = Some(title_model::Controls::open(
             self.settings.profile.dir().to_path_buf(),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -1112,6 +1181,7 @@ mod tests {
                     library.downgrade(),
                     Palette::for_theme(app),
                     px(380.),
+                    None,
                 ))
             });
         });
