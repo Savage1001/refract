@@ -32,7 +32,6 @@ impl AssetSource for RefractAssets {
             "refract/chevron-down.svg" | "icons/chevron-down.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#,
             "icons/check.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>"#,
             "refract/openai.svg" => include_bytes!("../../resources/provider-logos/openai-black.svg"),
-            "refract/antigravity.svg" => include_bytes!("../../resources/provider-logos/antigravity-dark.svg"),
             "refract/opencode.svg" => include_bytes!("../../resources/provider-logos/opencode-light.svg"),
             "refract/favorite-star.svg" => include_bytes!("../../resources/provider-logos/favorite-star.svg"),
             "refract/bolt.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 12"><path d="M5 0 1 7h3l-1 5 5-7H5z"/></svg>"#,
