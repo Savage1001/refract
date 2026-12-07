@@ -58,6 +58,12 @@ jobs:
           cargo test --locked --no-default-features --features codex-account --lib codex_account::
           cargo test --locked --no-default-features --features codex-account --lib managed_codex::
           cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
+      # The installer helper is built in its own invocation with
+      # --no-default-features: a single union-features build would compile
+      # refract-install-dependencies with the full desktop feature set
+      # (GPUI/hayro/resvg/...) linked in, defeating its purpose as a small
+      # standalone helper. The lib recompile under the second feature set
+      # is the accepted cost until it is its own workspace crate.
       - name: Build the app and the dependency installer
         working-directory: native
         run: |

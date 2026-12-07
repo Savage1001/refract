@@ -167,11 +167,6 @@ impl AssistantProvider for AntigravityCli {
         cancel: &AtomicBool,
         update: &mut dyn FnMut(CodexUpdate<'_>),
     ) -> Result<TurnReply, ProviderError> {
-        if request.title_only {
-            return Err(ProviderError::other(
-                "Antigravity is available for project chat.",
-            ));
-        }
         with_agent(self.acp_command(request.cwd), cancel, |agent, cwd| {
             run_turn(agent, cwd, request, cancel, update)
         })
@@ -222,7 +217,7 @@ fn run_turn(
         if let Some(effort) = request.effort {
             agent.select(&id, config, "thought_level", effort, cancel)?;
         }
-        agent.prompt(&id, prompt, cancel, update)
+        agent.prompt(&id, prompt, request.title_only, cancel, update)
     })();
     result
         .map(|text| TurnReply {
@@ -550,6 +545,7 @@ impl Agent {
         &self,
         session: &str,
         prompt: Vec<Value>,
+        title_only: bool,
         cancel: &AtomicBool,
         update: &mut dyn FnMut(CodexUpdate<'_>),
     ) -> Result<String, ProviderError> {
@@ -609,7 +605,7 @@ impl Agent {
                             _ => {}
                         }
                     }
-                    "session/request_permission" if !cancelled(cancel) => {
+                    "session/request_permission" if !title_only && !cancelled(cancel) => {
                         let details = params["toolCall"]["toolCallId"]
                             .as_str()
                             .and_then(|id| tool_calls.get(id))
@@ -964,6 +960,53 @@ mod tests {
         assert_eq!(sent[4]["method"], "session/prompt");
         assert_eq!(sent[5]["id"], "permission-1");
         assert_eq!(sent[5]["result"], permission_outcome(Some("edit-once")));
+    }
+
+    #[test]
+    fn title_prompt_returns_text_without_granting_tool_permissions() {
+        let messages = [
+            json!({
+                "jsonrpc": "2.0", "id": "permission", "method": "session/request_permission",
+                "params": {
+                    "sessionId": "title-session", "toolCall": {"title": "Run a command"},
+                    "options": [{"optionId": "allow", "kind": "allow_once"}]
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "title-session", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Review project notes"}
+                }}
+            }),
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+        ];
+        let (requests, outgoing) = mpsc::sync_channel(2);
+        let (incoming, replies) = mpsc::sync_channel(messages.len());
+        for message in messages {
+            incoming.send(Ok(message)).unwrap();
+        }
+        let agent = Agent {
+            requests,
+            replies,
+            next_id: Cell::new(1),
+        };
+
+        let title = agent
+            .prompt(
+                "title-session",
+                vec![json!({"type": "text", "text": "Generate a title"})],
+                true,
+                &AtomicBool::new(false),
+                &mut |_| panic!("title generation should not ask for permission"),
+            )
+            .unwrap();
+        assert_eq!(title, "Review project notes");
+        assert_eq!(outgoing.try_recv().unwrap()["method"], "session/prompt");
+        assert_eq!(
+            outgoing.try_recv().unwrap()["result"],
+            permission_outcome(None)
+        );
     }
 
     #[test]
