@@ -4071,9 +4071,9 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 Crates:
 - backtrace 0.3.77
-- cc 1.11.3
+- cc 1.12.0
 - cfg-if 1.0.5
-- find-msvc-tools 0.1.15
+- find-msvc-tools 0.1.17
 - js-sys 0.3.107
 - openssl-probe 0.2.2
 - pkg-config 0.3.34
