@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -48,6 +48,8 @@ pub(super) struct OutlinePane {
     divider_focus: FocusHandle,
     measurement: Rc<Cell<Option<OutlineMeasurement>>>,
     pub(super) file_scroll: ScrollHandle,
+    math_context: Arc<KatexContext>,
+    retired_images: Arc<Mutex<Vec<Arc<RenderImage>>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,18 +77,60 @@ struct OutlineRow {
 
 enum OutlineLabel {
     Text(SharedString),
-    Formula { light: MathImage, dark: MathImage },
+    Formula {
+        formula: SharedString,
+        source: SharedString,
+        context: Arc<KatexContext>,
+        rendered: Mutex<Option<(Theme, Option<MathImage>)>>,
+        retired: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    },
+}
+
+impl OutlineLabel {
+    /// The formula rasterized for `theme`, rasterizing it on first use in
+    /// that theme. Only the active theme is ever rendered; a theme switch
+    /// re-renders lazily here and queues the superseded image for the next
+    /// `replace_rows` cleanup.
+    fn formula_image(&self, theme: Theme) -> Option<MathImage> {
+        let OutlineLabel::Formula {
+            formula,
+            context,
+            rendered,
+            retired,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mut cache = rendered.lock().expect("outline formula cache");
+        if let Some((_, image)) = cache.as_ref().filter(|(cached, _)| *cached == theme) {
+            return image.clone();
+        }
+        let image = math_image::render(context, formula, false, MATH_FONT_SIZE, theme.color());
+        if let Some((_, Some(previous))) = cache.replace((theme, image.clone())) {
+            retired
+                .lock()
+                .expect("retired outline images")
+                .push(previous.image);
+        }
+        image
+    }
+
+    fn image(&self) -> Option<Arc<RenderImage>> {
+        let OutlineLabel::Formula { rendered, .. } = self else {
+            return None;
+        };
+        rendered
+            .lock()
+            .expect("outline formula cache")
+            .as_ref()
+            .and_then(|(_, image)| image.as_ref().map(|image| image.image.clone()))
+    }
 }
 
 impl OutlineRow {
-    fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
-        self.label
-            .iter()
-            .filter_map(|part| match part {
-                OutlineLabel::Text(_) => None,
-                OutlineLabel::Formula { light, dark } => Some([&light.image, &dark.image]),
-            })
-            .flatten()
+    fn images(&self) -> Vec<Arc<RenderImage>> {
+        self.label.iter().filter_map(OutlineLabel::image).collect()
     }
 }
 
@@ -117,6 +161,8 @@ impl OutlinePane {
             divider_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             measurement: Rc::default(),
             file_scroll: ScrollHandle::new(),
+            math_context: Arc::new(KatexContext::default()),
+            retired_images: Arc::default(),
         }
     }
 
@@ -145,6 +191,13 @@ impl OutlinePane {
                 let _ = window.drop_image(image.clone());
             }
         }
+        let retired =
+            std::mem::take(&mut *self.retired_images.lock().expect("retired outline images"));
+        for image in retired {
+            if !current_images.contains(&image.id) && dropped.insert(image.id) {
+                let _ = window.drop_image(image);
+            }
+        }
         self.rows = rows;
     }
 
@@ -171,22 +224,51 @@ impl Library {
         }
         self.outline.request = None;
         self.outline.rows_current = false;
-        let source = editor.read(cx).value();
-        let existing = self
-            .outline
-            .rows
-            .iter()
-            .map(|row| (row.title.clone(), row.label.clone()))
-            .collect();
+        let editor = editor.clone();
         let executor = cx.background_executor().clone();
+        let math_context = self.outline.math_context.clone();
+        let retired_images = self.outline.retired_images.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = cancel.clone();
         let task = cx.spawn_in(window, async move |library, cx| {
             if !changed_file {
                 executor.timer(EDIT_DELAY).await;
             }
+            if worker.load(Ordering::Relaxed) {
+                return;
+            }
+            // Read the editor buffer and existing titles only once the
+            // debounce has elapsed, so rapid typing never copies them.
+            let snapshot = library.update_in(cx, |library, _, cx| {
+                if library.outline.editor != Some(id)
+                    || library.active_editor().as_ref() != Some(&editor)
+                {
+                    return None;
+                }
+                let source = editor.read(cx).value();
+                let existing: HashMap<String, Arc<[OutlineLabel]>> = library
+                    .outline
+                    .rows
+                    .iter()
+                    .map(|row| (row.title.clone(), row.label.clone()))
+                    .collect();
+                let theme = Theme::from_palette(Palette::for_theme(cx));
+                Some((source, existing, theme))
+            });
+            let Ok(Some((source, existing, theme))) = snapshot else {
+                return;
+            };
             let rows = executor
-                .spawn(async move { outline_rows(source.as_ref(), existing, &worker) })
+                .spawn(async move {
+                    outline_rows(
+                        source.as_ref(),
+                        existing,
+                        theme,
+                        math_context,
+                        retired_images,
+                        &worker,
+                    )
+                })
                 .await;
             let _ = library.update_in(cx, |library, window, cx| {
                 if library.outline.editor == Some(id) {
@@ -311,11 +393,7 @@ impl Library {
         let outline = &self.outline;
         let expanded = outline.expanded;
         let motion = motion.filter(|frame| frame.target == DisclosureTarget::Outline);
-        let mode = if palette.canvas == 0x0a0a0a {
-            Theme::Dark
-        } else {
-            Theme::Light
-        };
+        let mode = Theme::from_palette(palette);
         div()
             .id("outline")
             .relative()
@@ -485,10 +563,27 @@ impl Library {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Theme {
     Light,
     Dark,
+}
+
+impl Theme {
+    fn from_palette(palette: Palette) -> Self {
+        if palette.canvas == 0x0a0a0a {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    fn color(self) -> u32 {
+        match self {
+            Theme::Light => 0x71717b,
+            Theme::Dark => 0xa3a3a3,
+        }
+    }
 }
 
 fn outline_row(
@@ -531,18 +626,19 @@ fn outline_row(
                     .whitespace_normal()
                     .child(text.clone())
                     .into_any_element(),
-                OutlineLabel::Formula { light, dark } => {
-                    let formula = match theme {
-                        Theme::Light => light,
-                        Theme::Dark => dark,
-                    };
-                    img(formula.image.clone())
-                        .w(formula.width)
-                        .h(formula.height)
+                OutlineLabel::Formula { source, .. } => match part.formula_image(theme) {
+                    Some(image) => img(image.image.clone())
+                        .w(image.width)
+                        .h(image.height)
                         .relative()
-                        .top(formula.depth)
-                        .into_any_element()
-                }
+                        .top(image.depth)
+                        .into_any_element(),
+                    None => div()
+                        .min_w(px(0.))
+                        .whitespace_normal()
+                        .child(source.clone())
+                        .into_any_element(),
+                },
             }
         }))
 }
@@ -550,30 +646,32 @@ fn outline_row(
 fn outline_rows(
     source: &str,
     mut existing: HashMap<String, Arc<[OutlineLabel]>>,
+    theme: Theme,
+    context: Arc<KatexContext>,
+    retired: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     cancel: &AtomicBool,
 ) -> Vec<OutlineRow> {
-    let mut math = None;
+    use std::collections::hash_map::Entry;
+
     sections(source)
         .into_iter()
         .take_while(|_| !cancel.load(Ordering::Relaxed))
         .map(|section| {
-            let label = existing
-                .entry(section.title.to_owned())
-                .or_insert_with(|| {
-                    title_parts(section.title)
-                        .into_iter()
-                        .map(|part| match part {
-                            TitlePart::Text(text) => OutlineLabel::Text(text.to_owned().into()),
-                            TitlePart::Math { formula, source } => render_formula(
-                                math.get_or_insert_with(KatexContext::default),
-                                formula,
-                            )
-                            .unwrap_or_else(|| OutlineLabel::Text(source.to_owned().into())),
-                        })
-                        .collect::<Vec<_>>()
-                        .into()
-                })
-                .clone();
+            let label = match existing.entry(section.title.to_owned()) {
+                Entry::Vacant(entry) => {
+                    let built = outline_label(section.title, theme, &context, &retired);
+                    entry.insert(built.clone());
+                    built
+                }
+                Entry::Occupied(entry) => {
+                    // Re-rasterize on this worker if the cached formula was
+                    // rendered for the other theme.
+                    for part in entry.get().iter() {
+                        let _ = part.formula_image(theme);
+                    }
+                    entry.get().clone()
+                }
+            };
             OutlineRow {
                 offset: section.offset,
                 title: section.title.to_owned(),
@@ -583,11 +681,33 @@ fn outline_rows(
         .collect()
 }
 
-fn render_formula(context: &KatexContext, formula: &str) -> Option<OutlineLabel> {
-    Some(OutlineLabel::Formula {
-        light: math_image::render(context, formula, false, MATH_FONT_SIZE, 0x71717b)?,
-        dark: math_image::render(context, formula, false, MATH_FONT_SIZE, 0xa3a3a3)?,
-    })
+fn outline_label(
+    title: &str,
+    theme: Theme,
+    context: &Arc<KatexContext>,
+    retired: &Arc<Mutex<Vec<Arc<RenderImage>>>>,
+) -> Arc<[OutlineLabel]> {
+    title_parts(title)
+        .into_iter()
+        .map(|part| match part {
+            TitlePart::Text(text) => OutlineLabel::Text(text.to_owned().into()),
+            TitlePart::Math { formula, source } => match render_formula(context, formula, theme) {
+                Some(image) => OutlineLabel::Formula {
+                    formula: formula.to_owned().into(),
+                    source: source.to_owned().into(),
+                    context: context.clone(),
+                    rendered: Mutex::new(Some((theme, Some(image)))),
+                    retired: retired.clone(),
+                },
+                None => OutlineLabel::Text(source.to_owned().into()),
+            },
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+fn render_formula(context: &KatexContext, formula: &str, theme: Theme) -> Option<MathImage> {
+    math_image::render(context, formula, false, MATH_FONT_SIZE, theme.color())
 }
 
 fn read_height(path: &Path) -> Option<Pixels> {
@@ -691,6 +811,74 @@ mod tests {
             cx.debug_bounds("outline-list").unwrap().size.height,
             initial
         );
+    }
+
+    #[gpui::test]
+    fn outline_math_rerenders_in_the_active_theme_after_a_theme_switch(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let source = "\\section{Introduction}\n\\subsection*{$J_{2}$ Truth}\n";
+        fs::write(projects.join(&project.id).join("main.tex"), source).unwrap();
+        cx.update(initialize_app);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let library = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            view = Some(library.clone());
+            Root::new(library, window, cx)
+        });
+        let library = view.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let (initial_theme, initial_images) = cx.update(|_, app| {
+            let theme = Theme::from_palette(Palette::for_theme(app));
+            let images = library
+                .read(app)
+                .outline
+                .rows
+                .iter()
+                .flat_map(|row| row.images())
+                .map(|image| image.id)
+                .collect::<Vec<_>>();
+            (theme, images)
+        });
+        assert!(!initial_images.is_empty());
+        let (other_theme, other_mode, initial_mode) = match initial_theme {
+            Theme::Light => (
+                Theme::Dark,
+                gpui_component::ThemeMode::Dark,
+                gpui_component::ThemeMode::Light,
+            ),
+            Theme::Dark => (
+                Theme::Light,
+                gpui_component::ThemeMode::Light,
+                gpui_component::ThemeMode::Dark,
+            ),
+        };
+        cx.update(|_, app| gpui_component::Theme::change(other_mode, None, app));
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let rows = &library.read(app).outline.rows;
+            let images = rows
+                .iter()
+                .flat_map(|row| row.images())
+                .map(|image| image.id)
+                .collect::<Vec<_>>();
+            assert_ne!(images, initial_images);
+            for part in rows[1].label.iter() {
+                if let OutlineLabel::Formula { rendered, .. } = part {
+                    assert_eq!(
+                        rendered.lock().unwrap().as_ref().map(|(theme, _)| *theme),
+                        Some(other_theme)
+                    );
+                }
+            }
+        });
+        cx.update(|_, app| gpui_component::Theme::change(initial_mode, None, app));
+        cx.refresh().unwrap();
     }
 
     #[gpui::test]
