@@ -14,6 +14,7 @@ use std::{
 const MAX_SEARCH_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RESULTS: usize = 200;
 const MAX_EXCERPT_UNITS: usize = 240;
+const SEARCH_PREFIX_BYTES: u64 = 8 * 1024;
 
 #[derive(Clone)]
 pub struct SearchHit {
@@ -114,16 +115,41 @@ impl Search<'_> {
     }
 
     fn search_file(&mut self, root: &Path, path: &ProjectFilePath) -> io::Result<()> {
+        // Known binary assets cannot hold searchable text, so skip them
+        // before opening or reading the file at all.
+        if is_known_binary_asset(path) {
+            return Ok(());
+        }
         self.bytes.clear();
-        open_local_file(root, &root.join(path))?
-            .take(MAX_SEARCH_BYTES + 1)
+        let mut file = open_local_file(root, &root.join(path))?;
+        // For unknown extensions, a small prefix is enough to spot the
+        // binary signatures and control bytes `is_text_asset` looks for.
+        // A text prefix can never be misclassified here: those checks only
+        // inspect the leading magic bytes and bytes present in the prefix,
+        // which are also present in the whole file.
+        file.by_ref()
+            .take(SEARCH_PREFIX_BYTES)
             .read_to_end(&mut self.bytes)?;
+        if !is_text_asset(path, &self.bytes) {
+            return Ok(());
+        }
+        file.take(MAX_SEARCH_BYTES + 1 - self.bytes.len() as u64)
+            .read_to_end(&mut self.bytes)?;
+        // Re-check the whole buffer so binary bytes past the prefix still
+        // skip the file, exactly as a single whole-file check did before.
         if self.bytes.len() as u64 > MAX_SEARCH_BYTES || !is_text_asset(path, &self.bytes) {
             return Ok(());
         }
         let Ok(text) = std::str::from_utf8(&self.bytes) else {
             return Ok(());
         };
+        // One whole-buffer scan lets non-matching files skip the per-line
+        // regex work below. Any per-line match (which excludes a leading
+        // BOM on the first line) is also present in `text`, so this gate
+        // can only over-accept, never miss a hit the loop would produce.
+        if !self.needle.is_match(text) {
+            return Ok(());
+        }
         for (index, line) in text.split('\n').enumerate() {
             if self.finished() {
                 break;
@@ -150,6 +176,19 @@ impl Search<'_> {
         }
         Ok(())
     }
+}
+
+fn is_known_binary_asset(path: &ProjectFilePath) -> bool {
+    let extension = Path::new(path.as_str())
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    [
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "zip", "gz", "tar", "ttf", "otf",
+        "woff", "woff2",
+    ]
+    .iter()
+    .any(|binary| extension.eq_ignore_ascii_case(binary))
 }
 
 fn truncate_utf16(text: &str) -> &str {
@@ -262,5 +301,73 @@ mod tests {
             hits.iter().map(|h| h.file.to_string()).collect::<Vec<_>>()
         );
         assert_eq!(hits[0].file, "main.tex");
+    }
+
+    #[test]
+    fn skips_known_binary_extensions_without_opening_the_file() {
+        const BINARY_EXTENSIONS: [&str; 15] = [
+            "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "zip", "gz", "tar", "ttf",
+            "otf", "woff", "woff2",
+        ];
+        let projects = tempfile::tempdir().unwrap();
+        let project = create_project(projects.path(), "Paper").unwrap();
+        let folder = projects.path().join(&project.id);
+        for extension in BINARY_EXTENSIONS {
+            fs::write(folder.join(format!("asset.{extension}")), "finding\n").unwrap();
+        }
+        fs::write(folder.join("asset.PNG"), "finding\n").unwrap();
+        fs::write(folder.join("main.tex"), "finding\n").unwrap();
+        let cancelled = AtomicBool::new(false);
+
+        // A missing binary-extension file is skipped successfully, which
+        // can only happen before any open/read is attempted. A missing
+        // text file still errors, proving the contrast above is real.
+        let mut search = Search {
+            needle: Regex::new("finding").unwrap(),
+            cancelled: &cancelled,
+            results: Vec::new(),
+            bytes: Vec::new(),
+        };
+        for extension in BINARY_EXTENSIONS {
+            let missing = ProjectFilePath::new(&format!("missing.{extension}")).unwrap();
+            assert!(
+                search.search_file(projects.path(), &missing).is_ok(),
+                ".{extension} should be skipped without opening"
+            );
+        }
+        assert!(search.results.is_empty());
+        let missing_text = ProjectFilePath::new("missing.tex").unwrap();
+        assert!(search.search_file(projects.path(), &missing_text).is_err());
+
+        // Plain-text payloads inside binary-extension files never match,
+        // while the same payload in a text file still does.
+        let hits = search_project(projects.path(), &project, "finding", &cancelled).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file, "main.tex");
+    }
+
+    #[test]
+    fn reads_past_the_prefix_but_still_skips_late_binary_bytes() {
+        let projects = tempfile::tempdir().unwrap();
+        let project = create_project(projects.path(), "Paper").unwrap();
+        let folder = projects.path().join(&project.id);
+        fs::write(
+            folder.join("big.tex"),
+            format!("{}\nneedle here\n", "x".repeat(9_000)),
+        )
+        .unwrap();
+        fs::write(
+            folder.join("late-binary.dat"),
+            format!("{}needle\0", "y".repeat(9_000)),
+        )
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+
+        let hits = search_project(projects.path(), &project, "needle", &cancelled).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (hits[0].file.as_str(), hits[0].line, hits[0].column),
+            ("big.tex", 2, 0)
+        );
     }
 }
