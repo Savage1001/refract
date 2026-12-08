@@ -209,6 +209,29 @@ jobs:
       - name: Lint the LaTeX syntax crate
         if: needs.scope.outputs.latex == 'true'
         run: cargo clippy --locked -p refract-latex-syntax --all-targets -- -D warnings
+  linux-account:
+    name: Linux account sandbox
+    needs: scope
+    if: ${{ !inputs.captures-only && needs.scope.outputs.account == 'true' }}
+    # Retain the runner where the managed Codex sandbox can start securely.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: native
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release-ref || github.sha }}
+          persist-credentials: false
+      - name: Verify managed ChatGPT accounts and credential isolation
+        run: |
+          cargo test --locked --no-default-features --features codex-account --lib codex_account::
+          cargo test --locked --no-default-features --features codex-account --lib managed_codex::
+          cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
+
   unix:
     needs: scope
     if: ${{ !inputs.captures-only }}
@@ -248,7 +271,7 @@ jobs:
         if: needs.scope.outputs.latex == 'true'
         run: cargo test --locked -p refract-latex-syntax
       - name: Verify managed ChatGPT accounts and credential isolation
-        if: needs.scope.outputs.account == 'true'
+        if: runner.os == 'macOS' && needs.scope.outputs.account == 'true'
         run: |
           cargo test --locked --no-default-features --features codex-account --lib codex_account::
           cargo test --locked --no-default-features --features codex-account --lib managed_codex::
