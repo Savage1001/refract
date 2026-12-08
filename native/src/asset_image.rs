@@ -2,6 +2,7 @@ use gpui::RenderImage;
 use image::{
     AnimationDecoder, Frame, Frames, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
     codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
+    imageops::FilterType,
 };
 use refract_native::file_preview::ImageKind;
 use std::{
@@ -209,10 +210,17 @@ fn decode_still(
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
     image.apply_orientation(orientation);
     let image = match thumbnail_side {
-        Some(side) => image.thumbnail(side, side),
+        Some(side) => return Ok(frame_image(thumbnail_buffer(image, side))),
         None => image,
     };
     Ok(frame_image(image.into_rgba8()))
+}
+
+/// Downscale for a thumbnail preview. Triangle is the cheap proper
+/// filter and is adequate at sidebar thumbnail sizes, unlike the
+/// heavier Lanczos/Catmull-Rom filters meant for full-size previews.
+fn thumbnail_buffer(image: image::DynamicImage, side: u32) -> RgbaImage {
+    image.resize(side, side, FilterType::Triangle).into_rgba8()
 }
 
 fn limits() -> Limits {
@@ -248,13 +256,18 @@ fn animation(frames: Frames<'_>, thumbnail_side: Option<u32>) -> io::Result<Arc<
         }
         if let Some(side) = thumbnail_side {
             let delay = frame.delay();
-            let buffer = image::DynamicImage::ImageRgba8(frame.into_buffer())
-                .thumbnail(side, side)
-                .into_rgba8();
+            let buffer =
+                thumbnail_buffer(image::DynamicImage::ImageRgba8(frame.into_buffer()), side);
             frame = Frame::from_parts(buffer, 0, 0, delay);
         }
         to_render_order(frame.buffer_mut());
         decoded.push(frame);
+        if thumbnail_side.is_some() {
+            // Thumbnails are static previews; the full-size decode keeps
+            // the animation. Never decode (or downscale) past the first
+            // frame just to draw a sidebar-sized icon.
+            break;
+        }
     }
     if decoded.is_empty() {
         return Err(io::Error::new(
@@ -332,17 +345,19 @@ fn render_svg_tree(tree: &resvg::usvg::Tree, scale: f32) -> io::Result<Arc<Rende
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let rgba: Vec<_> = pixmap
+    // Emit GPUI's BGRA render order directly so the image needs no
+    // second pass swapping R and B (`frame_image`).
+    let bgra: Vec<_> = pixmap
         .pixels()
         .iter()
         .flat_map(|pixel| {
             let pixel = pixel.demultiply();
-            [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+            [pixel.blue(), pixel.green(), pixel.red(), pixel.alpha()]
         })
         .collect();
-    let buffer = RgbaImage::from_raw(pixmap.width(), pixmap.height(), rgba)
+    let buffer = RgbaImage::from_raw(pixmap.width(), pixmap.height(), bgra)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid SVG bitmap"))?;
-    Ok(frame_image(buffer))
+    Ok(Arc::new(RenderImage::new([Frame::new(buffer)])))
 }
 
 #[cfg(test)]
@@ -351,7 +366,7 @@ mod tests {
     use image::{Delay, Rgba, codecs::gif::GifEncoder};
 
     #[test]
-    fn scales_thumbnail_frames_without_losing_animation() {
+    fn thumbnail_decodes_only_the_first_frame() {
         let mut bytes = Vec::new();
         {
             let mut encoder = GifEncoder::new(&mut bytes);
@@ -366,14 +381,46 @@ mod tests {
                     .unwrap();
             }
         }
-        let thumbnail = decode_thumbnail(bytes, ImageKind::Gif, 64).unwrap();
-        assert_eq!(thumbnail.frame_count(), 2);
+        let thumbnail = decode_thumbnail(bytes.clone(), ImageKind::Gif, 64).unwrap();
+        assert_eq!(thumbnail.frame_count(), 1);
         assert_eq!(thumbnail.size(0).width.0, 64);
         assert_eq!(thumbnail.size(0).height.0, 32);
         assert_eq!(thumbnail.delay(0).numer_denom_ms(), (120, 1));
-        assert_eq!(thumbnail.delay(1).numer_denom_ms(), (250, 1));
         assert_eq!(thumbnail.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
-        assert_eq!(thumbnail.as_bytes(1).unwrap()[..4], [0, 255, 0, 255]);
+
+        // The full-size decode still keeps the animation.
+        let full = decode(bytes, ImageKind::Gif).unwrap();
+        assert_eq!(full.frame_count(), 2);
+        assert_eq!(full.delay(1).numer_denom_ms(), (250, 1));
+        assert_eq!(full.as_bytes(1).unwrap()[..4], [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn thumbnail_animation_never_polls_past_the_first_frame() {
+        let first = Frame::from_parts(
+            RgbaImage::from_pixel(128, 64, Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(120, 1),
+        );
+        let frames = Frames::new(Box::new(
+            std::iter::once(Ok::<_, image::ImageError>(first)).chain(std::iter::repeat_with(
+                || panic!("thumbnail decoding polled past the first frame"),
+            )),
+        ));
+        let thumbnail = animation(frames, Some(64)).unwrap();
+        assert_eq!(thumbnail.frame_count(), 1);
+        assert_eq!(thumbnail.size(0).width.0, 64);
+        assert_eq!(thumbnail.size(0).height.0, 32);
+        assert_eq!(thumbnail.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn renders_svg_pixels_directly_in_bgra_order() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><rect width="1" height="1" fill="#ff0000"/><rect x="1" width="1" height="1" fill="#0000ff"/></svg>"##;
+        let image = decode(svg.to_vec(), ImageKind::Svg).unwrap();
+        // Red then blue, in GPUI's BGRA render order.
+        assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 255, 255, 255, 0, 0, 255]);
     }
 
     #[cfg(windows)]
