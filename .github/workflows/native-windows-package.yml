@@ -1,32 +1,43 @@
 name: Native Windows package
 
 on:
-  # Seed reusable caches where GitHub makes them available to pull requests.
-  push:
-    branches: [main]
-    paths:
-      - native/Cargo.toml
-      - native/Cargo.lock
-      - VERSION
-      - rust-toolchain.toml
-      - .github/workflows/native-windows-package.yml
   pull_request:
     paths:
-      - native/**
-      - rust-toolchain.toml
-      - scripts/native-windows/**
-      - scripts/release_gate.py
-      - resources/logo.ico
-      - resources/fonts/Inter-OFL.txt
-      - VERSION
-      - LICENSE
       - .github/workflows/native-windows-package.yml
+      - scripts/release_gate.py
+      - scripts/native-windows/**
+      - native/Cargo.toml
+      - native/**/Cargo.toml
+      - native/.cargo/**
+      - .cargo/**
+      - native/Cargo.lock
+      - native/build.rs
+      - native/licenses/**
+      - native/src/main.rs
+      - native/src/lib.rs
+      - native/src/http_client.rs
+      - native/src/managed_tex.rs
+      - native/src/managed_tex/**
+      - native/src/bin/install_dependencies.rs
+      - native/src/tex.rs
+      - native/src/tex/**
+      - native/src/updates.rs
+      - native/src/updates/**
+      - rust-toolchain.toml
+      - LICENSE
+      - resources/fonts/Inter-OFL.txt
+      - resources/logo.ico
+      - native/Refract.rc
+      - native/src/instance.rs
   workflow_dispatch:
   workflow_call:
     inputs:
       release-ref:
         type: string
         required: true
+      full-lifecycle:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -37,6 +48,8 @@ concurrency:
 
 jobs:
   package:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     # windows-2025, not windows-latest (RF-044): pin the runner image like
     # native-windows.yml so package builds do not drift when the alias rolls.
     runs-on: windows-2025
@@ -78,10 +91,14 @@ jobs:
       - name: Package Windows update assets
         run: |
           ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows-release-assets -ReleaseAssets
-      - name: Verify silent install, upgrade, and uninstall
+      - name: Verify the installer and its TeX toolchain
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/native-windows/verify.py native/target/installer/windows-release-assets
+          FULL_LIFECYCLE: ${{ !inputs.release-ref || inputs.full-lifecycle }}
+        run: |
+          $verifyArguments = @('native/target/installer/windows-release-assets')
+          if ($env:FULL_LIFECYCLE -ne 'true') { $verifyArguments += '--smoke' }
+          python scripts/native-windows/verify.py @verifyArguments
       - name: Stage the verified installer under the PR artifact filename
         if: inputs.release-ref == ''
         run: |

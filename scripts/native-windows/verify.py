@@ -1,4 +1,5 @@
 """Verify Windows installation, update, and removal on a disposable CI runner."""
+import argparse
 import base64
 import hashlib
 import json
@@ -136,7 +137,7 @@ throw 'The updater did not relaunch Refract.'
     )
 
 
-def verify_installer(directory, installer, version):
+def verify_installer(directory, installer, version, full_lifecycle=True):
     folder = directory / "Installed Refract"
     local = directory / "local"
     local.mkdir()
@@ -162,6 +163,19 @@ def verify_installer(directory, installer, version):
     tools = local / "Refract" / "dependencies" / "TinyTeX" / "bin" / "windows"
     for tool in ("pdflatex", "xelatex", "lualatex", "kpsewhich", "synctex", "bibtex", "biber"):
         assert (tools / f"{tool}.exe").stat().st_size > 1000, tool
+    print("Compiling and checking SyncTeX with the installed toolchain", flush=True)
+    environment.pop("REFRACT_TEX_BIN", None)
+    subprocess.run(
+        [
+            "cargo", "test", "--locked", "--no-default-features", "--lib",
+            "tex::tests::compiles_with_the_configured_toolchain", "--", "--exact", "--ignored",
+        ],
+        cwd=ROOT / "native", env=environment, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if not full_lifecycle:
+        return
+
     tex_marker = tools / "keep-existing-tex.txt"
     tex_marker.write_text("Existing toolchain")
 
@@ -248,12 +262,15 @@ if __name__ == "__main__":
     if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
         sys.exit("The installer lifecycle requires a disposable GitHub-hosted Windows runner.")
-    directory, = sys.argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--smoke", action="store_true", help="run clean installation and TeX checks")
+    args = parser.parse_args()
     version = (ROOT / "VERSION").read_text().strip()
-    installer = (Path(directory) / f"Refract-Setup-{version}.exe").resolve(strict=True)
+    installer = (args.directory / f"Refract-Setup-{version}.exe").resolve(strict=True)
     verify_assets(installer, version)
     for hive in ("HKCU", "HKLM"):
         for view in (32, 64):
             assert_registry(False, hive, view)
     with tempfile.TemporaryDirectory(prefix="refract-native-installer-") as scratch:
-        verify_installer(Path(scratch), installer, version)
+        verify_installer(Path(scratch), installer, version, full_lifecycle=not args.smoke)

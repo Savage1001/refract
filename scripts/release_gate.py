@@ -10,17 +10,7 @@ Rules implemented here:
 * A release may be built only from current main. A supplied release tag
   must point to that commit and match its VERSION, including any
   -pre-release-N suffix.
-* That commit must have the explicitly required CI suite (see
-  ``REQUIRED_RELEASE_CHECKS``) run on the exact SHA by the direct
-  workflows on ``main``: the newest push/dispatch run per workflow, its
-  current attempt completed successfully, and every required job in that
-  attempt concluded ``success`` (only the PR-only ``account`` job may be
-  ``skipped``).  Pending, failing, unknown, or missing jobs fail closed.
-  Pull-request runs and runs from release dispatches never satisfy the
-  gate.  A ``VERSION`` merge triggers that suite on ``main`` via the
-  workflows' push paths, so the normal release flow has checks on the
-  release SHA; for other SHAs the error message names the workflows to
-  dispatch.
+* The release workflow builds and verifies its artifacts within the same run.
 * The previous-installer fixture is the latest *stable* published release
   strictly below the current ``VERSION`` (pre-releases and drafts are
   skipped), with the asset name and SHA-256 digest taken from that release.
@@ -38,47 +28,6 @@ TAG_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:-pre-release-\d+)?)$")
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_REPO = "Savage1001/refract"
-# The direct-workflow suite a release SHA must have run on ``main``:
-# native-linux-packages (account/build/verify), native-macos-package,
-# native-windows-package (package) and native-windows (windows/native).
-# Reusable-workflow runs from a release dispatch use prefixed names
-# (``linux / build``) and deliberately do not match these exact names.
-REQUIRED_RELEASE_CHECKS = (
-    "account",
-    "build",
-    "install, use, and remove (Arch Linux)",
-    "install, use, and remove (Debian 12)",
-    "install, use, and remove (Ubuntu 24.04)",
-    "Native macOS package (arm64)",
-    "package",
-    "windows",
-    "native (macos-15)",
-    "native (ubuntu-24.04)",
-)
-REQUIRED_CI_WORKFLOWS = (
-    "Native desktop",
-    "Native Linux packages",
-    "Native macOS package",
-    "Native Windows package",
-)
-# Each required job must come from this exact workflow file (the Actions
-# API ``path`` of its run), so a same-named check from another app or an
-# unrelated workflow can never stand in for a required job.
-REQUIRED_JOB_WORKFLOWS = {
-    "account": ".github/workflows/native-linux-packages.yml",
-    "build": ".github/workflows/native-linux-packages.yml",
-    "install, use, and remove (Arch Linux)": ".github/workflows/native-linux-packages.yml",
-    "install, use, and remove (Debian 12)": ".github/workflows/native-linux-packages.yml",
-    "install, use, and remove (Ubuntu 24.04)": ".github/workflows/native-linux-packages.yml",
-    "Native macOS package (arm64)": ".github/workflows/native-macos-package.yml",
-    "package": ".github/workflows/native-windows-package.yml",
-    "windows": ".github/workflows/native-windows.yml",
-    "native (macos-15)": ".github/workflows/native-windows.yml",
-    "native (ubuntu-24.04)": ".github/workflows/native-windows.yml",
-}
-# The Linux ``account`` job runs only on pull requests, so on main it is
-# legitimately skipped; every other required job must succeed outright.
-SKIPPABLE_REQUIRED_CHECKS = frozenset({"account"})
 
 
 class ReleaseGateError(Exception):
@@ -217,148 +166,6 @@ def select_previous_release(releases, current_version, required_asset_templates=
     return {"version": version, "tag": tag, "assets": digests}
 
 
-def _flatten_check_runs(payload):
-    if isinstance(payload, dict):
-        if isinstance(payload.get("check_runs"), list):
-            return list(payload["check_runs"])
-        return []
-    if isinstance(payload, list):
-        runs = []
-        for item in payload:
-            runs.extend(_flatten_check_runs(item))
-        return runs
-    return []
-
-
-MAIN_RUN_EVENTS = frozenset({"push", "workflow_dispatch"})
-
-
-def _run_attempt(run):
-    value = run.get("_run_attempt", run.get("run_attempt"))
-    try:
-        return int(value or 1)
-    except (TypeError, ValueError):
-        return 1
-
-
-def _check_id(run):
-    value = str(run.get("id") or "")
-    return int(value) if value.isdigit() else 0
-
-
-def _run_recency(run):
-    # Newest workflow run first (attempt numbers are scoped to one run and
-    # must never outrank a newer run), then the attempt within that run
-    # (a queued re-run has started_at null but a higher attempt), then id.
-    created = (
-        run.get("_run_created_at") or run.get("created_at")
-        or run.get("started_at") or run.get("startedAt") or ""
-    )
-    try:
-        workflow_run_id = int(run.get("_workflow_run_id") or 0)
-    except (TypeError, ValueError):
-        workflow_run_id = 0
-    return (created, workflow_run_id, _run_attempt(run), _check_id(run))
-
-
-def evaluate_check_runs(
-    payload, exclude_run_id=None, required=REQUIRED_RELEASE_CHECKS, expected_sha=None
-):
-    """Fail closed unless the required CI suite succeeded on this SHA.
-
-    Only check runs from the GitHub Actions app, belonging to the exact
-    workflow file expected for that job (annotated as ``_workflow_path``
-    by the fetch path) and — when ``expected_sha`` is given — to a run of
-    that SHA count.  So runs from a previous (or the current) release
-    dispatch, whose jobs carry prefixed names, and same-named checks from
-    unrelated apps or workflows, can neither satisfy the gate nor mask a
-    failed required job.  The newest attempt per job decides; a queued
-    newer attempt therefore fails closed instead of falling back to an
-    older success.  Every required job must conclude ``success``, except
-    ``account`` which may be ``skipped`` on main.
-    """
-    required = tuple(required)
-    latest = {}
-    for run in _flatten_check_runs(payload):
-        if not isinstance(run, dict):
-            continue
-        details_url = run.get("details_url") or run.get("html_url") or ""
-        if exclude_run_id:
-            match = re.search(r"/actions/runs/(\d+)/", details_url)
-            if match and match.group(1) == str(exclude_run_id):
-                continue
-        name = run.get("name")
-        if name not in required:
-            continue
-        app = run.get("app") if isinstance(run.get("app"), dict) else {}
-        if app.get("slug") != "github-actions":
-            continue
-        workflow = run.get("_workflow_path") or run.get("workflow_path")
-        if workflow != REQUIRED_JOB_WORKFLOWS.get(name):
-            continue
-        # Only direct runs on main count: pull_request runs check out the
-        # synthetic merge commit, not the exact main SHA being released.
-        if run.get("_workflow_event") not in MAIN_RUN_EVENTS:
-            continue
-        if run.get("_head_branch") != "main":
-            continue
-        if expected_sha and run.get("_head_sha") != expected_sha:
-            continue
-        recency = _run_recency(run)
-        if name not in latest or recency > latest[name][0]:
-            latest[name] = (recency, run)
-    problems = []
-    summaries = []
-    for name in required:
-        if name not in latest:
-            continue
-        run = latest[name][1]
-        status = run.get("status") or "unknown"
-        conclusion = run.get("conclusion")
-        summaries.append(f"{name}: status={status} conclusion={conclusion or 'none'}")
-        # The newest run's current attempt must itself report completed
-        # and success, independently of the job rows and of any per-job
-        # skipped allowance (e.g. account): missing/null/skipped run
-        # verdicts fail closed instead of inheriting job rows.
-        allowed = (
-            frozenset({"success", "skipped"})
-            if name in SKIPPABLE_REQUIRED_CHECKS
-            else frozenset({"success"})
-        )
-        if run.get("_run_status") != "completed" or run.get("_run_conclusion") != "success":
-            problems.append(
-                f"Required check {name!r} belongs to a workflow run that did not "
-                f"complete successfully (run status {run.get('_run_status')!r}, "
-                f"conclusion {run.get('_run_conclusion')!r}); the release SHA must "
-                "have the required CI suite completed successfully."
-            )
-        elif status != "completed":
-            problems.append(
-                f"Required check {name!r} is not completed (status {status!r}); "
-                "the release SHA must have the required CI suite completed successfully."
-            )
-        elif conclusion not in allowed:
-            problems.append(
-                f"Required check {name!r} concluded {conclusion!r}; "
-                "the release SHA must have the required CI suite completed successfully."
-            )
-    missing = [name for name in required if name not in latest]
-    if missing:
-        problems.append(
-            "Required checks missing on the release SHA: "
-            + ", ".join(repr(name) for name in missing)
-            + ". Run the required CI workflows on main for this SHA first ("
-            + ", ".join(REQUIRED_CI_WORKFLOWS)
-            + "); a VERSION merge triggers them automatically."
-        )
-    return {
-        "ok": not problems,
-        "problems": problems,
-        "checked": len(latest),
-        "runs": summaries,
-    }
-
-
 def _run_gh(args):
     try:
         result = subprocess.run(
@@ -372,120 +179,6 @@ def _run_gh(args):
     if not result.stdout.strip():
         return None
     return json.loads(result.stdout)
-
-
-def fetch_required_checks(repo, sha, exclude_run_id=None):
-    """Fetch the required suite for a SHA from the four direct workflows.
-
-    For each expected workflow, only runs on ``main`` (push or workflow
-    dispatch) at this exact SHA are eligible; the newest such run wins
-    and its *current attempt's* jobs are the effective results (queried
-    per attempt, so a queued re-run cannot inherit older green rows).
-    Any API failure propagates as a gate failure — never a silent
-    fallback to older runs.  Returns a payload in check-run shape for
-    :func:`evaluate_check_runs`.
-    """
-    workflows = []
-    for path in REQUIRED_JOB_WORKFLOWS.values():
-        if path not in workflows:
-            workflows.append(path)
-    synthesized = []
-    for workflow_path in workflows:
-        basename = workflow_path.rsplit("/", 1)[1]
-        payload = _run_gh(
-            [
-                "api",
-                f"repos/{repo}/actions/workflows/{basename}/runs"
-                f"?head_sha={sha}&per_page=100",
-            ]
-        ) or {}
-        runs = payload.get("workflow_runs") or []
-        if (payload.get("total_count") or 0) > len(runs):
-            raise ReleaseGateError(
-                f"Too many runs of {workflow_path} for {sha} to verify in one page."
-            )
-        eligible = [
-            item
-            for item in runs
-            if isinstance(item, dict)
-            and item.get("path") == workflow_path
-            and item.get("head_sha") == sha
-            and item.get("head_branch") == "main"
-            and item.get("event") in MAIN_RUN_EVENTS
-            and str(item.get("id")) != str(exclude_run_id or "")
-        ]
-        if not eligible:
-            continue
-        newest = max(
-            eligible, key=lambda item: (item.get("created_at") or "", int(item.get("id") or 0))
-        )
-        attempt = newest.get("run_attempt") or 1
-
-        def attempt_jobs(number):
-            jobs_payload = _run_gh(
-                [
-                    "api",
-                    f"repos/{repo}/actions/runs/{newest.get('id')}/attempts/{number}/jobs?per_page=100",
-                ]
-            ) or {}
-            jobs = jobs_payload.get("jobs") or []
-            if (jobs_payload.get("total_count") or 0) > len(jobs):
-                raise ReleaseGateError(
-                    f"Too many jobs in run {newest.get('id')} attempt {number} to verify in one page."
-                )
-            return {
-                job.get("name"): job
-                for job in jobs
-                if isinstance(job, dict) and job.get("name")
-            }
-
-        attempts_cache = {}
-
-        def jobs_for_attempt(number):
-            if number not in attempts_cache:
-                attempts_cache[number] = attempt_jobs(number)
-            return attempts_cache[number]
-
-        by_name = jobs_for_attempt(attempt)
-        annotations = {
-            "_workflow_path": workflow_path,
-            "_workflow_event": newest.get("event"),
-            "_head_branch": newest.get("head_branch"),
-            "_head_sha": newest.get("head_sha"),
-            "_workflow_run_id": newest.get("id"),
-            "_run_attempt": attempt,
-            "_run_created_at": newest.get("created_at"),
-            "_run_status": newest.get("status"),
-            "_run_conclusion": newest.get("conclusion"),
-            "app": {"slug": "github-actions"},
-        }
-        for job_name, expected_path in REQUIRED_JOB_WORKFLOWS.items():
-            if expected_path != workflow_path:
-                continue
-            job = by_name.get(job_name)
-            job_attempt = attempt
-            if job is None:
-                # Partial re-runs only re-report the re-run jobs in the
-                # current attempt.  Reuse a job only when an earlier
-                # attempt of this same run actually reported it; a job
-                # reported by no attempt emits no row and fails the gate
-                # as missing (never invent a result from the run verdict).
-                for earlier in range(attempt - 1, 0, -1):
-                    job = jobs_for_attempt(earlier).get(job_name)
-                    if job is not None:
-                        job_attempt = earlier
-                        break
-            if job is None:
-                continue
-            synthesized.append({
-                "name": job_name,
-                "status": job.get("status") or "unknown",
-                "conclusion": job.get("conclusion"),
-                "id": job.get("id"),
-                "started_at": job.get("started_at"),
-                **{**annotations, "_run_attempt": job_attempt},
-            })
-    return {"total_count": len(synthesized), "check_runs": synthesized}
 
 
 def fetch_previous_release(repo, current_version, required_asset_templates=()):
@@ -560,12 +253,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    check = subparsers.add_parser("check-runs", help="require green checks for a SHA")
-    check.add_argument("--repo", default=DEFAULT_REPO)
-    check.add_argument("--sha", help="commit SHA (fetched via gh api)")
-    check.add_argument("--file", help="check-runs JSON payload file ('-' for stdin)")
-    check.add_argument("--exclude-run-id", default=None)
-
     previous = subparsers.add_parser("previous", help="derive previous stable release")
     previous.add_argument("--repo", default=DEFAULT_REPO)
     previous.add_argument("--current-version", required=True)
@@ -583,34 +270,7 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
-        if args.command == "check-runs":
-            if bool(args.sha) == bool(args.file):
-                raise ReleaseGateError("check-runs needs exactly one of --sha or --file.")
-            if args.file:
-                payload = (
-                    json.load(sys.stdin) if args.file == "-"
-                    else _load_json_file(args.file)
-                )
-                subject = args.file
-                expected_sha = None
-            else:
-                payload = fetch_required_checks(args.repo, args.sha, args.exclude_run_id)
-                subject = args.sha
-                expected_sha = args.sha
-            result = evaluate_check_runs(
-                payload, args.exclude_run_id, expected_sha=expected_sha
-            )
-            for summary in result["runs"]:
-                print(summary)
-            if not result["ok"]:
-                for problem in result["problems"]:
-                    print(f"Release gate failed: {problem}", file=sys.stderr)
-                return 1
-            print(
-                f"Release gate: {result['checked']} latest check run(s) for "
-                f"{subject} completed successfully."
-            )
-        elif args.command == "previous":
+        if args.command == "previous":
             assets = _parse_asset_args(args.asset)
             templates = [template for _key, template in assets]
             if args.releases_file:
