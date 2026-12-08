@@ -7,6 +7,8 @@ on:
     paths:
       - .github/workflows/release-installers.yml
       - scripts/release_gate.py
+      - scripts/ci_scope.py
+      - scripts/test_ci_scope.py
       - scripts/test_release_gate.py
   workflow_dispatch:
     inputs:
@@ -36,6 +38,7 @@ jobs:
         run: |
           python3 -m py_compile scripts/release_gate.py scripts/test_release_gate.py scripts/native-windows/verify.py
           python3 scripts/test_release_gate.py
+          python3 scripts/test_ci_scope.py
           use_yaml=0
           if python3 -c 'import yaml' 2>/dev/null; then use_yaml=1; fi
           for workflow in .github/workflows/*.yml; do
@@ -50,17 +53,21 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # Read-only: contents for the ref/VERSION lookups, actions to query
-    # the required workflows' runs and attempt jobs for this SHA.
-    permissions:
-      contents: read
-      actions: read
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
+      stable: ${{ steps.plan.outputs.stable }}
+      dependency-policy: ${{ steps.plan.outputs.dependency-policy }}
+      notices: ${{ steps.plan.outputs.notices }}
+      parser: ${{ steps.plan.outputs.parser }}
+      compare-ref: ${{ steps.plan.outputs.compare-ref }}
+      windows-lifecycle: ${{ steps.plan.outputs.windows-lifecycle }}
+      macos-lifecycle: ${{ steps.plan.outputs.macos-lifecycle }}
+      linux-lifecycle: ${{ steps.plan.outputs.linux-lifecycle }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
       - name: Resolve and verify the release ref
         id: verify
@@ -73,19 +80,54 @@ jobs:
             exit 1
           fi
           main_sha=$(git rev-parse HEAD)
+          if [[ "$GITHUB_SHA" != "$main_sha" ]]; then
+            echo 'Main advanced after dispatch. Dispatch again from current main.' >&2
+            exit 1
+          fi
           python3 scripts/release_gate.py resolve-ref \
             --requested "$REQUESTED" \
             --repo "$GITHUB_REPOSITORY" \
             --main-sha "$main_sha" \
             --main-version "$(cat VERSION)" >> "$GITHUB_OUTPUT"
-      - name: Require successful checks for the release commit
+      - name: Select release verification
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.verify.outputs.version }}
         run: |
-          python3 scripts/release_gate.py check-runs \
-            --repo "$GITHUB_REPOSITORY" \
-            --sha "${{ steps.verify.outputs.sha }}" \
-            --exclude-run-id "$GITHUB_RUN_ID"
+          paths="$RUNNER_TEMP/refract-release-paths"
+          : > "$paths"
+          args=()
+          if [[ "$VERSION" == *-pre-release-* ]]; then
+            echo "stable=false" >> "$GITHUB_OUTPUT"
+            previous=$(python3 scripts/release_gate.py previous \
+              --repo "$GITHUB_REPOSITORY" --current-version "$VERSION")
+            previous_tag=$(sed -n 's/^previous_tag=//p' <<< "$previous")
+            compare_ref=$(git rev-parse --verify "refs/tags/$previous_tag^{commit}")
+            echo "compare-ref=$compare_ref" >> "$GITHUB_OUTPUT"
+            git diff --no-renames --name-only -z "$compare_ref" HEAD > "$paths"
+          else
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+            args+=(--full)
+          fi
+          python3 scripts/ci_scope.py "$paths" "${args[@]}" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: source
+    uses: ./.github/workflows/native-windows.yml
+    with:
+      release-ref: ${{ needs.source.outputs.sha }}
+      compare-ref: ${{ needs.source.outputs.compare-ref }}
+      full-suite: ${{ needs.source.outputs.stable == 'true' }}
+
+  supply-chain:
+    needs: source
+    uses: ./.github/workflows/supply-chain.yml
+    with:
+      release-ref: ${{ needs.source.outputs.sha }}
+      dependency-policy: ${{ needs.source.outputs.dependency-policy == 'true' }}
+      notices: ${{ needs.source.outputs.notices == 'true' }}
+      parser: ${{ needs.source.outputs.parser == 'true' }}
 
   windows:
     if: inputs.platform == 'all'
@@ -93,6 +135,7 @@ jobs:
     uses: ./.github/workflows/native-windows-package.yml
     with:
       release-ref: ${{ needs.source.outputs.sha }}
+      full-lifecycle: ${{ needs.source.outputs.windows-lifecycle == 'true' }}
 
   macos:
     if: inputs.platform == 'all' || inputs.platform == 'macos-linux'
@@ -100,10 +143,52 @@ jobs:
     uses: ./.github/workflows/native-macos-package.yml
     with:
       release-ref: ${{ needs.source.outputs.sha }}
+      full-lifecycle: ${{ needs.source.outputs.macos-lifecycle == 'true' }}
 
   linux:
     needs: source
     uses: ./.github/workflows/native-linux-packages.yml
     with:
       release-ref: ${{ needs.source.outputs.sha }}
+      full-lifecycle: ${{ needs.source.outputs.linux-lifecycle == 'true' }}
       release-debian: ${{ inputs.platform != 'arch' }}
+
+  ready:
+    name: Release artifacts verified
+    if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+    needs: [source, native, supply-chain, windows, macos, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PLATFORM: ${{ inputs.platform }}
+      SOURCE: ${{ needs.source.result }}
+      NATIVE: ${{ needs.native.result }}
+      SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
+      WINDOWS: ${{ needs.windows.result }}
+      MACOS: ${{ needs.macos.result }}
+      LINUX: ${{ needs.linux.result }}
+    steps:
+      - name: Require every selected build and verification job
+        run: |
+          printf 'Source %s, native %s, supply chain %s, Windows %s, macOS %s, Linux %s\n' \
+            "$SOURCE" "$NATIVE" "$SUPPLY_CHAIN" "$WINDOWS" "$MACOS" "$LINUX"
+          test "$SOURCE" = success
+          test "$NATIVE" = success
+          test "$SUPPLY_CHAIN" = success
+          test "$LINUX" = success
+          case "$PLATFORM" in
+            all) test "$WINDOWS" = success && test "$MACOS" = success ;;
+            macos-linux) test "$WINDOWS" = skipped && test "$MACOS" = success ;;
+            linux|arch) test "$WINDOWS" = skipped && test "$MACOS" = skipped ;;
+            *) exit 1 ;;
+          esac
+      - name: Confirm the verified SHA is still current main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$VERIFIED_SHA" != "$main_sha" ]]; then
+            echo 'Main advanced during verification. Dispatch again from current main.' >&2
+            exit 1
+          fi

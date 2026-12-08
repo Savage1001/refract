@@ -1,53 +1,74 @@
 name: Supply chain
 
 on:
-  # RF-044 hardening: dependency policy runs on PRs that change the crate
-  # graph, the policy files, the generated notices, or the generated
-  # LaTeX parser - not on unrelated changes.
-  push:
-    branches: [main]
-    paths:
-      - native/Cargo.toml
-      - native/Cargo.lock
-      - native/deny.toml
-      - native/about.toml
-      - native/about.hbs
-      - native/licenses/THIRD-PARTY-NOTICES.txt
-      - native/latex-syntax/**
-      - rust-toolchain.toml
-      - .github/workflows/supply-chain.yml
   pull_request:
     paths:
       - native/Cargo.toml
+      - native/**/Cargo.toml
       - native/Cargo.lock
       - native/deny.toml
       - native/about.toml
       - native/about.hbs
       - native/licenses/THIRD-PARTY-NOTICES.txt
-      - native/latex-syntax/**
+      - native/latex-syntax/grammar.json
+      - native/latex-syntax/generated/**
       - rust-toolchain.toml
       - .github/workflows/supply-chain.yml
+      - scripts/ci_scope.py
+      - scripts/test_ci_scope.py
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release-ref:
+        type: string
+        required: true
+      dependency-policy:
+        type: boolean
+        required: true
+      notices:
+        type: boolean
+        required: true
+      parser:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: supply-chain-${{ github.event_name }}-${{ github.ref }}
+  group: supply-chain-${{ inputs.release-ref && 'release' || github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  cargo-deny:
+  checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !inputs.release-ref || inputs.dependency-policy || inputs.notices || inputs.parser }}
         with:
+          ref: ${{ inputs.release-ref || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
+      - name: Select checks for the changed paths
+        if: ${{ !inputs.release-ref }}
+        id: scope
+        run: |
+          paths="$RUNNER_TEMP/refract-supply-chain-paths"
+          : > "$paths"
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git diff --no-renames --name-only -z HEAD^1 HEAD > "$paths"
+          else
+            args+=(--full)
+          fi
+          python3 scripts/ci_scope.py "$paths" "${args[@]}" >> "$GITHUB_OUTPUT"
+
       # Pinned tool: exact release version plus the published SHA-256 of
       # the asset (from the release's digest), verified before use. This
       # is the same binary revision used to derive native/deny.toml.
       - name: Install pinned cargo-deny 0.22.3
+        if: inputs.dependency-policy || steps.scope.outputs.dependency-policy == 'true'
         run: |
           asset=cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
           expected=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
@@ -59,18 +80,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cargo-deny" --strip-components=1
           echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
       - name: Check advisories, bans, licenses, and sources
+        if: inputs.dependency-policy || steps.scope.outputs.dependency-policy == 'true'
         run: cargo-deny --locked --manifest-path native/Cargo.toml check
 
-  notices:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       # Pinned tool, hash-verified like cargo-deny above. This is the same
       # binary revision that generated the committed notices file.
       - name: Install pinned cargo-about 0.9.3
+        if: inputs.notices || steps.scope.outputs.notices == 'true'
         run: |
           asset=cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz
           expected=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
@@ -82,6 +98,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cargo-about" --strip-components=1
           echo "$RUNNER_TEMP/cargo-about" >> "$GITHUB_PATH"
       - name: Regenerate crate notices and compare
+        if: inputs.notices || steps.scope.outputs.notices == 'true'
         run: |
           generated="$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
           cargo-about generate --manifest-path native/Cargo.toml --locked --fail \
@@ -92,16 +109,10 @@ jobs:
             exit 1
           fi
 
-  tree-sitter-drift:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       # Pinned to the Tree-sitter version the checked-in parser was
       # generated with (native/README.md), hash-verified before use.
       - name: Install pinned tree-sitter 0.25.10
+        if: inputs.parser || steps.scope.outputs.parser == 'true'
         run: |
           asset=tree-sitter-linux-x64.gz
           expected=8283ddba69253c698f6e987ba0e2f9285e079c8db4d36ebe1394b5bb3a0ebdfd
@@ -114,6 +125,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/tree-sitter/tree-sitter"
           echo "$RUNNER_TEMP/tree-sitter" >> "$GITHUB_PATH"
       - name: Regenerate the LaTeX parser and compare
+        if: inputs.parser || steps.scope.outputs.parser == 'true'
         working-directory: native/latex-syntax
         run: |
           generated=$(mktemp -d "$RUNNER_TEMP/tree-sitter-generated.XXXXXX")

@@ -4,7 +4,9 @@ Review historical source and binary distribution obligations separately from cur
 
 ## CI
 
-The native desktop workflows run relevant tests and captures for pull requests. The package workflows build and verify Windows, macOS, Debian and Ubuntu, and Arch installers. The [Release installers workflow](../.github/workflows/release-installers.yml) builds from the current GitHub main SHA and uploads verified installer artifacts for review before publication.
+Native PRs run Rust tests and compile checks across Windows, Apple Silicon macOS, and Linux. Captures and specialized integration checks run when their inputs change, or on demand. The package workflows run for changes to packaging, the updater, TeX, and shared build inputs. A version-only PR runs the repository metadata and diff checks.
+
+Dispatch [Release installers](../.github/workflows/release-installers.yml) from GitHub `main` using its current SHA or matching release tag. Select `all` for a new release. Publish the installer artifacts from that single run once **Release artifacts verified** passes. Stable releases run the full lifecycle. Prereleases always verify fresh installation and TeX and SyncTeX on each target, with lifecycle and integration checks selected from the diff against the previous stable release. The narrower platform options are for supplemental builds.
 
 CI uses GitHub-hosted runners, SHA-pinned actions, read-only repository permissions, and disposable data. The workflows do not publish releases or run signed-in assistant probes.
 
