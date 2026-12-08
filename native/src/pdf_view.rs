@@ -130,6 +130,10 @@ impl Library {
                     if unchanged {
                         preview.loading_document = false;
                     } else {
+                        // The new revision supersedes the cached portable
+                        // document and its render cache; the background
+                        // reader reopens it under the new generation below.
+                        forget_cached_documents();
                         preview.document_generation = preview.document_generation.wrapping_add(1);
                         preview.pending_document = Some(Arc::new(document));
                         preview.loading_document = true;
@@ -904,12 +908,12 @@ impl Library {
 #[cfg(windows)]
 mod windows_pdf;
 #[cfg(windows)]
-use windows_pdf::{raster_retained_pdf, read_page_sizes};
+use windows_pdf::{forget_cached_documents, raster_retained_pdf, read_page_sizes};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use portable_pdf::{raster_retained_pdf, read_page_sizes};
+use portable_pdf::{forget_cached_documents, raster_retained_pdf, read_page_sizes};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn render_asset_page(bytes: Arc<Vec<u8>>, index: u32) -> io::Result<RasterizedPage> {
@@ -947,6 +951,9 @@ fn read_page_sizes(_: &RetainedPdf) -> io::Result<Vec<PageSize>> {
         "Inline PDF rendering is unavailable on this platform.",
     ))
 }
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn forget_cached_documents() {}
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn raster_retained_pdf(_: &RetainedPdf, _: PageRequest) -> io::Result<RasterizedPage> {
