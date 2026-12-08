@@ -125,7 +125,7 @@ impl TextPage {
                 shift > height * 0.5
             });
         match self.line_bands.last_mut() {
-            Some(band) if !starts_line && band.range.end == index => {
+            Some(band) if !starts_line => {
                 band.top = band.top.min(bounds.top);
                 band.bottom = band.bottom.max(bounds.bottom);
                 band.range.end = index + 1;
@@ -140,18 +140,26 @@ impl TextPage {
     }
 
     pub fn caret(&self, x: f32, y: f32, allow_outside: bool) -> Option<usize> {
-        let (index, nearest) = self.glyph_at(x, y, allow_outside)?;
-        let bounds = nearest.bounds;
-        let past_midpoint = if nearest.vertical {
+        let (index, glyph) = self.glyph_at(x, y, allow_outside)?;
+        Some(Self::caret_for(index, glyph, x, y))
+    }
+
+    fn caret_for(index: usize, glyph: &GlyphText, x: f32, y: f32) -> usize {
+        let bounds = glyph.bounds;
+        let past_midpoint = if glyph.vertical {
             y >= (bounds.top + bounds.bottom) / 2.
         } else {
             x >= (bounds.left + bounds.right) / 2.
         };
-        Some(index + usize::from(past_midpoint == nearest.forward))
+        index + usize::from(past_midpoint == glyph.forward)
     }
 
     pub fn word_at(&self, x: f32, y: f32) -> Option<TextHit> {
         let (index, glyph) = self.glyph_at(x, y, false)?;
+        self.word_at_index(index, glyph)
+    }
+
+    fn word_at_index(&self, index: usize, glyph: &GlyphText) -> Option<TextHit> {
         let start = (0..=index)
             .rev()
             .find(|&i| self.glyphs[i].separator == Some('\n'))
@@ -190,24 +198,19 @@ impl TextPage {
             let dy = (bounds.top - y).max(y - bounds.bottom).max(0.);
             dx * dx + dy * dy
         };
-        // Pages built by `Extractor` go through `push_glyph`, so their bands
-        // always partition the glyphs. Fall back to the full scan if a page
-        // somehow has glyphs without bands.
-        if self.line_bands.is_empty() {
-            return self
-                .glyphs
-                .iter()
-                .enumerate()
-                .filter(|(_, glyph)| allow_outside || point(glyph) == 0.)
-                .min_by(|(_, left), (_, right)| point(left).total_cmp(&point(right)));
-        }
-        // A glyph can only be the hit when the point is on it if its band
-        // spans `y`, so scanning the overlapping bands in glyph order finds
-        // the first (winning) zero-distance glyph without widening the search.
+        let squared_gap = |band: &LineBand| {
+            let gap = (band.top - y).max(y - band.bottom).max(0.);
+            gap * gap
+        };
         let mut best: Option<(usize, &GlyphText)> = None;
         let mut best_distance = f32::INFINITY;
+        // Only bands whose squared vertical gap is zero can contain a
+        // zero-distance glyph: bands spanning `y`, plus bands a tiny
+        // distance away whose gap squares to zero in `f32` just as a
+        // glyph's own `dy` would. Scanning those in glyph order finds the
+        // first (winning) zero-distance glyph without widening the search.
         for band in &self.line_bands {
-            if y < band.top || y > band.bottom {
+            if squared_gap(band) != 0. {
                 continue;
             }
             for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
@@ -216,9 +219,54 @@ impl TextPage {
                 if distance == 0. {
                     return Some((index, glyph));
                 }
-                if !allow_outside {
-                    continue;
+                if allow_outside {
+                    let better = match best {
+                        None => true,
+                        Some((best_index, _)) => {
+                            distance.total_cmp(&best_distance) == std::cmp::Ordering::Less
+                                || (distance.total_cmp(&best_distance) == std::cmp::Ordering::Equal
+                                    && index < best_index)
+                        }
+                    };
+                    if better {
+                        best = Some((index, glyph));
+                        best_distance = distance;
+                    }
                 }
+            }
+        }
+        if !allow_outside {
+            return None;
+        }
+        // No zero-distance glyph exists. Seed the best distance from the
+        // band with the smallest vertical gap (unless a zero-gap band
+        // already seeded it), then scan the remaining bands once in glyph
+        // order, pruning any band whose squared vertical gap exceeds the
+        // best distance found: no glyph there can match or beat it, since
+        // its distance is at least its squared gap. The nearest glyph
+        // overall may sit in such a band rather than on the overlapping
+        // line, because a small vertical gap can beat a large horizontal
+        // one. Ties keep the earliest glyph, as the linear scan's `min_by`
+        // did, including ties against the seed band found out of order.
+        let seed = if best.is_none() {
+            let mut seed: Option<usize> = None;
+            let mut seed_gap = f32::INFINITY;
+            for (band_index, band) in self.line_bands.iter().enumerate() {
+                let gap = (band.top - y).max(y - band.bottom).max(0.);
+                if gap.total_cmp(&seed_gap) == std::cmp::Ordering::Less {
+                    seed = Some(band_index);
+                    seed_gap = gap;
+                }
+            }
+            seed
+        } else {
+            None
+        };
+        if let Some(band_index) = seed {
+            let band = &self.line_bands[band_index];
+            for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
+                let index = band.range.start + offset;
+                let distance = point(glyph);
                 let better = match best {
                     None => true,
                     Some((best_index, _)) => {
@@ -233,34 +281,10 @@ impl TextPage {
                 }
             }
         }
-        if !allow_outside {
-            return None;
-        }
-        // Outside every glyph on an overlapping line (or on no line at all),
-        // the nearest glyph overall may sit in a nearby non-overlapping
-        // band: a small vertical gap can beat a large horizontal one. Visit
-        // the remaining bands nearest-first and stop once a band's vertical
-        // gap alone exceeds the best distance found, since no glyph there
-        // can match or beat it. Ties keep the earliest glyph, as the linear
-        // scan's `min_by` did.
-        let mut order: Vec<usize> = (0..self.line_bands.len())
-            .filter(|&index| {
-                let band = &self.line_bands[index];
-                y < band.top || y > band.bottom
-            })
-            .collect();
-        order.sort_by(|&left, &right| {
-            let gap = |index: usize| {
-                let band = &self.line_bands[index];
-                (band.top - y).max(y - band.bottom).max(0.)
-            };
-            gap(left).total_cmp(&gap(right)).then(left.cmp(&right))
-        });
-        for band_index in order {
-            let band = &self.line_bands[band_index];
-            let gap = (band.top - y).max(y - band.bottom).max(0.);
-            if best.is_some() && gap * gap > best_distance {
-                break;
+        for (band_index, band) in self.line_bands.iter().enumerate() {
+            let gap = squared_gap(band);
+            if Some(band_index) == seed || gap == 0. || (best.is_some() && gap > best_distance) {
+                continue;
             }
             for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
                 let index = band.range.start + offset;
@@ -527,48 +551,13 @@ mod tests {
 
     fn linear_caret(page: &TextPage, x: f32, y: f32, allow_outside: bool) -> Option<usize> {
         let index = linear_glyph_at(page, x, y, allow_outside)?;
-        let nearest = &page.glyphs[index];
-        let bounds = nearest.bounds;
-        let past_midpoint = if nearest.vertical {
-            y >= (bounds.top + bounds.bottom) / 2.
-        } else {
-            x >= (bounds.left + bounds.right) / 2.
-        };
-        Some(index + usize::from(past_midpoint == nearest.forward))
+        Some(TextPage::caret_for(index, &page.glyphs[index], x, y))
     }
 
     fn linear_word_at(page: &TextPage, x: f32, y: f32) -> Option<(Vec<String>, usize)> {
         let index = linear_glyph_at(page, x, y, false)?;
-        let glyph = &page.glyphs[index];
-        let start = (0..=index)
-            .rev()
-            .find(|&i| page.glyphs[i].separator == Some('\n'))
-            .unwrap_or(0);
-        let end = (index + 1..page.len())
-            .find(|&i| page.glyphs[i].separator == Some('\n'))
-            .unwrap_or(page.len());
-        let row = page.text(start..end);
-        let prefix = page.text(start..index);
-        let offset = prefix.len()
-            + usize::from(
-                glyph.separator == Some(' ')
-                    && !prefix.is_empty()
-                    && !prefix.ends_with(char::is_whitespace)
-                    && !glyph.text.starts_with(char::is_whitespace),
-            );
-        let words: Vec<_> = WORD.find_iter(&row).collect();
-        let clicked = words
-            .iter()
-            .position(|word| word.range().contains(&offset))?;
-        let first = clicked.saturating_sub(4);
-        let last = (clicked + 5).min(words.len());
-        Some((
-            words[first..last]
-                .iter()
-                .map(|word| word.as_str().to_owned())
-                .collect(),
-            clicked - first,
-        ))
+        page.word_at_index(index, &page.glyphs[index])
+            .map(|hit| (hit.words, hit.clicked))
     }
 
     fn assert_matches_linear_scan_at(page: &TextPage, x: f32, y: f32) {
@@ -707,6 +696,58 @@ mod tests {
         let (index, glyph) = page.glyph_at(0.85, 0.14, true).unwrap();
         assert_eq!(Some(index), linear_glyph_at(&page, 0.85, 0.14, true));
         assert_eq!(glyph.bounds.top, 0.30);
+    }
+
+    #[test]
+    fn tiny_gap_that_squares_to_zero_still_hits_the_earlier_glyph() {
+        let mut page = TextPage::default();
+        page.push_glyph(glyph('a', 0.10, 1e-23, None));
+        page.push_glyph(glyph('b', 0.10, 0., Some('\n')));
+        assert_matches_linear_scan_at(&page, 0.12, 0.);
+        for allow_outside in [false, true] {
+            assert_eq!(
+                page.glyph_at(0.12, 0., allow_outside)
+                    .map(|(index, _)| index),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn allow_outside_tie_keeps_earliest_glyph_when_seed_band_is_later() {
+        // Both glyphs are exactly 5/32 from (0.5, 0.25): the first in glyph
+        // order is 5/32 away vertically, the second (in the band with the
+        // smaller vertical gap, so seeded first) is 3/32 vertically and
+        // 4/32 horizontally. The tie must keep the earlier glyph.
+        let mut page = TextPage::default();
+        page.push_glyph(GlyphText {
+            bounds: TextBounds {
+                left: 0.48,
+                top: 0.03125,
+                right: 0.52,
+                bottom: 0.09375,
+            },
+            text: "a".into(),
+            separator: None,
+            vertical: false,
+            forward: true,
+        });
+        page.push_glyph(GlyphText {
+            bounds: TextBounds {
+                left: 0.335,
+                top: 0.34375,
+                right: 0.375,
+                bottom: 0.40625,
+            },
+            text: "b".into(),
+            separator: Some('\n'),
+            vertical: false,
+            forward: true,
+        });
+        assert_matches_linear_scan_at(&page, 0.5, 0.25);
+        let (index, glyph) = page.glyph_at(0.5, 0.25, true).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(glyph.text, "a");
     }
 
     #[test]
