@@ -117,18 +117,18 @@ impl ConversationPane {
         };
         composer.dirty = true;
         let delay = cx.background_executor().timer(Duration::from_millis(350));
-        composer.save_timer = Some(cx.spawn(async move |pane, cx| {
+        // The flush bridges straight to the owner: routing it through a
+        // pane update would hold the pane lock while Library flush tries
+        // to update the same pane.
+        let owner = self.owner.clone();
+        composer.save_timer = Some(cx.spawn(async move |_pane, cx| {
             delay.await;
-            let _ = pane.update(cx, |pane, cx| pane.flush_draft(cx));
+            if let Some(owner) = owner {
+                let _ = owner.update(cx, |library, cx| {
+                    library.flush_chat_draft(cx);
+                });
+            }
         }));
-    }
-
-    fn flush_draft(&mut self, cx: &mut Context<Self>) {
-        if let Some(owner) = self.owner.clone() {
-            let _ = owner.update(cx, |library, cx| {
-                library.flush_chat_draft(cx);
-            });
-        }
     }
 }
 
@@ -266,6 +266,7 @@ impl Library {
                                 composer.attachments.extend(files);
                                 composer.sync_attachment_focus(cx);
                                 composer.dirty = true;
+                                cx.notify();
                                 true
                             } else {
                                 false
@@ -332,6 +333,7 @@ impl Library {
                 window.focus(&focus, cx);
             }
             composer.dirty = true;
+            cx.notify();
             true
         });
         if !removed {

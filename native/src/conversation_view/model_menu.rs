@@ -1650,7 +1650,10 @@ impl Library {
         let menu =
             cx.new(|cx| ModelMenu::new(parent, active, scope, wait_for_opening_scope, window, cx));
         let query = menu.read(cx).query.clone();
-        pane_entity.update(cx, |pane, _| pane.model_menu = Some(menu));
+        pane_entity.update(cx, |pane, cx| {
+            pane.model_menu = Some(menu);
+            cx.notify();
+        });
         query.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
@@ -1671,8 +1674,12 @@ impl Library {
             return;
         }
         if let Some(selection) = &self.selection {
-            let taken = selection.conversation.update(cx, |pane, _| {
-                pane.model_menu.take().map(|_| pane.model_trigger.clone())
+            let taken = selection.conversation.update(cx, |pane, cx| {
+                let taken = pane.model_menu.take().map(|_| pane.model_trigger.clone());
+                if taken.is_some() {
+                    cx.notify();
+                }
+                taken
             });
             if let Some(trigger) = taken {
                 if restore_focus && let Some(focus) = &trigger {

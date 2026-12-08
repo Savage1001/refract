@@ -393,6 +393,11 @@ impl ModelPicker {
             if let Some(menu_id) = menu_id {
                 gpui::App::notify(cx, menu_id);
             }
+            if let Some(selection) = &library.selection {
+                // The picker trigger label lives in the cached conversation
+                // pane; bust its cache so the new selection paints.
+                gpui::App::notify(cx, selection.conversation.entity_id());
+            }
             cx.notify();
         });
     }

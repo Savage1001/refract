@@ -94,6 +94,8 @@ pub(super) struct ConversationPane {
     pub(super) editor_shown: Cell<bool>,
     pub(super) animated: Cell<bool>,
     pub(super) messages_opacity: Cell<Option<f32>>,
+    /// Renders of this pane; lets tests prove pane-local notifications.
+    pub(super) render_count: usize,
 }
 
 impl ConversationPane {
@@ -787,6 +789,8 @@ impl Library {
                             pane.providers = providers;
                             pane.providers_loaded = true;
                         }
+                        cx.notify();
+                        cx.notify();
                         match result {
                             Ok(history) => {
                                 pane.display(id.clone(), history, draft, window, cx);
@@ -931,12 +935,13 @@ impl Library {
                         Ok(id) => {
                             if let Some((target, title)) = renamed {
                                 if id.is_some() {
-                                    pane_entity.update(cx, |pane, _| {
+                                    pane_entity.update(cx, |pane, cx| {
                                         if pane.active == target
                                             && let Some(history) = &mut pane.history
                                         {
                                             history.title = Some(title);
                                         }
+                                        cx.notify();
                                     });
                                 }
                             } else if let Some(id) = id {
@@ -947,7 +952,8 @@ impl Library {
                                         Ok(ConversationDraft::default()),
                                         window,
                                         cx,
-                                    )
+                                    );
+                                    cx.notify();
                                 });
                             }
                             if pane_entity.read(cx).sidebar_open {
@@ -965,8 +971,9 @@ impl Library {
                             } else {
                                 "rename"
                             };
-                            pane_entity.update(cx, |pane, _| {
+                            pane_entity.update(cx, |pane, cx| {
                                 pane.error = Some(format!("Couldn’t {verb} chat. {error}"));
+                                cx.notify();
                             });
                         }
                         Err(_) => {}
@@ -1764,20 +1771,22 @@ impl Library {
         let busy = !writable || pane.load_task.is_some() || pane.running.is_some();
         let was_active = pane.active == id;
         if busy {
-            pane_entity.update(cx, |pane, _| {
+            pane_entity.update(cx, |pane, cx| {
                 pane.error = Some("Wait for the current operation before deleting a chat.".into());
+                cx.notify();
             });
             cx.notify();
             return;
         }
         match delete_conversation(&self.projects_dir, &selection.project, &id) {
             Ok(()) => {
-                pane_entity.update(cx, |pane, _| {
+                pane_entity.update(cx, |pane, cx| {
                     pane.error = None;
                     pane.title_jobs.remove(&id);
                     if pane.active == id {
                         pane.composer = None;
                     }
+                    cx.notify();
                 });
                 if was_active {
                     self.load_project_conversation(ConversationId::default(), window, cx);
@@ -1785,8 +1794,9 @@ impl Library {
                 self.refresh_conversation_list(cx);
             }
             Err(error) => {
-                pane_entity.update(cx, |pane, _| {
-                    pane.error = Some(format!("Could not delete chat. {error}"))
+                pane_entity.update(cx, |pane, cx| {
+                    pane.error = Some(format!("Could not delete chat. {error}"));
+                    cx.notify();
                 });
             }
         }
@@ -1924,6 +1934,7 @@ impl Library {
 
 impl Render for ConversationPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let palette = Palette::for_theme(cx);
         let editor_shown = self.editor_shown.get();
         let animated = self.animated.get();

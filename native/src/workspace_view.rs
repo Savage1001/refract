@@ -6,7 +6,7 @@ impl Library {
         selection: &Selection,
         window: &Window,
         palette: Palette,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
         let collapsed = self.workspace_layout.sidebar_collapsed;
@@ -142,24 +142,42 @@ impl Library {
                         .when(visible.agent || sizes.agent > 0., |pane| {
                             // Hand the slide props to the conversation pane
                             // entity (the Library render owns the timeline)
-                            // and render it as a child view: streaming
-                            // tokens re-render only the pane.
-                            selection
-                                .conversation
-                                .read(cx)
-                                .editor_shown
-                                .set(visible.editor);
-                            selection
-                                .conversation
-                                .read(cx)
-                                .animated
-                                .set(pane_slide.is_some());
-                            selection
-                                .conversation
-                                .read(cx)
+                            // and render it as a cached child view: the
+                            // backend reuses the subtree until the pane is
+                            // notified, so streaming tokens re-render only
+                            // the pane. A prop change (slide opacity in
+                            // particular, which the cache key cannot see)
+                            // busts the cache explicitly.
+                            let conversation = &selection.conversation;
+                            let props = conversation.read(cx);
+                            let changed = props.editor_shown.get() != visible.editor
+                                || props.animated.get() != pane_slide.is_some()
+                                || props.messages_opacity.get()
+                                    != opacity.for_surface(Surface::ChatMessages);
+                            props.editor_shown.set(visible.editor);
+                            props.animated.set(pane_slide.is_some());
+                            props
                                 .messages_opacity
                                 .set(opacity.for_surface(Surface::ChatMessages));
-                            let conversation = selection.conversation.clone();
+                            if changed {
+                                gpui::App::notify(cx, conversation.entity_id());
+                            }
+                            // The cached style must give the pane a definite
+                            // size: fill the slide wrapper while animating,
+                            // else the docked height (editor shown) or the
+                            // remaining column height (chat only), matching
+                            // the root div's own h/flex classes in its render.
+                            let conversation_style = if pane_slide.is_some() {
+                                StyleRefinement::default().size_full()
+                            } else if visible.editor {
+                                StyleRefinement::default()
+                                    .w_full()
+                                    .h(px((agent_height - margin).max(0.)))
+                            } else {
+                                StyleRefinement::default()
+                                    .w_full()
+                                    .h(px((content_height - 2. * margin).max(0.)))
+                            };
                             if pane_slide.is_some() {
                                 pane.child(
                                     div()
@@ -169,10 +187,10 @@ impl Library {
                                         .h(px(sizes.agent))
                                         .pt(px(sizes.agent_top))
                                         .overflow_hidden()
-                                        .child(conversation),
+                                        .child(conversation.clone().cached(conversation_style)),
                                 )
                             } else {
-                                pane.child(conversation)
+                                pane.child(conversation.clone().cached(conversation_style))
                             }
                         }),
                 )

@@ -107,6 +107,8 @@ pub(super) struct PdfViewport {
     /// Pages opacity for the current workspace slide, set by the parent
     /// Library render (which owns the motion timeline) before rendering.
     pub(super) pages_opacity: Cell<Option<f32>>,
+    /// Renders of this viewport; lets tests prove pane-local notifications.
+    pub(super) render_count: usize,
 }
 
 pub(super) struct RasterizedPage {
@@ -215,41 +217,46 @@ impl Library {
     ) {
         if let Some(selection) = &self.selection {
             let preview_entity = selection.build.preview.clone();
-            preview_entity.update(cx, |preview, cx| match result {
-                Ok(document) => {
-                    // An unchanged PDF (a cache hit, or output the edit did
-                    // not affect) keeps the parsed layout, links, and
-                    // rendered pages instead of a full reparse.
-                    let unchanged = preview.error.is_none()
-                        && !preview.loading_document
-                        && preview.pending_document.is_none()
-                        && preview
-                            .document
-                            .as_deref()
-                            .is_some_and(|current| document.same_content(current));
-                    if unchanged {
-                        preview.loading_document = false;
-                    } else {
-                        // The new revision supersedes the cached portable
-                        // document and its render cache; the background
-                        // reader reopens it under the new generation below.
-                        forget_cached_documents();
+            preview_entity.update(cx, |preview, cx| {
+                match result {
+                    Ok(document) => {
+                        // An unchanged PDF (a cache hit, or output the edit did
+                        // not affect) keeps the parsed layout, links, and
+                        // rendered pages instead of a full reparse.
+                        let unchanged = preview.error.is_none()
+                            && !preview.loading_document
+                            && preview.pending_document.is_none()
+                            && preview
+                                .document
+                                .as_deref()
+                                .is_some_and(|current| document.same_content(current));
+                        if unchanged {
+                            preview.loading_document = false;
+                        } else {
+                            // The new revision supersedes the cached portable
+                            // document and its render cache; the background
+                            // reader reopens it under the new generation below.
+                            forget_cached_documents();
+                            preview.document_generation =
+                                preview.document_generation.wrapping_add(1);
+                            preview.pending_document = Some(Arc::new(document));
+                            preview.loading_document = true;
+                            preview.error = None;
+                        }
+                        if preview.page_focus.is_none() {
+                            preview.page_focus =
+                                Some(cx.focus_handle().tab_index(5).tab_stop(true));
+                        }
+                    }
+                    Err(error) => {
                         preview.document_generation = preview.document_generation.wrapping_add(1);
-                        preview.pending_document = Some(Arc::new(document));
-                        preview.loading_document = true;
-                        preview.error = None;
-                    }
-                    if preview.page_focus.is_none() {
-                        preview.page_focus = Some(cx.focus_handle().tab_index(5).tab_stop(true));
+                        preview.pending_document = None;
+                        preview.loading_document = false;
+                        preview.error = Some(error.to_string());
+                        preview.clear_sync();
                     }
                 }
-                Err(error) => {
-                    preview.document_generation = preview.document_generation.wrapping_add(1);
-                    preview.pending_document = None;
-                    preview.loading_document = false;
-                    preview.error = Some(error.to_string());
-                    preview.clear_sync();
-                }
+                cx.notify();
             });
             let visible = self.pdf_is_visible(window);
             let sidebar_moving = self
@@ -269,10 +276,10 @@ impl Library {
         if !self.pdf_is_visible(window)
             && let Some(selection) = &self.selection
         {
-            selection
-                .build
-                .preview
-                .update(cx, |preview, _| preview.hide(window));
+            selection.build.preview.update(cx, |preview, cx| {
+                preview.hide(window);
+                cx.notify();
+            });
         }
     }
 
@@ -439,10 +446,13 @@ impl PdfViewport {
                 preview.start_frame(window, cx, visible, sidebar_moving, sequence);
                 // Deferred navigations may be waiting on this work; that
                 // bridge only re-renders the Library if one dispatches.
-                let owner = preview.owner.clone();
-                if let Some(owner) = owner {
-                    let _ = owner.update(cx, |library, cx| {
-                        library.resume_navigation(window, cx);
+                // Deferred out of this update: dispatching returns to the
+                // project list, which updates this viewport to release it.
+                if let Some(owner) = preview.owner.clone() {
+                    window.defer(cx, move |window, app| {
+                        let _ = owner.update(app, |library, cx| {
+                            library.resume_navigation(window, cx);
+                        });
                     });
                 }
                 cx.notify();
@@ -472,9 +482,24 @@ impl PdfViewport {
         }
     }
 
+    /// The compile-pane toolbar (page readout + zoom label) lives in the
+    /// Library tree, so a page/zoom change that happens inside the
+    /// viewport (scrolling across pages, fit-page on resize, link jumps)
+    /// must still ping the Library — only when the displayed values
+    /// actually changed, so ordinary scrolling stays pane-local.
+    fn notify_owner_toolbar_changed(&self, before: (u32, u16), cx: &mut Context<Self>) {
+        if (self.page, self.zoom.percentage()) != before
+            && let Some(owner) = &self.owner
+        {
+            let _ = owner.update(cx, |_library, cx| cx.notify());
+        }
+    }
+
     /// Scroll/resize measurement from the preview's own prepaint. Runs on
     /// the preview entity: visible-range and zoom adjustments re-render
-    /// only the preview.
+    /// only the preview, and only when the visible range, page, or
+    /// viewport actually changed (the cached subtree otherwise replays
+    /// with the new scroll offset for free).
     fn scroll_changed(
         &mut self,
         measurement: &Rc<Cell<Option<PdfMeasurement>>>,
@@ -485,7 +510,10 @@ impl PdfViewport {
         if !Rc::ptr_eq(measurement, &self.measurement) {
             return;
         }
-        if self.viewport != viewport {
+        let before = (self.page, self.zoom.percentage());
+        let before_visible = self.visible.clone();
+        let viewport_changed = self.viewport != viewport;
+        if viewport_changed {
             self.viewport = viewport;
             let zoom = match self.zoom {
                 Zoom::FitPage(_) => self.fit_page_zoom().unwrap_or(self.zoom),
@@ -494,17 +522,41 @@ impl PdfViewport {
             self.resize_pages(zoom, window);
         }
         self.update_visible(window);
+        self.notify_owner_toolbar_changed(before, cx);
         let visible = self.owner_visible(window, cx);
         let sidebar_moving = self.owner_sidebar_moving(cx);
         let sequence = self.owner_project_sequence(cx);
         self.start_frame(window, cx, visible, sidebar_moving, sequence);
-        cx.notify();
+        if viewport_changed || self.visible != before_visible {
+            cx.notify();
+        }
+    }
+
+    /// Scroll-offset changes while the subtree is cached: cached prepaint
+    /// reuse skips the measurement prepaint, so the visible range is
+    /// refreshed from the scroll listener instead. Within-page scrolling
+    /// replays the cached subtree with the new offset and does not
+    /// re-render; crossing into a new visible range does.
+    fn scroll_scrolled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = (self.page, self.zoom.percentage());
+        let before_visible = self.visible.clone();
+        self.update_visible(window);
+        self.notify_owner_toolbar_changed(before, cx);
+        let visible = self.owner_visible(window, cx);
+        let sidebar_moving = self.owner_sidebar_moving(cx);
+        let sequence = self.owner_project_sequence(cx);
+        self.start_frame(window, cx, visible, sidebar_moving, sequence);
+        if self.visible != before_visible {
+            cx.notify();
+        }
     }
 
     fn follow_link(&mut self, link: &LinkTarget, window: &mut Window, cx: &mut Context<Self>) {
         match link {
             LinkTarget::Page(index) => {
+                let before = (self.page, self.zoom.percentage());
                 self.go_to_page(*index, window);
+                self.notify_owner_toolbar_changed(before, cx);
                 let visible = self.owner_visible(window, cx);
                 let sidebar_moving = self.owner_sidebar_moving(cx);
                 let sequence = self.owner_project_sequence(cx);
@@ -977,6 +1029,9 @@ impl PdfViewport {
                             .min_h(px(0.))
                             .overflow_scroll()
                             .track_scroll(&self.scroll)
+                            .on_scroll(cx.listener(|preview, _, window, cx| {
+                                preview.scroll_scrolled(window, cx)
+                            }))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|preview, _, _, cx| preview.finish_selection(cx)),
@@ -1041,6 +1096,7 @@ impl PdfViewport {
 
 impl Render for PdfViewport {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let palette = Palette::for_theme(cx);
         // Slow-changing workspace inputs are read from the owning Library;
         // everything high-churn (scroll, zoom, page/text arrivals) lives on

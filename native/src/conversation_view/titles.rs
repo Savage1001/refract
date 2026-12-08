@@ -261,9 +261,10 @@ impl Library {
                             cx,
                         ),
                         Err(error) if !automatic => {
-                            pane_entity.update(cx, |pane, _| {
+                            pane_entity.update(cx, |pane, cx| {
                                 pane.error =
                                     Some(format!("Couldn’t regenerate the chat title. {error}"));
+                                cx.notify();
                             });
                         }
                         _ => {}

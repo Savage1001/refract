@@ -4,8 +4,8 @@ use super::{
     monospace_font, workspace_motion::layout_progress, workspace_tools::tool_button,
 };
 use gpui::{
-    App, ClickEvent, Context, Entity, FontWeight, KeyDownEvent, Task, TimedTransformation,
-    Transformation, Window, div, prelude::*, px, rgb, svg,
+    App, ClickEvent, Context, Entity, FontWeight, KeyDownEvent, StyleRefinement, Task,
+    TimedTransformation, Transformation, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::tex::BuildResult;
@@ -246,7 +246,7 @@ impl Library {
         window: &Window,
         palette: Palette,
         pages_opacity: Option<f32>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let build = &selection.build;
         let compiling = self.build_task.is_some();
@@ -302,10 +302,19 @@ impl Library {
         build.banner.set(banner);
         let body = if retained {
             // Hand the slide opacity to the preview entity (which owns the
-            // pages render) and render it as a child view: scroll, zoom,
-            // and page arrivals re-render only the preview.
-            build.preview.read(cx).pages_opacity.set(pages_opacity);
-            build.preview.clone().into_any_element()
+            // pages render) and render it as a cached child view: the
+            // backend reuses the subtree until the preview itself is
+            // notified, so scroll, zoom, and page arrivals re-render only
+            // the preview. An opacity change busts that cache explicitly.
+            if build.preview.read(cx).pages_opacity.get() != pages_opacity {
+                build.preview.read(cx).pages_opacity.set(pages_opacity);
+                gpui::App::notify(cx, build.preview.entity_id());
+            }
+            build
+                .preview
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
         } else if !failure {
             div()
                 .size_full()

@@ -457,8 +457,9 @@ impl Library {
         let id = pane.active.clone();
         if has_edits {
             self.save_active_file(window, cx);
-            pane_entity.update(cx, |pane, _| {
+            pane_entity.update(cx, |pane, cx| {
                 pane.error = Some("Save pending source changes before sending.".into());
+                cx.notify();
             });
             cx.notify();
             return;
@@ -498,6 +499,7 @@ impl Library {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             composer.focus(window, cx);
             composer.dirty = true;
+            cx.notify();
             Some(pending)
         });
         let Some(pending) = pending else {
@@ -618,6 +620,7 @@ impl Library {
             {
                 composer.focus(window, cx);
             }
+            cx.notify();
             running
         });
         let result = match result {
@@ -713,6 +716,7 @@ impl Library {
             }
             let title_id = title_needed.then(|| pane.active.clone());
             let refresh_chats = pane.sidebar_open;
+            cx.notify();
             (title_id, refresh_chats)
         });
         selection.set_tree(tree);

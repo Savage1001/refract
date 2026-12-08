@@ -2,8 +2,8 @@
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight, KeyBinding,
-    Pixels, ScrollHandle, SharedString, Subscription, Task, TestSupportExt as _, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, img, prelude::*, px, rgb, size, svg,
+    Pixels, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, TestSupportExt as _,
+    Window, WindowBounds, WindowOptions, actions, canvas, div, img, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode,
@@ -233,6 +233,9 @@ struct Library {
     workspace_layout: WorkspaceLayout,
     divider_drag: Option<DividerDrag>,
     preview_pane_focus: FocusHandle,
+    /// Renders of this Library (see pane render_count fields): lets tests
+    /// prove a pane-only notification does not re-render sibling panes.
+    render_count: usize,
     sidebar_collapse_focus: FocusHandle,
     sidebar_body_focus: FocusHandle,
     sidebar_resize_focus: FocusHandle,
@@ -568,6 +571,7 @@ impl Library {
             workspace_layout,
             divider_drag: None,
             preview_pane_focus: cx.focus_handle().tab_stop(true).tab_index(3),
+            render_count: 0,
             sidebar_collapse_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             sidebar_body_focus: cx.focus_handle(),
             sidebar_resize_focus: cx.focus_handle().tab_stop(true).tab_index(4),
@@ -1864,6 +1868,7 @@ impl Library {
 
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let palette = Palette::for_theme(cx);
         // Pure projection: expired landing/reorder motions are cleared by
         // expiry timers scheduled when they start (see

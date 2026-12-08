@@ -900,3 +900,104 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
         "An external edit\n"
     );
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+fn pane_fixture_compile(
+    projects: &std::path::Path,
+    project: &Project,
+    _cancel: &std::sync::atomic::AtomicBool,
+    _force: bool,
+) -> io::Result<refract_native::tex::BuildResult> {
+    let pdf = projects.join(&project.id).join(".refract-build/main.pdf");
+    fs::create_dir_all(pdf.parent().unwrap())?;
+    fs::write(&pdf, b"%PDF-fixture\n")?;
+    Ok(refract_native::tex::BuildResult {
+        cached: false,
+        arguments: Vec::new(),
+        exit_code: Some(0),
+        log: "Fixture build output".into(),
+        pdf: Some(pdf),
+        cancelled: false,
+    })
+}
+
+/// A pane-only notification must re-render that pane and skip its cached
+/// siblings (the PDF preview and conversation pane). The outline is
+/// content-sized and stays uncached, so it may re-render on sibling
+/// notifications; the expensive subtrees must not.
+#[gpui::test]
+fn pane_notifications_skip_sibling_renders(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.test_compiler = Some(pane_fixture_compile);
+            view.open_project(project, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let (outline, conversation, preview) = cx.update(|_, app| {
+        let library = library.read(app);
+        let selection = library.selection.as_ref().unwrap();
+        (
+            library.outline.clone(),
+            selection.conversation.clone(),
+            selection.build.preview.clone(),
+        )
+    });
+    let counts = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            (
+                outline.read(app).render_count,
+                conversation.read(app).render_count,
+                preview.read(app).render_count,
+            )
+        })
+    };
+    let (outline0, conversation0, preview0) = counts(cx);
+    cx.update(|_, app| outline.update(app, |_, cx| cx.notify()));
+    cx.refresh().unwrap();
+    let (outline1, conversation1, preview1) = counts(cx);
+    assert!(
+        outline1 > outline0,
+        "outline should re-render: {outline0} -> {outline1}"
+    );
+    assert_eq!(
+        conversation1, conversation0,
+        "conversation must skip outline render"
+    );
+    assert_eq!(preview1, preview0, "preview must skip outline render");
+
+    cx.update(|_, app| preview.update(app, |_, cx| cx.notify()));
+    cx.refresh().unwrap();
+    let (outline2, conversation2, preview2) = counts(cx);
+    assert!(
+        preview2 > preview1,
+        "preview should re-render: {preview1} -> {preview2}"
+    );
+    // The preview's fresh paint schedules one follow-up frame on this
+    // backend (paint-phase animation request), and that frame runs with
+    // `refreshing` set, which busts sibling caches exactly once. So a
+    // preview notification re-renders the conversation at most once per
+    // refresh cycle — bounded, not per-frame — while an outline
+    // notification (above) skips it entirely on every frame.
+    assert!(
+        conversation2 <= conversation1 + 1,
+        "conversation must skip preview render modulo one backend follow-up frame: {conversation1} -> {conversation2}"
+    );
+    let _ = outline2;
+}
