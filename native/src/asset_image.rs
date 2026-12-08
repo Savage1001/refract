@@ -18,24 +18,134 @@ pub(super) fn decode(bytes: Vec<u8>, kind: ImageKind) -> io::Result<Arc<RenderIm
 }
 
 #[cfg(windows)]
-pub(super) fn decode_pdf_png(
+pub(super) fn decode_pdf_bmp(
     bytes: Vec<u8>,
     width: u32,
     height: u32,
 ) -> io::Result<Arc<RenderImage>> {
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid PDF BMP image");
+    if width == 0 || height == 0 {
+        return Err(invalid());
+    }
+    check_dimensions((width, height))?;
+    // BITMAPFILEHEADER (14 bytes) plus at least BITMAPINFOHEADER (40).
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return Err(invalid());
+    }
+    let data_offset = le_u32(&bytes, 10) as usize;
+    let dib_size = le_u32(&bytes, 14);
+    let raw_width = le_i32(&bytes, 18);
+    let raw_height = le_i32(&bytes, 22);
+    let planes = le_u16(&bytes, 26);
+    let bits_per_pixel = le_u16(&bytes, 28);
+    let compression = le_u32(&bytes, 30);
+    // Anything beyond the uncompressed 24/32bpp layout WinRT emits (a core
+    // header, palette, or RLE compression) goes through the BMP decoder
+    // instead; either way there is no compression format to inflate.
+    if dib_size < 40 || raw_width <= 0 || raw_height == 0 || planes != 1 || compression != 0 {
+        return decode_pdf_bmp_fallback(bytes, width, height);
+    }
+    let bytes_per_pixel: u32 = match bits_per_pixel {
+        24 => 3,
+        32 => 4,
+        _ => return decode_pdf_bmp_fallback(bytes, width, height),
+    };
+    let source_width = raw_width as u32;
+    let source_height = raw_height.unsigned_abs();
+    check_dimensions((source_width, source_height))?;
+    let top_down = raw_height < 0;
+    let row_stride = (u64::from(source_width) * u64::from(bytes_per_pixel)).div_ceil(4) * 4;
+    let pixel_bytes = row_stride
+        .checked_mul(u64::from(source_height))
+        .ok_or_else(invalid)?;
+    let end = (data_offset as u64)
+        .checked_add(pixel_bytes)
+        .ok_or_else(invalid)?;
+    if data_offset < 54 || end > bytes.len() as u64 {
+        return Err(invalid());
+    }
+    // Rows are bottom-up unless the height is negative. Copy them into
+    // top-down BGRA, GPUI's render order, adding alpha for 24bpp images
+    // and treating a zero alpha byte as opaque (WinRT's BMP writer can
+    // leave it reserved, and PDF pages render opaque).
+    let mut bgra =
+        Vec::with_capacity((u64::from(source_width) * u64::from(source_height) * 4) as usize);
+    for row in 0..source_height {
+        let source_row = if top_down {
+            row
+        } else {
+            source_height - 1 - row
+        };
+        let start = data_offset + (source_row as usize) * (row_stride as usize);
+        let pixels = &bytes[start..start + (source_width as usize) * (bytes_per_pixel as usize)];
+        for pixel in pixels.chunks_exact(bytes_per_pixel as usize) {
+            let alpha = if bytes_per_pixel == 4 && pixel[3] != 0 {
+                pixel[3]
+            } else {
+                255
+            };
+            bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
+        }
+    }
+    // WinRT's output dimensions can differ from the requested raster size.
+    // The common case fits and is already in render order; only an
+    // oversized retry result needs the thumbnail path.
+    if source_width > width || source_height > height {
+        let mut rgba =
+            RgbaImage::from_raw(source_width, source_height, bgra).ok_or_else(invalid)?;
+        // BGRA -> RGBA so the thumbnail keeps channel meaning, then
+        // `frame_image` swaps back to BGRA for GPUI.
+        to_render_order(&mut rgba);
+        let image = image::DynamicImage::ImageRgba8(rgba).thumbnail(width, height);
+        return Ok(frame_image(image.into_rgba8()));
+    }
+    let buffer = RgbaImage::from_raw(source_width, source_height, bgra).ok_or_else(invalid)?;
+    Ok(frame_image_bgra(buffer))
+}
+
+#[cfg(windows)]
+fn decode_pdf_bmp_fallback(
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> io::Result<Arc<RenderImage>> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Bmp);
     reader.limits(limits());
     let decoder = reader.into_decoder().map_err(io::Error::other)?;
     let (decoded_width, decoded_height) = decoder.dimensions();
     check_dimensions((decoded_width, decoded_height))?;
     let image = image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
-    // WinRT's output dimensions can differ from the requested raster size.
     let image = if decoded_width > width || decoded_height > height {
         image.thumbnail(width, height)
     } else {
         image
     };
     Ok(frame_image(image.into_rgba8()))
+}
+
+#[cfg(windows)]
+fn le_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+#[cfg(windows)]
+fn le_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+#[cfg(windows)]
+fn le_i32(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
 }
 
 pub(super) fn decode_thumbnail(
@@ -160,6 +270,13 @@ pub(super) fn frame_image(mut buffer: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(buffer)]))
 }
 
+/// Like `frame_image`, for a buffer whose bytes are already in GPUI's
+/// BGRA render order (the direct PDF BMP path) and must not be swapped.
+#[cfg(windows)]
+pub(super) fn frame_image_bgra(buffer: RgbaImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new([Frame::new(buffer)]))
+}
+
 fn to_render_order(buffer: &mut RgbaImage) {
     for pixel in buffer.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
@@ -257,5 +374,53 @@ mod tests {
         assert_eq!(thumbnail.delay(1).numer_denom_ms(), (250, 1));
         assert_eq!(thumbnail.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
         assert_eq!(thumbnail.as_bytes(1).unwrap()[..4], [0, 255, 0, 255]);
+    }
+
+    #[cfg(windows)]
+    fn bmp_bytes(width: u32, height: i32, bits_per_pixel: u16, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 54];
+        bytes[0] = b'B';
+        bytes[1] = b'M';
+        bytes[2..6].copy_from_slice(&((54 + pixels.len()) as u32).to_le_bytes());
+        bytes[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&width.to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bytes[28..30].copy_from_slice(&bits_per_pixel.to_le_bytes());
+        bytes.extend_from_slice(pixels);
+        bytes
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn converts_pdf_bmp_rows_directly_to_bgra() {
+        // 32bpp, top-down (negative height): red, green / blue, white with
+        // a reserved zero alpha byte that must become opaque.
+        let top_down = bmp_bytes(
+            2,
+            -2,
+            32,
+            &[
+                0, 0, 255, 255, // red in BGR(A)
+                0, 255, 0, 255, // green
+                255, 0, 0, 255, // blue
+                255, 255, 255, 0, // white, reserved alpha
+            ],
+        );
+        let image = decode_pdf_bmp(top_down, 2, 2).unwrap();
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (2, 2));
+        assert_eq!(
+            image.as_bytes(0).unwrap(),
+            [
+                0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255
+            ]
+        );
+
+        // 24bpp with a padded row stride: stored blue, red in BGR must
+        // become BGRA blue, red with an opaque alpha channel added.
+        let bottom_up = bmp_bytes(2, 1, 24, &[255, 0, 0, 0, 0, 255, 0, 0]);
+        let image = decode_pdf_bmp(bottom_up, 2, 1).unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), [255, 0, 0, 255, 0, 0, 255, 255]);
     }
 }
