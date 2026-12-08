@@ -9,9 +9,14 @@ use gpui_component::{
     text::{TextView, TextViewStyle},
     tooltip::Tooltip,
 };
-use katex_native::katex::KatexContext;
 use regex::Regex;
-use std::{borrow::Cow, collections::HashMap, ops::Range, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
 use url::Url;
 
 const REPLY_FONT_SIZE: Pixels = px(13.);
@@ -22,10 +27,14 @@ mod inline_math;
 #[path = "math_containers.rs"]
 mod math_containers;
 
-pub(super) fn assistant_reply(index: usize, source: &str, palette: Palette) -> impl IntoElement {
+pub(super) fn assistant_reply(
+    index: usize,
+    source: SharedString,
+    palette: Palette,
+) -> impl IntoElement {
     AssistantReply {
         index,
-        source: source.to_owned().into(),
+        source,
         palette,
     }
 }
@@ -37,17 +46,32 @@ struct AssistantReply {
     palette: Palette,
 }
 
+/// Minimum spacing between full re-parses while an append-only reply is
+/// streaming in. Chunks arriving sooner keep showing the last parsed parts
+/// (with the newest text held in `pending_source`) until the interval
+/// elapses, which bounds `markdown::to_mdast` work on the UI thread to
+/// roughly one parse per 60ms instead of one per token.
+const REPARSE_INTERVAL: Duration = Duration::from_millis(60);
+
 struct ReplyState {
+    /// Source text the current `parts` were parsed from.
     source: SharedString,
+    /// Latest streaming text not yet parsed because `REPARSE_INTERVAL` has
+    /// not elapsed; parsing it is retried on a following frame.
+    pending_source: Option<SharedString>,
     color: u32,
-    parts: Vec<ReplyPart>,
+    parts: Arc<[ReplyPart]>,
+    last_parse: Instant,
 }
 
+// Cloning a part only bumps `Arc`s and `SharedString`s: inline paragraphs and
+// containers are shared, and formula images share their GPU texture. Frame
+// rendering iterates `&ReplyPart` instead of cloning the parts tree.
 #[derive(Clone)]
 enum ReplyPart {
     Markdown(SharedString),
-    Inline(inline_math::Paragraph),
-    Container(math_containers::Container),
+    Inline(Arc<inline_math::Paragraph>),
+    Container(Arc<math_containers::Container>),
     Formula {
         source: SharedString,
         image: math_image::MathImage,
@@ -56,15 +80,45 @@ enum ReplyPart {
 
 impl ReplyState {
     fn new(source: SharedString, color: u32) -> Self {
-        let parts = match safe_markdown(&source) {
-            Some(markup) => reply_parts(&markup, color),
-            None => vec![ReplyPart::Markdown(literal_markdown(&source).into())],
+        Self::parse(source, color, Instant::now())
+    }
+
+    fn parse(source: SharedString, color: u32, now: Instant) -> Self {
+        let parts: Arc<[ReplyPart]> = match safe_markdown(&source) {
+            Some(markup) => reply_parts(&markup, color).into(),
+            None => vec![ReplyPart::Markdown(literal_markdown(&source).into())].into(),
         };
         Self {
             source,
+            pending_source: None,
             color,
             parts,
+            last_parse: now,
         }
+    }
+
+    /// Adopts `source`, re-parsing unless it is a streaming append that
+    /// arrived inside `REPARSE_INTERVAL`. Returns `true` when the previous
+    /// parts are still being shown and the caller should request another
+    /// frame so the pending text is parsed once the interval elapses.
+    /// Non-append replacements (a different conversation at this index, an
+    /// edit) and colour changes always parse immediately.
+    fn refresh(&mut self, source: SharedString, color: u32, now: Instant) -> bool {
+        if color != self.color {
+            *self = Self::parse(source, color, now);
+            return false;
+        }
+        if source == self.source {
+            self.pending_source = None;
+            return false;
+        }
+        let streaming_append = source.starts_with(self.source.as_ref());
+        if streaming_append && now.saturating_duration_since(self.last_parse) < REPARSE_INTERVAL {
+            self.pending_source = Some(source);
+            return true;
+        }
+        *self = Self::parse(source, color, now);
+        false
     }
 }
 
@@ -73,10 +127,19 @@ impl RenderOnce for AssistantReply {
         let state = window.use_keyed_state(("assistant-format", self.index), cx, |_, _| {
             ReplyState::new(self.source.clone(), self.palette.text)
         });
-        if state.read(cx).source != self.source || state.read(cx).color != self.palette.text {
-            state.update(cx, |state, _| {
-                *state = ReplyState::new(self.source, self.palette.text)
-            });
+        let pending = state.update(cx, |state, _| {
+            state.refresh(self.source.clone(), self.palette.text, Instant::now())
+        });
+        if pending {
+            // A streaming append arrived inside the re-parse interval. Ask
+            // for another frame so the pending text is parsed promptly once
+            // the interval elapses instead of going stale.
+            window.request_animation_frame();
+        }
+        // Release GPU textures of math images evicted from the shared cache
+        // while parsing above (or by an earlier update on this thread).
+        for image in math_image::take_pending_image_drops() {
+            let _ = window.drop_image(image);
         }
         let palette = self.palette;
         let mut code = div()
@@ -96,7 +159,9 @@ impl RenderOnce for AssistantReply {
             ..TextViewStyle::default()
         };
         // TextView keeps each Markdown fragment selectable. The keyed reply state
-        // retains its rendered formula images across unrelated frame updates.
+        // retains its rendered formula images across unrelated frame updates;
+        // cloning its `Arc<[ReplyPart]>` here is a refcount bump, not a copy
+        // of the parts tree.
         let parts = state.read(cx).parts.clone();
         div()
             .id(("assistant-reply", self.index))
@@ -104,7 +169,7 @@ impl RenderOnce for AssistantReply {
             .flex_col()
             .gap(px(10.))
             .children(ReplyLayout { palette, style }.elements(
-                parts,
+                &parts,
                 &format!("assistant/{}", self.index),
                 0,
                 window,
@@ -121,14 +186,14 @@ struct ReplyLayout {
 impl ReplyLayout {
     fn elements(
         &self,
-        parts: Vec<ReplyPart>,
+        parts: &[ReplyPart],
         scope: &str,
         list_depth: usize,
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<gpui::AnyElement> {
         parts
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(part, content)| {
                 let id = SharedString::from(format!("{scope}/{part}"));
@@ -139,7 +204,7 @@ impl ReplyLayout {
                             .bg(gpui::transparent_black())
                             .p_0()
                             .rounded(px(0.));
-                        TextView::markdown(id, markup)
+                        TextView::markdown(id, markup.clone())
                             .style(self.style.clone())
                             .inline_code_style(Styled::style(&mut code).clone())
                             .selectable(true)
@@ -151,31 +216,42 @@ impl ReplyLayout {
                     ReplyPart::Container(container) => {
                         container.element(id, self, list_depth, window, cx)
                     }
-                    ReplyPart::Formula { source, image } => div()
-                        .id(id)
-                        .role(gpui::Role::Math)
-                        .aria_label(source.clone())
-                        .debug_selector(move || format!("assistant-formula-{part}"))
-                        .w_full()
-                        .overflow_x_scroll()
-                        .flex()
-                        .child(
-                            img(image.image)
-                                .flex_none()
-                                .w(image.width)
-                                .h(image.height)
-                                .mx_auto(),
-                        )
-                        .tooltip(move |window, cx| Tooltip::new(source.clone()).build(window, cx))
-                        .into_any_element(),
+                    ReplyPart::Formula { source, image } => {
+                        let source = source.clone();
+                        div()
+                            .id(id)
+                            .role(gpui::Role::Math)
+                            .aria_label(source.clone())
+                            .debug_selector(move || format!("assistant-formula-{part}"))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .flex()
+                            .child(
+                                img(image.image.clone())
+                                    .flex_none()
+                                    .w(image.width)
+                                    .h(image.height)
+                                    .mx_auto(),
+                            )
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(source.clone()).build(window, cx)
+                            })
+                            .into_any_element()
+                    }
                 }
             })
             .collect()
     }
 }
 
+/// Per-reply safety budgets. They apply identically to cache hits and fresh
+/// rasters: a reply never displays more than this many formulas, or this
+/// much total formula area, no matter what the shared cache already holds.
+const MAX_FORMULAS_PER_REPLY: usize = 32;
+const MAX_FORMULA_AREA_PER_REPLY: f32 = 256. * 1024.;
+const MATH_FONT_SIZE: f64 = 13.0;
+
 pub(super) struct ReplyMath {
-    context: Option<KatexContext>,
     color: u32,
     remaining_formulas: usize,
     remaining_area: f32,
@@ -184,10 +260,9 @@ pub(super) struct ReplyMath {
 impl ReplyMath {
     fn new(color: u32) -> Self {
         Self {
-            context: None,
             color,
-            remaining_formulas: 32,
-            remaining_area: 256. * 1024.,
+            remaining_formulas: MAX_FORMULAS_PER_REPLY,
+            remaining_area: MAX_FORMULA_AREA_PER_REPLY,
         }
     }
 
@@ -195,13 +270,11 @@ impl ReplyMath {
         if self.remaining_formulas == 0 || tex.is_empty() || tex.len() > 2048 {
             return None;
         }
-        let image = math_image::render(
-            self.context.get_or_insert_with(KatexContext::default),
-            tex,
-            display,
-            13.0,
-            self.color,
-        )?;
+        // Shared context + LRU cache inside `math_image`: formulas already
+        // rendered by an earlier parse of this (streaming) reply are reused
+        // instead of being laid out and rasterized again. The budgets below
+        // are still charged for a hit.
+        let image = math_image::render_cached(tex, display, MATH_FONT_SIZE, self.color)?;
         let area = f32::from(image.width) * f32::from(image.height);
         if area > self.remaining_area {
             return None;
@@ -296,12 +369,11 @@ fn reply_parts_with_math(markup: &str, math: &mut ReplyMath) -> Vec<ReplyPart> {
                     continue;
                 }
                 let content = match block {
-                    Node::Paragraph(_) => {
-                        inline_math::paragraph(markup, block, &urls, math).map(ReplyPart::Inline)
-                    }
+                    Node::Paragraph(_) => inline_math::paragraph(markup, block, &urls, math)
+                        .map(|paragraph| ReplyPart::Inline(Arc::new(paragraph))),
                     Node::List(_) | Node::Blockquote(_) => {
                         math_containers::parse(markup, block, &references, math)
-                            .map(ReplyPart::Container)
+                            .map(|container| ReplyPart::Container(Arc::new(container)))
                     }
                     _ => None,
                 };
@@ -320,7 +392,7 @@ fn reply_parts_with_math(markup: &str, math: &mut ReplyMath) -> Vec<ReplyPart> {
         };
     let mut parts = Vec::new();
     let mut start = 0;
-    for captures in DISPLAY.captures_iter(markup).take(32) {
+    for captures in DISPLAY.captures_iter(markup).take(MAX_FORMULAS_PER_REPLY) {
         let matched = captures.get(0).expect("whole display match");
         if protected
             .iter()
@@ -537,28 +609,38 @@ mod tests {
 [source]: https://example.org/paper";
         let parts = reply_parts(source, 0x27272a);
         let [
-            ReplyPart::Container(Container::List {
-                start: Some(4),
-                items,
-                ..
-            }),
-            ReplyPart::Container(Container::Quote(quote)),
+            ReplyPart::Container(list),
+            ReplyPart::Container(quote_container),
             ..,
         ] = parts.as_slice()
         else {
             panic!("expected the ordered list and quote")
+        };
+        let Container::List {
+            start: Some(4),
+            items,
+            ..
+        } = &**list
+        else {
+            panic!("expected the ordered list")
+        };
+        let Container::Quote(quote) = &**quote_container else {
+            panic!("expected the quote")
         };
         let [first, second] = items.as_slice() else {
             panic!("expected two numbered items")
         };
         let [
             ReplyPart::Inline(line),
-            ReplyPart::Container(Container::List { items, .. }),
+            ReplyPart::Container(nested),
             ReplyPart::Formula { source, .. },
             ..,
         ] = first.parts.as_slice()
         else {
             panic!("expected the inline paragraph, nested list, and display equation")
+        };
+        let Container::List { items, .. } = &**nested else {
+            panic!("expected the nested list")
         };
         assert_eq!(line.formulas().collect::<Vec<_>>(), ["x^2", "y_1"]);
         assert_eq!(source.as_ref(), "w^3");
@@ -612,6 +694,136 @@ mod tests {
             root.children().unwrap().as_slice(),
             [Node::Code(code)] if code.value == literal
         ));
+    }
+
+    /// Structural fingerprint of parsed parts, including the identity of each
+    /// formula's raster. Two renders compare equal only when every part --
+    /// text, formula source, and GPU image -- is the same.
+    fn part_signatures(parts: &[ReplyPart]) -> Vec<String> {
+        parts
+            .iter()
+            .map(|part| match part {
+                ReplyPart::Markdown(markup) => format!("markdown:{markup}"),
+                ReplyPart::Inline(paragraph) => format!(
+                    "inline:{}",
+                    paragraph.formulas().collect::<Vec<_>>().join(",")
+                ),
+                ReplyPart::Container(container) => {
+                    let nested = match &**container {
+                        math_containers::Container::Quote(parts) => part_signatures(parts),
+                        math_containers::Container::List { items, .. } => items
+                            .iter()
+                            .flat_map(|item| part_signatures(&item.parts))
+                            .collect(),
+                    };
+                    format!("container:{}", nested.join("|"))
+                }
+                ReplyPart::Formula { source, image } => format!(
+                    "formula:{source}:{:p}:{}x{}",
+                    image.image,
+                    f32::from(image.width),
+                    f32::from(image.height)
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cached_rendering_produces_identical_parts_and_reuses_rasters() {
+        let source = "Before $x_cached_identical^2$.\n\n$$\\frac{3}{2}$$\n\nAfter.";
+        let first = reply_parts(source, 0x27272a);
+        let second = reply_parts(source, 0x27272a);
+        assert_eq!(part_signatures(&first), part_signatures(&second));
+        // The display formula's raster is literally the same uploaded image.
+        let raster = |parts: &[ReplyPart]| {
+            parts.iter().find_map(|part| match part {
+                ReplyPart::Formula { image, .. } => Some(image.image.clone()),
+                _ => None,
+            })
+        };
+        assert!(Arc::ptr_eq(
+            &raster(&first).expect("display formula"),
+            &raster(&second).expect("display formula")
+        ));
+    }
+
+    #[test]
+    fn streaming_append_is_throttled_and_then_matches_a_full_parse() {
+        let first_source = "First $x_throttled^2$.";
+        let extended = format!("{first_source}\n\nSecond paragraph.");
+        let mut state = ReplyState::new(first_source.into(), 0x27272a);
+        let parsed_parts = state.parts.clone();
+
+        // A chunk arriving inside the interval keeps the parsed parts and
+        // holds the new text as pending instead of re-parsing everything.
+        let pending = state.refresh(
+            extended.clone().into(),
+            0x27272a,
+            state.last_parse + Duration::from_millis(10),
+        );
+        assert!(pending);
+        assert!(Arc::ptr_eq(&state.parts, &parsed_parts));
+        assert_eq!(state.pending_source.as_deref(), Some(extended.as_str()));
+
+        // Once the interval elapses the pending text is parsed and produces
+        // exactly the parts a fresh full parse of the extended text yields.
+        let pending = state.refresh(
+            extended.clone().into(),
+            0x27272a,
+            state.last_parse + REPARSE_INTERVAL + Duration::from_millis(1),
+        );
+        assert!(!pending);
+        assert!(state.pending_source.is_none());
+        let expected = reply_parts(&extended, 0x27272a);
+        assert_eq!(part_signatures(&state.parts), part_signatures(&expected));
+
+        // A colour change is never throttled.
+        let pending = state.refresh(
+            extended.into(),
+            0xffffff,
+            state.last_parse + Duration::from_millis(1),
+        );
+        assert!(!pending);
+        assert_eq!(state.color, 0xffffff);
+    }
+
+    #[test]
+    fn formula_count_and_area_limits_apply_to_cached_and_fresh_renders() {
+        let mut many = String::new();
+        for index in 0..40 {
+            many.push_str(&format!("$$x_count_limit_{index}$$\n\n"));
+        }
+        let parts = reply_parts(&many, 0x27272a);
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|part| matches!(part, ReplyPart::Formula { .. }))
+                .count(),
+            MAX_FORMULAS_PER_REPLY
+        );
+
+        // Too little remaining area: the formula stays literal Markdown.
+        let mut math = ReplyMath::new(0x27272a);
+        math.remaining_area = 1.0;
+        let parts = reply_parts_with_math("$$x_area_limit^2$$", &mut math);
+        assert!(
+            parts
+                .iter()
+                .all(|part| matches!(part, ReplyPart::Markdown(_))),
+            "area-starved reply must not render the formula: {parts:?}",
+            parts = parts.len()
+        );
+
+        // The same formula renders for a reply whose budget allows it; the
+        // area check is per reply, not a cache poison.
+        let parts = reply_parts("$$x_area_limit^2$$", 0x27272a);
+        assert!(matches!(parts.first(), Some(ReplyPart::Formula { .. })));
+
+        // No formulas at all once the count budget is spent.
+        let mut math = ReplyMath::new(0x27272a);
+        math.remaining_formulas = 0;
+        let parts = reply_parts_with_math("$$x_area_limit^2$$", &mut math);
+        assert!(matches!(parts.as_slice(), [ReplyPart::Markdown(_)]));
     }
 
     #[test]

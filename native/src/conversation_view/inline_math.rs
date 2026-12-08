@@ -56,7 +56,7 @@ impl Paragraph {
     }
 
     pub(super) fn element(
-        self,
+        &self,
         id: SharedString,
         palette: Palette,
         window: &mut Window,
@@ -64,17 +64,20 @@ impl Paragraph {
     ) -> AnyElement {
         let mut plain = String::new();
         let mut runs = Vec::new();
-        for (index, line) in self.lines.into_iter().enumerate() {
+        // Render by reference: the paragraph lives behind an `Arc` in the
+        // cached reply parts, so a frame must not consume (and deep-clone)
+        // it just to build elements.
+        for (index, line) in self.lines.iter().enumerate() {
             if index > 0 {
                 plain.push('\n');
             }
             runs.push(
-                line.into_iter()
+                line.iter()
                     .map(|word| {
-                        word.into_iter()
+                        word.iter()
                             .map(|run| {
                                 let start = plain.len();
-                                plain.push_str(match &run {
+                                plain.push_str(match run {
                                     Run::Text { value, .. } => value,
                                     Run::Formula(formula) => &formula.original,
                                 });
@@ -139,8 +142,8 @@ impl Paragraph {
                                     Run::Text { value, marks } => {
                                         let (child, layout) = text_run(
                                             index,
-                                            value,
-                                            marks,
+                                            value.clone(),
+                                            marks.clone(),
                                             palette,
                                             selected.map(|range| (range, highlight)),
                                             state,
@@ -154,7 +157,7 @@ impl Paragraph {
                                         child
                                     }
                                     Run::Formula(formula) => {
-                                        let tex = formula.source;
+                                        let tex = formula.source.clone();
                                         // Position the raster on the text baseline while keeping
                                         // enough room above and below it for tall expressions.
                                         let padding = 2. * (baseline + formula.image.depth)
@@ -177,7 +180,7 @@ impl Paragraph {
                                                 formula.bg(highlight)
                                             })
                                             .child(
-                                                img(formula.image.image)
+                                                img(formula.image.image.clone())
                                                     .w(formula.image.width)
                                                     .h(formula.image.height),
                                             )

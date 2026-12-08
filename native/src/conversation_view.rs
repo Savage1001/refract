@@ -2147,9 +2147,11 @@ fn message_content(
                         }),
                 )
         }
-        Message::Assistant { text } => block
-            .pr_3()
-            .child(markdown::assistant_reply(index, text, palette)),
+        Message::Assistant { text } => block.pr_3().child(markdown::assistant_reply(
+            index,
+            SharedString::from(text.as_str()),
+            palette,
+        )),
         Message::Error { text } => block
             .px_3()
             .bg(rgb(palette.error_surface))
