@@ -215,7 +215,9 @@ struct Library {
     toasts: Vec<Toast>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
-    pdf_task: Option<Task<()>>,
+    pdf_document_task: Option<Task<()>>,
+    pdf_page_tasks: HashMap<u32, pdf_view::PdfPageTask>,
+    pdf_text_tasks: HashMap<u32, pdf_view::PdfTextTask>,
     sync_task: Option<RunningSync>,
     #[cfg(all(test, feature = "ui-tests"))]
     test_compiler: Option<compile_view::Compiler>,
@@ -547,7 +549,9 @@ impl Library {
             toasts: Vec::new(),
             save_queue: VecDeque::new(),
             build_task: None,
-            pdf_task: None,
+            pdf_document_task: None,
+            pdf_page_tasks: HashMap::new(),
+            pdf_text_tasks: HashMap::new(),
             sync_task: None,
             #[cfg(all(test, feature = "ui-tests"))]
             test_compiler: None,

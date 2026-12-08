@@ -170,6 +170,27 @@ pub fn render_retained(document: &RetainedPdf, request: PageRequest) -> io::Resu
     dispatch_render(document, request)
 }
 
+/// Page sizes and links from the one cached parse of the document.
+/// Reading the sizes and the links used to parse the PDF twice per load.
+#[cfg(feature = "pdf-links")]
+pub fn read_retained_document(
+    document: &RetainedPdf,
+) -> io::Result<(Vec<PageSize>, Vec<Vec<super::links::PdfLink>>)> {
+    let sizes = read_retained_page_sizes(document)?;
+    let links = with_parsed_document(document, |pdf| {
+        Ok(super::links::document_links_from_pdf(pdf))
+    })?;
+    Ok((sizes, links))
+}
+
+/// Text of one page from the one cached parse of the document.
+#[cfg(feature = "pdf-text")]
+pub fn read_retained_text(document: &RetainedPdf, index: u32) -> io::Result<super::text::TextPage> {
+    with_parsed_document(document, move |pdf| {
+        super::text::page_text_from_pdf(pdf, index)
+    })
+}
+
 /// Run `use_pdf` against the cached parsed document on a worker thread.
 /// The closure runs on the worker that owns the parse, so capture only
 /// `Send` state (typically `Arc` clones) into it.

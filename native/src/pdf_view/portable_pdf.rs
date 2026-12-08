@@ -2,12 +2,23 @@ use super::RasterizedPage;
 use crate::asset_image;
 use image::RgbaImage;
 use refract_native::{
-    pdf_raster::{PageRequest, portable},
+    pdf_raster::{PageRequest, PageSize, links::PdfLink, portable},
     tex::RetainedPdf,
 };
 use std::io;
 
-pub(super) use portable::{forget_cached_documents, read_retained_page_sizes as read_page_sizes};
+pub(super) use portable::forget_cached_documents;
+
+/// Page sizes and links from one parse of the document (see
+/// `portable::read_retained_document`).
+pub(super) fn read_document_metadata(
+    document: &RetainedPdf,
+) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
+    match portable::read_retained_document(document) {
+        Ok((sizes, links)) => (Ok(sizes), links),
+        Err(error) => (Err(error), Vec::new()),
+    }
+}
 
 pub(super) fn raster_retained_pdf(
     document: &RetainedPdf,

@@ -1,7 +1,7 @@
 use super::{Library, PageSlot, PdfViewport};
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point, div,
-    prelude::*, px, rgba,
+    AnyElement, Bounds, ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    Window, div, prelude::*, px, rgba,
 };
 use refract_native::pdf_raster::text::TextBounds;
 use std::ops::Range;
@@ -54,22 +54,34 @@ impl Library {
         index: u32,
         bounds: Bounds<Pixels>,
         event: &MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(selection) = &mut self.selection else {
-            return;
-        };
-        let preview = &mut selection.build.preview;
-        let hit = caret_at(preview, index, bounds, event.position, false);
-        preview.text_selection = hit.map(|hit| TextSelection {
-            anchor: preview
-                .text_selection
-                .filter(|_| event.modifiers.shift)
-                .map_or(hit, |existing| existing.anchor),
-            end: hit,
-            dragging: true,
-        });
-        cx.notify();
+        let mut needs_text = false;
+        let mut had_selection = false;
+        if let Some(selection) = &mut self.selection {
+            had_selection = true;
+            let preview = &mut selection.build.preview;
+            let hit = caret_at(preview, index, bounds, event.position, false);
+            // First pointer-down on a page whose text has not been
+            // extracted yet: queue the lazy extraction. The drag starts
+            // on the next pointer-down once the text lands.
+            needs_text = hit.is_none() && !preview.text_pages.contains_key(&index);
+            preview.text_selection = hit.map(|hit| TextSelection {
+                anchor: preview
+                    .text_selection
+                    .filter(|_| event.modifiers.shift)
+                    .map_or(hit, |existing| existing.anchor),
+                end: hit,
+                dragging: true,
+            });
+        }
+        if needs_text {
+            self.request_pdf_text(index, window, cx);
+        }
+        if had_selection {
+            cx.notify();
+        }
     }
 
     pub(super) fn move_pdf_selection(
@@ -77,21 +89,29 @@ impl Library {
         index: u32,
         bounds: Bounds<Pixels>,
         event: &MouseMoveEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(selection) = &mut self.selection else {
-            return;
-        };
-        let preview = &mut selection.build.preview;
-        let Some(mut selected) = preview.text_selection.filter(|selected| selected.dragging) else {
-            return;
-        };
-        if let Some(hit) = caret_at(preview, index, bounds, event.position, true)
-            && hit != selected.end
-        {
-            selected.end = hit;
-            preview.text_selection = Some(selected);
-            cx.notify();
+        let mut needs_text = false;
+        if let Some(selection) = &mut self.selection {
+            let preview = &mut selection.build.preview;
+            if let Some(mut selected) = preview.text_selection.filter(|selected| selected.dragging)
+            {
+                match caret_at(preview, index, bounds, event.position, true) {
+                    Some(hit) if hit != selected.end => {
+                        selected.end = hit;
+                        preview.text_selection = Some(selected);
+                        cx.notify();
+                    }
+                    // Dragging onto a page with no text yet: extract it
+                    // lazily so the selection can extend onto it.
+                    _ if !preview.text_pages.contains_key(&index) => needs_text = true,
+                    _ => {}
+                }
+            }
+        }
+        if needs_text {
+            self.request_pdf_text(index, window, cx);
         }
     }
 

@@ -1,20 +1,27 @@
 use super::{Library, Palette, Selection, desktop_scrollbar};
 use gpui::{
     Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Point, RenderImage, ScrollHandle, Size, TestSupportExt as _, Window, canvas, div, img, point,
-    prelude::*, px, rgb, rgba, size,
+    Point, RenderImage, ScrollHandle, Size, Task, TestSupportExt as _, Window, canvas, div, img,
+    point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::{
     pdf_raster::{
         MAX_RASTER_PIXELS, PageRequest, PageSize,
-        links::{LinkTarget, PdfLink, retained_document_links},
+        links::{LinkTarget, PdfLink},
         stack::{INSET, PageSlot, PageStack, per_page_budget},
         text::{TextPage, retained_page_text},
     },
     tex::{RetainedPdf, synctex::PdfPosition},
 };
-use std::{cell::Cell, collections::BTreeMap, io, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    io,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
 
 mod controls;
 mod selection;
@@ -24,6 +31,14 @@ use selection::TextSelection;
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
 const NEARBY_PAGES: usize = 3;
+/// Background page renders in flight at once. Visible pages are queued
+/// first; `NEARBY_PAGES` prefetch pages only take leftover slots. On
+/// Windows the WinRT renderer still serializes the actual renders.
+const MAX_CONCURRENT_PAGE_RENDERS: usize = 3;
+/// Lazy text extractions in flight at once. Explicit requests (first
+/// selection pointer-down / double-click on a page) jump the queue;
+/// the rest run only once every visible page is rasterized.
+const MAX_CONCURRENT_TEXT_EXTRACTIONS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq)]
 struct PdfMeasurement {
@@ -57,6 +72,9 @@ pub(super) struct PdfViewport {
     sizes: Vec<PageSize>,
     links: Vec<Vec<PdfLink>>,
     text_pages: BTreeMap<u32, TextPage>,
+    /// Pages whose text was requested by pointer interaction but not yet
+    /// extracted (and not already in flight).
+    text_requests: BTreeSet<u32>,
     text_selection: Option<TextSelection>,
     layout: PageStack,
     frames: BTreeMap<u32, CachedPage>,
@@ -94,7 +112,8 @@ struct CachedPage {
 
 enum PdfWork {
     ReadDocument(Arc<RetainedPdf>),
-    RenderPage(Arc<RetainedPdf>, PageRequest, bool),
+    RenderPage(Arc<RetainedPdf>, PageRequest),
+    ExtractText(Arc<RetainedPdf>, u32),
 }
 
 enum PdfUpdate {
@@ -103,7 +122,29 @@ enum PdfUpdate {
         io::Result<Vec<PageSize>>,
         Vec<Vec<PdfLink>>,
     ),
-    Page(PageRequest, io::Result<RasterizedPage>, Option<TextPage>),
+    Page(PageRequest, io::Result<RasterizedPage>),
+    TextPage(u32, TextPage),
+}
+
+/// An in-flight page render, tagged with the generations it was queued
+/// for so a stale completion (after a zoom or document change) can be
+/// told apart from its replacement.
+pub(super) struct PdfPageTask {
+    generation: u64,
+    document_generation: u64,
+    _task: Task<()>,
+}
+
+/// An in-flight lazy text extraction.
+pub(super) struct PdfTextTask {
+    document_generation: u64,
+    _task: Task<()>,
+}
+
+enum PdfTaskSlot {
+    Document,
+    Page(u32),
+    Text(u32),
 }
 
 impl Library {
@@ -173,57 +214,142 @@ impl Library {
         cx.notify();
     }
 
+    /// Queue lazy text extraction for one page (first selection
+    /// pointer-down or double-click) and kick the scheduler.
+    pub(super) fn request_pdf_text(
+        &mut self,
+        index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(selection) = &mut self.selection {
+            selection.build.preview.request_text(index);
+        }
+        self.start_pdf_frame(window, cx);
+    }
+
     fn start_pdf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pdf_task.is_some() {
+        // Loading a document stays exclusive: no page or text work for
+        // the previous document overlaps the parse that replaces it.
+        if self.pdf_document_task.is_some() {
             return;
         }
         let visible = self.pdf_is_visible(window);
-        let Some(selection) = &mut self.selection else {
-            return;
+        let (generation, document_generation) = {
+            let Some(selection) = &self.selection else {
+                return;
+            };
+            let preview = &selection.build.preview;
+            (preview.generation, preview.document_generation)
         };
-        let preview = &mut selection.build.preview;
-        let work = if let Some(document) = preview.pending_document.take() {
-            PdfWork::ReadDocument(document)
-        } else if visible
-            && selection.sidebar_slide.get().is_none()
-            && let Some(document) = preview.document.as_ref()
-            && let Some(index) = preview.next_page_to_render()
+        // Renders queued for a superseded zoom or document are abandoned
+        // here; if one still completes, its generation check discards it.
+        self.pdf_page_tasks.retain(|_, task| {
+            task.generation == generation && task.document_generation == document_generation
+        });
+        self.pdf_text_tasks
+            .retain(|_, task| task.document_generation == document_generation);
+        let page_inflight: BTreeSet<u32> = self.pdf_page_tasks.keys().copied().collect();
+        let text_inflight: BTreeSet<u32> = self.pdf_text_tasks.keys().copied().collect();
+
+        let mut jobs: Vec<PdfWork> = Vec::new();
         {
-            let needs_text = !preview.text_pages.contains_key(&index);
-            PdfWork::RenderPage(
-                document.clone(),
-                preview.request(index, window.scale_factor()),
-                needs_text,
-            )
-        } else {
-            return;
-        };
-        let sequence = self.project_open_sequence;
-        let generation = preview.generation;
-        let document_generation = preview.document_generation;
-        let work = cx.background_executor().spawn(async move {
-            match work {
-                PdfWork::ReadDocument(document) => {
-                    let sizes = read_page_sizes(&document);
-                    let links = if sizes.is_ok() {
-                        retained_document_links(&document).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    PdfUpdate::Document(document, sizes, links)
+            let Some(selection) = &mut self.selection else {
+                return;
+            };
+            let sidebar_moving = selection.sidebar_slide.get().is_some();
+            let preview = &mut selection.build.preview;
+            if let Some(document) = preview.pending_document.take() {
+                jobs.push(PdfWork::ReadDocument(document));
+            } else if visible
+                && !sidebar_moving
+                && let Some(document) = preview.document.clone()
+            {
+                // Visible pages first; nearby prefetch pages only
+                // take slots the visible pages do not need.
+                let slots = MAX_CONCURRENT_PAGE_RENDERS.saturating_sub(page_inflight.len());
+                for index in preview.next_pages_to_render(&page_inflight, slots) {
+                    jobs.push(PdfWork::RenderPage(
+                        document.clone(),
+                        preview.request(index, window.scale_factor()),
+                    ));
                 }
-                PdfWork::RenderPage(document, request, needs_text) => {
-                    let image = raster_retained_pdf(&document, request);
-                    let text = (needs_text && image.is_ok())
-                        .then(|| retained_page_text(&document, request.index).unwrap_or_default());
-                    PdfUpdate::Page(request, image, text)
+                let text_slots =
+                    MAX_CONCURRENT_TEXT_EXTRACTIONS.saturating_sub(text_inflight.len());
+                if text_slots > 0 {
+                    for index in preview.next_text_pages(&text_inflight, text_slots) {
+                        preview.text_requests.remove(&index);
+                        jobs.push(PdfWork::ExtractText(document.clone(), index));
+                    }
                 }
             }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        for job in jobs {
+            self.spawn_pdf_work(window, cx, job);
+        }
+        cx.notify();
+    }
+
+    fn spawn_pdf_work(&mut self, window: &mut Window, cx: &mut Context<Self>, work: PdfWork) {
+        let (generation, document_generation) = self
+            .selection
+            .as_ref()
+            .map(|selection| {
+                (
+                    selection.build.preview.generation,
+                    selection.build.preview.document_generation,
+                )
+            })
+            .unwrap_or_default();
+        let slot = match &work {
+            PdfWork::ReadDocument(_) => PdfTaskSlot::Document,
+            PdfWork::RenderPage(_, request) => PdfTaskSlot::Page(request.index),
+            PdfWork::ExtractText(_, index) => PdfTaskSlot::Text(*index),
+        };
+        let sequence = self.project_open_sequence;
+        let background = cx.background_executor().spawn(async move {
+            match work {
+                PdfWork::ReadDocument(document) => {
+                    let (sizes, links) = read_document_metadata(&document);
+                    PdfUpdate::Document(document, sizes, links)
+                }
+                PdfWork::RenderPage(document, request) => {
+                    PdfUpdate::Page(request, raster_retained_pdf(&document, request))
+                }
+                PdfWork::ExtractText(document, index) => PdfUpdate::TextPage(
+                    index,
+                    retained_page_text(&document, index).unwrap_or_default(),
+                ),
+            }
         });
-        self.pdf_task = Some(cx.spawn_in(window, async move |library, cx| {
-            let update = work.await;
+        let task = cx.spawn_in(window, async move |library, cx| {
+            let update = background.await;
             let _ = library.update_in(cx, |library, window, cx| {
-                library.pdf_task = None;
+                // Free this job's slot, unless a newer job for the same
+                // page has already taken it.
+                match &update {
+                    PdfUpdate::Document(..) => library.pdf_document_task = None,
+                    PdfUpdate::Page(request, _) => {
+                        let current = library.pdf_page_tasks.get(&request.index);
+                        if current.is_some_and(|task| {
+                            task.generation == generation
+                                && task.document_generation == document_generation
+                        }) {
+                            library.pdf_page_tasks.remove(&request.index);
+                        }
+                    }
+                    PdfUpdate::TextPage(index, _) => {
+                        let current = library.pdf_text_tasks.get(index);
+                        if current
+                            .is_some_and(|task| task.document_generation == document_generation)
+                        {
+                            library.pdf_text_tasks.remove(index);
+                        }
+                    }
+                }
                 let visible = library.pdf_is_visible(window);
                 if let Some(selection) = &mut library.selection
                     && library.project_open_sequence == sequence
@@ -239,17 +365,18 @@ impl Library {
                                 pane.links = links;
                             }
                         }
-                        PdfUpdate::Page(request, frame, text)
+                        PdfUpdate::Page(request, frame)
                             if visible
                                 && selection.sidebar_slide.get().is_none()
                                 && pane.generation == generation =>
                         {
-                            if let Some(text) = text
-                                && pane.cached_range().contains(&(request.index as usize))
-                            {
-                                pane.text_pages.insert(request.index, text);
-                            }
                             pane.accept_page(request, frame, window);
+                        }
+                        PdfUpdate::TextPage(index, text)
+                            if pane.document_generation == document_generation
+                                && pane.cached_range().contains(&(index as usize)) =>
+                        {
+                            pane.text_pages.insert(index, text);
                         }
                         _ => {}
                     }
@@ -258,8 +385,29 @@ impl Library {
                 library.resume_navigation(window, cx);
                 cx.notify();
             });
-        }));
-        cx.notify();
+        });
+        match slot {
+            PdfTaskSlot::Document => self.pdf_document_task = Some(task),
+            PdfTaskSlot::Page(index) => {
+                self.pdf_page_tasks.insert(
+                    index,
+                    PdfPageTask {
+                        generation,
+                        document_generation,
+                        _task: task,
+                    },
+                );
+            }
+            PdfTaskSlot::Text(index) => {
+                self.pdf_text_tasks.insert(
+                    index,
+                    PdfTextTask {
+                        document_generation,
+                        _task: task,
+                    },
+                );
+            }
+        }
     }
 
     fn pdf_scroll_changed(
@@ -299,6 +447,7 @@ impl PdfViewport {
         self.page_edit = None;
         self.page_number_motion.set(None);
         self.text_pages.clear();
+        self.text_requests.clear();
         self.text_selection = None;
     }
 
@@ -387,27 +536,114 @@ impl PdfViewport {
         self.failed_pages.insert(request.index, error);
     }
 
+    fn has_current_frame(&self, index: u32) -> bool {
+        self.frames
+            .get(&index)
+            .is_some_and(|frame| frame.generation == self.generation)
+    }
+
+    fn page_needs_render(&self, index: u32) -> bool {
+        !self.has_current_frame(index) && !self.failed_pages.contains_key(&index)
+    }
+
+    // Retained for the navigation tests below; the scheduler uses the
+    // batched `next_pages_to_render`.
+    #[allow(dead_code)]
     fn next_page_to_render(&self) -> Option<u32> {
-        let need = |index| {
-            self.frames
-                .get(&index)
-                .is_none_or(|frame| frame.generation != self.generation)
-                && !self.failed_pages.contains_key(&index)
+        self.next_pages_to_render(&BTreeSet::new(), 1)
+            .into_iter()
+            .next()
+    }
+
+    /// Pages to rasterize next, in priority order: the current page,
+    /// then the remaining visible pages in order, then nearby prefetch
+    /// pages nearest-first. `inflight` pages are already queued.
+    fn next_pages_to_render(&self, inflight: &BTreeSet<u32>, limit: usize) -> Vec<u32> {
+        let mut ordered: Vec<u32> = Vec::new();
+        let push = |index: u32, ordered: &mut Vec<u32>| {
+            if self.page_needs_render(index)
+                && !inflight.contains(&index)
+                && !ordered.contains(&index)
+            {
+                ordered.push(index);
+            }
         };
-        if self.visible.contains(&(self.page as usize)) && need(self.page) {
-            Some(self.page)
-        } else {
-            self.visible
-                .clone()
-                .map(|index| index as u32)
-                .find(|&index| need(index))
-                .or_else(|| {
-                    self.cached_range()
-                        .map(|index| index as u32)
-                        .filter(|&index| need(index))
-                        .min_by_key(|&index| index.abs_diff(self.page))
-                })
+        if self.visible.contains(&(self.page as usize)) {
+            push(self.page, &mut ordered);
         }
+        for index in self.visible.clone() {
+            push(index as u32, &mut ordered);
+        }
+        let mut nearby: Vec<u32> = self
+            .cached_range()
+            .map(|index| index as u32)
+            .filter(|&index| {
+                self.page_needs_render(index)
+                    && !inflight.contains(&index)
+                    && !ordered.contains(&index)
+            })
+            .collect();
+        nearby.sort_by_key(|&index| (index.abs_diff(self.page), index));
+        for index in nearby {
+            push(index, &mut ordered);
+        }
+        ordered.truncate(limit);
+        ordered
+    }
+
+    /// Whether every visible page has a current-generation bitmap or a
+    /// recorded failure. Lazy text extraction waits for this so bitmaps
+    /// never queue behind text work.
+    fn visible_pages_rasterized(&self) -> bool {
+        self.visible.clone().all(|index| {
+            let index = index as u32;
+            self.has_current_frame(index) || self.failed_pages.contains_key(&index)
+        })
+    }
+
+    fn request_text(&mut self, index: u32) {
+        if !self.text_pages.contains_key(&index) {
+            self.text_requests.insert(index);
+        }
+    }
+
+    /// Pages whose text to extract next: explicit pointer requests
+    /// first, then (only once all visible pages are rasterized) visible
+    /// pages, then nearby pages nearest-first. Pages already extracted
+    /// or in flight are skipped.
+    fn next_text_pages(&self, inflight: &BTreeSet<u32>, limit: usize) -> Vec<u32> {
+        let mut ordered: Vec<u32> = Vec::new();
+        let available = |index: u32, ordered: &Vec<u32>| {
+            !self.text_pages.contains_key(&index)
+                && !inflight.contains(&index)
+                && !ordered.contains(&index)
+        };
+        for &index in &self.text_requests {
+            if available(index, &ordered) {
+                ordered.push(index);
+            }
+        }
+        if self.visible_pages_rasterized() {
+            for index in self.visible.clone() {
+                let index = index as u32;
+                if self.has_current_frame(index) && available(index, &ordered) {
+                    ordered.push(index);
+                }
+            }
+            let mut nearby: Vec<u32> = self
+                .cached_range()
+                .map(|index| index as u32)
+                .filter(|&index| self.has_current_frame(index) && available(index, &ordered))
+                .collect();
+            nearby.sort_by_key(|&index| (index.abs_diff(self.page), index));
+            for index in nearby {
+                if available(index, &ordered) {
+                    ordered.push(index);
+                }
+            }
+        }
+        ordered.truncate(limit);
+        ordered
     }
 
     fn set_document(&mut self, result: io::Result<Vec<PageSize>>, window: &mut Window) -> bool {
@@ -432,6 +668,7 @@ impl PdfViewport {
             Ok((sizes, layout)) => {
                 self.generation = self.generation.wrapping_add(1);
                 self.text_pages.clear();
+                self.text_requests.clear();
                 self.text_selection = None;
                 self.release(window);
                 self.failed_pages.clear();
@@ -553,6 +790,8 @@ impl PdfViewport {
             cached_range.contains(&(index as usize))
                 || selection.is_some_and(|selection| selection.contains_page(index))
         });
+        self.text_requests
+            .retain(|&index| cached_range.contains(&(index as usize)));
     }
 
     fn apply_sync_jump(&mut self, window: &mut Window) {
@@ -793,6 +1032,13 @@ fn render_page_slot(
                                 f32::from(event.position.y - bounds.origin.y)
                                     / f32::from(bounds.size.height),
                             );
+                            // SyncTeX word lookup needs this page's text;
+                            // extract it lazily if it is not there yet.
+                            if !library.selection.as_ref().is_some_and(|selection| {
+                                selection.build.preview.text_pages.contains_key(&index)
+                            }) {
+                                library.request_pdf_text(index, window, cx);
+                            }
                             library.reverse_pdf_at(
                                 PdfPosition {
                                     page,
@@ -811,15 +1057,21 @@ fn render_page_slot(
                                 cx,
                             );
                         } else {
-                            library.begin_pdf_selection(index, bounds, event, cx);
+                            library.begin_pdf_selection(index, bounds, event, window, cx);
                         }
                     }),
                 )
-                .on_mouse_move(
-                    cx.listener(move |library, event: &gpui::MouseMoveEvent, _, cx| {
-                        library.move_pdf_selection(index, selection_bounds.get(), event, cx);
-                    }),
-                )
+                .on_mouse_move(cx.listener(
+                    move |library, event: &gpui::MouseMoveEvent, window, cx| {
+                        library.move_pdf_selection(
+                            index,
+                            selection_bounds.get(),
+                            event,
+                            window,
+                            cx,
+                        );
+                    },
+                ))
                 .on_key_down(
                     cx.listener(move |library, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "c" && event.keystroke.modifiers.secondary(cx) {
@@ -911,12 +1163,12 @@ impl Library {
 #[cfg(windows)]
 mod windows_pdf;
 #[cfg(windows)]
-use windows_pdf::{forget_cached_documents, raster_retained_pdf, read_page_sizes};
+use windows_pdf::{forget_cached_documents, raster_retained_pdf, read_document_metadata};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use portable_pdf::{forget_cached_documents, raster_retained_pdf, read_page_sizes};
+use portable_pdf::{forget_cached_documents, raster_retained_pdf, read_document_metadata};
 
 /// Drop the active backend's cached PDF parse (project-close lifecycle;
 /// hide/replace call the backend function directly).
@@ -955,11 +1207,14 @@ pub(super) fn raster_pdf_bytes(_: Arc<Vec<u8>>, _: PageRequest) -> io::Result<Ra
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn read_page_sizes(_: &RetainedPdf) -> io::Result<Vec<PageSize>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Inline PDF rendering is unavailable on this platform.",
-    ))
+fn read_document_metadata(_: &RetainedPdf) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
+    (
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Inline PDF rendering is unavailable on this platform.",
+        )),
+        Vec::new(),
+    )
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

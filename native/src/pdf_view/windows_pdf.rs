@@ -1,7 +1,11 @@
 use super::{PageRequest, RasterizedPage, io};
 use crate::asset_image;
 use refract_native::{
-    pdf_raster::{MAX_PDF_PAGES, PageSize, page_layout},
+    pdf_raster::{
+        MAX_PDF_PAGES, PageSize,
+        links::{PdfLink, retained_document_links},
+        page_layout,
+    },
     tex::{PreviewFile, RetainedPdf},
 };
 use std::{
@@ -307,6 +311,22 @@ fn page_sizes(pdf: &PdfDocument) -> io::Result<Vec<PageSize>> {
     read().map_err(io::Error::other)
 }
 
+/// Page sizes and links for a newly retained document. WinRT owns page
+/// geometry on Windows and cannot share its parsed document with the
+/// hayro parser used for links, so the sizes come from the PDF worker
+/// (reusing its cached document) and the links are read from the
+/// buffered/mapped input exactly once, here.
+pub(super) fn read_document_metadata(
+    document: &RetainedPdf,
+) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
+    let sizes = read_page_sizes(document);
+    let links = if sizes.is_ok() {
+        retained_document_links(document).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    (sizes, links)
+}
 fn open_file(path: &Path) -> io::Result<PdfDocument> {
     // WinRT requires an absolute Windows path with backslashes.
     let path = dunce::canonicalize(path)?;
