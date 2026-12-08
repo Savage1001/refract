@@ -221,6 +221,7 @@ pub(super) struct EntryDragMotion {
     pub(super) source: ProjectFilePath,
     drag: FileTreeDrag,
     rows: HashMap<ProjectFilePath, EntryDropRow>,
+    rows_pending: bool,
     scroll: Point<Pixels>,
     target: Option<EntryDropTarget>,
     last_hit: Option<(Point<Pixels>, Point<Pixels>)>,
@@ -233,6 +234,16 @@ pub(super) struct EntryDragMotion {
 }
 
 impl EntryDragMotion {
+    fn take_row_snapshot(&mut self, measured: &HashMap<ProjectFilePath, EntryDropRow>) {
+        if self.rows_pending && measured.contains_key(&self.source) {
+            self.rows = measured.clone();
+            self.rows_pending = false;
+            // The preview at drag start ran against empty rows and cached
+            // that pointer position as a miss; force it to hit-test again.
+            self.last_hit = None;
+        }
+    }
+
     fn target_at(
         &self,
         scroll: &gpui::ScrollHandle,
@@ -422,6 +433,19 @@ impl EntryDragMotion {
                 * (1. - self.progress(now));
         }
         Some(gap)
+    }
+}
+
+fn sync_pending_file_drag_rows(selection: &mut Selection) {
+    if selection
+        .file_drag
+        .as_ref()
+        .is_some_and(|motion| motion.rows_pending)
+    {
+        let measured = selection.file_drag_rows.borrow().clone();
+        if let Some(motion) = &mut selection.file_drag {
+            motion.take_row_snapshot(&measured);
+        }
     }
 }
 
@@ -924,16 +948,14 @@ impl Library {
         {
             return;
         }
-        let rows = selection.file_drag_rows.borrow().clone();
-        if !rows.contains_key(&drag.path) {
-            return;
-        }
+        selection.file_drag_rows.borrow_mut().clear();
         selection.entry_landing = None;
         selection.entry_reorder = None;
         selection.file_drag = Some(EntryDragMotion {
             source: drag.path.clone(),
             drag: drag.clone(),
-            rows,
+            rows: HashMap::new(),
+            rows_pending: true,
             scroll: self.outline.file_scroll.offset(),
             target: None,
             last_hit: None,
@@ -959,12 +981,36 @@ impl Library {
         }
     }
 
+    pub(super) fn refresh_file_drop_after_measure(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = self.selection.as_ref().is_some_and(|selection| {
+            selection
+                .file_drag
+                .as_ref()
+                .is_some_and(|motion| motion.rows_pending)
+                && !selection.file_drag_rows.borrow().is_empty()
+        });
+        if pending {
+            self.refresh_file_drop(window, cx);
+        }
+    }
+
     pub(super) fn preview_file_drop(
         &mut self,
         drag: &FileTreeDrag,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(selection) = self
+            .selection
+            .as_mut()
+            .filter(|selection| selection.project.id == drag.project)
+        {
+            sync_pending_file_drag_rows(selection);
+        }
         if let Some(motion) = self
             .selection
             .as_mut()
@@ -988,6 +1034,13 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(selection) = self
+            .selection
+            .as_mut()
+            .filter(|selection| selection.project.id == drag.project)
+        {
+            sync_pending_file_drag_rows(selection);
+        }
         let Some(motion) = self
             .selection
             .as_ref()
@@ -1042,15 +1095,19 @@ impl Library {
         {
             return;
         }
+        sync_pending_file_drag_rows(selection);
         let Some(drag) = selection.file_drag.take() else {
             return;
         };
         if !cx.reduce_motion() && window.is_visible() {
             let now = cx.background_executor().now();
             let scroll = &self.outline.file_scroll;
-            let mut origin = drag.rows[&drag.source].bounds;
-            origin.origin += scroll.offset() - drag.scroll;
-            if scroll.bounds().intersects(&origin) {
+            let origin = drag.rows.get(&drag.source).map(|row| {
+                let mut origin = row.bounds;
+                origin.origin += scroll.offset() - drag.scroll;
+                origin
+            });
+            if let Some(origin) = origin.filter(|origin| scroll.bounds().intersects(origin)) {
                 selection.entry_landing =
                     crate::project_drag::DragLanding::new(&drag.drag.preview, window, now)
                         .map(|motion| (motion, origin, drag.source.clone()));

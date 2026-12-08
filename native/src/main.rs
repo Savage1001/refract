@@ -248,7 +248,10 @@ struct Selection {
     file_thumbnails: FileThumbnails,
 
     expanded_folders: HashSet<ProjectFilePath>,
+    tree_root_names: Rc<[String]>,
+    tree_child_names: HashMap<ProjectFilePath, Rc<[String]>>,
     file_drag_rows: Rc<RefCell<HashMap<ProjectFilePath, file_move_view::EntryDropRow>>>,
+    file_drag_measure_scheduled: Rc<Cell<bool>>,
     file_drag: Option<file_move_view::EntryDragMotion>,
     entry_landing: Option<(
         project_drag::DragLanding,
@@ -293,12 +296,33 @@ impl Selection {
     fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>) {
         if let Ok(entries) = &mut tree {
             self.file_order.apply(&ProjectFilePath::ROOT, entries);
+            self.tree_root_names = entries.iter().map(|entry| entry.name.clone()).collect();
+            self.tree_child_names.clear();
+            cache_tree_child_names(entries, &mut self.tree_child_names);
+        } else {
+            self.tree_root_names = Rc::default();
+            self.tree_child_names.clear();
         }
         self.entry_reorder = None;
         self.sidebar_disclosure
             .tree_changed(tree.as_deref().unwrap_or_default());
         self.tree = Some(tree);
         self.file_thumbnails.tree_changed();
+    }
+}
+
+fn cache_tree_child_names(
+    entries: &[ProjectEntry],
+    child_names: &mut HashMap<ProjectFilePath, Rc<[String]>>,
+) {
+    for entry in entries {
+        if let Some(children) = &entry.children {
+            child_names.insert(
+                entry.path.clone(),
+                children.iter().map(|child| child.name.clone()).collect(),
+            );
+            cache_tree_child_names(children, child_names);
+        }
     }
 }
 
@@ -576,7 +600,10 @@ impl Library {
             file_thumbnails: FileThumbnails::default(),
 
             expanded_folders: HashSet::new(),
+            tree_root_names: Rc::default(),
+            tree_child_names: HashMap::new(),
             file_drag_rows: Rc::default(),
+            file_drag_measure_scheduled: Rc::new(Cell::new(false)),
             file_drag: None,
             entry_landing: None,
             file_order,
