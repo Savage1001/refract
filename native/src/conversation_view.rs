@@ -2186,70 +2186,73 @@ impl Render for ConversationPane {
                         .debug_selector(|| "pending-assistant-prompt".into())
                 })),
         };
-        previews
-            .observe(div(), self, cx)
-            .id("conversation")
-            .debug_selector(|| "conversation".into())
-            .relative()
-            // As a cached view the root is laid out at the style size
-            // without parent flex stretch; w_full keeps the card filling
-            // the column (it shrink-wraps to content otherwise).
-            .w_full()
-            .flex()
-            .flex_col()
-            .mx(px(margin))
-            .mb(px(margin))
-            .p(px(padding))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.surface))
-            .shadow(vec![BoxShadow {
-                inset: false,
-                color: rgba(palette.shadow).into(),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-            }])
-            .when(editor_shown && !animated, |panel| {
-                panel.h(px(height)).flex_none()
-            })
-            .when(animated, |panel| panel.flex_1().min_h(px(0.)))
-            .when(!editor_shown && !animated, |pane| {
-                pane.flex_1().min_h(px(0.)).mt(px(margin))
-            })
-            .child(header)
-            .children(
-                self.error
-                    .clone()
-                    .map(|error| div().text_color(rgb(palette.warning)).child(error)),
-            )
-            .child(
-                history
-                    .child(self.assistant_status(palette))
-                    .child(div().h(px(16.)).flex_none()),
-            )
-            .children(self.assistant_permission(palette, cx))
-            .children(self.composer.as_ref().map(|composer| {
-                self.composer_view(
-                    composer,
-                    &previews,
-                    palette,
-                    window,
-                    cx,
-                    entry_write_busy,
-                    idle_busy,
+        // As a cached view the pane is laid out at the style size without
+        // parent flex stretch, so the card sits in a full-size wrapper:
+        // the wrapper fills the column and the card's own margins apply
+        // inside it (w_full + mx on the card itself would overflow the
+        // bounds by the margins and shift the composer row right).
+        div().w_full().h_full().flex().flex_col().child(
+            previews
+                .observe(div(), self, cx)
+                .id("conversation")
+                .debug_selector(|| "conversation".into())
+                .relative()
+                .flex()
+                .flex_col()
+                .mx(px(margin))
+                .mb(px(margin))
+                .p(px(padding))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .bg(rgb(palette.surface))
+                .shadow(vec![BoxShadow {
+                    inset: false,
+                    color: rgba(palette.shadow).into(),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(16.),
+                    spread_radius: px(0.),
+                }])
+                .when(editor_shown && !animated, |panel| {
+                    panel.h(px(height)).flex_none()
+                })
+                .when(animated, |panel| panel.flex_1().min_h(px(0.)))
+                .when(!editor_shown && !animated, |pane| {
+                    pane.flex_1().min_h(px(0.)).mt(px(margin))
+                })
+                .child(header)
+                .children(
+                    self.error
+                        .clone()
+                        .map(|error| div().text_color(rgb(palette.warning)).child(error)),
                 )
-            }))
-            .when(editor_shown && !animated, |panel| {
-                panel.child(self.chat_resize_handle(
-                    palette,
-                    height,
-                    chat_highlighted,
-                    &chat_focus,
-                    cx,
-                ))
-            })
+                .child(
+                    history
+                        .child(self.assistant_status(palette))
+                        .child(div().h(px(16.)).flex_none()),
+                )
+                .children(self.assistant_permission(palette, cx))
+                .children(self.composer.as_ref().map(|composer| {
+                    self.composer_view(
+                        composer,
+                        &previews,
+                        palette,
+                        window,
+                        cx,
+                        entry_write_busy,
+                        idle_busy,
+                    )
+                }))
+                .when(editor_shown && !animated, |panel| {
+                    panel.child(self.chat_resize_handle(
+                        palette,
+                        height,
+                        chat_highlighted,
+                        &chat_focus,
+                        cx,
+                    ))
+                }),
+        )
     }
 }
 
