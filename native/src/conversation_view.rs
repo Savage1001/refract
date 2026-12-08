@@ -2191,6 +2191,10 @@ impl Render for ConversationPane {
             .id("conversation")
             .debug_selector(|| "conversation".into())
             .relative()
+            // As a cached view the root is laid out at the style size
+            // without parent flex stretch; w_full keeps the card filling
+            // the column (it shrink-wraps to content otherwise).
+            .w_full()
             .flex()
             .flex_col()
             .mx(px(margin))
