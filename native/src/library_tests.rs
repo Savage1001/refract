@@ -902,6 +902,20 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
+fn pane_fixture_pdf() -> Vec<u8> {
+    let text = "BT /F1 12 Tf 30 390 Td (Retained text) Tj ET\n";
+    let objects: [String; 6] = [
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{text}endstream", text.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ];
+    crate::pdf_test_fixture::document(&objects)
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
 fn pane_fixture_compile(
     projects: &std::path::Path,
     project: &Project,
@@ -910,7 +924,7 @@ fn pane_fixture_compile(
 ) -> io::Result<refract_native::tex::BuildResult> {
     let pdf = projects.join(&project.id).join(".refract-build/main.pdf");
     fs::create_dir_all(pdf.parent().unwrap())?;
-    fs::write(&pdf, b"%PDF-fixture\n")?;
+    fs::write(&pdf, pane_fixture_pdf())?;
     Ok(refract_native::tex::BuildResult {
         cached: false,
         arguments: Vec::new(),
@@ -1000,4 +1014,57 @@ fn pane_notifications_skip_sibling_renders(cx: &mut TestAppContext) {
         "conversation must skip preview render modulo one backend follow-up frame: {conversation1} -> {conversation2}"
     );
     let _ = outline2;
+
+    // Steady state: after transient motions expire (the virtual clock
+    // must advance, or disclosure/fade animations request frames
+    // forever) and focus is blurred (caret blink also requests frames),
+    // an idle refresh re-renders each cached pane at most once: the
+    // backend's paint-phase opacity prediction schedules one follow-up
+    // frame per fresh paint, and that frame runs with `refreshing` set,
+    // busting sibling caches exactly once (gpui-pre view.rs
+    // prepaint_view/paint_view). The outline is uncached and always
+    // re-renders on a window draw, so it is excluded here.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.update(|window, app| window.blur(app));
+    cx.refresh().unwrap();
+    cx.refresh().unwrap();
+    let (_, conversation3, preview3) = counts(cx);
+    cx.refresh().unwrap();
+    let (_, conversation4, preview4) = counts(cx);
+    assert!(
+        conversation4 <= conversation3 + 1,
+        "conversation must skip idle frames modulo one backend follow-up: {conversation3} -> {conversation4}"
+    );
+    assert!(
+        preview4 <= preview3 + 1,
+        "preview must skip idle frames modulo one backend follow-up: {preview3} -> {preview4}"
+    );
+
+    // Scrolling the PDF re-renders the preview (backend notifies the
+    // viewport on offset change) and leaves the conversation cached apart
+    // from the same bounded follow-up frame.
+    let page_bounds = cx.debug_bounds("pdf-page-0").unwrap();
+    let page = page_bounds.center();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: page,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-300.))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.refresh().unwrap();
+    let (_, conversation5, preview5) = counts(cx);
+    assert!(
+        cx.debug_bounds("pdf-page-0").unwrap().top() < page_bounds.top(),
+        "scroll event should move the PDF page up"
+    );
+    assert!(
+        preview5 > preview4,
+        "preview should re-render on scroll: {preview4} -> {preview5}"
+    );
+    assert!(
+        conversation5 <= conversation4 + 1,
+        "conversation must skip PDF scroll modulo one follow-up frame: {conversation4} -> {conversation5}"
+    );
 }

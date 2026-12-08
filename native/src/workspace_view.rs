@@ -150,15 +150,21 @@ impl Library {
                             // busts the cache explicitly.
                             let conversation = &selection.conversation;
                             let props = conversation.read(cx);
+                            let entry_busy = self.entry_write_task.is_some();
+                            let idle_busy = self.busy(WriteLane::PROJECT_IDLE);
                             let changed = props.editor_shown.get() != visible.editor
                                 || props.animated.get() != pane_slide.is_some()
                                 || props.messages_opacity.get()
-                                    != opacity.for_surface(Surface::ChatMessages);
+                                    != opacity.for_surface(Surface::ChatMessages)
+                                || props.entry_write_busy.get() != entry_busy
+                                || props.idle_busy.get() != idle_busy;
                             props.editor_shown.set(visible.editor);
                             props.animated.set(pane_slide.is_some());
                             props
                                 .messages_opacity
                                 .set(opacity.for_surface(Surface::ChatMessages));
+                            props.entry_write_busy.set(entry_busy);
+                            props.idle_busy.set(idle_busy);
                             if changed {
                                 gpui::App::notify(cx, conversation.entity_id());
                             }

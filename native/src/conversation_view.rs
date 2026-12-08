@@ -94,6 +94,12 @@ pub(super) struct ConversationPane {
     pub(super) editor_shown: Cell<bool>,
     pub(super) animated: Cell<bool>,
     pub(super) messages_opacity: Cell<Option<f32>>,
+    /// Library write-lane state for the composer controls, set by the
+    /// parent render alongside the slide props (a Library-only write
+    /// start/finish must bust the cached pane or the composer enables
+    /// stale).
+    pub(super) entry_write_busy: Cell<bool>,
+    pub(super) idle_busy: Cell<bool>,
     /// Renders of this pane; lets tests prove pane-local notifications.
     pub(super) render_count: usize,
 }
@@ -1955,39 +1961,39 @@ impl Render for ConversationPane {
                     )
                 })
             });
-        let (height, messages_focus, entry_write_busy, idle_busy, chat_highlighted, chat_focus) =
-            self.owner
-                .as_ref()
-                .and_then(|owner| {
-                    owner
-                        .read_with(cx, |library, _| {
-                            let selection = library.selection.as_ref();
-                            let viewport = window.viewport_size();
-                            let height = selection
-                                .map(|_| {
-                                    library.workspace_layout.chat_height(
-                                        f32::from(viewport.width),
-                                        f32::from(viewport.height),
-                                        has_messages,
-                                    )
-                                })
-                                .unwrap_or(0.);
-                            let messages_focus = selection.map(|selection| {
-                                selection.workspace_motion.chat_messages_focus.clone()
-                            });
-                            let chat_focus = library.chat_resize_focus.clone();
-                            (
-                                height,
-                                messages_focus,
-                                library.entry_write_task.is_some(),
-                                library.busy(WriteLane::PROJECT_IDLE),
-                                library.chat_divider_highlighted(window),
-                                chat_focus,
-                            )
-                        })
-                        .ok()
-                })
-                .unwrap_or((0., None, false, false, false, cx.focus_handle()));
+        let (height, messages_focus, chat_highlighted, chat_focus) = self
+            .owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| {
+                        let selection = library.selection.as_ref();
+                        let viewport = window.viewport_size();
+                        let height = selection
+                            .map(|_| {
+                                library.workspace_layout.chat_height(
+                                    f32::from(viewport.width),
+                                    f32::from(viewport.height),
+                                    has_messages,
+                                )
+                            })
+                            .unwrap_or(0.);
+                        let messages_focus = selection.map(|selection| {
+                            selection.workspace_motion.chat_messages_focus.clone()
+                        });
+                        let chat_focus = library.chat_resize_focus.clone();
+                        (
+                            height,
+                            messages_focus,
+                            library.chat_divider_highlighted(window),
+                            chat_focus,
+                        )
+                    })
+                    .ok()
+            })
+            .unwrap_or((0., None, false, cx.focus_handle()));
+        let entry_write_busy = self.entry_write_busy.get();
+        let idle_busy = self.idle_busy.get();
         let pending = self.running.as_ref().and_then(RunningTurn::pending_message);
         let viewport = window.viewport_size();
         let (width, viewport_height) = (f32::from(viewport.width), f32::from(viewport.height));

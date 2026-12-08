@@ -427,6 +427,12 @@ impl PdfViewport {
                                 preview.document = Some(document);
                                 preview.committed_document_generation = document_generation;
                                 preview.links = links;
+                                // Page count (and possibly the clamped current
+                                // page) changed: the toolbar lives in the
+                                // Library tree, so ping it explicitly.
+                                if let Some(owner) = &preview.owner {
+                                    let _ = owner.update(cx, |_library, cx| cx.notify());
+                                }
                             }
                         }
                         PdfUpdate::Page(request, frame)
@@ -528,25 +534,6 @@ impl PdfViewport {
         let sequence = self.owner_project_sequence(cx);
         self.start_frame(window, cx, visible, sidebar_moving, sequence);
         if viewport_changed || self.visible != before_visible {
-            cx.notify();
-        }
-    }
-
-    /// Scroll-offset changes while the subtree is cached: cached prepaint
-    /// reuse skips the measurement prepaint, so the visible range is
-    /// refreshed from the scroll listener instead. Within-page scrolling
-    /// replays the cached subtree with the new offset and does not
-    /// re-render; crossing into a new visible range does.
-    fn scroll_scrolled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before = (self.page, self.zoom.percentage());
-        let before_visible = self.visible.clone();
-        self.update_visible(window);
-        self.notify_owner_toolbar_changed(before, cx);
-        let visible = self.owner_visible(window, cx);
-        let sidebar_moving = self.owner_sidebar_moving(cx);
-        let sequence = self.owner_project_sequence(cx);
-        self.start_frame(window, cx, visible, sidebar_moving, sequence);
-        if self.visible != before_visible {
             cx.notify();
         }
     }
@@ -1029,9 +1016,6 @@ impl PdfViewport {
                             .min_h(px(0.))
                             .overflow_scroll()
                             .track_scroll(&self.scroll)
-                            .on_scroll(cx.listener(|preview, _, window, cx| {
-                                preview.scroll_scrolled(window, cx)
-                            }))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|preview, _, _, cx| preview.finish_selection(cx)),
