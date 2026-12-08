@@ -207,7 +207,7 @@ struct Library {
     editor_find: EditorFind,
     editor_views: EditorViews,
     commands: Commands,
-    outline: OutlinePane,
+    outline: Entity<OutlinePane>,
     comments_task: Option<Task<()>>,
     comment_write_task: Option<Task<()>>,
     comment_drafts: HashMap<String, CommentDrafts>,
@@ -215,9 +215,6 @@ struct Library {
     toasts: Vec<Toast>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
-    pdf_document_task: Option<Task<()>>,
-    pdf_page_tasks: HashMap<u32, pdf_view::PdfPageTask>,
-    pdf_text_tasks: HashMap<u32, pdf_view::PdfTextTask>,
     sync_task: Option<RunningSync>,
     #[cfg(all(test, feature = "ui-tests"))]
     test_compiler: Option<compile_view::Compiler>,
@@ -267,7 +264,7 @@ struct Selection {
     sidebar_slide: Cell<Option<SidebarSlide>>,
     entry_action_focus: Option<(ProjectFilePath, FocusHandle)>,
     file_search: FileSearch,
-    conversation: ConversationPane,
+    conversation: Entity<ConversationPane>,
     file: Option<ProjectFilePath>,
     asset_preview: Option<AssetPreview>,
     tabs: Vec<FileTab>,
@@ -410,7 +407,9 @@ impl Library {
             };
             let _ = library.update_in(cx, |library, window, cx| {
                 library.catalog.reload_preferences(window, cx);
-                library.outline.reload_height();
+                library
+                    .outline
+                    .update(cx, |outline, _| outline.reload_height());
                 library.workspace_layout.panes =
                     PaneVisibility::read(&library.profile.workspace_layout_file());
                 library.set_projects(projects, window, cx);
@@ -459,7 +458,7 @@ impl Library {
             });
         });
         cx.observe_window_bounds(window, |view, window, cx| {
-            view.sync_pdf_visibility(window);
+            view.sync_pdf_visibility(window, cx);
             cx.notify();
         })
         .detach();
@@ -485,7 +484,9 @@ impl Library {
             cx.notify();
         })
         .detach();
-        let outline = OutlinePane::new(&projects_dir, cx);
+        let outline_owner = cx.weak_entity();
+        let outline_dir = projects_dir.clone();
+        let outline = cx.new(move |cx| OutlinePane::new(&outline_dir, outline_owner.clone(), cx));
         let project_query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search")
@@ -549,9 +550,6 @@ impl Library {
             toasts: Vec::new(),
             save_queue: VecDeque::new(),
             build_task: None,
-            pdf_document_task: None,
-            pdf_page_tasks: HashMap::new(),
-            pdf_text_tasks: HashMap::new(),
             sync_task: None,
             #[cfg(all(test, feature = "ui-tests"))]
             test_compiler: None,
@@ -599,7 +597,9 @@ impl Library {
             .unwrap_or_else(|| ProjectFilePath::new("main.tex").expect("valid fallback root"));
         if let Some(selection) = &mut self.selection {
             selection.file_thumbnails.clear(window);
-            selection.conversation.clear_thumbnails(window);
+            selection
+                .conversation
+                .update(cx, |pane, _| pane.clear_thumbnails(window));
         }
         let file_order = if let Some(pending) = self.pending_file_orders.remove(&project.id) {
             if pending.retry().is_err() {
@@ -630,7 +630,10 @@ impl Library {
             sidebar_slide: Cell::default(),
             entry_action_focus: None,
             file_search: FileSearch::new(window, cx),
-            conversation: ConversationPane::default(),
+            conversation: {
+                let owner = cx.weak_entity();
+                cx.new(move |_| ConversationPane::new(owner))
+            },
             file: None,
             asset_preview: None,
             tabs: Vec::new(),
@@ -651,7 +654,7 @@ impl Library {
             pending_comment: None,
             pending_source_jump: None,
             comment_status: None,
-            build: WorkspaceBuild::new(),
+            build: WorkspaceBuild::new(cx),
         });
         let path = self.projects_dir.clone();
         let load = cx.background_executor().spawn(async move {
@@ -716,7 +719,7 @@ impl Library {
             cx.notify();
             return;
         }
-        self.outline.clear(window);
+        self.outline.update(cx, |outline, _| outline.clear(window));
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         let opened_file = file.clone();
@@ -867,7 +870,7 @@ impl Library {
                 self.preview_task = None;
                 self.editor_find.hide(cx);
                 self.commands.close();
-                self.outline.clear(window);
+                self.outline.update(cx, |outline, _| outline.clear(window));
                 if let Some(asset) = selection.asset_preview.take() {
                     asset.release(window);
                 }
@@ -905,18 +908,23 @@ impl Library {
         self.preview_task = None;
         self.editor_find.hide(cx);
         self.commands.close();
-        self.outline.clear(window);
+        self.outline.update(cx, |outline, _| outline.clear(window));
         self.comments_task = None;
         if let Some(mut previous) = self.selection.take() {
             previous.file_thumbnails.clear(window);
-            previous.conversation.clear_thumbnails(window);
+            previous
+                .conversation
+                .update(cx, |pane, _| pane.clear_thumbnails(window));
             for tab in previous.tabs.drain(..) {
                 if let Some(Ok(editor)) = tab.editor {
                     self.editor_views
                         .remember(&previous.project.id, tab.path, editor, cx);
                 }
             }
-            previous.build.preview.release(window);
+            previous
+                .build
+                .preview
+                .update(cx, |preview, _| preview.release(window));
             // Drop the PDF backend's cached parse before the retained
             // snapshot itself is released with `previous`.
             pdf_view::forget_cached_pdf();
@@ -977,7 +985,7 @@ impl Library {
         if !expanded && focus.children.contains_focused(window, cx) {
             window.focus(&focus.trigger, cx);
         }
-        let scroll_bounds = self.outline.file_scroll.bounds();
+        let scroll_bounds = self.outline.read(cx).file_scroll.bounds();
         let limit = (scroll_bounds.bottom() - row_bottom).max(px(0.));
         let extent = if row_bottom > scroll_bounds.top()
             && let Some(Ok(entries)) = &selection.tree
@@ -1099,7 +1107,7 @@ impl Library {
                     let mut reload_source = None;
                     match result {
                         Ok(Some(restored)) => {
-                            selection.build.invalidate();
+                            selection.build.invalidate(cx);
                             selection.restore_error = restored.comment_warning.map(|error| format!("Project restored. Comment anchors could not be updated. {error}"));
                             selection.retained_restore_stages |= restored.cleanup_pending != 0;
                             selection.project = restored.project;
@@ -1120,7 +1128,7 @@ impl Library {
                                 selection.expanded_folders.extend(path.ancestors());
                             }
                         }
-                        Ok(None) => selection.build.invalidate(),
+                        Ok(None) => selection.build.invalidate(cx),
                         Err(error) => selection.restore_error = Some(format!("{action} failed. {error}")),
                     }
                     if let Some(file) = file {
@@ -1200,7 +1208,7 @@ impl Library {
                         })
             })
         {
-            selection.build.invalidate();
+            selection.build.invalidate(cx);
             self.interrupt_build_for_write();
         }
         // Queue the path so later edits can share one write of the latest document.
@@ -1930,7 +1938,7 @@ impl Render for Library {
                 root.child(self.toast_layer(window, palette, cx))
             })
             .children(self.entry_menu_layer(palette, cx))
-            .children(self.model_menu_layer(window))
+            .children(self.model_menu_layer(window, cx))
             .when(self.settings.dialog_open(), |root| {
                 root.child(div().absolute().inset_0().bg(gpui::rgba(0x00000066)))
             });

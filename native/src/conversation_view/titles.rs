@@ -173,10 +173,11 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = &mut self.selection else {
+        let Some(project) = &self.selection else {
             return;
         };
-        let pane = &mut project.conversation;
+        let pane_entity = project.conversation.clone();
+        let pane = pane_entity.read(cx);
         if pane.title_jobs.contains_key(&id) {
             return;
         }
@@ -189,21 +190,19 @@ impl Library {
                 .and_then(|rows| rows.iter().find(|row| row.summary.id == id))
                 .and_then(|row| row.summary.provider)
         };
-        let Some(model) = selection(
-            &self.projects_dir,
-            &pane.providers,
-            fallback,
-            cx,
-            &pane.models,
-        ) else {
+        let providers = pane.providers.clone();
+        let models = pane.models.clone();
+        let Some(model) = selection(&self.projects_dir, &providers, fallback, cx, &models) else {
             if !automatic {
-                pane.error =
-                    Some("Choose an available chat title model in homepage Settings.".into());
+                pane_entity.update(cx, |pane, _| {
+                    pane.error =
+                        Some("Choose an available chat title model in homepage Settings.".into());
+                });
                 cx.notify();
             }
             return;
         };
-        pane.error = None;
+        pane_entity.update(cx, |pane, _| pane.error = None);
         let projects = self.projects_dir.clone();
         let project = project.project.clone();
         let sequence = self.project_open_sequence;
@@ -232,6 +231,7 @@ impl Library {
                     let renaming = library.selection.as_ref().is_some_and(|selection| {
                         selection
                             .conversation
+                            .read(cx)
                             .draft
                             .as_ref()
                             .is_some_and(|draft| draft.id == target)
@@ -243,10 +243,13 @@ impl Library {
                     {
                         return true;
                     }
-                    let Some(selection) = &mut library.selection else {
+                    let Some(selection) = &library.selection else {
                         return false;
                     };
-                    selection.conversation.title_jobs.remove(&target);
+                    let pane_entity = selection.conversation.clone();
+                    pane_entity.update(cx, |pane, _| {
+                        pane.title_jobs.remove(&target);
+                    });
                     match result.take().expect("one title result") {
                         Ok(Some(title)) => library.change_conversation(
                             Change::Generated {
@@ -258,8 +261,10 @@ impl Library {
                             cx,
                         ),
                         Err(error) if !automatic => {
-                            selection.conversation.error =
-                                Some(format!("Couldn’t regenerate the chat title. {error}"));
+                            pane_entity.update(cx, |pane, _| {
+                                pane.error =
+                                    Some(format!("Couldn’t regenerate the chat title. {error}"));
+                            });
                         }
                         _ => {}
                     }
@@ -271,12 +276,8 @@ impl Library {
                 executor.timer(Duration::from_millis(100)).await;
             }
         });
-        self.selection
-            .as_mut()
-            .unwrap()
-            .conversation
-            .title_jobs
-            .insert(
+        pane_entity.update(cx, |pane, _| {
+            pane.title_jobs.insert(
                 id,
                 TitleJob {
                     started_at: Instant::now(),
@@ -284,6 +285,7 @@ impl Library {
                     cancel,
                 },
             );
+        });
         cx.notify();
     }
 }

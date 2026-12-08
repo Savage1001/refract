@@ -59,7 +59,7 @@ impl Library {
             return;
         };
         let thumbnails = &mut selection.file_thumbnails;
-        if selection.conversation.sidebar_open || !std::mem::take(&mut thumbnails.dirty) {
+        if selection.conversation.read(cx).sidebar_open || !std::mem::take(&mut thumbnails.dirty) {
             return;
         }
         let Some(Ok(tree)) = &selection.tree else {

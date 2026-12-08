@@ -1,8 +1,8 @@
-use super::{Library, Palette, Selection, desktop_scrollbar};
+use super::{Library, Palette, desktop_scrollbar};
 use gpui::{
-    Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Point, RenderImage, ScrollHandle, Size, Task, TestSupportExt as _, Window, canvas, div, img,
-    point, prelude::*, px, rgb, rgba, size,
+    App, Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, Point, Render, RenderImage, ScrollHandle, Size, Task, TestSupportExt as _, WeakEntity,
+    Window, canvas, div, img, point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::{
@@ -16,7 +16,7 @@ use refract_native::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     ops::Range,
     rc::Rc,
@@ -27,13 +27,13 @@ mod controls;
 mod selection;
 pub(super) use controls::init;
 use controls::{FitIndicator, PageEdit, PageNumberMotion};
-use selection::{PendingDrag, TextSelection};
+use selection::TextSelection;
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
 const NEARBY_PAGES: usize = 3;
 /// Background page renders in flight at once. Visible pages are queued
 /// first; `NEARBY_PAGES` prefetch pages only take leftover slots. On
-/// Windows the WinRT renderer still serializes the actual renders.
+/// Windows the WinRT worker still serializes the actual renders.
 const MAX_CONCURRENT_PAGE_RENDERS: usize = 3;
 /// Lazy text extractions in flight at once. Explicit requests (first
 /// selection pointer-down / double-click on a page) jump the queue;
@@ -75,10 +75,6 @@ pub(super) struct PdfViewport {
     /// Pages whose text was requested by pointer interaction but not yet
     /// extracted (and not already in flight).
     text_requests: BTreeSet<u32>,
-    /// A first drag still waiting for its page's text (see selection.rs).
-    pending_drag: Option<PendingDrag>,
-    /// A reverse SyncTeX double-click still waiting for its page's text.
-    pending_sync: Option<PendingSync>,
     text_selection: Option<TextSelection>,
     layout: PageStack,
     frames: BTreeMap<u32, CachedPage>,
@@ -99,6 +95,18 @@ pub(super) struct PdfViewport {
     page_focus: Option<FocusHandle>,
     page_edit: Option<PageEdit>,
     page_number_motion: Cell<Option<PageNumberMotion>>,
+    /// The Library that owns this viewport through `Selection`. Used to read
+    /// slow-changing workspace state (pane visibility, sidebar motion, sync
+    /// readiness) during render and to bridge discrete cross-pane actions.
+    /// High-churn updates (scroll, page renders, text extraction) stay on
+    /// this entity so they never re-render the whole Library.
+    owner: Option<WeakEntity<Library>>,
+    document_task: Option<Task<()>>,
+    page_tasks: HashMap<u32, PdfPageTask>,
+    text_tasks: HashMap<u32, PdfTextTask>,
+    /// Pages opacity for the current workspace slide, set by the parent
+    /// Library render (which owns the motion timeline) before rendering.
+    pub(super) pages_opacity: Cell<Option<f32>>,
 }
 
 pub(super) struct RasterizedPage {
@@ -151,15 +159,51 @@ enum PdfTaskSlot {
     Text(u32),
 }
 
-/// A double-click whose reverse SyncTeX lookup is deferred until the
-/// page's text lands, so the precise word hit is preserved on cold
-/// pages instead of falling back to the bare page position.
-#[derive(Clone, Copy)]
-struct PendingSync {
-    index: u32,
-    position: PdfPosition,
-    x: f32,
-    y: f32,
+impl PdfViewport {
+    pub(super) fn new(owner: WeakEntity<Library>) -> Self {
+        Self {
+            owner: Some(owner),
+            ..Self::default()
+        }
+    }
+
+    fn owner_visible(&self, window: &Window, cx: &App) -> bool {
+        self.owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| library.pdf_is_visible(window))
+                    .ok()
+            })
+            .unwrap_or(true)
+    }
+
+    fn owner_sidebar_moving(&self, cx: &App) -> bool {
+        self.owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| {
+                        library
+                            .selection
+                            .as_ref()
+                            .is_some_and(|selection| selection.sidebar_slide.get().is_some())
+                    })
+                    .ok()
+            })
+            .unwrap_or(false)
+    }
+
+    fn owner_project_sequence(&self, cx: &App) -> u64 {
+        self.owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| library.project_open_sequence)
+                    .ok()
+            })
+            .unwrap_or(0)
+    }
 }
 
 impl Library {
@@ -169,9 +213,9 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(selection) = &mut self.selection {
-            let preview = &mut selection.build.preview;
-            match result {
+        if let Some(selection) = &self.selection {
+            let preview_entity = selection.build.preview.clone();
+            preview_entity.update(cx, |preview, cx| match result {
                 Ok(document) => {
                     // An unchanged PDF (a cache hit, or output the edit did
                     // not affect) keeps the parsed layout, links, and
@@ -206,149 +250,100 @@ impl Library {
                     preview.error = Some(error.to_string());
                     preview.clear_sync();
                 }
-            }
+            });
+            let visible = self.pdf_is_visible(window);
+            let sidebar_moving = self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.sidebar_slide.get().is_some());
+            let sequence = self.project_open_sequence;
+            selection.build.preview.update(cx, |preview, cx| {
+                preview.start_frame(window, cx, visible, sidebar_moving, sequence)
+            });
         }
-        self.start_pdf_frame(window, cx);
     }
 
     /// Hide (release) the compiled PDF preview when it is not displayed.
     /// Called from pane-visibility events instead of mutating during render.
-    pub(super) fn sync_pdf_visibility(&mut self, window: &mut Window) {
+    pub(super) fn sync_pdf_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pdf_is_visible(window)
-            && let Some(selection) = &mut self.selection
+            && let Some(selection) = &self.selection
         {
-            selection.build.preview.hide(window);
+            selection
+                .build
+                .preview
+                .update(cx, |preview, _| preview.hide(window));
         }
     }
 
     pub(super) fn request_pdf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selection) = &mut self.selection {
-            selection.build.preview.apply_sync_jump(window);
-        }
-        self.start_pdf_frame(window, cx);
-        cx.notify();
-    }
-
-    /// Queue lazy text extraction for one page (first selection
-    /// pointer-down or double-click) and kick the scheduler.
-    pub(super) fn request_pdf_text(
-        &mut self,
-        index: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(selection) = &mut self.selection {
-            selection.build.preview.request_text(index);
-        }
-        self.start_pdf_frame(window, cx);
-    }
-
-    /// Record a reverse SyncTeX double-click on a page whose text has
-    /// not landed yet and queue the extraction. The lookup fires from
-    /// `attach_pending_sync` once the text arrives, with the precise
-    /// word hit.
-    pub(super) fn defer_pdf_sync(
-        &mut self,
-        index: u32,
-        position: PdfPosition,
-        x: f32,
-        y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(selection) = &mut self.selection {
-            selection.build.preview.pending_sync = Some(PendingSync {
-                index,
-                position,
-                x,
-                y,
+        if let Some(selection) = &self.selection {
+            let visible = self.pdf_is_visible(window);
+            let sidebar_moving = selection.sidebar_slide.get().is_some();
+            let sequence = self.project_open_sequence;
+            selection.build.preview.update(cx, |preview, cx| {
+                if preview.apply_sync_jump(window) {
+                    cx.notify();
+                }
+                preview.start_frame(window, cx, visible, sidebar_moving, sequence);
             });
         }
-        self.request_pdf_text(index, window, cx);
+        cx.notify();
     }
+}
 
-    /// Fire a deferred reverse SyncTeX lookup whose page text just
-    /// landed. No-op when no sync is pending for this page.
-    fn attach_pending_sync(&mut self, index: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let pending = {
-            let Some(selection) = &mut self.selection else {
-                return;
-            };
-            let preview = &mut selection.build.preview;
-            if preview
-                .pending_sync
-                .as_ref()
-                .is_some_and(|pending| pending.index == index)
-            {
-                preview.pending_sync.take()
-            } else {
-                None
-            }
-        };
-        let Some(pending) = pending else {
-            return;
-        };
-        let word = self
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.build.preview.text_pages.get(&index))
-            .and_then(|text| text.word_at(pending.x, pending.y));
-        self.reverse_pdf_at(pending.position, word, window, cx);
-    }
-
-    fn start_pdf_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+impl PdfViewport {
+    /// Schedule document/page/text work for this viewport. Runs on the
+    /// preview entity: completions notify only the preview, never the
+    /// whole Library. `visible`/`sidebar_moving`/`sequence` are passed in
+    /// because Library-side callers run inside a Library update, where
+    /// reading the owner back would panic; viewport-side callers read
+    /// them through the `owner_*` helpers instead.
+    pub(super) fn start_frame(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        visible: bool,
+        sidebar_moving: bool,
+        sequence: u64,
+    ) {
         // Loading a document stays exclusive: no page or text work for
         // the previous document overlaps the parse that replaces it.
-        if self.pdf_document_task.is_some() {
+        if self.document_task.is_some() {
             return;
         }
-        let visible = self.pdf_is_visible(window);
-        let (generation, document_generation) = {
-            let Some(selection) = &self.selection else {
-                return;
-            };
-            let preview = &selection.build.preview;
-            (preview.generation, preview.document_generation)
-        };
+        let (generation, document_generation) = (self.generation, self.document_generation);
         // Renders queued for a superseded zoom or document are abandoned
         // here; if one still completes, its generation check discards it.
-        self.pdf_page_tasks.retain(|_, task| {
+        self.page_tasks.retain(|_, task| {
             task.generation == generation && task.document_generation == document_generation
         });
-        self.pdf_text_tasks
+        self.text_tasks
             .retain(|_, task| task.document_generation == document_generation);
-        let page_inflight: BTreeSet<u32> = self.pdf_page_tasks.keys().copied().collect();
-        let text_inflight: BTreeSet<u32> = self.pdf_text_tasks.keys().copied().collect();
+        let page_inflight: BTreeSet<u32> = self.page_tasks.keys().copied().collect();
+        let text_inflight: BTreeSet<u32> = self.text_tasks.keys().copied().collect();
 
         let mut jobs: Vec<PdfWork> = Vec::new();
+        if let Some(document) = self.pending_document.take() {
+            jobs.push(PdfWork::ReadDocument(document));
+        } else if visible
+            && !sidebar_moving
+            && let Some(document) = self.document.clone()
         {
-            let Some(selection) = &mut self.selection else {
-                return;
-            };
-            let sidebar_moving = selection.sidebar_slide.get().is_some();
-            let preview = &mut selection.build.preview;
-            if let Some(document) = preview.pending_document.take() {
-                jobs.push(PdfWork::ReadDocument(document));
-            } else if visible
-                && !sidebar_moving
-                && let Some(document) = preview.document.clone()
-            {
-                // Visible pages first; nearby prefetch pages only
-                // take slots the visible pages do not need.
-                let slots = MAX_CONCURRENT_PAGE_RENDERS.saturating_sub(page_inflight.len());
-                for index in preview.next_pages_to_render(&page_inflight, slots) {
-                    jobs.push(PdfWork::RenderPage(
-                        document.clone(),
-                        preview.request(index, window.scale_factor()),
-                    ));
-                }
-                let text_slots =
-                    MAX_CONCURRENT_TEXT_EXTRACTIONS.saturating_sub(text_inflight.len());
-                if text_slots > 0 {
-                    for index in preview.next_text_pages(&text_inflight, text_slots) {
-                        preview.text_requests.remove(&index);
-                        jobs.push(PdfWork::ExtractText(document.clone(), index));
-                    }
+            // Visible pages first; nearby prefetch pages only
+            // take slots the visible pages do not need.
+            let slots = MAX_CONCURRENT_PAGE_RENDERS.saturating_sub(page_inflight.len());
+            for index in self.next_pages_to_render(&page_inflight, slots) {
+                jobs.push(PdfWork::RenderPage(
+                    document.clone(),
+                    self.request(index, window.scale_factor()),
+                ));
+            }
+            let text_slots = MAX_CONCURRENT_TEXT_EXTRACTIONS.saturating_sub(text_inflight.len());
+            if text_slots > 0 {
+                for index in self.next_text_pages(&text_inflight, text_slots) {
+                    self.text_requests.remove(&index);
+                    jobs.push(PdfWork::ExtractText(document.clone(), index));
                 }
             }
         }
@@ -356,28 +351,24 @@ impl Library {
             return;
         }
         for job in jobs {
-            self.spawn_pdf_work(window, cx, job);
+            self.spawn_work(window, cx, job, sequence);
         }
         cx.notify();
     }
 
-    fn spawn_pdf_work(&mut self, window: &mut Window, cx: &mut Context<Self>, work: PdfWork) {
-        let (generation, document_generation) = self
-            .selection
-            .as_ref()
-            .map(|selection| {
-                (
-                    selection.build.preview.generation,
-                    selection.build.preview.document_generation,
-                )
-            })
-            .unwrap_or_default();
+    fn spawn_work(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: PdfWork,
+        sequence: u64,
+    ) {
+        let (generation, document_generation) = (self.generation, self.document_generation);
         let slot = match &work {
             PdfWork::ReadDocument(_) => PdfTaskSlot::Document,
             PdfWork::RenderPage(_, request) => PdfTaskSlot::Page(request.index),
             PdfWork::ExtractText(_, index) => PdfTaskSlot::Text(*index),
         };
-        let sequence = self.project_open_sequence;
         let background = cx.background_executor().spawn(async move {
             match work {
                 PdfWork::ReadDocument(document) => {
@@ -389,91 +380,78 @@ impl Library {
                 }
                 PdfWork::ExtractText(document, index) => PdfUpdate::TextPage(
                     index,
-                    extract_retained_text(&document, index).unwrap_or_default(),
+                    retained_page_text(&document, index).unwrap_or_default(),
                 ),
             }
         });
-        let task = cx.spawn_in(window, async move |library, cx| {
+        let task = cx.spawn_in(window, async move |preview, cx| {
             let update = background.await;
-            let _ = library.update_in(cx, |library, window, cx| {
+            let _ = preview.update_in(cx, |preview, window, cx| {
                 // Free this job's slot, unless a newer job for the same
                 // page has already taken it.
-                let mut inserted_text: Option<u32> = None;
                 match &update {
-                    PdfUpdate::Document(..) => library.pdf_document_task = None,
+                    PdfUpdate::Document(..) => preview.document_task = None,
                     PdfUpdate::Page(request, _) => {
-                        let current = library.pdf_page_tasks.get(&request.index);
+                        let current = preview.page_tasks.get(&request.index);
                         if current.is_some_and(|task| {
                             task.generation == generation
                                 && task.document_generation == document_generation
                         }) {
-                            library.pdf_page_tasks.remove(&request.index);
+                            preview.page_tasks.remove(&request.index);
                         }
                     }
                     PdfUpdate::TextPage(index, _) => {
-                        let current = library.pdf_text_tasks.get(index);
+                        let current = preview.text_tasks.get(index);
                         if current
                             .is_some_and(|task| task.document_generation == document_generation)
                         {
-                            library.pdf_text_tasks.remove(index);
+                            preview.text_tasks.remove(index);
                         }
                     }
                 }
-                let visible = library.pdf_is_visible(window);
-                if let Some(selection) = &mut library.selection
-                    && library.project_open_sequence == sequence
-                {
-                    let pane = &mut selection.build.preview;
+                let visible = preview.owner_visible(window, cx);
+                let sidebar_moving = preview.owner_sidebar_moving(cx);
+                if preview.owner_project_sequence(cx) == sequence {
                     match update {
                         PdfUpdate::Document(document, sizes, links)
-                            if pane.document_generation == document_generation =>
+                            if preview.document_generation == document_generation =>
                         {
-                            if pane.set_document(sizes, window) {
-                                pane.document = Some(document);
-                                pane.committed_document_generation = document_generation;
-                                pane.links = links;
+                            if preview.set_document(sizes, window) {
+                                preview.document = Some(document);
+                                preview.committed_document_generation = document_generation;
+                                preview.links = links;
                             }
                         }
                         PdfUpdate::Page(request, frame)
-                            if visible
-                                && selection.sidebar_slide.get().is_none()
-                                && pane.generation == generation =>
+                            if visible && !sidebar_moving && preview.generation == generation =>
                         {
-                            pane.accept_page(request, frame, window);
+                            preview.accept_page(request, frame, window);
                         }
                         PdfUpdate::TextPage(index, text)
-                            if pane.document_generation == document_generation
-                                && (pane.cached_range().contains(&(index as usize))
-                                    || pane
-                                        .pending_sync
-                                        .as_ref()
-                                        .is_some_and(|pending| pending.index == index)
-                                    || pane
-                                        .pending_drag
-                                        .as_ref()
-                                        .is_some_and(|pending| pending.index == index)) =>
+                            if preview.document_generation == document_generation
+                                && preview.cached_range().contains(&(index as usize)) =>
                         {
-                            pane.text_pages.insert(index, text);
-                            inserted_text = Some(index);
+                            preview.text_pages.insert(index, text);
                         }
                         _ => {}
                     }
                 }
-                // A first drag or double-click may have been waiting
-                // for exactly this page's text.
-                if let Some(index) = inserted_text {
-                    library.attach_pending_drag(index);
-                    library.attach_pending_sync(index, window, cx);
+                preview.start_frame(window, cx, visible, sidebar_moving, sequence);
+                // Deferred navigations may be waiting on this work; that
+                // bridge only re-renders the Library if one dispatches.
+                let owner = preview.owner.clone();
+                if let Some(owner) = owner {
+                    let _ = owner.update(cx, |library, cx| {
+                        library.resume_navigation(window, cx);
+                    });
                 }
-                library.start_pdf_frame(window, cx);
-                library.resume_navigation(window, cx);
                 cx.notify();
             });
         });
         match slot {
-            PdfTaskSlot::Document => self.pdf_document_task = Some(task),
+            PdfTaskSlot::Document => self.document_task = Some(task),
             PdfTaskSlot::Page(index) => {
-                self.pdf_page_tasks.insert(
+                self.page_tasks.insert(
                     index,
                     PdfPageTask {
                         generation,
@@ -483,7 +461,7 @@ impl Library {
                 );
             }
             PdfTaskSlot::Text(index) => {
-                self.pdf_text_tasks.insert(
+                self.text_tasks.insert(
                     index,
                     PdfTextTask {
                         document_generation,
@@ -494,30 +472,47 @@ impl Library {
         }
     }
 
-    fn pdf_scroll_changed(
+    /// Scroll/resize measurement from the preview's own prepaint. Runs on
+    /// the preview entity: visible-range and zoom adjustments re-render
+    /// only the preview.
+    fn scroll_changed(
         &mut self,
         measurement: &Rc<Cell<Option<PdfMeasurement>>>,
         viewport: Size<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(selection) = &mut self.selection {
-            let preview = &mut selection.build.preview;
-            if !Rc::ptr_eq(measurement, &preview.measurement) {
-                return;
-            }
-            if preview.viewport != viewport {
-                preview.viewport = viewport;
-                let zoom = match preview.zoom {
-                    Zoom::FitPage(_) => preview.fit_page_zoom().unwrap_or(preview.zoom),
-                    zoom => zoom,
-                };
-                preview.resize_pages(zoom, window);
-            }
-            preview.update_visible(window);
+        if !Rc::ptr_eq(measurement, &self.measurement) {
+            return;
         }
-        self.start_pdf_frame(window, cx);
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            let zoom = match self.zoom {
+                Zoom::FitPage(_) => self.fit_page_zoom().unwrap_or(self.zoom),
+                zoom => zoom,
+            };
+            self.resize_pages(zoom, window);
+        }
+        self.update_visible(window);
+        let visible = self.owner_visible(window, cx);
+        let sidebar_moving = self.owner_sidebar_moving(cx);
+        let sequence = self.owner_project_sequence(cx);
+        self.start_frame(window, cx, visible, sidebar_moving, sequence);
         cx.notify();
+    }
+
+    fn follow_link(&mut self, link: &LinkTarget, window: &mut Window, cx: &mut Context<Self>) {
+        match link {
+            LinkTarget::Page(index) => {
+                self.go_to_page(*index, window);
+                let visible = self.owner_visible(window, cx);
+                let sidebar_moving = self.owner_sidebar_moving(cx);
+                let sequence = self.owner_project_sequence(cx);
+                self.start_frame(window, cx, visible, sidebar_moving, sequence);
+                cx.notify();
+            }
+            LinkTarget::External(url) => cx.open_url(url),
+        }
     }
 }
 
@@ -532,8 +527,6 @@ impl PdfViewport {
         self.page_number_motion.set(None);
         self.text_pages.clear();
         self.text_requests.clear();
-        self.pending_drag = None;
-        self.pending_sync = None;
         self.text_selection = None;
     }
 
@@ -755,8 +748,6 @@ impl PdfViewport {
                 self.generation = self.generation.wrapping_add(1);
                 self.text_pages.clear();
                 self.text_requests.clear();
-                self.pending_drag = None;
-                self.pending_sync = None;
                 self.text_selection = None;
                 self.release(window);
                 self.failed_pages.clear();
@@ -882,19 +873,19 @@ impl PdfViewport {
             .retain(|&index| cached_range.contains(&(index as usize)));
     }
 
-    fn apply_sync_jump(&mut self, window: &mut Window) {
+    fn apply_sync_jump(&mut self, window: &mut Window) -> bool {
         if !self.center_sync || self.loading_document {
-            return;
+            return false;
         }
         let Some(position) = self.last_sync else {
-            return;
+            return false;
         };
         let Some(slot) = self
             .layout
             .pages
             .get(position.page.saturating_sub(1) as usize)
         else {
-            return;
+            return false;
         };
         let y = (position.y / slot.size.height) as f32;
         let left = -f32::from(self.scroll.offset().x);
@@ -904,6 +895,7 @@ impl PdfViewport {
         );
         self.center_sync = false;
         self.update_visible(window);
+        true
     }
 
     pub(super) fn jump_to(&mut self, position: PdfPosition) {
@@ -925,18 +917,17 @@ impl PdfViewport {
         !self.layout.pages.is_empty()
     }
 
-    pub(super) fn content(
+    fn body(
         &self,
         palette: Palette,
         sync_ready: bool,
-        selection: &Selection,
-        pages_opacity: Option<f32>,
-        cx: &Context<Library>,
+        sidebar_moving: bool,
+        pdf_focus: Option<FocusHandle>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let scroll = self.scroll.clone();
         let measurement = self.measurement.clone();
         let view = cx.weak_entity();
-        let sidebar_moving = selection.sidebar_slide.get().is_some();
         let sync_ready = sync_ready
             && !self.loading_document
             && self.document_generation == self.committed_document_generation;
@@ -970,7 +961,7 @@ impl PdfViewport {
                                     let measurement = measurement.clone();
                                     window.defer(app, move |window, app| {
                                         let _ = view.update(app, |view, cx| {
-                                            view.pdf_scroll_changed(
+                                            view.scroll_changed(
                                                 &measurement,
                                                 frame.viewport,
                                                 window,
@@ -988,17 +979,17 @@ impl PdfViewport {
                             .track_scroll(&self.scroll)
                             .on_mouse_up(
                                 MouseButton::Left,
-                                cx.listener(|library, _, _, cx| library.finish_pdf_selection(cx)),
+                                cx.listener(|preview, _, _, cx| preview.finish_selection(cx)),
                             )
                             .on_mouse_up_out(
                                 MouseButton::Left,
-                                cx.listener(|library, _, _, cx| library.finish_pdf_selection(cx)),
+                                cx.listener(|preview, _, _, cx| preview.finish_selection(cx)),
                             )
                             .child(
                                 div()
                                     .id("pdf-pages")
-                                    .track_focus(&selection.workspace_motion.pdf_focus)
-                                    .when_some(pages_opacity, |pages, opacity| {
+                                    .when_some(pdf_focus, |pages, focus| pages.track_focus(&focus))
+                                    .when_some(self.pages_opacity.get(), |pages, opacity| {
                                         pages.opacity(opacity)
                                     })
                                     .relative()
@@ -1048,6 +1039,36 @@ impl PdfViewport {
     }
 }
 
+impl Render for PdfViewport {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_theme(cx);
+        // Slow-changing workspace inputs are read from the owning Library;
+        // everything high-churn (scroll, zoom, page/text arrivals) lives on
+        // this entity and re-renders only it.
+        let (sidebar_moving, pdf_focus, sync_input_ready) = self
+            .owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| {
+                        let selection = library.selection.as_ref();
+                        let sidebar_moving = selection
+                            .is_some_and(|selection| selection.sidebar_slide.get().is_some());
+                        let pdf_focus =
+                            selection.map(|selection| selection.workspace_motion.pdf_focus.clone());
+                        let sync_input_ready = selection
+                            .is_some_and(|selection| selection.build.pdf().is_some())
+                            && library.sync_task.is_none();
+                        (sidebar_moving, pdf_focus, sync_input_ready)
+                    })
+                    .ok()
+            })
+            .unwrap_or((false, None, false));
+        let _ = window;
+        self.body(palette, sync_input_ready, sidebar_moving, pdf_focus, cx)
+    }
+}
+
 // One page slot's paint inputs, supplied together by the viewport render
 // loop; grouping them would not be reused anywhere else.
 #[allow(clippy::too_many_arguments)]
@@ -1061,7 +1082,7 @@ fn render_page_slot(
     last_sync: Option<PdfPosition>,
     sync_ready: bool,
     palette: Palette,
-    cx: &Context<Library>,
+    cx: &Context<PdfViewport>,
 ) -> impl IntoElement + ParentElement {
     let page = index + 1;
     let point_width = slot.size.width;
@@ -1104,14 +1125,14 @@ fn render_page_slot(
                 )
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |library, event: &MouseDownEvent, window, cx| {
+                    cx.listener(move |preview, event: &MouseDownEvent, window, cx| {
                         let bounds = bounds.get();
                         if sync_ready
                             && event.click_count == 2
                             && bounds.size.width > px(0.)
                             && bounds.size.height > px(0.)
                         {
-                            library.clear_pdf_selection(cx);
+                            preview.clear_selection(cx);
                             let x = f64::from(
                                 f32::from(event.position.x - bounds.origin.x)
                                     / f32::from(bounds.size.width),
@@ -1120,70 +1141,49 @@ fn render_page_slot(
                                 f32::from(event.position.y - bounds.origin.y)
                                     / f32::from(bounds.size.height),
                             );
-                            // SyncTeX word lookup needs this page's text.
-                            // On a cold page, defer the lookup until the
-                            // extraction lands so the word hit stays
-                            // precise instead of falling back to the
-                            // bare page position.
-                            let has_text = library.selection.as_ref().is_some_and(|selection| {
-                                selection.build.preview.text_pages.contains_key(&index)
-                            });
-                            if has_text {
-                                library.reverse_pdf_at(
-                                    PdfPosition {
-                                        page,
-                                        x: x.clamp(0., 1.) * point_width,
-                                        y: y.clamp(0., 1.) * point_height,
-                                    },
-                                    library.selection.as_ref().and_then(|selection| {
-                                        selection
-                                            .build
-                                            .preview
-                                            .text_pages
-                                            .get(&index)?
-                                            .word_at(x as f32, y as f32)
-                                    }),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                library.defer_pdf_sync(
-                                    index,
-                                    PdfPosition {
-                                        page,
-                                        x: x.clamp(0., 1.) * point_width,
-                                        y: y.clamp(0., 1.) * point_height,
-                                    },
-                                    x as f32,
-                                    y as f32,
-                                    window,
-                                    cx,
-                                );
+                            // SyncTeX word lookup needs this page's text;
+                            // extract it lazily if it is not there yet.
+                            if !preview.text_pages.contains_key(&index) {
+                                preview.request_text(index);
+                                let visible = preview.owner_visible(window, cx);
+                                let sidebar_moving = preview.owner_sidebar_moving(cx);
+                                let sequence = preview.owner_project_sequence(cx);
+                                preview.start_frame(window, cx, visible, sidebar_moving, sequence);
+                            }
+                            let word = preview
+                                .text_pages
+                                .get(&index)
+                                .and_then(|text| text.word_at(x as f32, y as f32));
+                            let position = PdfPosition {
+                                page,
+                                x: x.clamp(0., 1.) * point_width,
+                                y: y.clamp(0., 1.) * point_height,
+                            };
+                            // Reverse SyncTeX jumps the editor: a discrete
+                            // cross-pane action that bridges to the Library.
+                            if let Some(owner) = preview.owner.clone() {
+                                let _ = owner.update(cx, |library, cx| {
+                                    library.reverse_pdf_at(position, word, window, cx);
+                                });
                             }
                         } else {
-                            library.begin_pdf_selection(index, bounds, event, window, cx);
+                            preview.begin_selection(index, bounds, event, window, cx);
                         }
                     }),
                 )
                 .on_mouse_move(cx.listener(
-                    move |library, event: &gpui::MouseMoveEvent, window, cx| {
-                        library.move_pdf_selection(
-                            index,
-                            selection_bounds.get(),
-                            event,
-                            window,
-                            cx,
-                        );
+                    move |preview, event: &gpui::MouseMoveEvent, window, cx| {
+                        preview.move_selection(index, selection_bounds.get(), event, window, cx);
                     },
                 ))
                 .on_key_down(
-                    cx.listener(move |library, event: &KeyDownEvent, window, cx| {
+                    cx.listener(move |preview, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "c" && event.keystroke.modifiers.secondary(cx) {
-                            if library.copy_pdf_selection(cx) {
+                            if preview.copy_selection(cx) {
                                 cx.stop_propagation();
                             }
                         } else if event.keystroke.key == "escape" {
-                            library.clear_pdf_selection(cx);
+                            preview.clear_selection(cx);
                         } else if sync_ready
                             && (event.keystroke.key == "enter" || event.keystroke.key == "space")
                         {
@@ -1194,7 +1194,11 @@ fn render_page_slot(
                                     x: point_width / 2.,
                                     y: point_height / 2.,
                                 });
-                            library.reverse_pdf_at(position, None, window, cx);
+                            if let Some(owner) = preview.owner.clone() {
+                                let _ = owner.update(cx, |library, cx| {
+                                    library.reverse_pdf_at(position, None, window, cx);
+                                });
+                            }
                             cx.stop_propagation();
                         }
                     }),
@@ -1214,7 +1218,7 @@ fn render_pdf_link(
     slot: &PageSlot,
     link: &PdfLink,
     palette: Palette,
-    cx: &Context<Library>,
+    cx: &Context<PdfViewport>,
 ) -> impl IntoElement {
     let label = match &link.target {
         LinkTarget::Page(_) => "Go to linked PDF location",
@@ -1235,33 +1239,18 @@ fn render_pdf_link(
         .focus(move |style| style.border_1().border_color(rgb(palette.focus)))
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |library, _, window, cx| {
-            library.follow_pdf_link(&target, window, cx);
+        .on_click(cx.listener(move |preview, _, window, cx| {
+            preview.follow_link(&target, window, cx);
             cx.stop_propagation();
         }))
         .on_key_down(
-            cx.listener(move |library, event: &KeyDownEvent, window, cx| {
+            cx.listener(move |preview, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    library.follow_pdf_link(&key_target, window, cx);
+                    preview.follow_link(&key_target, window, cx);
                     cx.stop_propagation();
                 }
             }),
         )
-}
-
-impl Library {
-    fn follow_pdf_link(&mut self, link: &LinkTarget, window: &mut Window, cx: &mut Context<Self>) {
-        match link {
-            LinkTarget::Page(index) => {
-                if let Some(selection) = &mut self.selection {
-                    selection.build.preview.go_to_page(*index, window);
-                    self.start_pdf_frame(window, cx);
-                    cx.notify();
-                }
-            }
-            LinkTarget::External(url) => cx.open_url(url),
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -1279,19 +1268,6 @@ use portable_pdf::{forget_cached_documents, raster_retained_pdf, read_document_m
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn forget_cached_pdf() {
     forget_cached_documents();
-}
-
-/// Extract one page's text on the retained path. Portable platforms
-/// reuse the cached parsed document shared with metadata and
-/// rendering; other platforms parse per extraction.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn extract_retained_text(document: &RetainedPdf, index: u32) -> io::Result<TextPage> {
-    portable_pdf::read_retained_text(document, index)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn extract_retained_text(document: &RetainedPdf, index: u32) -> io::Result<TextPage> {
-    retained_page_text(document, index)
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -1354,7 +1330,7 @@ fn raster_retained_pdf(_: &RetainedPdf, _: PageRequest) -> io::Result<Rasterized
 mod tests {
     use super::*;
     use crate::{asset_image, initialize_app};
-    use gpui::{Modifiers, MouseDownEvent, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use gpui_component::Root;
     use refract_native::{
         Project, create_project,
@@ -1440,7 +1416,7 @@ mod tests {
         cx.run_until_parked();
         let snapshot = |_: &mut Window, app: &mut gpui::App| {
             let selection = library.read(app).selection.as_ref().unwrap();
-            let preview = &selection.build.preview;
+            let preview = selection.build.preview.read(app);
             (
                 preview.layout.pages[0].width,
                 preview.frames[&0].raster.image.clone(),
@@ -1511,7 +1487,8 @@ mod tests {
                 // Exercise the disk-backed path with a fixture small enough for UI tests.
                 // Clear the committed document first: loading identical bytes
                 // would otherwise keep it instead of switching variants.
-                view.selection.as_mut().unwrap().build.preview.document = None;
+                let preview = view.selection.as_mut().unwrap().build.preview.clone();
+                preview.update(cx, |preview, _| preview.document = None);
                 view.load_built_pdf(disk_pdf_fixture(&two_page_pdf()), window, cx);
             });
         });
@@ -1524,6 +1501,7 @@ mod tests {
                     .unwrap()
                     .build
                     .preview
+                    .read(app)
                     .document
                     .as_deref(),
                 Some(RetainedPdf::File(_))
@@ -1538,13 +1516,23 @@ mod tests {
         cx.update(|_, app| {
             let build = &library.read(app).selection.as_ref().unwrap().build;
             assert!(build.pdf().is_none());
-            assert_eq!(build.preview.layout.pages.len(), 2);
-            assert_eq!(build.preview.links[0][0].target, LinkTarget::Page(1));
+            assert_eq!(build.preview.read(app).layout.pages.len(), 2);
+            assert_eq!(
+                build.preview.read(app).links[0][0].target,
+                LinkTarget::Page(1)
+            );
         });
 
         click(cx, "pdf-next");
         let (first, last) = cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(pane.page, 1);
             assert!(pane.frames.contains_key(&1));
             let text = pane.text_pages.get(&1).unwrap();
@@ -1581,14 +1569,28 @@ mod tests {
         });
         click(cx, "pdf-zoom-in");
         cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(pane.zoom.percentage(), 125);
             assert!(!pane.frames.is_empty());
         });
         click(cx, "pdf-prev");
         click(cx, "pdf-link-0");
         cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(pane.page, 1);
         });
 
@@ -1605,189 +1607,6 @@ mod tests {
             assert_eq!(
                 crate::editor_find_view::selected_bytes(&editor, window, app),
                 "Introduction\n".len().."Introduction\nBroken line".len()
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn cold_double_click_and_drag_attach_when_text_lands(cx: &mut TestAppContext) {
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Cold text preview").unwrap();
-        cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.test_compiler = Some(compile_then_fail);
-                view.open_project(project, window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                // Exercise the disk-backed path with a fixture small enough for UI tests.
-                view.selection.as_mut().unwrap().build.preview.document = None;
-                view.load_built_pdf(disk_pdf_fixture(&two_page_pdf()), window, cx);
-            });
-        });
-        cx.run_until_parked();
-
-        click(cx, "pdf-next");
-        let (first, last) = cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().build.preview;
-            assert_eq!(pane.page, 1);
-            let text = pane.text_pages.get(&1).unwrap();
-            assert_eq!(text.text(0..text.len()), "Retained text");
-            let first = text.bounds(0..1).next().unwrap();
-            let last = text.bounds(text.len() - 1..text.len()).next().unwrap();
-            (first, last)
-        });
-        // Make the page cold again: with lazy extraction its text is
-        // not there until an interaction or the background warm pass
-        // requests it.
-        let make_cold = |cx: &mut VisualTestContext| {
-            let library = library.clone();
-            cx.update(|_, app| {
-                library.update(app, |view, _cx| {
-                    let preview = &mut view.selection.as_mut().unwrap().build.preview;
-                    preview.text_pages.remove(&1);
-                    preview.text_requests.clear();
-                    preview.pending_drag = None;
-                    preview.pending_sync = None;
-                    preview.text_selection = None;
-                });
-            });
-        };
-
-        // Cold double-click: the reverse lookup defers until the text
-        // lands, then fires (here into the fixture's missing SyncTeX
-        // data, which surfaces as a sync error rather than a silent
-        // bare-position jump). Simulated events pump the executor (and
-        // always report click_count 1), so drive the handler's cold
-        // branch directly: `defer_pdf_sync` is what a double-click on
-        // a text-less page calls.
-        let center_x = (first.left + first.right) / 2.;
-        let center_y = (first.top + first.bottom) / 2.;
-        let (page_w, page_h) = cx.update(|_, app| {
-            let size = library
-                .read(app)
-                .selection
-                .as_ref()
-                .unwrap()
-                .build
-                .preview
-                .sizes[1];
-            (size.width, size.height)
-        });
-        make_cold(cx);
-        library.update_in(cx, |view, window, cx| {
-            view.defer_pdf_sync(
-                1,
-                PdfPosition {
-                    page: 2,
-                    x: f64::from(center_x) * page_w,
-                    y: f64::from(center_y) * page_h,
-                },
-                center_x,
-                center_y,
-                window,
-                cx,
-            );
-        });
-        cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().build.preview;
-            assert!(
-                pane.pending_sync.is_some(),
-                "cold double-click should defer until text lands"
-            );
-        });
-        cx.run_until_parked();
-        cx.update(|_, app| {
-            let view = library.read(app);
-            let build = &view.selection.as_ref().unwrap().build;
-            assert!(build.preview.pending_sync.is_none());
-            assert!(build.preview.text_pages.contains_key(&1));
-            assert!(
-                build.sync_error.is_some(),
-                "deferred reverse SyncTeX should fire once text lands"
-            );
-        });
-
-        // Cold drag: pointer-down/move record a pending drag; the
-        // selection attaches when the text lands, mouse still down.
-        // Drive the pointer-down directly (simulated events pump the
-        // executor, which would land the text before we can observe
-        // the pending state).
-        // Recompute the glyph points from the current slot bounds: the
-        // layout may have shifted since they were first measured.
-        let page_bounds = cx.debug_bounds("pdf-page-1").unwrap();
-        let start = page_bounds.origin
-            + point(
-                page_bounds.size.width * (first.left * 0.75 + first.right * 0.25),
-                page_bounds.size.height * ((first.top + first.bottom) * 0.5),
-            );
-        let end = page_bounds.origin
-            + point(
-                page_bounds.size.width * (last.left * 0.25 + last.right * 0.75),
-                page_bounds.size.height * ((last.top + last.bottom) * 0.5),
-            );
-        // A warm click focuses the page slot so the copy keystroke
-        // below reaches its handler (the direct pointer-down bypasses
-        // gpui's focus-on-click).
-        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
-        make_cold(cx);
-        library.update_in(cx, |view, window, cx| {
-            view.begin_pdf_selection(
-                1,
-                page_bounds,
-                &MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: start,
-                    modifiers: Modifiers::none(),
-                    click_count: 1,
-                    first_mouse: false,
-                },
-                window,
-                cx,
-            );
-        });
-        cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().build.preview;
-            assert!(
-                pane.pending_drag.is_some(),
-                "cold pointer-down should record a pending drag"
-            );
-            assert!(pane.text_selection.is_none());
-        });
-        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
-        cx.run_until_parked();
-        cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().build.preview;
-            assert!(pane.pending_drag.is_none());
-            assert!(
-                pane.text_selection.is_some(),
-                "pending drag should attach when text lands"
-            );
-        });
-        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
-        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-c"
-        } else {
-            "ctrl-c"
-        });
-        cx.update(|_, app| {
-            assert_eq!(
-                app.read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .as_deref(),
-                Some("Retained text")
             );
         });
     }

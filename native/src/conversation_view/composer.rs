@@ -44,7 +44,7 @@ impl Composer {
     pub(super) fn new(
         draft: ConversationDraft,
         window: &mut Window,
-        cx: &mut Context<Library>,
+        cx: &mut Context<ConversationPane>,
     ) -> Self {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -52,14 +52,13 @@ impl Composer {
                 .placeholder("Ask anything")
                 .default_value(draft.text)
         });
-        let events = cx.subscribe(&input, |library, input, event: &InputEvent, cx| {
-            let is_current = library
-                .selection
+        let events = cx.subscribe(&input, |pane, input, event: &InputEvent, cx| {
+            let is_current = pane
+                .composer
                 .as_ref()
-                .and_then(|selection| selection.conversation.composer.as_ref())
                 .is_some_and(|composer| composer.input == input);
             if is_current && matches!(event, InputEvent::Change) {
-                library.schedule_chat_draft_save(cx);
+                pane.schedule_draft_save(cx);
                 cx.notify();
             }
         });
@@ -95,7 +94,7 @@ impl Composer {
         }
     }
 
-    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Library>) {
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 
@@ -108,50 +107,76 @@ impl Composer {
     }
 }
 
-impl Library {
-    pub(super) fn schedule_chat_draft_save(&mut self, cx: &mut Context<Self>) {
-        let Some(composer) = self
-            .selection
-            .as_mut()
-            .and_then(|selection| selection.conversation.composer.as_mut())
-        else {
+impl ConversationPane {
+    /// Debounced draft save. Runs on the pane entity: typing notifies
+    /// only the pane, and the flush bridges to the Library (which owns
+    /// the project paths and sidebar list refresh).
+    pub(super) fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
+        let Some(composer) = &mut self.composer else {
             return;
         };
         composer.dirty = true;
         let delay = cx.background_executor().timer(Duration::from_millis(350));
-        composer.save_timer = Some(cx.spawn(async move |library, cx| {
+        composer.save_timer = Some(cx.spawn(async move |pane, cx| {
             delay.await;
-            let _ = library.update(cx, |library, cx| library.flush_chat_draft(cx));
+            let _ = pane.update(cx, |pane, cx| pane.flush_draft(cx));
         }));
     }
 
+    fn flush_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.owner.clone() {
+            let _ = owner.update(cx, |library, cx| {
+                library.flush_chat_draft(cx);
+            });
+        }
+    }
+}
+
+impl Library {
     pub(crate) fn flush_chat_draft(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return true;
         };
-        let pane = &mut selection.conversation;
-        let Some(composer) = &mut pane.composer else {
+        let pane_entity = selection.conversation.clone();
+        let draft = pane_entity.update(cx, |pane, cx| {
+            let Some(composer) = &mut pane.composer else {
+                return None;
+            };
+            composer.save_timer = None;
+            if !composer.dirty {
+                return None;
+            }
+            let mut draft = composer.draft(pane.provider, cx);
+            if let Some(pending) = pane.running.as_ref().and_then(|turn| turn.pending.clone()) {
+                pending.prepend_to(&mut draft);
+            }
+            Some(draft)
+        });
+        let Some(draft) = draft else {
             return true;
         };
-        composer.save_timer = None;
-        if !composer.dirty {
-            return true;
-        }
-        let mut draft = composer.draft(pane.provider, cx);
-        if let Some(pending) = pane.running.as_ref().and_then(|turn| turn.pending.clone()) {
-            pending.prepend_to(&mut draft);
-        }
-        match save_conversation_draft(&self.projects_dir, &selection.project, &pane.active, &draft)
-        {
+        let active = pane_entity.read(cx).active.clone();
+        match save_conversation_draft(&self.projects_dir, &selection.project, &active, &draft) {
             Ok(()) => {
-                composer.dirty = false;
-                if pane.sidebar_open {
-                    let updated = pane.list_task.is_none()
+                pane_entity.update(cx, |pane, _| {
+                    if let Some(composer) = &mut pane.composer {
+                        composer.dirty = false;
+                    }
+                });
+                let (sidebar_open, list_busy) = {
+                    let pane = pane_entity.read(cx);
+                    (pane.sidebar_open, pane.list_task.is_some())
+                };
+                if sidebar_open {
+                    let updated = !list_busy
                         && self
                             .projects_dir
                             .join(&selection.project.id)
                             .canonicalize()
-                            .is_ok_and(|root| pane.update_draft_row(&root, &draft, cx));
+                            .is_ok_and(|root| {
+                                pane_entity
+                                    .update(cx, |pane, cx| pane.update_draft_row(&root, &draft, cx))
+                            });
                     if !updated {
                         self.refresh_conversation_list(cx);
                     }
@@ -160,7 +185,10 @@ impl Library {
                 true
             }
             Err(error) => {
-                pane.error = Some(format!("Couldn’t save chat draft. {error}"));
+                pane_entity.update(cx, |pane, cx| {
+                    pane.error = Some(format!("Couldn’t save chat draft. {error}"));
+                    cx.notify();
+                });
                 cx.notify();
                 false
             }
@@ -176,10 +204,11 @@ impl Library {
         if self.busy(WriteLane::PROJECT_READY) || self.has_pending_navigation() {
             return;
         }
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        let pane = &mut selection.conversation;
+        let pane_entity = selection.conversation.clone();
+        let pane = pane_entity.read(cx);
         let Some(composer) = &pane.composer else {
             return;
         };
@@ -187,10 +216,10 @@ impl Library {
         if remaining == 0 || pane.load_task.is_some() {
             return;
         }
-        pane.error = None;
-        let sequence = self.project_open_sequence;
         let id = pane.active.clone();
         let project = selection.project.clone();
+        pane_entity.update(cx, |pane, _| pane.error = None);
+        let sequence = self.project_open_sequence;
         let path = self.projects_dir.clone();
         let executor = cx.background_executor().clone();
         let picker = screenshot.is_none().then(|| {
@@ -227,21 +256,32 @@ impl Library {
             let _ = library.update_in(cx, |library, window, cx| {
                 library.entry_write_task = None;
                 if library.project_open_sequence == sequence
-                    && let Some(selection) = &mut library.selection
-                    && selection.conversation.active == id
+                    && let Some(selection) = &library.selection
+                    && selection.conversation.read(cx).active == id
                 {
-                    let pane = &mut selection.conversation;
-                    match result {
-                        Ok(files) if !files.is_empty() => {
+                    let pane_entity = selection.conversation.clone();
+                    let attached = match result {
+                        Ok(files) if !files.is_empty() => pane_entity.update(cx, |pane, cx| {
                             if let Some(composer) = &mut pane.composer {
                                 composer.attachments.extend(files);
                                 composer.sync_attachment_focus(cx);
                                 composer.dirty = true;
-                                library.flush_chat_draft(cx);
+                                true
+                            } else {
+                                false
                             }
+                        }),
+                        Ok(_) => false,
+                        Err(error) => {
+                            pane_entity.update(cx, |pane, cx| {
+                                pane.error = Some(format!("Couldn’t attach files. {error}"));
+                                cx.notify();
+                            });
+                            false
                         }
-                        Ok(_) => {}
-                        Err(error) => pane.error = Some(format!("Couldn’t attach files. {error}")),
+                    };
+                    if attached {
+                        library.flush_chat_draft(cx);
                     }
                 }
                 library.start_next_save(window, cx);
@@ -261,59 +301,72 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(composer) = self
-            .selection
-            .as_mut()
-            .and_then(|selection| selection.conversation.composer.as_mut())
-        else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        let Some(index) = composer
-            .attachments
-            .iter()
-            .position(|item| item.token == token)
-        else {
-            return;
-        };
-        composer.attachments.remove(index);
-        if composer
-            .attachment_focus
-            .remove(token)
-            .is_some_and(|focus| focus.is_focused(window))
-        {
-            let next = index.min(composer.attachments.len().saturating_sub(1));
-            let focus = composer
+        let token = token.to_owned();
+        let removed = selection.conversation.update(cx, |pane, cx| {
+            let Some(composer) = &mut pane.composer else {
+                return false;
+            };
+            let Some(index) = composer
                 .attachments
-                .get(next)
-                .and_then(|item| composer.attachment_focus.get(&item.token))
-                .unwrap_or(&composer.attach_focus);
-            window.focus(focus, cx);
+                .iter()
+                .position(|item| item.token == token)
+            else {
+                return false;
+            };
+            composer.attachments.remove(index);
+            if composer
+                .attachment_focus
+                .remove(&token)
+                .is_some_and(|focus| focus.is_focused(window))
+            {
+                let next = index.min(composer.attachments.len().saturating_sub(1));
+                let focus = composer
+                    .attachments
+                    .get(next)
+                    .and_then(|item| composer.attachment_focus.get(&item.token))
+                    .unwrap_or(&composer.attach_focus)
+                    .clone();
+                window.focus(&focus, cx);
+            }
+            composer.dirty = true;
+            true
+        });
+        if !removed {
+            return;
         }
-        composer.dirty = true;
         self.flush_chat_draft(cx);
         cx.notify();
     }
+}
 
-    pub(super) fn conversation_composer(
+impl ConversationPane {
+    // GPUI render helper: layout inputs come straight from the parent
+    // render pass, so a parameter struct would add churn without reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn composer_view(
         &self,
-        pane: &ConversationPane,
         composer: &Composer,
         previews: &AttachmentPreviews<'_>,
         palette: Palette,
         window: &Window,
         cx: &Context<Self>,
+        entry_write_busy: bool,
+        idle_busy: bool,
     ) -> impl IntoElement {
         let remaining = composer.attachments.len() < MAX_ATTACHMENTS;
-        let disabled = pane.load_task.is_some() || self.entry_write_task.is_some() || !remaining;
+        let disabled = self.load_task.is_some() || entry_write_busy || !remaining;
         let can_send = !composer.input.read(cx).value().trim().is_empty();
-        let permission_pending = pane
+        let permission_pending = self
             .running
             .as_ref()
             .and_then(RunningTurn::pending_permission)
             .is_some();
         let input_focused = composer.input.read(cx).focus_handle(cx).is_focused(window);
         let focus_within =
-            composer.focus_scope.contains_focused(window, cx) || pane.model_menu.is_some();
+            composer.focus_scope.contains_focused(window, cx) || self.model_menu.is_some();
         let border = if focus_within && !input_focused {
             palette.accent
         } else {
@@ -343,8 +396,15 @@ impl Library {
                                 .flex_none()
                                 .child(previews.render(item, palette, cx))
                                 .child(
-                                    chat_button("remove-attachment", palette, cx, move |library, window, cx| {
-                                        library.remove_draft_attachment(&token, window, cx)
+                                    chat_button("remove-attachment", palette, cx, move |pane, window, cx| {
+                                        if let Some(owner) = pane.owner.clone() {
+                                            let token = token.clone();
+                                            window.defer(cx, move |window, app| {
+                                                let _ = owner.update(app, |library, cx| {
+                                                    library.remove_draft_attachment(&token, window, cx)
+                                                });
+                                            });
+                                        }
                                     })
                                     .track_focus(&composer.attachment_focus[&item.token])
                                     .aria_label(tooltip.clone())
@@ -370,7 +430,7 @@ impl Library {
                     .key_context("RefractChat")
                     .capture_action({
                         let input = composer.input.clone();
-                        cx.listener(move |library, action: &Enter, window, cx| {
+                        cx.listener(move |pane, action: &Enter, window, cx| {
                             if input.update(cx, |input, cx| {
                                 input.marked_text_range(window, cx).is_some()
                             }) {
@@ -379,18 +439,31 @@ impl Library {
                             }
                             if !action.secondary {
                                 cx.stop_propagation();
-                                library.send_assistant_turn(window, cx);
+                                if let Some(owner) = pane.owner.clone() {
+                                    window.defer(cx, move |window, app| {
+                                        let _ = owner.update(app, |library, cx| {
+                                            library.send_assistant_turn(window, cx)
+                                        });
+                                    });
+                                }
                             }
                         })
                     })
-                    .capture_action(cx.listener(|library, _: &Paste, window, cx| {
+                    .capture_action(cx.listener(|pane, _: &Paste, window, cx| {
                         if let Some(item) = cx.read_from_clipboard()
                             && let Some(ClipboardEntry::Image(image)) = item.entries().iter().find(
                                 |entry| matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::Png)
                             )
                         {
                             cx.stop_propagation();
-                            library.attach_to_conversation(Some(image.bytes.clone()), window, cx);
+                            if let Some(owner) = pane.owner.clone() {
+                                let bytes = image.bytes.clone();
+                                window.defer(cx, move |window, app| {
+                                    let _ = owner.update(app, |library, cx| {
+                                        library.attach_to_conversation(Some(bytes), window, cx)
+                                    });
+                                });
+                            }
                         }
                     }))
                     .child(
@@ -426,9 +499,13 @@ impl Library {
                     .min_h(px(36.))
                     .items_center()
                     .child(
-                        chat_button("attach", palette, cx, move |library, window, cx| {
-                            if !disabled {
-                                library.attach_to_conversation(None, window, cx);
+                        chat_button("attach", palette, cx, move |pane, window, cx| {
+                            if !disabled && let Some(owner) = pane.owner.clone() {
+                                window.defer(cx, move |window, app| {
+                                    let _ = owner.update(app, |library, cx| {
+                                        library.attach_to_conversation(None, window, cx)
+                                    });
+                                });
                             }
                         })
                         .track_focus(&composer.attach_focus)
@@ -447,7 +524,7 @@ impl Library {
                         ),
                     )
                     .child(div().flex_1())
-                    .child(self.assistant_controls(pane, can_send, palette, cx)),
+                    .child(self.assistant_controls(can_send, palette, cx, idle_busy)),
             )
     }
 }
@@ -552,6 +629,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .conversation
+                .read(app)
                 .composer
                 .as_ref()
                 .unwrap();
@@ -566,6 +644,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .conversation
+                .read(app)
                 .composer
                 .as_ref()
                 .unwrap();

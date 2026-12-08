@@ -1,12 +1,12 @@
 use super::{
-    Library, Palette, Selection, desktop_scrollbar,
+    Library, Palette, desktop_scrollbar,
     sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarGeometry, disclosure_chevron},
 };
 use crate::math_image::{self, MathImage};
 use gpui::{
-    App, Context, DragMoveEvent, Entity, EntityId, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Task,
-    Window, div, img, point, prelude::*, px, rgb,
+    Context, DragMoveEvent, Entity, EntityId, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, Pixels, Render, RenderImage, ScrollHandle, SharedString, Subscription, Task,
+    WeakEntity, Window, div, img, point, prelude::*, px, rgb,
 };
 use gpui_component::{
     input::{EditorState, RopeExt},
@@ -53,6 +53,20 @@ pub(super) struct OutlinePane {
     theme_task: Rc<RefCell<Option<Task<()>>>>,
     theme_pending: Rc<Cell<Option<(Theme, u64)>>>,
     theme_generation: Rc<Cell<u64>>,
+    /// The Library that owns this pane. Read for slow-changing workspace
+    /// state (sidebar geometry, open-file presence, disclosure settle)
+    /// and bridged to for discrete cross-pane actions; outline refresh,
+    /// resize drags, and row rendering notify only this entity.
+    owner: Option<WeakEntity<Library>>,
+    /// Disclosure motion frame for the outline, set by the parent Library
+    /// render (which owns the sidebar disclosure timeline) each frame.
+    pub(super) motion: RefCell<Option<Rc<DisclosureFrame>>>,
+    /// Renders of this pane; lets tests prove pane-local notifications.
+    pub(super) render_count: usize,
+    /// Global theme changes notify this pane directly (its theme
+    /// re-rasterization is scheduled from render, so a theme flip must
+    /// re-render even when cached siblings skip).
+    _theme_subscription: Option<Subscription>,
 }
 
 #[derive(Clone, Copy)]
@@ -216,7 +230,9 @@ impl Render for OutlineDrag {
 }
 
 impl OutlinePane {
-    pub(super) fn new(projects: &Path, cx: &App) -> Self {
+    pub(super) fn new(projects: &Path, owner: WeakEntity<Library>, cx: &mut Context<Self>) -> Self {
+        let theme_subscription =
+            cx.observe_global::<gpui_component::Theme>(|_view, cx| cx.notify());
         let preferences = refract_native::profile_path::Profile::from_projects_dir(projects)
             .outline_height_file();
         Self {
@@ -239,6 +255,10 @@ impl OutlinePane {
             theme_task: Rc::default(),
             theme_pending: Rc::default(),
             theme_generation: Rc::default(),
+            owner: Some(owner),
+            motion: RefCell::default(),
+            render_count: 0,
+            _theme_subscription: Some(theme_subscription),
         }
     }
 
@@ -329,84 +349,74 @@ impl OutlinePane {
     pub(super) fn has_measurement(&self) -> bool {
         self.measurement.get().is_some()
     }
-}
 
-impl Library {
-    pub(super) fn refresh_outline(
-        &mut self,
-        editor: &Entity<EditorState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.active_editor().as_ref() != Some(editor) {
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.expanded = !self.expanded;
+        if !self.expanded
+            && (self.rows_focus.contains_focused(window, cx)
+                || self.divider_focus.is_focused(window))
+        {
+            window.focus(&self.toggle_focus, cx);
+        }
+        let expanded = self.expanded;
+        let toggle_focus = self.toggle_focus.clone();
+        let measurement = self.measurement.get();
+        if let Some(owner) = self.owner.clone() {
+            // Deferred: toggle can be invoked nested inside a Library
+            // update (tests do this), where updating the Library would
+            // panic. The disclosure starts at the end of this update
+            // cycle, before the next frame draws.
+            window.defer(cx, move |window, app| {
+                let _ = owner.update(app, |library, cx| {
+                    library.start_outline_disclosure(
+                        expanded,
+                        &toggle_focus,
+                        measurement,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    fn resize_outline(&mut self, target: Pixels, cx: &mut Context<Self>) {
+        let visible_height = self
+            .owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| {
+                        library.selection.as_ref().and_then(|selection| {
+                            let taken = selection.sidebar_disclosure.take_outline_height();
+                            selection.sidebar_disclosure.settle();
+                            taken
+                        })
+                    })
+                    .ok()
+            })
+            .flatten()
+            .unwrap_or(self.scroll.bounds().size.height);
+        if self.rows.is_empty() {
+            cx.notify();
             return;
         }
-        let id = editor.entity_id();
-        let changed_file = self.outline.editor != Some(id);
-        if changed_file {
-            self.outline.clear(window);
-            self.outline.editor = Some(id);
+        let content_height = self.scroll.bounds().size.height + self.scroll.max_offset().y;
+        let maximum = (visible_height + self.file_scroll.bounds().size.height
+            - MIN_FILE_TREE_HEIGHT)
+            .min(content_height)
+            .max(MIN_OUTLINE_HEIGHT);
+        self.height = Some(target.clamp(MIN_OUTLINE_HEIGHT, maximum));
+        cx.notify();
+    }
+
+    fn finish_outline_resize(&mut self) {
+        if let Some(height) = self.height
+            && let Err(error) = write_height(&self.preferences, height)
+        {
+            eprintln!("Couldn’t save the outline height: {error}");
         }
-        self.outline.request = None;
-        self.outline.rows_current = false;
-        let editor = editor.clone();
-        let executor = cx.background_executor().clone();
-        let math_context = self.outline.math_context.clone();
-        let retired_images = self.outline.retired_images.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker = cancel.clone();
-        let task = cx.spawn_in(window, async move |library, cx| {
-            if !changed_file {
-                executor.timer(EDIT_DELAY).await;
-            }
-            if worker.load(Ordering::Relaxed) {
-                return;
-            }
-            // Read the editor buffer and existing titles only once the
-            // debounce has elapsed, so rapid typing never copies them.
-            let snapshot = library.update_in(cx, |library, _, cx| {
-                if library.outline.editor != Some(id)
-                    || library.active_editor().as_ref() != Some(&editor)
-                {
-                    return None;
-                }
-                let source = editor.read(cx).value();
-                let existing: HashMap<String, Arc<[OutlineLabel]>> = library
-                    .outline
-                    .rows
-                    .iter()
-                    .map(|row| (row.title.clone(), row.label.clone()))
-                    .collect();
-                let theme = Theme::from_palette(Palette::for_theme(cx));
-                Some((source, existing, theme))
-            });
-            let Ok(Some((source, existing, theme))) = snapshot else {
-                return;
-            };
-            let rows = executor
-                .spawn(async move {
-                    outline_rows(
-                        source.as_ref(),
-                        existing,
-                        theme,
-                        math_context,
-                        retired_images,
-                        &worker,
-                    )
-                })
-                .await;
-            let _ = library.update_in(cx, |library, window, cx| {
-                if library.outline.editor == Some(id) {
-                    library.outline.replace_rows(rows, window);
-                    library.outline.rows_current = true;
-                    cx.notify();
-                }
-            });
-        });
-        self.outline.request = Some(OutlineRequest {
-            cancel,
-            _task: task,
-        });
     }
 
     /// Schedule background re-rasterization of every formula whose cached
@@ -415,23 +425,21 @@ impl Library {
     /// Rows keep showing their previous-theme images until the worker
     /// finishes, and stale results (theme or file changed meanwhile) are
     /// rejected and their textures released on completion.
-    fn schedule_theme_rerender(&self, theme: Theme, window: &Window, cx: &Context<Self>) {
-        let outline = &self.outline;
-        if !outline.expanded || !outline.rows_current {
+    fn schedule_theme_rerender(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) {
+        if !self.expanded || !self.rows_current {
             return;
         }
-        let Some((generation, formulas)) = outline.pending_theme_formulas(theme) else {
+        let Some((generation, formulas)) = self.pending_theme_formulas(theme) else {
             return;
         };
-        let editor = outline.editor;
+        let editor = self.editor;
         let executor = cx.background_executor().clone();
-        let context = outline.math_context.clone();
-        let task = cx.spawn_in(window, async move |library, cx| {
+        let context = self.math_context.clone();
+        let task = cx.spawn_in(window, async move |view, cx| {
             let rendered = executor
                 .spawn(async move { rasterize_formulas(&formulas, theme, &context) })
                 .await;
-            let _ = library.update_in(cx, |library, window, cx| {
-                let outline = &mut library.outline;
+            let _ = view.update_in(cx, |outline, window, cx| {
                 let pending = outline.theme_pending.get();
                 outline.theme_pending.set(None);
                 let stale = pending != Some((theme, generation))
@@ -463,28 +471,142 @@ impl Library {
                 cx.notify();
             });
         });
-        *outline.theme_task.borrow_mut() = Some(task);
+        *self.theme_task.borrow_mut() = Some(task);
     }
+}
 
-    fn select_outline_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.active_editor() else {
-            return;
-        };
-        if self.outline.editor != Some(editor.entity_id()) {
+impl Library {
+    pub(super) fn refresh_outline(
+        &mut self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_editor().as_ref() != Some(editor) {
             return;
         }
-        let offset = if self.outline.rows_current {
-            self.outline.rows.get(index).map(|row| row.offset)
-        } else {
-            // A heading can move while the latest edit is waiting for the outline refresh.
-            let source = editor.read(cx).value();
-            sections(source.as_ref())
-                .get(index)
-                .map(|section| section.offset)
-        };
-        let Some(offset) = offset else {
-            return;
-        };
+        let id = editor.entity_id();
+        let outline = self.outline.clone();
+        let changed_file = outline.read(cx).editor != Some(id);
+        let executor = cx.background_executor().clone();
+        let math_context = outline.read(cx).math_context.clone();
+        let retired_images = outline.read(cx).retired_images.clone();
+        let owner = outline.read(cx).owner.clone();
+        let editor = editor.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = cancel.clone();
+        // The refresh debounce and row replacement run on the outline
+        // entity, so a completed refresh re-renders only the outline.
+        outline.update(cx, |outline, cx| {
+            if changed_file {
+                outline.clear(window);
+                outline.editor = Some(id);
+            }
+            outline.request = None;
+            outline.rows_current = false;
+            let task = cx.spawn_in(window, async move |view, cx| {
+                if !changed_file {
+                    executor.timer(EDIT_DELAY).await;
+                }
+                if worker.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Read the editor buffer and existing titles only once the
+                // debounce has elapsed, so rapid typing never copies them.
+                let snapshot = owner.as_ref().and_then(|owner| {
+                    owner
+                        .update_in(cx, |library, _window, cx| {
+                            if library.outline.read(cx).editor != Some(id)
+                                || library.active_editor().as_ref() != Some(&editor)
+                            {
+                                return None;
+                            }
+                            let source = editor.read(cx).value();
+                            let existing: HashMap<String, Arc<[OutlineLabel]>> = library
+                                .outline
+                                .read(cx)
+                                .rows
+                                .iter()
+                                .map(|row| (row.title.clone(), row.label.clone()))
+                                .collect();
+                            let theme = Theme::from_palette(Palette::for_theme(cx));
+                            Some((source, existing, theme))
+                        })
+                        .ok()
+                        .flatten()
+                });
+                let Some((source, existing, theme)) = snapshot else {
+                    return;
+                };
+                let rows = executor
+                    .spawn(async move {
+                        outline_rows(
+                            source.as_ref(),
+                            existing,
+                            theme,
+                            math_context,
+                            retired_images,
+                            &worker,
+                        )
+                    })
+                    .await;
+                let _ = view.update_in(cx, |outline, window, cx| {
+                    if outline.editor == Some(id) {
+                        outline.replace_rows(rows, window);
+                        outline.rows_current = true;
+                        cx.notify();
+                    }
+                });
+            });
+            outline.request = Some(OutlineRequest {
+                cancel,
+                _task: task,
+            });
+        });
+    }
+
+    /// Start (or settle) the sidebar disclosure animation for an outline
+    /// toggle. Discrete: bridges from the outline entity's toggle.
+    fn start_outline_disclosure(
+        &mut self,
+        expanded: bool,
+        toggle_focus: &FocusHandle,
+        measurement: Option<OutlineMeasurement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(selection) = &self.selection {
+            let sidebar = self
+                .workspace_layout
+                .sidebar_width(f32::from(window.viewport_size().width));
+            let geometry = SidebarGeometry::new(window, sidebar);
+            if let Some(measurement) = measurement.filter(|m| m.geometry == geometry) {
+                selection.sidebar_disclosure.start(
+                    DisclosureTarget::Outline,
+                    toggle_focus,
+                    geometry,
+                    measurement.height,
+                    expanded,
+                    window,
+                    cx,
+                );
+            } else {
+                selection.sidebar_disclosure.settle();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Jump the editor (and PDF, when visible) to an outline offset the
+    /// pane already resolved. The pane resolves the offset because this
+    /// runs nested inside the pane's own update.
+    fn select_outline_offset(
+        &mut self,
+        editor: Entity<EditorState>,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reveal_workspace_pane(refract_native::workspace_layout::Pane::Editor, window, cx);
         let position = editor.read(cx).text().offset_to_position(offset);
         editor.update(cx, |editor, cx| {
@@ -501,81 +623,35 @@ impl Library {
         }
     }
 
-    fn resize_outline(&mut self, target: Pixels, cx: &mut Context<Self>) {
-        let outline = &mut self.outline;
-        let visible_height = self
-            .selection
+}
+
+impl Render for OutlinePane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
+        let palette = Palette::for_theme(cx);
+        let (geometry, file_some) = self
+            .owner
             .as_ref()
-            .and_then(|selection| selection.sidebar_disclosure.take_outline_height())
-            .unwrap_or(outline.scroll.bounds().size.height);
-        if let Some(selection) = &self.selection {
-            selection.sidebar_disclosure.settle();
-        }
-        if outline.rows.is_empty() {
-            cx.notify();
-            return;
-        }
-        let content_height = outline.scroll.bounds().size.height + outline.scroll.max_offset().y;
-        let maximum = (visible_height + outline.file_scroll.bounds().size.height
-            - MIN_FILE_TREE_HEIGHT)
-            .min(content_height)
-            .max(MIN_OUTLINE_HEIGHT);
-        outline.height = Some(target.clamp(MIN_OUTLINE_HEIGHT, maximum));
-        cx.notify();
-    }
-
-    fn finish_outline_resize(&mut self) {
-        if let Some(height) = self.outline.height
-            && let Err(error) = write_height(&self.outline.preferences, height)
-        {
-            eprintln!("Couldn’t save the outline height: {error}");
-        }
-    }
-
-    fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let outline = &mut self.outline;
-        outline.expanded = !outline.expanded;
-        if !outline.expanded
-            && (outline.rows_focus.contains_focused(window, cx)
-                || outline.divider_focus.is_focused(window))
-        {
-            window.focus(&outline.toggle_focus, cx);
-        }
-        if let Some(selection) = &self.selection {
-            let sidebar = self
-                .workspace_layout
-                .sidebar_width(f32::from(window.viewport_size().width));
-            let geometry = SidebarGeometry::new(window, sidebar);
-            if let Some(measurement) = outline.measurement.get().filter(|m| m.geometry == geometry)
-            {
-                selection.sidebar_disclosure.start(
-                    DisclosureTarget::Outline,
-                    &outline.toggle_focus,
-                    geometry,
-                    measurement.height,
-                    outline.expanded,
-                    window,
-                    cx,
-                );
-            } else {
-                selection.sidebar_disclosure.settle();
-            }
-        }
-        cx.notify();
-    }
-
-    pub(super) fn outline_pane(
-        &self,
-        selection: &Selection,
-        geometry: SidebarGeometry,
-        motion: Option<&DisclosureFrame>,
-        palette: Palette,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let outline = &self.outline;
-        let expanded = outline.expanded;
-        let motion = motion.filter(|frame| frame.target == DisclosureTarget::Outline);
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| {
+                        let width = f32::from(window.viewport_size().width);
+                        let sidebar = library.workspace_layout.sidebar_width(width);
+                        let file_some = library
+                            .selection
+                            .as_ref()
+                            .is_some_and(|selection| selection.file.is_some());
+                        (SidebarGeometry::new(window, sidebar), file_some)
+                    })
+                    .ok()
+            })
+            .unwrap_or_else(|| (SidebarGeometry::new(window, 0.), false));
+        let expanded = self.expanded;
+        let motion = self
+            .motion
+            .borrow()
+            .clone()
+            .filter(|frame| frame.target == DisclosureTarget::Outline);
         let mode = Theme::from_palette(palette);
         self.schedule_theme_rerender(mode, window, cx);
         div()
@@ -599,7 +675,7 @@ impl Library {
                     .role(gpui::Role::Button)
                     .aria_label("Outline")
                     .aria_expanded(expanded)
-                    .track_focus(&outline.toggle_focus)
+                    .track_focus(&self.toggle_focus)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -612,19 +688,19 @@ impl Library {
                     .hover(move |style| style.bg(rgb(palette.selection)))
                     .focus(move |style| style.bg(rgb(palette.selection)))
                     .child(
-                        disclosure_chevron(expanded, motion)
+                        disclosure_chevron(expanded, motion.as_deref())
                             .size(px(14.))
                             .text_color(rgb(palette.sidebar_muted)),
                     )
                     .child(crate::tracked_label::tracked_label("OUTLINE", 0.05))
-                    .on_click(cx.listener(|view, _, window, cx| view.toggle_outline(window, cx))),
+                    .on_click(cx.listener(|pane, _, window, cx| pane.toggle(window, cx))),
             )
             .when(expanded, |panel| {
-                panel.child(self.outline_divider(palette, cx))
+                panel.child(self.divider(palette, cx))
             })
             .when(expanded || motion.is_some(), |panel| {
-                let scroll = outline.scroll.clone();
-                let measurement = outline.measurement.clone();
+                let scroll = self.scroll.clone();
+                let measurement = self.measurement.clone();
                 let list =
                     div()
                         .when(motion.is_none(), |list| {
@@ -637,30 +713,34 @@ impl Library {
                         })
                         .id("outline-list")
                         .debug_selector(|| "outline-list".into())
-                        .track_scroll(&outline.scroll)
+                        .track_scroll(&self.scroll)
                         .min_h(px(0.))
-                        .on_scroll(cx.listener(|view, _, _, cx| {
-                            if view.settle_sidebar_disclosure() {
-                                cx.notify();
+                        .on_scroll(cx.listener(|pane, _, _, cx| {
+                            if let Some(owner) = pane.owner.clone() {
+                                let _ = owner.update(cx, |library, cx| {
+                                    if library.settle_sidebar_disclosure() {
+                                        cx.notify();
+                                    }
+                                });
                             }
                         }))
                         .when(expanded, |list| {
-                            list.track_focus(&outline.rows_focus).overflow_y_scroll()
+                            list.track_focus(&self.rows_focus).overflow_y_scroll()
                         })
                         .when(!expanded, |list| list.overflow_hidden())
-                        .when_some(motion.map(|frame| frame.extent), |list, height| {
+                        .when_some(motion.as_ref().map(|frame| frame.extent), |list, height| {
                             list.h(height)
                         })
                         .when(motion.is_none(), |list| {
-                            list.when_some(outline.height, |list, height| list.max_h(height))
+                            list.when_some(self.height, |list, height| list.max_h(height))
                         })
-                        .when(selection.file.is_some(), |list| {
+                        .when(file_some, |list| {
                             list.children(
-                                outline.rows.iter().enumerate().map(|(index, row)| {
+                                self.rows.iter().enumerate().map(|(index, row)| {
                                     outline_row(row, index, palette, expanded, cx)
                                 }),
                             )
-                            .when(!outline.rows.is_empty(), |list| {
+                            .when(!self.rows.is_empty(), |list| {
                                 list.child(div().h(px(8.)).flex_none())
                             })
                         });
@@ -682,7 +762,7 @@ impl Library {
                             .min_h(px(0.))
                             .child(list)
                             .child(
-                                desktop_scrollbar(&outline.scroll, palette)
+                                desktop_scrollbar(&self.scroll, palette)
                                     .axis(ScrollbarAxis::Vertical),
                             ),
                     )
@@ -690,7 +770,10 @@ impl Library {
             })
     }
 
-    fn outline_divider(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
+}
+
+impl OutlinePane {
+    fn divider(&self, palette: Palette, cx: &Context<Self>) -> impl IntoElement {
         div()
             .id("outline-resize")
             .debug_selector(|| "outline-resize".into())
@@ -699,7 +782,7 @@ impl Library {
             .left_0()
             .right_0()
             .h(px(9.))
-            .track_focus(&self.outline.divider_focus)
+            .track_focus(&self.divider_focus)
             .cursor_row_resize()
             .border_b_1()
             .border_color(rgb(palette.border))
@@ -707,44 +790,44 @@ impl Library {
             .focus(move |style| style.border_color(rgb(palette.focus)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseDownEvent, _, _| {
-                    view.outline.resize =
-                        Some((event.position.y, view.outline.scroll.bounds().size.height));
+                cx.listener(|pane, event: &MouseDownEvent, _, _| {
+                    pane.resize =
+                        Some((event.position.y, pane.scroll.bounds().size.height));
                 }),
             )
             .on_drag(OutlineDrag, |_, _, _, cx| cx.new(|_| OutlineDrag))
             .on_drag_move(
-                cx.listener(|view, event: &DragMoveEvent<OutlineDrag>, _, cx| {
-                    if let Some((y, height)) = view.outline.resize {
-                        view.resize_outline(height + y - event.event.position.y, cx);
+                cx.listener(|pane, event: &DragMoveEvent<OutlineDrag>, _, cx| {
+                    if let Some((y, height)) = pane.resize {
+                        pane.resize_outline(height + y - event.event.position.y, cx);
                     }
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
-                    if view.outline.resize.take().is_some() {
-                        view.finish_outline_resize();
+                cx.listener(|pane, _, _, _| {
+                    if pane.resize.take().is_some() {
+                        pane.finish_outline_resize();
                     }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
-                    if view.outline.resize.take().is_some() {
-                        view.finish_outline_resize();
+                cx.listener(|pane, _, _, _| {
+                    if pane.resize.take().is_some() {
+                        pane.finish_outline_resize();
                     }
                 }),
             )
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|pane, event: &KeyDownEvent, _, cx| {
                 let delta = match event.keystroke.key.as_str() {
                     "up" => px(10.),
                     "down" => px(-10.),
                     _ => return,
                 };
-                let height = view.outline.scroll.bounds().size.height;
-                view.resize_outline(height + delta, cx);
-                view.finish_outline_resize();
+                let height = pane.scroll.bounds().size.height;
+                pane.resize_outline(height + delta, cx);
+                pane.finish_outline_resize();
                 cx.stop_propagation();
             }))
     }
@@ -778,7 +861,7 @@ fn outline_row(
     index: usize,
     palette: Palette,
     interactive: bool,
-    cx: &Context<Library>,
+    cx: &Context<OutlinePane>,
 ) -> impl IntoElement {
     div()
         .id(("outline-row", index))
@@ -801,8 +884,36 @@ fn outline_row(
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(palette.selection)))
                 .focus(move |style| style.bg(rgb(palette.selection)))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.select_outline_row(index, window, cx)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    let Some(owner) = pane.owner.clone() else {
+                        return;
+                    };
+                    let Some(editor) = owner
+                        .read_with(cx, |library, _| library.active_editor())
+                        .ok()
+                        .flatten()
+                    else {
+                        return;
+                    };
+                    if pane.editor != Some(editor.entity_id()) {
+                        return;
+                    }
+                    let offset = if pane.rows_current {
+                        pane.rows.get(index).map(|row| row.offset)
+                    } else {
+                        // A heading can move while the latest edit is waiting
+                        // for the outline refresh.
+                        let source = editor.read(cx).value();
+                        sections(source.as_ref())
+                            .get(index)
+                            .map(|section| section.offset)
+                    };
+                    let Some(offset) = offset else {
+                        return;
+                    };
+                    let _ = owner.update(cx, |library, cx| {
+                        library.select_outline_offset(editor, offset, window, cx);
+                    });
                 }))
         })
         .children(row.label.iter().map(|part| {
@@ -953,7 +1064,7 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         cx.update(|_, app| {
-            let rows = &library.read(app).outline.rows;
+            let rows = &library.read(app).outline.read(app).rows;
             assert_eq!(rows.len(), 2);
             assert_eq!(
                 rows[1]
@@ -1027,6 +1138,7 @@ mod tests {
             let images = library
                 .read(app)
                 .outline
+                .read(app)
                 .rows
                 .iter()
                 .flat_map(|row| row.images())
@@ -1053,7 +1165,7 @@ mod tests {
         // must not rasterize synchronously, so the previous theme's images
         // are still the ones displayed.
         cx.update(|_, app| {
-            let outline = &library.read(app).outline;
+            let outline = library.read(app).outline.read(app);
             let images = outline
                 .rows
                 .iter()
@@ -1070,7 +1182,7 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         let other_images = cx.update(|_, app| {
-            let outline = &library.read(app).outline;
+            let outline = library.read(app).outline.read(app);
             let images = outline
                 .rows
                 .iter()
@@ -1096,7 +1208,7 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         cx.update(|_, app| {
-            let outline = &library.read(app).outline;
+            let outline = library.read(app).outline.read(app);
             let images = outline
                 .rows
                 .iter()
@@ -1118,7 +1230,7 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         cx.update(|_, app| {
-            let outline = &library.read(app).outline;
+            let outline = library.read(app).outline.read(app);
             let images = outline
                 .rows
                 .iter()
@@ -1186,15 +1298,15 @@ mod tests {
         cx.simulate_click(row.center(), Modifiers::none());
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                assert!(view.outline.rows_focus.contains_focused(window, cx));
-                view.toggle_outline(window, cx);
-                assert!(view.outline.toggle_focus.is_focused(window));
+                assert!(view.outline.read(cx).rows_focus.contains_focused(window, cx));
+                view.outline.update(cx, |outline, cx| outline.toggle(window, cx));
+                assert!(view.outline.read(cx).toggle_focus.is_focused(window));
             });
         });
         cx.refresh().unwrap();
         assert_eq!(cx.debug_bounds("outline-toggle").unwrap(), opened);
         cx.update(|window, app| {
-            let outline = &library.read(app).outline;
+            let outline = library.read(app).outline.read(app);
             assert!(!outline.expanded);
             assert!(
                 library
@@ -1229,7 +1341,7 @@ mod tests {
         let reversed = cx.debug_bounds("outline-toggle").unwrap();
         assert!((reversed.top() - midpoint.top()).abs() <= px(1.));
         cx.update(|_, app| {
-            assert!(library.read(app).outline.expanded);
+            assert!(library.read(app).outline.read(app).expanded);
             app.set_reduce_motion(true);
         });
         cx.refresh().unwrap();

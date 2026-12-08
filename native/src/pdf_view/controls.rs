@@ -149,88 +149,109 @@ pub(super) struct PageEdit {
 
 impl Library {
     fn change_pdf_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        let preview = &mut selection.build.preview;
-        if preview.layout.pages.is_empty() {
-            return;
-        }
-        let index = preview
-            .page
-            .saturating_add_signed(delta)
-            .min(preview.layout.pages.len().saturating_sub(1) as u32);
-        preview.go_to_page(index, window);
-        self.start_pdf_frame(window, cx);
+        let visible = self.pdf_is_visible(window);
+        let sidebar_moving = selection.sidebar_slide.get().is_some();
+        let sequence = self.project_open_sequence;
+        selection.build.preview.update(cx, |preview, cx| {
+            if preview.layout.pages.is_empty() {
+                return;
+            }
+            let index = preview
+                .page
+                .saturating_add_signed(delta)
+                .min(preview.layout.pages.len().saturating_sub(1) as u32);
+            preview.go_to_page(index, window);
+            preview.start_frame(window, cx, visible, sidebar_moving, sequence);
+            cx.notify();
+        });
+        // The header readout lives in the Library tree; refresh it for
+        // this discrete click. Page renders themselves stay on the
+        // preview entity.
         cx.notify();
     }
 
     fn change_pdf_zoom(&mut self, zoom: Zoom, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selection) = &mut self.selection {
-            selection.build.preview.resize_pages(zoom, window);
-            self.start_pdf_frame(window, cx);
+        if let Some(selection) = &self.selection {
+            let visible = self.pdf_is_visible(window);
+            let sidebar_moving = selection.sidebar_slide.get().is_some();
+            let sequence = self.project_open_sequence;
+            selection.build.preview.update(cx, |preview, cx| {
+                preview.resize_pages(zoom, window);
+                preview.start_frame(window, cx, visible, sidebar_moving, sequence);
+                cx.notify();
+            });
             cx.notify();
         }
     }
 
     fn fit_pdf_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(preview) = self
-            .selection
-            .as_mut()
-            .map(|selection| &mut selection.build.preview)
-        else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        if let Some(zoom) = preview.fit_page_zoom() {
-            let page = preview.page;
-            preview.resize_pages(zoom, window);
-            preview.go_to_page(page, window);
-            self.start_pdf_frame(window, cx);
+        let preview = selection.build.preview.clone();
+        let fit = preview.read(cx).fit_page_zoom();
+        if let Some(zoom) = fit {
+            let visible = self.pdf_is_visible(window);
+            let sidebar_moving = selection.sidebar_slide.get().is_some();
+            let sequence = self.project_open_sequence;
+            preview.update(cx, |preview, cx| {
+                let page = preview.page;
+                preview.resize_pages(zoom, window);
+                preview.go_to_page(page, window);
+                preview.start_frame(window, cx, visible, sidebar_moving, sequence);
+                cx.notify();
+            });
             cx.notify();
         }
     }
 
     fn edit_pdf_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(preview) = self
-            .selection
-            .as_mut()
-            .map(|selection| &mut selection.build.preview)
-        else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        let value = (preview.page + 1).to_string();
+        let preview = selection.build.preview.clone();
+        let value = (preview.read(cx).page + 1).to_string();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
         let events = cx.subscribe_in(&input, window, |library, input, event, window, cx| {
-            let Some(preview) = library
-                .selection
-                .as_mut()
-                .map(|selection| &mut selection.build.preview)
-            else {
+            let Some(selection) = &library.selection else {
                 return;
             };
-            let Some(edit) = preview
+            let preview = selection.build.preview.clone();
+            let is_current = preview
+                .read(cx)
                 .page_edit
-                .as_mut()
-                .filter(|edit| &edit.input == input)
-            else {
+                .as_ref()
+                .is_some_and(|edit| &edit.input == input);
+            if !is_current {
                 return;
-            };
+            }
             match event {
                 InputEvent::Blur => {
                     library.finish_pdf_page_edit(false, window, cx);
                     return;
                 }
-                InputEvent::Change => edit.invalid = false,
+                InputEvent::Change => {
+                    preview.update(cx, |preview, _| {
+                        if let Some(edit) = &mut preview.page_edit {
+                            edit.invalid = false;
+                        }
+                    });
+                }
                 _ => return,
             }
             cx.notify();
         });
-        preview.page_edit = Some(PageEdit {
-            input: input.clone(),
-            invalid: false,
-            _events: events,
+        preview.update(cx, |preview, cx| {
+            preview.page_edit = Some(PageEdit {
+                input: input.clone(),
+                invalid: false,
+                _events: events,
+            });
+            preview.animate_page_number(true, window, cx);
         });
-        preview.animate_page_number(true, window, cx);
         input.update(cx, |input, cx| input.focus(window, cx));
         let focus = input.read(cx).focus_handle(cx);
         window.defer(cx, move |window, app| {
@@ -243,17 +264,19 @@ impl Library {
     }
 
     fn submit_pdf_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(preview) = self
-            .selection
-            .as_mut()
-            .map(|selection| &mut selection.build.preview)
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let preview = selection.build.preview.clone();
+        let Some(edit_input) = preview
+            .read(cx)
+            .page_edit
+            .as_ref()
+            .map(|edit| edit.input.clone())
         else {
             return;
         };
-        let Some(edit) = &mut preview.page_edit else {
-            return;
-        };
-        let value = edit.input.read(cx).value();
+        let value = edit_input.read(cx).value();
         let current = value.trim();
         let index = current
             .bytes()
@@ -261,14 +284,24 @@ impl Library {
             .then_some(current)
             .and_then(|value| value.parse::<u32>().ok())
             .and_then(|page| page.checked_sub(1))
-            .filter(|&index| (index as usize) < preview.layout.pages.len());
+            .filter(|&index| (index as usize) < preview.read(cx).layout.pages.len());
         if let Some(index) = index {
-            preview.go_to_page(index, window);
+            let visible = self.pdf_is_visible(window);
+            let sidebar_moving = selection.sidebar_slide.get().is_some();
+            let sequence = self.project_open_sequence;
+            preview.update(cx, |preview, cx| {
+                preview.go_to_page(index, window);
+                preview.start_frame(window, cx, visible, sidebar_moving, sequence);
+                cx.notify();
+            });
             self.finish_pdf_page_edit(true, window, cx);
-            self.start_pdf_frame(window, cx);
         } else {
-            edit.invalid = true;
-            edit.input
+            preview.update(cx, |preview, _| {
+                if let Some(edit) = &mut preview.page_edit {
+                    edit.invalid = true;
+                }
+            });
+            edit_input
                 .read(cx)
                 .focus_handle(cx)
                 .dispatch_action(&SelectAll, window, cx);
@@ -282,19 +315,25 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(selection) = &mut self.selection {
-            let preview = &mut selection.build.preview;
-            let Some(edit) = preview.page_edit.take() else {
-                return;
-            };
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let preview = selection.build.preview.clone();
+        let finished = preview.update(cx, |preview, cx| {
+            let edit = preview.page_edit.take()?;
             preview.animate_page_number(false, window, cx);
-            if restore_focus && let Some(focus) = &preview.page_focus {
-                window.focus(focus, cx);
-            } else if edit.input.read(cx).focus_handle(cx).is_focused(window) {
-                window.blur(cx);
-            }
-            cx.notify();
+            let input_focused = edit.input.read(cx).focus_handle(cx).is_focused(window);
+            Some((preview.page_focus.clone(), input_focused))
+        });
+        let Some((page_focus, input_focused)) = finished else {
+            return;
+        };
+        if restore_focus && let Some(focus) = &page_focus {
+            window.focus(focus, cx);
+        } else if input_focused {
+            window.blur(cx);
         }
+        cx.notify();
     }
 
     fn step_pdf_zoom(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
@@ -302,6 +341,7 @@ impl Library {
             let zoom = selection
                 .build
                 .preview
+                .read(cx)
                 .zoom
                 .percentage()
                 .saturating_add_signed(delta)
@@ -814,23 +854,38 @@ mod tests {
         );
         cx.update(|_, app| {
             let build = &library.read(app).selection.as_ref().unwrap().build;
+            let preview = build.preview.read(app);
             assert_eq!(
-                build.preview.layout.pages.len(),
+                preview.layout.pages.len(),
                 3,
                 "PDF error: {:?}, build output: {:?}",
-                build.preview.error,
+                preview.error,
                 build.log()
             );
         });
         cx.simulate_click(zoom.center(), Modifiers::none());
         cx.simulate_keystrokes("enter");
         cx.update(|_, app| {
-            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(preview.zoom.percentage(), 150);
         });
         cx.simulate_keystrokes("space");
         cx.update(|_, app| {
-            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(preview.zoom.percentage(), 175);
         });
         let compact = cx.debug_bounds("pdf-current-page").unwrap();
@@ -861,7 +916,14 @@ mod tests {
         cx.simulate_input("0");
         cx.simulate_keystrokes("enter");
         cx.update(|_, app| {
-            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(preview.page, 0);
             let edit = preview.page_edit.as_ref().unwrap();
             assert!(edit.invalid);
@@ -870,7 +932,14 @@ mod tests {
         cx.simulate_input("3");
         cx.simulate_keystrokes("enter");
         cx.update(|window, app| {
-            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(preview.page, 2);
             assert!(preview.page_edit.is_none());
             assert!(preview.page_focus.as_ref().unwrap().is_focused(window));
@@ -885,13 +954,21 @@ mod tests {
                     .unwrap()
                     .build
                     .preview
+                    .read(app)
                     .page_edit
                     .is_some()
             );
         });
         cx.simulate_keystrokes("escape");
         cx.update(|window, app| {
-            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(preview.page, 2);
             assert!(preview.page_edit.is_none());
             assert!(preview.page_focus.as_ref().unwrap().is_focused(window));
@@ -901,7 +978,14 @@ mod tests {
         let outside = cx.debug_bounds("pdf-zoom-in").unwrap().center();
         cx.simulate_click(outside, Modifiers::none());
         cx.update(|_, app| {
-            let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
             assert_eq!(preview.page, 2);
             assert!(preview.page_edit.is_none());
             assert_eq!(preview.zoom.percentage(), 200);
@@ -920,7 +1004,14 @@ mod tests {
             cx.simulate_click(button.center(), Modifiers::none());
             cx.refresh().unwrap();
             cx.update(|_, app| {
-                let preview = &library.read(app).selection.as_ref().unwrap().build.preview;
+                let preview = library
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .build
+                    .preview
+                    .read(app);
                 assert!(preview.fit_indicator.get().unwrap().mode == expected);
             });
         }

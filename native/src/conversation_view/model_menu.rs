@@ -231,7 +231,9 @@ impl ModelMenu {
                     || library
                         .selection
                         .as_ref()
-                        .and_then(|selection| selection.conversation.model_trigger.as_ref())
+                        .and_then(|selection| {
+                            selection.conversation.read(cx).model_trigger.as_ref()
+                        })
                         .is_some_and(|trigger| trigger.is_focused(window));
                 if !on_trigger {
                     library.close_model_menu(false, window, cx);
@@ -747,8 +749,8 @@ impl ModelMenu {
 
     fn editable_picker(&self, provider: Provider, app: &gpui::App) -> Option<Entity<ModelPicker>> {
         self.owner
-            .read_with(app, |library, _| {
-                let pane = &library.selection.as_ref()?.conversation;
+            .read_with(app, |library, app| {
+                let pane = library.selection.as_ref()?.conversation.read(app);
                 if pane.running.is_some() {
                     return None;
                 }
@@ -798,12 +800,15 @@ impl ModelMenu {
             return;
         }
         let _ = self.owner.update(cx, |library, cx| {
-            if let Some(selection) = &mut library.selection
-                && selection.conversation.provider != Some(key.0)
-            {
-                selection.conversation.provider = Some(key.0);
-                library.schedule_chat_draft_save(cx);
-                cx.notify();
+            if let Some(selection) = &library.selection {
+                let pane_entity = selection.conversation.clone();
+                if pane_entity.read(cx).provider != Some(key.0) {
+                    pane_entity.update(cx, |pane, cx| {
+                        pane.provider = Some(key.0);
+                        pane.schedule_draft_save(cx);
+                    });
+                    cx.notify();
+                }
             }
         });
         self.keyboard.current = Some(key.clone());
@@ -1343,7 +1348,7 @@ impl Render for ModelMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((anchor, active, handoff, sources)) = self
             .owner
-            .read_with(cx, |library, _| {
+            .read_with(cx, |library, app| {
                 if self.title {
                     let controls = library.settings.title_controls.as_ref()?;
                     let active = controls
@@ -1352,7 +1357,7 @@ impl Render for ModelMenu {
                         .and_then(|selected| Provider::parse(&selected.provider).ok());
                     return Some((controls.anchor()?, active, None, controls.sources.clone()));
                 }
-                let pane = &library.selection.as_ref()?.conversation;
+                let pane = library.selection.as_ref()?.conversation.read(app);
                 Some((
                     pane.model_anchor.get()?,
                     pane.provider,
@@ -1618,13 +1623,11 @@ impl Library {
     }
 
     fn toggle_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self
-            .selection
-            .as_ref()
-            .map(|selection| &selection.conversation)
-        else {
+        let Some(selection) = &self.selection else {
             return;
         };
+        let pane_entity = selection.conversation.clone();
+        let pane = pane_entity.read(cx);
         if pane.running.is_some() {
             return;
         }
@@ -1647,9 +1650,7 @@ impl Library {
         let menu =
             cx.new(|cx| ModelMenu::new(parent, active, scope, wait_for_opening_scope, window, cx));
         let query = menu.read(cx).query.clone();
-        if let Some(selection) = &mut self.selection {
-            selection.conversation.model_menu = Some(menu);
-        }
+        pane_entity.update(cx, |pane, _| pane.model_menu = Some(menu));
         query.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
@@ -1669,41 +1670,51 @@ impl Library {
             cx.notify();
             return;
         }
-        if let Some(selection) = &mut self.selection
-            && selection.conversation.model_menu.take().is_some()
-        {
-            if restore_focus && let Some(focus) = &selection.conversation.model_trigger {
-                window.focus(focus, cx);
+        if let Some(selection) = &self.selection {
+            let taken = selection.conversation.update(cx, |pane, _| {
+                pane.model_menu.take().map(|_| pane.model_trigger.clone())
+            });
+            if let Some(trigger) = taken {
+                if restore_focus && let Some(focus) = &trigger {
+                    window.focus(focus, cx);
+                }
+                cx.notify();
             }
-            cx.notify();
         }
     }
 
-    pub(crate) fn model_menu_layer(&mut self, window: &Window) -> Option<impl IntoElement> {
+    pub(crate) fn model_menu_layer(
+        &mut self,
+        window: &Window,
+        cx: &mut gpui::App,
+    ) -> Option<impl IntoElement> {
         let selection = self.selection.as_ref()?;
         if !self
             .displayed_panes(selection, f32::from(window.viewport_size().width))
             .agent
             || self.settings.dialog_open()
         {
-            self.selection.as_mut()?.conversation.model_menu = None;
+            selection
+                .conversation
+                .update(cx, |pane, _| pane.model_menu = None);
             return None;
         }
-        selection.conversation.model_menu.clone()
+        selection.conversation.read(cx).model_menu.clone()
     }
+}
 
-    pub(in crate::conversation_view) fn model_picker_button(
+impl ConversationPane {
+    pub(crate) fn model_picker_button(
         &self,
-        pane: &ConversationPane,
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let active = pane
+        let active = self
             .provider
-            .and_then(|kind| pane.models.get(&kind).map(|source| source.read(cx)));
-        let label = match pane.provider {
-            _ if !pane.providers_loaded => "Checking providers…".into(),
-            Some(kind) if pane.selected_provider().is_none() => {
+            .and_then(|kind| self.models.get(&kind).map(|source| source.read(cx)));
+        let label = match self.provider {
+            _ if !self.providers_loaded => "Checking providers…".into(),
+            Some(kind) if self.selected_provider().is_none() => {
                 format!("{} unavailable", provider_label(kind))
             }
             Some(kind) => active.map_or_else(|| provider_label(kind).into(), ModelPicker::label),
@@ -1719,7 +1730,7 @@ impl Library {
                     .as_ref()
                     .filter(|effort| model.efforts.contains(*effort))
                     .map(|effort| model.effort_label(effort));
-                let fast = (pane.provider == Some(Provider::Codex)
+                let fast = (self.provider == Some(Provider::Codex)
                     && catalog.preferences.fast_mode.unwrap_or_default())
                 .then(|| "Fast".to_owned());
                 let options = [effort, fast]
@@ -1738,15 +1749,15 @@ impl Library {
             .chain(options.as_deref())
             .collect::<Vec<_>>()
             .join(", ");
-        let bounds = pane.model_anchor.clone();
+        let bounds = self.model_anchor.clone();
         let anchor_owner = cx.weak_entity();
         let mut trigger = div()
             .id("model-picker-trigger")
             .role(gpui::Role::Button)
             .aria_label(format!("Choose provider and model. {accessible_label}"))
-            .aria_expanded(pane.model_menu.is_some())
+            .aria_expanded(self.model_menu.is_some())
             .when(
-                pane.model_trigger.is_none() || pane.running.is_some(),
+                self.model_trigger.is_none() || self.running.is_some(),
                 |button| button.aria_description("Unavailable"),
             )
             .debug_selector(|| "model-picker-trigger".into())
@@ -1769,14 +1780,8 @@ impl Library {
                             return;
                         }
                         let menu = anchor_owner
-                            .read_with(app, |library, _| {
-                                library
-                                    .selection
-                                    .as_ref()?
-                                    .conversation
-                                    .model_menu
-                                    .as_ref()
-                                    .map(Entity::entity_id)
+                            .read_with(app, |pane, _| {
+                                pane.model_menu.as_ref().map(Entity::entity_id)
                             })
                             .ok()
                             .flatten();
@@ -1790,7 +1795,7 @@ impl Library {
                 .inset_0(),
             )
             .children(
-                pane.provider
+                self.provider
                     .map(|provider| provider_logo(provider, 16., palette)),
             )
             .child(
@@ -1807,31 +1812,43 @@ impl Library {
                     .text_color(rgb(palette.muted))
                     .child(text)
             }));
-        if let Some(focus) = &pane.model_trigger
-            && pane.running.is_none()
+        if let Some(focus) = &self.model_trigger
+            && self.running.is_none()
         {
             trigger = trigger
                 .track_focus(focus)
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(palette.hover)))
                 .focus(move |style| style.border_1().border_color(rgb(palette.accent)))
-                .on_click(cx.listener(|library, event: &ClickEvent, window, cx| {
-                    if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
-                        library.toggle_model_menu(window, cx);
+                .on_click(cx.listener(|pane, event: &ClickEvent, window, cx| {
+                    if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_))
+                        && let Some(owner) = pane.owner.clone()
+                    {
+                        window.defer(cx, move |window, app| {
+                            let _ = owner
+                                .update(app, |library, cx| library.toggle_model_menu(window, cx));
+                        });
                     }
                 }))
-                .on_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
+                .on_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        library.toggle_model_menu(window, cx);
+                        if let Some(owner) = pane.owner.clone() {
+                            window.defer(cx, move |window, app| {
+                                let _ = owner.update(app, |library, cx| {
+                                    library.toggle_model_menu(window, cx)
+                                });
+                            });
+                        }
                         window.prevent_default();
                         cx.stop_propagation();
-                    } else if event.keystroke.key == "escape"
-                        && library
-                            .selection
-                            .as_ref()
-                            .is_some_and(|selection| selection.conversation.model_menu.is_some())
-                    {
-                        library.close_model_menu(true, window, cx);
+                    } else if event.keystroke.key == "escape" && pane.model_menu.is_some() {
+                        if let Some(owner) = pane.owner.clone() {
+                            window.defer(cx, move |window, app| {
+                                let _ = owner.update(app, |library, cx| {
+                                    library.close_model_menu(true, window, cx)
+                                });
+                            });
+                        }
                         window.prevent_default();
                         cx.stop_propagation();
                     }
@@ -1839,9 +1856,9 @@ impl Library {
         }
         let notice = active
             .filter(|picker| {
-                pane.running.is_none()
-                    && pane.model_menu.is_none()
-                    && pane.selected_provider().is_some()
+                self.running.is_none()
+                    && self.model_menu.is_none()
+                    && self.selected_provider().is_some()
                     && !picker.account_setup_required()
             })
             .and_then(ModelPicker::send_issue);
@@ -1858,8 +1875,14 @@ impl Library {
                     "model-readiness",
                     palette,
                     cx,
-                    |library, window, cx| {
-                        library.toggle_model_menu(window, cx);
+                    |pane, window, cx| {
+                        if let Some(owner) = pane.owner.clone() {
+                            window.defer(cx, move |window, app| {
+                                let _ = owner.update(app, |library, cx| {
+                                    library.toggle_model_menu(window, cx)
+                                });
+                            });
+                        }
                     },
                 )
                 .aria_label(issue)
@@ -1942,8 +1965,8 @@ mod tests {
         cx.update(|_, app| {
             library.update(app, |view, cx| {
                 let owner = cx.weak_entity();
-                let pane = &mut view.selection.as_mut().unwrap().conversation;
-                pane.provider = Some(Provider::Codex);
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, _| pane.provider = Some(Provider::Codex));
                 for (kind, mode, id, favorite) in [
                     (
                         Provider::Codex,
@@ -1999,7 +2022,9 @@ mod tests {
                         }));
                         picker
                     });
-                    pane.models.insert(kind, model);
+                    pane_entity.update(cx, |pane, _| {
+                        pane.models.insert(kind, model);
+                    });
                 }
                 cx.notify();
             })
@@ -2014,7 +2039,13 @@ mod tests {
         click(cx, "model-picker-trigger");
         let trigger = cx.debug_bounds("model-picker-trigger").unwrap();
         cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let anchor = pane.model_anchor.get().unwrap();
             assert!((anchor.right() - trigger.right()).abs() <= px(1.));
         });
@@ -2035,7 +2066,13 @@ mod tests {
         for expected in [true, false] {
             press_return(cx);
             cx.update(|_, app| {
-                let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+                let pane = library
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .conversation
+                    .read(app);
                 let codex = pane.models[&Provider::Codex].read(app);
                 assert_eq!(
                     codex
@@ -2055,20 +2092,38 @@ mod tests {
         assert!(cx.debug_bounds("model/opencode/openai/research").is_some());
         cx.simulate_keystrokes("down");
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             assert!(menu.keyboard.rows[1].choice.is_focused(window));
         });
         cx.simulate_keystrokes("right");
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             assert!(menu.keyboard.rows[1].star.is_focused(window));
         });
         cx.simulate_keystrokes("enter");
         cx.refresh().unwrap();
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             assert_eq!(pane.provider, Some(Provider::Codex));
             // GPUI's debug bounds can retain selectors from previous frames.
@@ -2095,7 +2150,13 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             assert_eq!(pane.provider, Some(Provider::Codex));
             assert_eq!(
@@ -2110,7 +2171,13 @@ mod tests {
 
         cx.simulate_keystrokes("enter");
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert_eq!(pane.provider, Some(Provider::Codex));
             assert!(
                 pane.model_menu.as_ref().unwrap().read(app).keyboard.rows[0]
@@ -2121,7 +2188,13 @@ mod tests {
         cx.simulate_keystrokes("ctrl-2");
         cx.refresh().unwrap();
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert_eq!(pane.provider, Some(Provider::OpenCode));
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             assert!(menu.keyboard.rows[1].choice.is_focused(window));
@@ -2130,7 +2203,13 @@ mod tests {
         });
         cx.simulate_keystrokes("right");
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             assert!(menu.keyboard.efforts[1].focus.is_focused(window));
             let source = pane.models[&Provider::OpenCode].read(app);
@@ -2152,7 +2231,13 @@ mod tests {
         );
         cx.refresh().unwrap();
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let menu = pane.model_menu.as_ref().unwrap().read(app);
             let query = menu.query.read(app);
             assert!(query.value().is_empty());
@@ -2164,17 +2249,35 @@ mod tests {
                 .is_some()
         );
         cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert_eq!(pane.provider, Some(Provider::OpenCode));
         });
         click(cx, "model/antigravity/gemini-research");
         cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert_eq!(pane.provider, Some(Provider::Antigravity));
         });
         cx.simulate_keystrokes("escape");
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert!(pane.model_menu.is_none());
             assert!(pane.model_trigger.as_ref().unwrap().is_focused(window));
         });

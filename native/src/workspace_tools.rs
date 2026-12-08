@@ -100,7 +100,7 @@ impl Library {
             WorkspaceTool::Logs => self.load_build_logs(window, cx),
             WorkspaceTool::Versions => {}
         }
-        self.sync_pdf_visibility(window);
+        self.sync_pdf_visibility(window, cx);
         cx.notify();
     }
 
@@ -121,7 +121,7 @@ impl Library {
         {
             selection.workspace_motion.request_layout(None);
             self.close_workspace_tools(cx);
-            self.sync_pdf_visibility(window);
+            self.sync_pdf_visibility(window, cx);
         } else {
             self.select_workspace_tool(self.last_tool, window, cx);
         }

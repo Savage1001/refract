@@ -165,7 +165,10 @@ impl Library {
                 {
                     match result {
                         Ok(SyncResult::Pdf(position)) => {
-                            selection.build.preview.jump_to(position);
+                            selection
+                                .build
+                                .preview
+                                .update(cx, |preview, _| preview.jump_to(position));
                             library.reveal_workspace_pane(Pane::Preview, window, cx);
                             library.request_pdf_frame(window, cx);
                         }

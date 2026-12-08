@@ -384,8 +384,15 @@ mod tests {
         assert_eq!(cx.debug_bounds("workspace-resize").unwrap(), workspace);
 
         let large_folder = cx.debug_bounds("tree/z-many").unwrap();
-        let limit = cx.update(|_, app| library.read(app).outline.file_scroll.bounds().bottom())
-            - large_folder.bottom();
+        let limit = cx.update(|_, app| {
+            library
+                .read(app)
+                .outline
+                .read(app)
+                .file_scroll
+                .bounds()
+                .bottom()
+        }) - large_folder.bottom();
         assert!(limit > px(0.));
         cx.simulate_click(large_folder.center(), Modifiers::none());
         cx.refresh().unwrap();
@@ -404,7 +411,16 @@ mod tests {
             .height;
         assert!(intrinsic_height > limit * 3.);
         cx.update(|_, app| {
-            assert!(library.read(app).outline.file_scroll.max_offset().y > limit * 2.);
+            assert!(
+                library
+                    .read(app)
+                    .outline
+                    .read(app)
+                    .file_scroll
+                    .max_offset()
+                    .y
+                    > limit * 2.
+            );
             app.set_reduce_motion(true);
         });
         cx.simulate_click(large_folder.center(), Modifiers::none());

@@ -12,7 +12,7 @@ pub(super) struct DividerDrag {
     length: f32,
 }
 
-struct DividerGhost;
+pub(super) struct DividerGhost;
 
 impl Render for DividerGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -59,7 +59,7 @@ impl Library {
         self.close_workspace_tools(cx);
         self.workspace_layout.toggle(pane, width, displayed);
         self.save_panes(previous);
-        self.sync_pdf_visibility(window);
+        self.sync_pdf_visibility(window, cx);
         cx.notify();
     }
 
@@ -79,7 +79,7 @@ impl Library {
             self.close_workspace_tools(cx);
             self.workspace_layout.reveal(pane, width);
             self.save_panes(previous);
-            self.sync_pdf_visibility(window);
+            self.sync_pdf_visibility(window, cx);
             if pane == Pane::Preview && WorkspaceLayout::compact(width) {
                 window.focus(&self.preview_pane_focus, cx);
             }
@@ -102,7 +102,7 @@ impl Library {
         self.close_workspace_tools(cx);
         self.workspace_layout.expand_chat(expanded);
         self.save_panes(previous);
-        self.sync_pdf_visibility(window);
+        self.sync_pdf_visibility(window, cx);
         cx.notify();
     }
 
@@ -336,62 +336,36 @@ impl Library {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    view.divider_drag = Some(DividerDrag {
+                    view.begin_divider_drag(
                         divider,
-                        origin: if horizontal {
+                        if horizontal {
                             event.position.y
                         } else {
                             event.position.x
                         },
                         length,
-                    });
-                    if horizontal {
-                        cx.notify();
-                    }
+                        cx,
+                    );
                 }),
             )
             .on_drag(DividerGhost, |_, _, _, cx| cx.new(|_| DividerGhost))
             .on_drag_move(cx.listener(
                 move |view, event: &DragMoveEvent<DividerGhost>, window, cx| {
-                    if let Some(drag) = &view.divider_drag
-                        && drag.divider == divider
-                    {
-                        let viewport = window.viewport_size();
-                        let (delta, extent) = if horizontal {
-                            (drag.origin - event.event.position.y, viewport.height)
-                        } else {
-                            (event.event.position.x - drag.origin, viewport.width)
-                        };
-                        let target = drag.length + f32::from(delta);
-                        view.workspace_layout
-                            .resize(divider, target, f32::from(extent));
-                        cx.notify();
-                    }
+                    let position = if horizontal {
+                        event.event.position.y
+                    } else {
+                        event.event.position.x
+                    };
+                    view.drag_divider_to(divider, position, window, cx);
                 },
             ))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    if view
-                        .divider_drag
-                        .take()
-                        .is_some_and(|drag| drag.divider == Divider::Chat)
-                    {
-                        cx.notify();
-                    }
-                }),
+                cx.listener(|view, _, _, cx| view.end_divider_drag(cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, cx| {
-                    if view
-                        .divider_drag
-                        .take()
-                        .is_some_and(|drag| drag.divider == Divider::Chat)
-                    {
-                        cx.notify();
-                    }
-                }),
+                cx.listener(|view, _, _, cx| view.end_divider_drag(cx)),
             )
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 let delta = match (horizontal, event.keystroke.key.as_str()) {
@@ -399,17 +373,88 @@ impl Library {
                     (false, "right") | (true, "up") => 10.,
                     _ => return,
                 };
-                let viewport = window.viewport_size();
-                let extent = if horizontal {
-                    viewport.height
-                } else {
-                    viewport.width
-                };
-                view.workspace_layout
-                    .resize(divider, length + delta, f32::from(extent));
+                view.nudge_divider(divider, delta, length, window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }))
+    }
+
+    pub(super) fn begin_divider_drag(
+        &mut self,
+        divider: Divider,
+        origin: Pixels,
+        length: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.divider_drag = Some(DividerDrag {
+            divider,
+            origin,
+            length,
+        });
+        if divider == Divider::Chat {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn drag_divider_to(
+        &mut self,
+        divider: Divider,
+        position: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(drag) = &self.divider_drag
+            && drag.divider == divider
+        {
+            let horizontal = divider == Divider::Chat;
+            let viewport = window.viewport_size();
+            let (delta, extent) = if horizontal {
+                (drag.origin - position, viewport.height)
+            } else {
+                (position - drag.origin, viewport.width)
+            };
+            let target = drag.length + f32::from(delta);
+            self.workspace_layout
+                .resize(divider, target, f32::from(extent));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
+        if self
+            .divider_drag
+            .take()
+            .is_some_and(|drag| drag.divider == Divider::Chat)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn nudge_divider(
+        &mut self,
+        divider: Divider,
+        delta: f32,
+        length: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let horizontal = divider == Divider::Chat;
+        let viewport = window.viewport_size();
+        let extent = if horizontal {
+            viewport.height
+        } else {
+            viewport.width
+        };
+        self.workspace_layout
+            .resize(divider, length + delta, f32::from(extent));
+        cx.notify();
+    }
+
+    pub(super) fn chat_divider_highlighted(&self, window: &Window) -> bool {
+        self.chat_resize_focus.is_focused(window)
+            || self
+                .divider_drag
+                .as_ref()
+                .is_some_and(|drag| drag.divider == Divider::Chat)
     }
 }
 
