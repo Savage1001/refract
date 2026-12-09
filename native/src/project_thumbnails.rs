@@ -354,8 +354,10 @@ fn pdf_stamp(root: &Path, project: &Project) -> Option<PdfStamp> {
     if !dir_info.is_dir() || dir_info.file_type().is_symlink() {
         return None;
     }
-    let metadata = fs::metadata(&path).ok()?;
-    Some(PdfStamp::from_metadata(&metadata))
+    // `file_info` is the symlink metadata of a confirmed regular file (the
+    // symlink cases returned above), so its mtime and length are the file's
+    // own. Reuse it instead of a second stat that would follow links.
+    Some(PdfStamp::from_metadata(&file_info))
 }
 
 fn load_thumbnail(
@@ -487,7 +489,7 @@ fn encode_thumbnail_png(
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     write_png_chunk(&mut png, b"IHDR", &ihdr);
-    let mut compressor = ZlibEncoder::new(Vec::new(), Compression::default());
+    let mut compressor = ZlibEncoder::new(Vec::new(), Compression::fast());
     let mut row = Vec::with_capacity(row_len + 1);
     for scanline in bytes.chunks_exact(row_len) {
         row.clear();
@@ -658,7 +660,9 @@ fn cache_changed(
 /// legacy migration is pending (`rewrite_pngs`) every PNG is rewritten: a
 /// previous save may have failed after its entries were already published as
 /// the in-memory baseline, and byte equality with that baseline must not
-/// skip a PNG whose write never reached disk.
+/// skip a PNG whose write never reached disk. Per-PNG writes flush and
+/// persist without `sync_all` (the index keeps it as the commit point); a
+/// crash that loses a PNG is caught by the index `png_digest` check on load.
 fn save_cache(
     cache_dir: &Path,
     legacy_path: &Path,
@@ -682,7 +686,7 @@ fn save_cache(
             .get(&thumbnail.record.id)
             .is_none_or(|previous| previous.png != thumbnail.png);
         if rewrite_pngs || changed || !path.exists() {
-            write_file_atomically(&path, &thumbnail.png)?;
+            write_file_atomically(&path, &thumbnail.png, false)?;
         }
     }
     let records: Vec<ThumbnailRecord> = ordered
@@ -690,7 +694,7 @@ fn save_cache(
         .map(|thumbnail| (*thumbnail.record).clone())
         .collect();
     let index = index_path(cache_dir);
-    write_file_atomically(&index, &serde_json::to_vec(&records)?)?;
+    write_file_atomically(&index, &serde_json::to_vec(&records)?, true)?;
     // Drop PNGs for projects that no longer have a thumbnail.
     let current: HashSet<&str> = ordered
         .iter()
@@ -721,7 +725,7 @@ fn save_cache(
     Ok(())
 }
 
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_file_atomically(path: &Path, bytes: &[u8], sync_all: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -730,7 +734,9 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut stage = tempfile::NamedTempFile::new_in(parent)?;
     stage.write_all(bytes)?;
     stage.flush()?;
-    stage.as_file().sync_all()?;
+    if sync_all {
+        stage.as_file().sync_all()?;
+    }
     stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 
@@ -912,6 +918,20 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&loaded.image, &thumbnail.image));
         assert!(Arc::ptr_eq(&loaded.record, &thumbnail.record));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdf_stamp_rejects_a_symlinked_compiled_pdf() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Symlink").unwrap();
+        let real = profile.path().join("real.pdf");
+        fs::write(&real, b"%PDF-1.4\n").unwrap();
+        let path = project_pdf_path(&projects, &project);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert_eq!(pdf_stamp(&projects, &project), None);
     }
 
     #[test]
