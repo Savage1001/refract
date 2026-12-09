@@ -3,7 +3,7 @@ use crate::tex::{PreviewFile, RetainedPdf};
 use hayro::{
     RenderCache, RenderSettings,
     hayro_interpret::{InterpreterSettings, util::TransformExt},
-    hayro_syntax::{Pdf, PdfData, page::Page as HayroPage},
+    hayro_syntax::{Pdf, PdfData},
     kurbo::Affine,
     render_into,
     vello_cpu::{
@@ -12,13 +12,15 @@ use hayro::{
     },
 };
 use std::{
-    cell::RefCell,
+    any::Any,
     io,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
 };
 
 pub struct Page {
@@ -28,175 +30,451 @@ pub struct Page {
     pub rgba: Vec<u8>,
 }
 
-/// Bounds the shared cache below; a preview only ever shows one document at
-/// a time, and the second slot absorbs interleaved thumbnail renders.
-const MAX_CACHED_DOCUMENTS: usize = 2;
+/// Number of dedicated portable-render workers. Each owns one parsed
+/// document and its render cache, so concurrent page renders spread over
+/// the workers and stay warm once a worker has opened the document.
+const WORKER_COUNT: usize = 2;
 
-/// Bumped when the viewport supersedes its document, so entries opened for
-/// the old revision are not retained by the next lookup.
+/// Bumped every time the viewport supersedes its document. Jobs carry the
+/// generation from dispatch time; a worker that receives an older
+/// generation renders it through a scoped parse instead of caching it.
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-static DOCUMENT_CACHE: Mutex<Vec<CachedDocument>> = Mutex::new(Vec::new());
+static WORKERS: OnceLock<Mutex<Vec<mpsc::Sender<Job>>>> = OnceLock::new();
+static NEXT_WORKER: AtomicUsize = AtomicUsize::new(0);
 
-thread_local! {
-    // `Resources` accumulates glyph/image registry state across renders, so
-    // each worker thread builds one and reuses it instead of starting empty
-    // for every page.
-    static RASTER_RESOURCES: RefCell<Resources> = RefCell::new(Resources::new());
+/// A borrowed-document read running on a worker: takes the parsed `Pdf`
+/// and returns its result type-erased for the reply channel.
+type BorrowedPdfJob = Box<dyn FnOnce(&Pdf) -> Result<Box<dyn Any + Send>, io::Error> + Send>;
+
+enum Job {
+    Sizes {
+        document: RetainedPdf,
+        generation: u64,
+        reply: mpsc::Sender<io::Result<Vec<PageSize>>>,
+    },
+    Render {
+        document: RetainedPdf,
+        generation: u64,
+        request: PageRequest,
+        reply: mpsc::Sender<io::Result<Page>>,
+    },
+    Parsed {
+        document: RetainedPdf,
+        generation: u64,
+        use_pdf: BorrowedPdfJob,
+        reply: mpsc::Sender<Result<Box<dyn Any + Send>, io::Error>>,
+    },
+    Forget {
+        generation: u64,
+    },
 }
 
-/// Drop every cached portable document and its render cache right away. The
+enum Action {
+    Sizes(mpsc::Sender<io::Result<Vec<PageSize>>>),
+    Render(PageRequest, mpsc::Sender<io::Result<Page>>),
+    Parsed(
+        BorrowedPdfJob,
+        mpsc::Sender<Result<Box<dyn Any + Send>, io::Error>>,
+    ),
+}
+
+impl Action {
+    fn reply_err(&self, error: io::Error) {
+        match self {
+            Action::Sizes(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Action::Render(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Action::Parsed(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+/// Drop every cached portable document on every worker right away. The
 /// preview calls this when a new PDF revision replaces the current one, so
-/// superseded snapshots are not held by idle worker threads.
+/// superseded snapshots and render caches are not held by idle workers.
 pub fn forget_cached_documents() {
-    // Bump and drain under the same lock so a lookup that captured the old
-    // generation cannot insert into the drained cache afterwards (its
-    // insert rechecks the generation under the lock; see `insert_cached`).
-    let evicted = {
-        let mut cache = locked(&DOCUMENT_CACHE);
-        CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
-        std::mem::take(&mut *cache)
-    };
-    drop(evicted);
+    let generation = CACHE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(workers) = WORKERS.get() {
+        for sender in locked(workers).iter() {
+            let _ = sender.send(Job::Forget { generation });
+        }
+    }
 }
 
 /// Lock without cascading a poisoned lock into the next PDF operation; these
-/// locks are only held for bookkeeping, with all hayro work running outside.
+/// locks are only held for bookkeeping, with all hayro work running on the
+/// workers outside them.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A `RenderCache` stored in a document's slot mutex.
+/// A handle to a PDF parsed (and kept parsed) by the portable workers.
 ///
-/// SAFETY: hayro's cache is not `Send` (it holds `Rc`s), but it is only ever
-/// accessed by the thread that took it out of the slot. The mutex
-/// synchronizes taking and returning it, and every reference clone hayro
-/// makes from it lives and dies inside that thread's render, so no `Rc` is
-/// ever accessed concurrently from two threads.
-struct RenderCacheSlot(RenderCache<'static>);
-
-// SAFETY: see `RenderCacheSlot` above.
-unsafe impl Send for RenderCacheSlot {}
-
-/// A parsed PDF plus the render cache populated while rasterizing it.
-///
-/// Handles are shared through the cache below; the slot mutex hands the
-/// cache to one render at a time so the parsed document (and its page
-/// sizes) is reused for every page instead of being reopened per page.
-// Declared with the cache first so a cached render (whose fonts reference
-// PDF-owned data) is dropped before the PDF itself.
+/// Opening parses the document on a worker and records its page sizes;
+/// renders and borrowed-document reads dispatch back to the workers, where
+/// the parsed document and its `RenderCache` stay warm between pages.
 pub struct PortablePdfDocument {
-    cache: Mutex<Option<RenderCacheSlot>>,
-    pdf: Pdf,
+    document: RetainedPdf,
     sizes: Vec<PageSize>,
 }
 
 impl PortablePdfDocument {
     pub fn open(document: &RetainedPdf) -> io::Result<Self> {
-        Self::open_with(document, "Couldn’t open PDF.")
-    }
-
-    fn open_with(document: &RetainedPdf, panic_message: &'static str) -> io::Result<Self> {
-        Self::open_data(document.pdf_data()?, panic_message)
-    }
-
-    fn open_data(data: PdfData, panic_message: &'static str) -> io::Result<Self> {
-        // The mapped or buffered input is immutable. Parser state is local to the operation.
-        std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let pdf = open_pdf(data)?;
-            let sizes = pdf
-                .pages()
-                .iter()
-                .map(|page| {
-                    let (width, height) = page.render_dimensions();
-                    PageSize {
-                        width: f64::from(width),
-                        height: f64::from(height),
-                    }
-                })
-                .collect();
-            Ok(Self {
-                cache: Mutex::new(Some(RenderCacheSlot(RenderCache::new()))),
-                pdf,
-                sizes,
-            })
-        }))
-        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::InvalidData, panic_message)))
+        Ok(Self {
+            document: clone_retained(document),
+            sizes: dispatch_sizes(document)?,
+        })
     }
 
     pub fn page_sizes(&self) -> io::Result<Vec<PageSize>> {
-        if self.pdf.pages().len() > MAX_PDF_PAGES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The PDF has too many pages to preview.",
-            ));
-        }
-        Ok(self.sizes.clone())
+        check_page_count(self.sizes.clone())
     }
 
     pub fn render(&self, request: PageRequest) -> io::Result<Page> {
-        // Take the cache out so other threads can keep using (or forgetting)
-        // this document while the render runs. A concurrent render of the
-        // same document that finds the slot empty uses a throwaway cache.
-        let taken = locked(&self.cache).take();
-        let (cache, stored) = match taken {
-            Some(cache) => (cache, true),
-            None => (RenderCacheSlot(RenderCache::new()), false),
-        };
-        // The mapped or buffered input is immutable. Cache state is local to the operation.
-        let rendered = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            render_page(&self.pdf, &cache.0, request)
-        }));
-        match rendered {
-            Ok(rendered) => {
-                if stored {
-                    self.store_cache(cache);
-                }
-                rendered
-            }
-            Err(_) => {
-                // A panicking render may have left partial entries in the
-                // caches; start clean rather than reuse them for the next
-                // page. The panicked cache drops with this scope.
-                RASTER_RESOURCES.with(|resources| *resources.borrow_mut() = Resources::new());
-                if stored {
-                    self.store_cache(RenderCacheSlot(RenderCache::new()));
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Couldn’t render this PDF page.",
-                ))
-            }
-        }
+        dispatch_render(&self.document, request)
     }
 
-    fn store_cache(&self, cache: RenderCacheSlot) {
-        let mut slot = locked(&self.cache);
-        if slot.is_none() {
-            *slot = Some(cache);
-        }
+    /// Borrow the parsed document on a worker thread. This is the reusable
+    /// interface for metadata, links, and text readers that currently
+    /// reopen the PDF: they run against the already-parsed document
+    /// instead of paying for another parse per read.
+    pub fn with_pdf<T: Send + 'static>(
+        &self,
+        use_pdf: impl FnOnce(&Pdf) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        dispatch_with_pdf_at(
+            &self.document,
+            CACHE_GENERATION.load(Ordering::SeqCst),
+            use_pdf,
+        )
+    }
+
+    pub fn document(&self) -> &RetainedPdf {
+        &self.document
     }
 }
 
 pub fn read_retained_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
-    with_cached_document(
-        document,
-        "Couldn’t open PDF.",
-        PortablePdfDocument::page_sizes,
-    )
+    check_page_count(dispatch_sizes(document)?)
 }
 
 pub fn render_retained(document: &RetainedPdf, request: PageRequest) -> io::Result<Page> {
-    with_cached_document(document, "Couldn’t render this PDF page.", |document| {
-        document.render(request)
-    })
+    dispatch_render(document, request)
 }
 
-/// The identity that makes two retained snapshots the same cache entry. The
-/// clone keeps the allocation alive while the entry exists, so its address
-/// cannot be reused by a different document.
+/// Run `use_pdf` against the cached parsed document on a worker thread.
+/// The closure runs on the worker that owns the parse, so capture only
+/// `Send` state (typically `Arc` clones) into it.
+pub fn with_parsed_document<T: Send + 'static>(
+    document: &RetainedPdf,
+    use_pdf: impl FnOnce(&Pdf) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    dispatch_with_pdf_at(document, CACHE_GENERATION.load(Ordering::SeqCst), use_pdf)
+}
+
+fn check_page_count(sizes: Vec<PageSize>) -> io::Result<Vec<PageSize>> {
+    if sizes.len() > MAX_PDF_PAGES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The PDF has too many pages to preview.",
+        ));
+    }
+    Ok(sizes)
+}
+
+fn clone_retained(document: &RetainedPdf) -> RetainedPdf {
+    match document {
+        RetainedPdf::Bytes(bytes) => RetainedPdf::Bytes(bytes.clone()),
+        RetainedPdf::File(file) => RetainedPdf::File(file.clone()),
+    }
+}
+
+fn current_generation() -> u64 {
+    CACHE_GENERATION.load(Ordering::SeqCst)
+}
+
+fn dispatch_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
+    let (reply, result) = mpsc::channel();
+    dispatch(Job::Sizes {
+        document: clone_retained(document),
+        generation: current_generation(),
+        reply,
+    })?;
+    result
+        .recv()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Couldn’t open PDF."))?
+}
+
+fn dispatch_render(document: &RetainedPdf, request: PageRequest) -> io::Result<Page> {
+    let (reply, result) = mpsc::channel();
+    dispatch(Job::Render {
+        document: clone_retained(document),
+        generation: current_generation(),
+        request,
+        reply,
+    })?;
+    result
+        .recv()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Couldn’t render this PDF page."))?
+}
+
+fn dispatch_with_pdf_at<T: Send + 'static>(
+    document: &RetainedPdf,
+    generation: u64,
+    use_pdf: impl FnOnce(&Pdf) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let use_pdf: BorrowedPdfJob =
+        Box::new(move |pdf| Ok(Box::new(use_pdf(pdf)) as Box<dyn Any + Send>));
+    let (reply, result) = mpsc::channel();
+    dispatch(Job::Parsed {
+        document: clone_retained(document),
+        generation,
+        use_pdf,
+        reply,
+    })?;
+    let boxed = result
+        .recv()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Couldn’t open PDF."))??;
+    boxed
+        .downcast::<io::Result<T>>()
+        .map(|boxed| *boxed)
+        .map_err(|_| io::Error::other("Portable PDF worker returned the wrong type."))?
+}
+
+fn dispatch(job: Job) -> io::Result<()> {
+    let senders = worker_senders()?;
+    let index = NEXT_WORKER.fetch_add(1, Ordering::SeqCst) % senders.len();
+    match senders[index].send(job) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // The worker stopped (its reply channel is gone with it); swap
+            // in a replacement and retry this job once on it.
+            let replacement = spawn_worker()?;
+            let workers = WORKERS.get().expect("workers were just initialized");
+            locked(workers)[index] = replacement.clone();
+            replacement
+                .send(error.0)
+                .map_err(|_| io::Error::other("The portable PDF worker stopped unexpectedly."))
+        }
+    }
+}
+
+fn worker_senders() -> io::Result<Vec<mpsc::Sender<Job>>> {
+    let workers = WORKERS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = locked(workers);
+    while guard.len() < WORKER_COUNT {
+        guard.push(spawn_worker()?);
+    }
+    Ok(guard.clone())
+}
+
+fn spawn_worker() -> io::Result<mpsc::Sender<Job>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("refract-portable-pdf".into())
+        .spawn(move || run_worker(receiver))
+        .map_err(io::Error::other)?;
+    Ok(sender)
+}
+
+/// The worker loop. It owns the parsed document, its `RenderCache`, and its
+/// rasterizer `Resources` as locals for as long as it handles jobs for that
+/// document, which is what lets hayro's borrowed cache lifetimes stay sound
+/// without the cache ever leaving this thread. A job for a different
+/// document (or a `Forget`) drops the cache before the PDF it references.
+fn run_worker(receiver: mpsc::Receiver<Job>) {
+    let mut resources = Resources::new();
+    let mut generation = 0u64;
+    let mut anchor: Option<DocumentAnchor> = None;
+    let mut pdf: Option<Pdf> = None;
+    let mut cache: Option<RenderCache> = None;
+    let mut sizes: Vec<PageSize> = Vec::new();
+    while let Ok(job) = receiver.recv() {
+        let (document, job_generation, panic_message, action) = match job {
+            Job::Forget {
+                generation: forgotten,
+            } => {
+                if forgotten > generation {
+                    generation = forgotten;
+                }
+                cache = None;
+                pdf = None;
+                anchor = None;
+                sizes.clear();
+                continue;
+            }
+            Job::Sizes {
+                document,
+                generation: job_generation,
+                reply,
+            } => (
+                document,
+                job_generation,
+                "Couldn’t open PDF.",
+                Action::Sizes(reply),
+            ),
+            Job::Render {
+                document,
+                generation: job_generation,
+                request,
+                reply,
+            } => (
+                document,
+                job_generation,
+                "Couldn’t render this PDF page.",
+                Action::Render(request, reply),
+            ),
+            Job::Parsed {
+                document,
+                generation: job_generation,
+                use_pdf,
+                reply,
+            } => (
+                document,
+                job_generation,
+                "Couldn’t open PDF.",
+                Action::Parsed(use_pdf, reply),
+            ),
+        };
+        // The mapped or buffered input is immutable. Parser state is local
+        // to the worker; hayro calls below catch their own panics, and a
+        // panicking render resets the render cache afterwards.
+        let mut panicked = false;
+        if job_generation < generation {
+            // Superseded while queued: parse into scoped locals and cache
+            // nothing, leaving the current document untouched.
+            match open_document(&document, panic_message) {
+                Ok(scoped_pdf) => match page_sizes_catching(&scoped_pdf, panic_message) {
+                    Ok(scoped_sizes) => {
+                        let scoped_cache = RenderCache::new();
+                        let _ = run_action(
+                            action,
+                            &scoped_pdf,
+                            &scoped_sizes,
+                            Some(&scoped_cache),
+                            &mut resources,
+                        );
+                    }
+                    Err(error) => action.reply_err(error),
+                },
+                Err(error) => action.reply_err(error),
+            }
+        } else {
+            if job_generation > generation {
+                generation = job_generation;
+                cache = None;
+                pdf = None;
+                anchor = None;
+                sizes.clear();
+            }
+            let mut loaded = anchor.as_ref().is_some_and(|a| a.matches(&document));
+            if !loaded {
+                cache = None;
+                pdf = None;
+                anchor = None;
+                sizes.clear();
+                match open_document(&document, panic_message) {
+                    Ok(parsed) => match page_sizes_catching(&parsed, panic_message) {
+                        Ok(parsed_sizes) => {
+                            sizes = parsed_sizes;
+                            pdf = Some(parsed);
+                            cache = Some(RenderCache::new());
+                            anchor = Some(DocumentAnchor::of(&document));
+                            loaded = true;
+                        }
+                        Err(error) => action.reply_err(error),
+                    },
+                    Err(error) => action.reply_err(error),
+                }
+            }
+            if loaded {
+                let loaded_pdf = pdf.as_ref().expect("document was just loaded");
+                panicked = run_action(action, loaded_pdf, &sizes, cache.as_ref(), &mut resources);
+            }
+        }
+        if panicked {
+            // A panicking render may have left partial entries in the
+            // render cache; start it clean rather than reuse them.
+            cache = None;
+            if pdf.is_some() {
+                cache = Some(RenderCache::new());
+            }
+        }
+    }
+}
+
+/// Run one job against `pdf`; returns true when a render panicked and the
+/// worker must discard its render cache before the next job.
+fn run_action<'a>(
+    action: Action,
+    pdf: &'a Pdf,
+    sizes: &[PageSize],
+    cache: Option<&RenderCache<'a>>,
+    resources: &mut Resources,
+) -> bool {
+    match action {
+        Action::Sizes(reply) => {
+            let _ = reply.send(Ok(sizes.to_vec()));
+            false
+        }
+        Action::Render(request, reply) => {
+            let Some(cache) = cache else {
+                let _ = reply.send(Err(io::Error::other(
+                    "The portable PDF worker has no render cache.",
+                )));
+                return false;
+            };
+            // The mapped or buffered input is immutable. Render state is
+            // local to this worker.
+            let rendered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                render_page(pdf, cache, request, resources)
+            }));
+            match rendered {
+                Ok(result) => {
+                    let _ = reply.send(result);
+                    false
+                }
+                Err(_) => {
+                    *resources = Resources::new();
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Couldn’t render this PDF page.",
+                    )));
+                    true
+                }
+            }
+        }
+        Action::Parsed(use_pdf, reply) => {
+            // The mapped or buffered input is immutable. Parser state is
+            // local to the operation.
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| use_pdf(pdf)));
+            match result {
+                Ok(result) => {
+                    let _ = reply.send(result);
+                }
+                Err(_) => {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Couldn’t open PDF.",
+                    )));
+                }
+            }
+            false
+        }
+    }
+}
+
+/// The identity that makes two retained snapshots the same cached document
+/// on a worker. The clone keeps the allocation alive while the worker
+/// holds it, so its address cannot be reused by a different document.
 #[derive(Clone)]
 enum DocumentAnchor {
     Bytes(Arc<Vec<u8>>),
@@ -220,85 +498,19 @@ impl DocumentAnchor {
     }
 }
 
-struct CachedDocument {
-    anchor: DocumentAnchor,
-    generation: u64,
-    document: Arc<PortablePdfDocument>,
+fn open_document(document: &RetainedPdf, panic_message: &'static str) -> io::Result<Pdf> {
+    // The mapped or buffered input is immutable. Parser state is local to the operation.
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let data = document.pdf_data()?;
+        open_pdf(data)
+    }))
+    .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::InvalidData, panic_message)))
 }
 
-fn with_cached_document<T>(
-    document: &RetainedPdf,
-    open_panic_message: &'static str,
-    use_document: impl FnOnce(&PortablePdfDocument) -> io::Result<T>,
-) -> io::Result<T> {
-    let cached = cached_document(document, open_panic_message)?;
-    use_document(&cached)
-}
-
-fn cached_document(
-    document: &RetainedPdf,
-    open_panic_message: &'static str,
-) -> io::Result<Arc<PortablePdfDocument>> {
-    let generation = {
-        let mut cache = locked(&DOCUMENT_CACHE);
-        let generation = CACHE_GENERATION.load(Ordering::SeqCst);
-        cache.retain(|entry| entry.generation == generation);
-        if let Some(found) = take_matching(&mut cache, document) {
-            return Ok(found);
-        }
-        generation
-    };
-    // Parse outside the lock; another thread may insert the same document
-    // meanwhile, in which case the recheck in `insert_cached` reuses its
-    // entry instead.
-    let opened = Arc::new(PortablePdfDocument::open_with(
-        document,
-        open_panic_message,
-    )?);
-    Ok(insert_cached(document, generation, opened))
-}
-
-/// Insert a just-parsed document unless its revision was superseded while
-/// it was parsing. The generation captured at lookup time is rechecked
-/// under the lock: on mismatch the document is returned uncached, so an
-/// old lookup finishing late can neither repopulate the cache nor evict
-/// the newer document's entry.
-fn insert_cached(
-    document: &RetainedPdf,
-    generation: u64,
-    opened: Arc<PortablePdfDocument>,
-) -> Arc<PortablePdfDocument> {
-    let mut cache = locked(&DOCUMENT_CACHE);
-    if CACHE_GENERATION.load(Ordering::SeqCst) != generation {
-        return opened;
-    }
-    if let Some(found) = take_matching(&mut cache, document) {
-        return found;
-    }
-    cache.push(CachedDocument {
-        anchor: DocumentAnchor::of(document),
-        generation,
-        document: Arc::clone(&opened),
-    });
-    while cache.len() > MAX_CACHED_DOCUMENTS {
-        cache.remove(0);
-    }
-    opened
-}
-
-/// Find `document`'s entry, clone its handle, and move the entry to the
-/// most-recent slot so eviction drops the least recently used document.
-fn take_matching(
-    cache: &mut Vec<CachedDocument>,
-    document: &RetainedPdf,
-) -> Option<Arc<PortablePdfDocument>> {
-    let position = cache
-        .iter()
-        .position(|entry| entry.anchor.matches(document))?;
-    let entry = cache.remove(position);
-    let found = Arc::clone(&entry.document);
-    cache.push(entry);
-    Some(found)
+fn page_sizes_catching(pdf: &Pdf, panic_message: &'static str) -> io::Result<Vec<PageSize>> {
+    // The mapped or buffered input is immutable. Parser state is local to the operation.
+    std::panic::catch_unwind(AssertUnwindSafe(|| page_sizes_of(pdf)))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, panic_message))
 }
 
 fn open_pdf(data: PdfData) -> io::Result<Pdf> {
@@ -310,7 +522,25 @@ fn open_pdf(data: PdfData) -> io::Result<Pdf> {
     })
 }
 
-fn render_page(pdf: &Pdf, cache: &RenderCache<'static>, request: PageRequest) -> io::Result<Page> {
+fn page_sizes_of(pdf: &Pdf) -> Vec<PageSize> {
+    pdf.pages()
+        .iter()
+        .map(|page| {
+            let (width, height) = page.render_dimensions();
+            PageSize {
+                width: f64::from(width),
+                height: f64::from(height),
+            }
+        })
+        .collect()
+}
+
+fn render_page<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
+    request: PageRequest,
+    resources: &mut Resources,
+) -> io::Result<Page> {
     let pages = pdf.pages();
     let count = u32::try_from(pages.len()).map_err(io::Error::other)?;
     if count == 0 {
@@ -321,13 +551,6 @@ fn render_page(pdf: &Pdf, cache: &RenderCache<'static>, request: PageRequest) ->
     }
     let current = request.index.min(count - 1);
     let page = &pages[current as usize];
-    // SAFETY: `Pdf::pages` re-borrows the page list hayro caches internally
-    // as `Pages<'static>`, backed by the Arc-owned xref and PDF data that
-    // `pdf` owns. The caller keeps `pdf` alive for this call, the owning
-    // document drops its cache before the PDF, and the extended reference
-    // never escapes this function, so the data it references outlives it.
-    let page: &'static HayroPage<'static> =
-        unsafe { std::mem::transmute::<&HayroPage<'_>, &'static HayroPage<'static>>(page) };
     let (point_width, point_height) = page.render_dimensions();
     let (point_width, point_height) = (f64::from(point_width), f64::from(point_height));
     let layout = page_layout(point_width, point_height, request)?;
@@ -348,17 +571,14 @@ fn render_page(pdf: &Pdf, cache: &RenderCache<'static>, request: PageRequest) ->
     );
     context.flush();
     let mut pixmap = Pixmap::new(width, height);
-    RASTER_RESOURCES.with(|resources| {
-        let mut resources = resources.borrow_mut();
-        context.render_with(
-            &mut pixmap,
-            &mut resources,
-            RasterizerSettings {
-                target_init: TargetInit::Clear(WHITE),
-                ..Default::default()
-            },
-        );
-    });
+    context.render_with(
+        &mut pixmap,
+        resources,
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        },
+    );
     Ok(Page {
         current,
         count,
@@ -373,17 +593,21 @@ mod tests {
     use crate::tex::disk_pdf_fixture;
     use std::sync::Arc;
 
-    /// Serializes tests that share the process-wide document cache, so a
-    /// generation bump or eviction in one cannot disturb another.
-    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Serializes the tests that bump the shared cache generation, so their
+    /// generation assertions cannot race each other.
+    static FORGET_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn cache_test_lock() -> MutexGuard<'static, ()> {
-        locked(&CACHE_TEST_LOCK)
+    fn forget_test_lock() -> MutexGuard<'static, ()> {
+        locked(&FORGET_TEST_LOCK)
     }
 
     fn fixture() -> Arc<Vec<u8>> {
-        let content = "1 0 0 rg\n10 20 100 190 re f\n";
-        let objects: [String; _] = [
+        fixture_with_fill("1 0 0 rg")
+    }
+
+    fn fixture_with_fill(fill: &str) -> Arc<Vec<u8>> {
+        let content = format!("{fill}\n10 20 100 190 re f\n");
+        let objects: [String; 5] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Resources << >> /Contents 5 0 R >>".into(),
@@ -413,7 +637,6 @@ mod tests {
 
     #[test]
     fn renders_the_requested_page_with_crop_and_rotation() {
-        let _guard = cache_test_lock();
         let pdf = fixture();
         let disk = disk_pdf_fixture(pdf.as_slice()).unwrap();
         let sizes = read_retained_page_sizes(&disk).unwrap();
@@ -455,8 +678,8 @@ mod tests {
         assert_same_page(&first, &first_again);
         assert_eq!((second.current, second.count), (1, 2));
 
-        // A cold handle (fresh parse and render cache) must produce exactly
-        // the pixels the reused cache produced.
+        // A cold handle (fresh worker parse and render cache) must produce
+        // exactly the pixels the reused worker cache produced.
         let fresh = PortablePdfDocument::open(&retained).unwrap();
         assert_same_page(&fresh.render(PageRequest::project_file(0)).unwrap(), &first);
         assert_same_page(
@@ -468,81 +691,110 @@ mod tests {
         for (reused, cold) in sizes.iter().zip(fresh_sizes.iter()) {
             assert_eq!((reused.width, reused.height), (cold.width, cold.height));
         }
+        // The borrowed parsed-document interface reads the same parse.
+        let pages = document.with_pdf(|pdf| Ok(pdf.pages().len())).unwrap();
+        assert_eq!(pages, 2);
+        let pages = with_parsed_document(&retained, |pdf| Ok(pdf.pages().len())).unwrap();
+        assert_eq!(pages, 2);
     }
 
     #[test]
     fn retained_rendering_reuses_then_forgets_the_cached_document() {
-        let _guard = cache_test_lock();
-        forget_cached_documents();
+        let _guard = forget_test_lock();
         let retained = RetainedPdf::Bytes(fixture());
         let first = render_retained(&retained, PageRequest::project_file(0)).unwrap();
         let second = render_retained(&retained, PageRequest::project_file(1)).unwrap();
         let first_again = render_retained(&retained, PageRequest::project_file(0)).unwrap();
         assert_same_page(&first, &first_again);
         assert_eq!((second.current, second.count), (1, 2));
-        assert_eq!(locked(&DOCUMENT_CACHE).len(), 1);
 
+        let generation = CACHE_GENERATION.load(Ordering::SeqCst);
         forget_cached_documents();
-        assert!(locked(&DOCUMENT_CACHE).is_empty());
+        assert_eq!(
+            CACHE_GENERATION.load(Ordering::SeqCst),
+            generation.wrapping_add(1)
+        );
         // Reopening after the drop reproduces the same pixels.
         let reopened = render_retained(&retained, PageRequest::project_file(0)).unwrap();
         assert_same_page(&first, &reopened);
     }
 
     #[test]
-    fn cached_documents_evict_the_least_recently_used() {
-        let _guard = cache_test_lock();
+    fn superseded_lookup_renders_uncached_without_disturbing_the_cache() {
+        let _guard = forget_test_lock();
         forget_cached_documents();
-        // Distinct allocations (even with identical bytes) are distinct
-        // identities. Touching the first entry before inserting the third
-        // makes the second the least recently used, so it is the eviction.
-        let first = RetainedPdf::Bytes(Arc::new((*fixture()).clone()));
-        let second = RetainedPdf::Bytes(Arc::new((*fixture()).clone()));
-        let third = RetainedPdf::Bytes(Arc::new((*fixture()).clone()));
-        render_retained(&first, PageRequest::project_file(0)).unwrap();
-        render_retained(&second, PageRequest::project_file(0)).unwrap();
-        render_retained(&first, PageRequest::project_file(0)).unwrap();
-        render_retained(&third, PageRequest::project_file(0)).unwrap();
-        let cache = locked(&DOCUMENT_CACHE);
-        assert_eq!(cache.len(), MAX_CACHED_DOCUMENTS);
-        assert!(cache.iter().any(|entry| entry.anchor.matches(&first)));
-        assert!(cache.iter().any(|entry| entry.anchor.matches(&third)));
-        assert!(!cache.iter().any(|entry| entry.anchor.matches(&second)));
+        let stale_generation = CACHE_GENERATION.load(Ordering::SeqCst);
+        let newer = RetainedPdf::Bytes(fixture_with_fill("0 0 1 rg"));
+        render_retained(&newer, PageRequest::project_file(1)).unwrap();
+        forget_cached_documents();
+        let newer_page = render_retained(&newer, PageRequest::project_file(1)).unwrap();
+
+        // A lookup dispatched before the second forget, finishing now:
+        // it must still produce a correct answer through a scoped parse.
+        let stale = RetainedPdf::Bytes(fixture());
+        let pages =
+            dispatch_with_pdf_at(&stale, stale_generation, |pdf| Ok(pdf.pages().len())).unwrap();
+        assert_eq!(pages, 2);
+        // ...and leave the newer document's entry and pixels intact.
+        assert_same_page(
+            &render_retained(&newer, PageRequest::project_file(1)).unwrap(),
+            &newer_page,
+        );
+        let pages = with_parsed_document(&newer, |pdf| Ok(pdf.pages().len())).unwrap();
+        assert_eq!(pages, 2);
     }
 
     #[test]
-    fn superseded_lookup_does_not_repopulate_the_cache() {
-        let _guard = cache_test_lock();
-        forget_cached_documents();
-        let generation = CACHE_GENERATION.load(Ordering::SeqCst);
-        let retained = RetainedPdf::Bytes(fixture());
-        // A lookup that parsed before the revision changed, then tries to
-        // insert after the newer document was cached.
-        let opened = Arc::new(PortablePdfDocument::open(&retained).unwrap());
-        forget_cached_documents();
-        let newer = RetainedPdf::Bytes(Arc::new((*fixture()).clone()));
-        render_retained(&newer, PageRequest::project_file(0)).unwrap();
+    fn concurrent_renders_and_reads_stay_correct() {
+        let red = RetainedPdf::Bytes(fixture());
+        let blue = RetainedPdf::Bytes(fixture_with_fill("0 0 1 rg"));
+        let expected_red = [
+            render_retained(&red, PageRequest::project_file(0)).unwrap(),
+            render_retained(&red, PageRequest::project_file(1)).unwrap(),
+        ];
+        let expected_blue = render_retained(&blue, PageRequest::project_file(1)).unwrap();
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let red = &red;
+                let blue = &blue;
+                let expected_red = &expected_red;
+                let expected_blue = &expected_blue;
+                handles.push(scope.spawn(move || {
+                    for index in [1usize, 0, 1] {
+                        assert_same_page(
+                            &render_retained(red, PageRequest::project_file(index as u32)).unwrap(),
+                            &expected_red[index],
+                        );
+                        assert_same_page(
+                            &render_retained(blue, PageRequest::project_file(1)).unwrap(),
+                            expected_blue,
+                        );
+                    }
+                    assert_eq!(
+                        with_parsed_document(red, |pdf| Ok(pdf.pages().len())).unwrap(),
+                        2
+                    );
+                    assert_eq!(
+                        with_parsed_document(blue, |pdf| Ok(pdf.pages().len())).unwrap(),
+                        2
+                    );
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+    }
 
-        let returned = insert_cached(&retained, generation, Arc::clone(&opened));
-        assert!(Arc::ptr_eq(&returned, &opened));
-        // The uncached handle still renders, but the cache keeps only the
-        // newer document: the stale insert neither repopulated nor evicted.
-        assert_eq!(
-            returned
-                .render(PageRequest::project_file(0))
-                .unwrap()
-                .current,
-            0
-        );
-        let cache = locked(&DOCUMENT_CACHE);
-        assert_eq!(cache.len(), 1);
-        assert!(cache.iter().any(|entry| entry.anchor.matches(&newer)));
-        assert!(!cache.iter().any(|entry| entry.anchor.matches(&retained)));
+    #[test]
+    fn worker_pool_is_bounded() {
+        render_retained(&RetainedPdf::Bytes(fixture()), PageRequest::project_file(0)).unwrap();
+        assert_eq!(worker_senders().unwrap().len(), WORKER_COUNT);
     }
 
     #[test]
     fn cached_document_rejects_invalid_pdfs_without_panicking() {
-        let _guard = cache_test_lock();
         let valid = fixture();
         let mut truncated = (*valid).clone();
         truncated.truncate(valid.len() / 2);
@@ -556,6 +808,7 @@ mod tests {
             assert!(PortablePdfDocument::open(&retained).is_err());
             assert!(read_retained_page_sizes(&retained).is_err());
             assert!(render_retained(&retained, PageRequest::project_file(0)).is_err());
+            assert!(with_parsed_document(&retained, |pdf| Ok(pdf.pages().len())).is_err());
         }
         // Hayro's fallback parser may recover a truncated file; either way,
         // exercising every entry point must not panic.
@@ -563,9 +816,11 @@ mod tests {
         if let Ok(document) = PortablePdfDocument::open(&retained) {
             let _ = document.page_sizes();
             let _ = document.render(PageRequest::project_file(0));
+            let _ = document.with_pdf(|pdf| Ok(pdf.pages().len()));
         }
         let _ = read_retained_page_sizes(&retained);
         let _ = render_retained(&retained, PageRequest::project_file(0));
+        let _ = with_parsed_document(&retained, |pdf| Ok(pdf.pages().len()));
 
         // A structurally valid document with no pages opens and reports no
         // sizes, but cannot render a page.
