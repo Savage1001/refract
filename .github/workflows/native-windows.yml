@@ -117,15 +117,37 @@ jobs:
           shared-key: windows-desktop
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
+      # Pinned tool (RF-044): exact release plus the asset's published
+      # SHA-256, verified before use, like cargo-deny in supply-chain.yml.
+      - name: Install pinned cargo-nextest 0.9.152
+        if: ${{ !inputs.captures-only && github.event_name != 'push' }}
+        shell: pwsh
+        run: |
+          $asset = 'cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz'
+          $expected = '0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941'
+          $dir = Join-Path $env:RUNNER_TEMP 'cargo-nextest'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          curl.exe --fail --location --silent --show-error "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/$asset" --output (Join-Path $env:RUNNER_TEMP $asset)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actual = (Get-FileHash (Join-Path $env:RUNNER_TEMP $asset) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "cargo-nextest SHA-256 mismatch: expected $expected, got $actual" }
+          tar -xzf (Join-Path $env:RUNNER_TEMP $asset) -C $dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dir >> $env:GITHUB_PATH
+          & (Join-Path $dir 'cargo-nextest.exe') --version
+      # cargo-nextest does not run doctests. Audited: no fenced code
+      # blocks in any doc comment under native/, so there are no
+      # doctests to preserve. If doc examples are ever introduced, add a
+      # cargo test --doc --locked step next to these nextest steps.
       - name: Test project library
         if: ${{ !inputs.captures-only && github.event_name != 'push' }}
-        run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile
+        run: cargo nextest run --locked --no-default-features --features latex-syntax,legacy-profile --no-fail-fast
       - name: Test refract-latex-syntax
         if: ${{ !inputs.captures-only && github.event_name != 'push' && needs.scope.outputs.latex == 'true' }}
-        run: cargo test --locked -p refract-latex-syntax
+        run: cargo nextest run --locked -p refract-latex-syntax --no-fail-fast
       - name: Test the assistant tool server over loopback
         if: ${{ !inputs.captures-only && github.event_name != 'push' && needs.scope.outputs.account == 'true' }}
-        run: cargo test --locked --no-default-features --lib assistant_tools::server::tests::serves_an_authenticated_turn_and_releases_its_listener -- --ignored
+        run: cargo nextest run --locked --no-default-features --lib --run-ignored ignored-only assistant_tools::server::tests::serves_an_authenticated_turn_and_releases_its_listener
       - name: Build GPUI app
         id: desktop-build
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && (github.event_name != 'push' || steps.rust-cache.outputs.cache-hit != 'true') }}
@@ -152,10 +174,10 @@ jobs:
           if-no-files-found: error
       - name: Test installer, updater, account, and PDF features
         if: ${{ !inputs.captures-only && github.event_name != 'push' && needs.scope.outputs.installer == 'true' }}
-        run: cargo test --locked --no-default-features --features windows-updater,codex-account,pdf-links,pdf-text --lib
+        run: cargo nextest run --locked --no-default-features --features windows-updater,codex-account,pdf-links,pdf-text --lib --no-fail-fast
       - name: Test the dependency installer crate
         if: ${{ !inputs.captures-only && github.event_name != 'push' && needs.scope.outputs.installer == 'true' }}
-        run: cargo test --locked -p refract-installer
+        run: cargo nextest run --locked -p refract-installer --no-fail-fast
       - name: Install managed TeX and verify automatic discovery
         if: ${{ !cancelled() && !inputs.captures-only && github.event_name != 'push' && !inputs.release-ref && needs.scope.outputs.tex == 'true' }}
         run: |
@@ -170,10 +192,10 @@ jobs:
           & ./target/debug/refract-install-dependencies.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path -LiteralPath $marker)) { throw 'Expected to reuse the complete TeX setup' }
-          cargo test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
+          cargo nextest run --locked --no-default-features --lib --run-ignored ignored-only tex::tests::compiles_with_the_configured_toolchain
       - name: Test GPUI keyboard interaction
         if: ${{ !cancelled() && !inputs.captures-only && github.event_name != 'push' && needs.scope.outputs.visual == 'true' }}
-        run: cargo test --locked --bin refract-native --features ui-tests
+        run: cargo nextest run --locked --bin refract-native --features ui-tests --no-fail-fast
   windows-clippy:
     needs: scope
     if: ${{ !inputs.captures-only }}
@@ -247,11 +269,28 @@ jobs:
       - name: Build account tests for the main cache
         if: github.event_name == 'push' && steps.rust-cache.outputs.cache-hit != 'true'
         run: cargo test --locked --no-default-features --features codex-account --lib --no-run
+      # Pinned tool (RF-044): exact release plus the asset's published
+      # SHA-256, verified before use, like cargo-deny in supply-chain.yml.
+      # Push runs only seed the build cache above, so install for the
+      # non-push verify step only.
+      - name: Install pinned cargo-nextest 0.9.152
+        if: github.event_name != 'push'
+        run: |
+          asset=cargo-nextest-0.9.152-x86_64-unknown-linux-musl.tar.gz
+          expected=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71
+          mkdir -p "$RUNNER_TEMP/cargo-nextest"
+          curl --fail --location --silent --show-error \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/$asset" \
+            --output "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$expected" "$RUNNER_TEMP/$asset" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cargo-nextest"
+          echo "$RUNNER_TEMP/cargo-nextest" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cargo-nextest/cargo-nextest" --version
       - name: Verify managed ChatGPT accounts and credential isolation
         if: github.event_name != 'push'
         run: |
-          cargo test --locked --no-default-features --features codex-account --lib -- codex_account:: managed_codex::
-          cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
+          cargo nextest run --locked --no-default-features --features codex-account --lib codex_account:: managed_codex::
+          cargo nextest run --locked --no-default-features --features codex-account --lib --run-ignored ignored-only managed_codex_sandbox_denies_account_credentials
 
   unix:
     needs: scope
@@ -294,6 +333,32 @@ jobs:
           shared-key: unix-desktop-${{ matrix.os }}
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
+      # Pinned tool (RF-044): exact release plus the asset's published
+      # SHA-256, verified before use, like cargo-deny in supply-chain.yml.
+      # macOS runners are arm64, so they take the universal binary, and
+      # their sha256sum rejects a manifest on stdin, so use shasum there.
+      # Push runs only seed the build cache (see the push-only build step
+      # below), so neither install nor run nextest there.
+      - name: Install pinned cargo-nextest 0.9.152
+        if: github.event_name != 'push'
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            asset=cargo-nextest-0.9.152-universal-apple-darwin.tar.gz
+            expected=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
+            verify_sha256() { shasum -a 256 --check; }
+          else
+            asset=cargo-nextest-0.9.152-x86_64-unknown-linux-musl.tar.gz
+            expected=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71
+            verify_sha256() { sha256sum --check; }
+          fi
+          mkdir -p "$RUNNER_TEMP/cargo-nextest"
+          curl --fail --location --silent --show-error \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/$asset" \
+            --output "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$expected" "$RUNNER_TEMP/$asset" | verify_sha256
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/cargo-nextest"
+          echo "$RUNNER_TEMP/cargo-nextest" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cargo-nextest/cargo-nextest" --version
       - name: Install Linux build dependencies
         if: runner.os == 'Linux' && (github.event_name != 'push' || steps.rust-cache.outputs.cache-hit != 'true')
         env:
@@ -308,19 +373,18 @@ jobs:
           sudo apt-get install "${options[@]}" "${packages[@]}"
       - name: Test project library and PDF rendering
         if: github.event_name != 'push'
-        run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
+        run: cargo nextest run --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text --no-fail-fast
       - name: Test refract-latex-syntax
-        if: needs.scope.outputs.latex == 'true'
-        run: cargo test --locked -p refract-latex-syntax
+        if: github.event_name != 'push' && needs.scope.outputs.latex == 'true'
+        run: cargo nextest run --locked -p refract-latex-syntax --no-fail-fast
       - name: Verify managed ChatGPT accounts and credential isolation
-        if: runner.os == 'macOS' && needs.scope.outputs.account == 'true'
+        if: github.event_name != 'push' && runner.os == 'macOS' && needs.scope.outputs.account == 'true'
         run: |
-          cargo test --locked --no-default-features --features codex-account --lib codex_account::
-          cargo test --locked --no-default-features --features codex-account --lib managed_codex::
-          cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
+          cargo nextest run --locked --no-default-features --features codex-account --lib codex_account:: managed_codex::
+          cargo nextest run --locked --no-default-features --features codex-account --lib --run-ignored ignored-only managed_codex_sandbox_denies_account_credentials
       - name: Verify Linux TeX process cleanup
-        if: runner.os == 'Linux' && needs.scope.outputs.tex == 'true'
-        run: cargo test --locked --no-default-features --features codex-account --lib tex::process::tests::a_query_finishes_when_a_descendant_inherits_the_output_pipe -- --exact
+        if: github.event_name != 'push' && runner.os == 'Linux' && needs.scope.outputs.tex == 'true'
+        run: cargo nextest run --locked --no-default-features --features codex-account --lib -E 'test(=tex::process::tests::a_query_finishes_when_a_descendant_inherits_the_output_pipe)'
       - name: Prepare the shared PDF for native desktop captures
         if: needs.scope.outputs.visual == 'true'
         run: |
@@ -352,9 +416,9 @@ jobs:
         if: runner.os == 'macOS' && github.event_name != 'push' && needs.scope.outputs.visual != 'true'
         run: cargo check --locked --bin refract-native
       - name: Test the macOS dependency installer
-        if: runner.os == 'macOS' && needs.scope.outputs.installer == 'true'
+        if: github.event_name != 'push' && runner.os == 'macOS' && needs.scope.outputs.installer == 'true'
         run: |
-          cargo test --locked -p refract-installer
+          cargo nextest run --locked -p refract-installer --no-fail-fast
       - name: Check macOS native typography and layout offscreen
         if: runner.os == 'macOS' && needs.scope.outputs.visual == 'true'
         run: |
