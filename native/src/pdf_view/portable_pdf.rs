@@ -7,7 +7,7 @@ use refract_native::{
 };
 use std::io;
 
-pub(super) use portable::read_retained_page_sizes as read_page_sizes;
+pub(super) use portable::{forget_cached_documents, read_retained_page_sizes as read_page_sizes};
 
 pub(super) fn raster_retained_pdf(
     document: &RetainedPdf,

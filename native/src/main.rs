@@ -913,6 +913,9 @@ impl Library {
                 }
             }
             previous.build.preview.release(window);
+            // Drop the PDF backend's cached parse before the retained
+            // snapshot itself is released with `previous`.
+            pdf_view::forget_cached_pdf();
             if let Some(asset) = previous.asset_preview {
                 asset.release(window);
             }
