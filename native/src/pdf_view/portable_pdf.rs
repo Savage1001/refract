@@ -2,7 +2,7 @@ use super::RasterizedPage;
 use crate::asset_image;
 use image::RgbaImage;
 use refract_native::{
-    pdf_raster::{PageRequest, PageSize, links::PdfLink, portable},
+    pdf_raster::{PageRequest, PageSize, links::PdfLink, portable, text::TextPage},
     tex::RetainedPdf,
 };
 use std::io;
@@ -25,6 +25,12 @@ pub(super) fn raster_retained_pdf(
     request: PageRequest,
 ) -> io::Result<RasterizedPage> {
     build_frame(portable::render_retained(document, request)?)
+}
+
+/// Page text from the same cached parsed document as the metadata and
+/// renders above (see `portable::read_retained_text`).
+pub(super) fn read_retained_text(document: &RetainedPdf, index: u32) -> io::Result<TextPage> {
+    portable::read_retained_text(document, index)
 }
 
 fn build_frame(page: portable::Page) -> io::Result<RasterizedPage> {

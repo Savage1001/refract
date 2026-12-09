@@ -854,4 +854,26 @@ mod tests {
         assert!(document.page_sizes().unwrap().is_empty());
         assert!(document.render(PageRequest::project_file(0)).is_err());
     }
+
+    #[cfg(all(feature = "pdf-links", feature = "pdf-text"))]
+    #[test]
+    fn cached_document_is_shared_across_metadata_text_and_render() {
+        let retained = RetainedPdf::Bytes(fixture());
+
+        // Metadata, text, and rendering all resolve through the cached
+        // worker parse instead of reopening the document per operation.
+        let (sizes, links) = read_retained_document(&retained).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(links.len(), 2);
+        let text = read_retained_text(&retained, 0).unwrap();
+        assert_eq!(text.len(), 0);
+        let rendered = render_retained(&retained, PageRequest::project_file(0)).unwrap();
+        assert_eq!((rendered.current, rendered.count), (0, 2));
+
+        // Forgetting the cached parse reopens the same document.
+        forget_cached_documents();
+        let (sizes, links) = read_retained_document(&retained).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(links.len(), 2);
+    }
 }
