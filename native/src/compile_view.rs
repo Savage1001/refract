@@ -54,6 +54,9 @@ pub(super) struct WorkspaceBuild {
     pub(super) queued: bool,
     force_next: bool,
     outcome: Option<Result<BuildResult, String>>,
+    /// Monotonic counter bumped every time `outcome` is set or invalidated,
+    /// so views can cache per-build derivations keyed on it.
+    pub(super) outcome_generation: u64,
     show_error_log: bool,
     pub(super) sync_error: Option<String>,
     pub(super) preview: Entity<PdfViewport>,
@@ -67,15 +70,21 @@ impl WorkspaceBuild {
             queued: true,
             force_next: false,
             outcome: None,
+            outcome_generation: 0,
             show_error_log: false,
             sync_error: None,
             preview: cx.new(move |cx| PdfViewport::new(owner, cx)),
         }
     }
 
+    pub(super) fn set_outcome(&mut self, outcome: Option<Result<BuildResult, String>>) {
+        self.outcome = outcome;
+        self.outcome_generation = self.outcome_generation.wrapping_add(1);
+    }
+
     pub(super) fn invalidate(&mut self, cx: &mut App) {
         self.queued = true;
-        self.outcome = None;
+        self.set_outcome(None);
         self.show_error_log = false;
         self.sync_error = None;
         self.preview.update(cx, |preview, _| preview.clear_sync());
@@ -114,7 +123,9 @@ impl Library {
         selection.build.queued = false;
         let force = std::mem::take(&mut selection.build.force_next);
         if has_edits {
-            selection.build.outcome = Some(Err("Save pending changes before compiling.".into()));
+            selection
+                .build
+                .set_outcome(Some(Err("Save pending changes before compiling.".into())));
             cx.notify();
             return;
         }
@@ -154,7 +165,7 @@ impl Library {
                     && library.project_open_sequence == sequence
                     && !selection.build.queued
                 {
-                    selection.build.outcome = Some(result);
+                    selection.build.set_outcome(Some(result));
                     if let Some(preview) = preview.filter(|preview| {
                         !matches!(preview, Err(error) if error.kind() == io::ErrorKind::Interrupted)
                     }) {
@@ -662,9 +673,13 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        cx.update(|window, app| {
+        let first_generation = cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().unwrap();
             assert!(selection.build.pdf().is_some());
+            selection.build.outcome_generation
+        });
+        cx.update(|window, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
             let editor = selection.tabs[0]
                 .editor
                 .as_ref()
@@ -697,6 +712,10 @@ mod tests {
                     .with_file_name("forced.marker")
                     .is_file()
             );
+            assert!(
+                build.outcome_generation > first_generation,
+                "recompiling must bump outcome_generation so log caches refresh"
+            );
         });
         let download = cx.debug_bounds("download-pdf").unwrap();
         cx.simulate_click(download.center(), Modifiers::none());
@@ -709,6 +728,18 @@ mod tests {
                 .unwrap()
                 .contains("New draft")
         );
+        // Each outcome transition bumps the generation exactly once, so a
+        // completed build can never reuse the previous build's log cache.
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                let build = &mut view.selection.as_mut().unwrap().build;
+                let generation = build.outcome_generation;
+                build.invalidate(cx);
+                assert_eq!(build.outcome_generation, generation + 1);
+                build.set_outcome(Some(Err("fixture failure".into())));
+                assert_eq!(build.outcome_generation, generation + 2);
+            });
+        });
     }
 
     #[gpui::test]
