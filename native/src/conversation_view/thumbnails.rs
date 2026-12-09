@@ -63,10 +63,22 @@ pub(super) struct AttachmentPreviews<'a> {
 
 impl<'a> AttachmentPreviews<'a> {
     pub(super) fn new(images: &'a ConversationThumbnails) -> Self {
-        Self {
-            images,
-            visible: Rc::default(),
-        }
+        Self::with_visible(images, Rc::default())
+    }
+
+    /// Previews sharing an existing visible-token set. List items build
+    /// their previews through this so their canvases report into the
+    /// same set the panel observes; a fresh set per item would never
+    /// reach `refresh_thumbnails` and history thumbnails would not load.
+    pub(super) fn with_visible(
+        images: &'a ConversationThumbnails,
+        visible: Rc<RefCell<HashSet<String>>>,
+    ) -> Self {
+        Self { images, visible }
+    }
+
+    pub(super) fn visible_set(&self) -> Rc<RefCell<HashSet<String>>> {
+        self.visible.clone()
     }
 
     pub(super) fn observe(

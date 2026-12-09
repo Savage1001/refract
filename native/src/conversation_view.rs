@@ -2281,13 +2281,19 @@ impl Render for ConversationPane {
                 let view = cx.weak_entity();
                 let pending_index = conversation.messages.len();
                 let has_pending = pending.is_some();
+                // List items report visible attachment tokens into the
+                // same set the panel observes (see `with_visible`).
+                let previews_visible = previews.visible_set();
                 history.child(
                     list(self.message_list.clone(), move |index, _window, app| {
                         // The list only calls this for items near the
                         // viewport. Read the pane back through the app to
                         // build each visible item from current state.
                         let rendered = view.read_with(app, |pane, _| {
-                            let previews = AttachmentPreviews::new(&pane.thumbnails);
+                            let previews = AttachmentPreviews::with_visible(
+                                &pane.thumbnails,
+                                previews_visible.clone(),
+                            );
                             let history_len = pane
                                 .history
                                 .as_ref()
@@ -3511,6 +3517,107 @@ mod tests {
         assert!(
             last_gap.is_some_and(|gap| gap >= px(16.)),
             "expected the 16px tail spacer below the last message, got {last_gap:?}"
+        );
+
+        // A short latest exchange bottom-packs instead of anchoring the
+        // prompt at the top: the anchored tail cannot fill the viewport,
+        // so layout drops the anchor (the same outcome as the old
+        // max-offset clamp). Both messages stay painted.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.show_history(Conversation {
+                        messages: vec![
+                            Message::User {
+                                text: "Short prompt".into(),
+                                attachments: None,
+                            },
+                            Message::Assistant {
+                                text: "Short reply".into(),
+                            },
+                        ],
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        let (count, top, _, first_gap, _, last_rendered, last_gap) = read_state(cx);
+        assert_eq!(count, 2);
+        assert_eq!(top, 2);
+        assert!(first_gap.is_some());
+        assert!(last_rendered);
+        assert!(
+            last_gap.is_some_and(|gap| gap >= px(16.)),
+            "expected the 16px tail spacer below the last message, got {last_gap:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn history_image_attachments_load_thumbnails_in_the_virtualized_list(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        let mut screenshot = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut screenshot, image::ImageFormat::Png)
+            .unwrap();
+        let attachment = refract_native::conversation::attach_conversation_image(
+            &projects,
+            &project,
+            screenshot.get_ref(),
+        )
+        .unwrap();
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.show_history(Conversation {
+                        messages: vec![
+                            Message::User {
+                                text: "Look at this".into(),
+                                attachments: Some(vec![attachment.clone()]),
+                            },
+                            Message::Assistant {
+                                text: "Seen.".into(),
+                            },
+                        ],
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        // The visible history image loads its thumbnail (the preview
+        // button only renders once a bitmap is loaded) instead of
+        // staying an empty placeholder.
+        assert!(cx.debug_bounds("chat-message-0").is_some());
+        let thumbnail = cx.debug_bounds("preview-attachment");
+        assert!(
+            thumbnail.is_some(),
+            "history thumbnail never loaded: {thumbnail:?}"
         );
     }
 }
