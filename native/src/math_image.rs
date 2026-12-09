@@ -79,8 +79,10 @@ struct MathCacheEntry {
 
 /// Bounded LRU cache of rendered formulas. `order` runs least- to
 /// most-recently-used. Evicted (or collision-replaced) images are queued in
-/// `pending_drops`; the caller owns a `Window` and must hand them to
-/// `window.drop_image` so their GPU textures are released.
+/// `pending_drops`; the caller owns a `Window` and must hand exclusively
+/// owned ones to `window.drop_image` so their GPU textures are released.
+/// Images still referenced by visible reply parts stay queued (and keep
+/// their texture) until those parts are dropped.
 struct MathImageCache {
     capacity: usize,
     entries: HashMap<MathCacheKey, MathCacheEntry>,
@@ -136,8 +138,22 @@ impl MathImageCache {
         self.order.push_back(key);
     }
 
-    fn take_pending_drops(&mut self) -> Vec<Arc<RenderImage>> {
-        std::mem::take(&mut self.pending_drops)
+    /// Removes only the pending drops whose image is now exclusively owned
+    /// by the queue (`strong_count == 1`): no parsed reply part references
+    /// them anymore, so dropping their GPU texture cannot blank a formula
+    /// that is still on screen. Still-referenced images stay queued and are
+    /// reconsidered on the next call.
+    fn take_exclusive_pending_drops(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut drops = Vec::new();
+        self.pending_drops.retain(|image| {
+            if Arc::strong_count(image) == 1 {
+                drops.push(image.clone());
+                false
+            } else {
+                true
+            }
+        });
+        drops
     }
 
     #[cfg(test)]
@@ -174,10 +190,12 @@ pub(super) fn render_cached(
     Some(image)
 }
 
-/// Images evicted from the cache since the last call. The rendering caller
-/// passes each one to `window.drop_image` to release its GPU texture.
-pub(super) fn take_pending_image_drops() -> Vec<Arc<RenderImage>> {
-    MATH_IMAGE_CACHE.with(|cache| cache.borrow_mut().take_pending_drops())
+/// Images evicted from the cache that nothing references anymore. The
+/// rendering caller passes each one to `window.drop_image` to release its
+/// GPU texture. Images still held by visible reply parts are retained in
+/// the queue and reported by a later call, once their parts are dropped.
+pub(super) fn take_exclusive_pending_image_drops() -> Vec<Arc<RenderImage>> {
+    MATH_IMAGE_CACHE.with(|cache| cache.borrow_mut().take_exclusive_pending_drops())
 }
 
 #[cfg(test)]
@@ -213,10 +231,15 @@ mod tests {
         assert!(cache.get(key("b"), "b").is_none());
         let a_hit = cache.get(key("a"), "a").expect("a survives eviction");
         assert!(Arc::ptr_eq(&a_hit.image, &a.image));
-        let drops = cache.take_pending_drops();
+        // `b` is still referenced here (standing in for a visible reply
+        // part), so its texture must not be dropped yet.
+        let b_ptr = Arc::as_ptr(&b.image);
+        assert!(cache.take_exclusive_pending_drops().is_empty());
+        drop(b);
+        let drops = cache.take_exclusive_pending_drops();
         assert_eq!(drops.len(), 1);
-        assert!(Arc::ptr_eq(&drops[0], &b.image));
-        assert!(cache.take_pending_drops().is_empty());
+        assert!(std::ptr::eq(drops[0].as_ref(), b_ptr));
+        assert!(cache.take_exclusive_pending_drops().is_empty());
     }
 
     #[test]
@@ -234,9 +257,13 @@ mod tests {
             .get(shared_key, "beta")
             .expect("replacement entry is served");
         assert!(Arc::ptr_eq(&hit.image, &second.image));
-        let drops = cache.take_pending_drops();
+        // Still referenced by the caller, so not yet droppable.
+        assert!(cache.take_exclusive_pending_drops().is_empty());
+        let first_ptr = Arc::as_ptr(&first.image);
+        drop(first);
+        let drops = cache.take_exclusive_pending_drops();
         assert_eq!(drops.len(), 1);
-        assert!(Arc::ptr_eq(&drops[0], &first.image));
+        assert!(std::ptr::eq(drops[0].as_ref(), first_ptr));
     }
 
     #[test]

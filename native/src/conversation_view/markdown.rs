@@ -1,8 +1,8 @@
 use crate::{Palette, math_image, monospace_font};
 use ::markdown::{ParseOptions, mdast::Node};
 use gpui::{
-    App, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, div, img, prelude::*, px,
-    rems, rgb,
+    App, Context, IntoElement, Pixels, RenderOnce, SharedString, Styled, Task, Window, div, img,
+    prelude::*, px, rems, rgb,
 };
 use gpui_component::{
     ActiveTheme,
@@ -57,11 +57,15 @@ struct ReplyState {
     /// Source text the current `parts` were parsed from.
     source: SharedString,
     /// Latest streaming text not yet parsed because `REPARSE_INTERVAL` has
-    /// not elapsed; parsing it is retried on a following frame.
+    /// not elapsed; parsing it is retried when `reparse_task` fires.
     pending_source: Option<SharedString>,
     color: u32,
     parts: Arc<[ReplyPart]>,
     last_parse: Instant,
+    /// The single outstanding timer that re-renders this reply once the
+    /// re-parse interval elapses. Dropping it (an immediate parse replaces
+    /// the whole state) cancels the timer.
+    reparse_task: Option<Task<()>>,
 }
 
 // Cloning a part only bumps `Arc`s and `SharedString`s: inline paragraphs and
@@ -79,6 +83,7 @@ enum ReplyPart {
 }
 
 impl ReplyState {
+    #[cfg(test)]
     fn new(source: SharedString, color: u32) -> Self {
         Self::parse(source, color, Instant::now())
     }
@@ -94,15 +99,16 @@ impl ReplyState {
             color,
             parts,
             last_parse: now,
+            reparse_task: None,
         }
     }
 
     /// Adopts `source`, re-parsing unless it is a streaming append that
     /// arrived inside `REPARSE_INTERVAL`. Returns `true` when the previous
-    /// parts are still being shown and the caller should request another
-    /// frame so the pending text is parsed once the interval elapses.
-    /// Non-append replacements (a different conversation at this index, an
-    /// edit) and colour changes always parse immediately.
+    /// parts are still being shown and the caller should schedule
+    /// `schedule_reparse` so the pending text is parsed once the interval
+    /// elapses. Non-append replacements (a different conversation at this
+    /// index, an edit) and colour changes always parse immediately.
     fn refresh(&mut self, source: SharedString, color: u32, now: Instant) -> bool {
         if color != self.color {
             *self = Self::parse(source, color, now);
@@ -120,25 +126,52 @@ impl ReplyState {
         *self = Self::parse(source, color, now);
         false
     }
+
+    /// Schedules the one outstanding re-parse timer for the interval still
+    /// remaining since `last_parse`. Later streaming chunks reuse the same
+    /// timer (its deadline cannot move: `last_parse` is unchanged while
+    /// throttled), and replacing this state drops — cancelling — the task.
+    /// At expiry the timer clears itself and notifies this state, which
+    /// re-renders the owning conversation pane exactly once; that render
+    /// re-parses the pending text.
+    fn schedule_reparse(&mut self, cx: &mut Context<Self>, now: Instant) {
+        if self.reparse_task.is_some() {
+            return;
+        }
+        let remaining =
+            REPARSE_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_parse));
+        let timer = cx.background_executor().timer(remaining);
+        self.reparse_task = Some(cx.spawn(async move |state, cx| {
+            timer.await;
+            let _ = state.update(cx, |state, cx| {
+                state.reparse_task = None;
+                cx.notify();
+            });
+        }));
+    }
 }
 
 impl RenderOnce for AssistantReply {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(("assistant-format", self.index), cx, |_, _| {
-            ReplyState::new(self.source.clone(), self.palette.text)
+        let state = window.use_keyed_state(("assistant-format", self.index), cx, |_, cx| {
+            ReplyState::parse(
+                self.source.clone(),
+                self.palette.text,
+                cx.background_executor().now(),
+            )
         });
-        let pending = state.update(cx, |state, _| {
-            state.refresh(self.source.clone(), self.palette.text, Instant::now())
+        state.update(cx, |state, cx| {
+            let now = cx.background_executor().now();
+            if state.refresh(self.source.clone(), self.palette.text, now) {
+                // One cancellable timer per throttled reply, expiring when
+                // the interval elapses — no per-frame retry spin.
+                state.schedule_reparse(cx, now);
+            }
         });
-        if pending {
-            // A streaming append arrived inside the re-parse interval. Ask
-            // for another frame so the pending text is parsed promptly once
-            // the interval elapses instead of going stale.
-            window.request_animation_frame();
-        }
         // Release GPU textures of math images evicted from the shared cache
-        // while parsing above (or by an earlier update on this thread).
-        for image in math_image::take_pending_image_drops() {
+        // while parsing above (or by an earlier update on this thread) once
+        // no visible reply part references them anymore.
+        for image in math_image::take_exclusive_pending_image_drops() {
             let _ = window.drop_image(image);
         }
         let palette = self.palette;
@@ -748,6 +781,42 @@ mod tests {
     }
 
     #[test]
+    fn eviction_does_not_drop_a_formula_still_visible_in_reply_state() {
+        let state = ReplyState::new("$$x_visible_eviction^2$$".into(), 0x27272a);
+        let visible_ptr = state
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                ReplyPart::Formula { image, .. } => Some(Arc::as_ptr(&image.image) as usize),
+                _ => None,
+            })
+            .expect("visible formula");
+        // Push the visible formula out of the shared cache.
+        for index in 0..(math_image::MAX_CACHED_MATH_IMAGES + 16) {
+            math_image::render_cached(&format!("x_eviction_fill_{index}"), true, 13.0, 0x27272a)
+                .expect("fill render");
+        }
+        let drops = math_image::take_exclusive_pending_image_drops();
+        assert!(
+            drops
+                .iter()
+                .all(|image| Arc::as_ptr(image) as usize != visible_ptr),
+            "a still-visible formula's texture must survive cache eviction"
+        );
+
+        // Once the visible parts are dropped the evicted texture becomes
+        // exclusively owned by the pending queue and is droppable.
+        drop(state);
+        let drops = math_image::take_exclusive_pending_image_drops();
+        assert!(
+            drops
+                .iter()
+                .any(|image| Arc::as_ptr(image) as usize == visible_ptr),
+            "unreferenced evicted texture should be reported for dropping"
+        );
+    }
+
+    #[test]
     fn streaming_append_is_throttled_and_then_matches_a_full_parse() {
         let first_source = "First $x_throttled^2$.";
         let extended = format!("{first_source}\n\nSecond paragraph.");
@@ -824,6 +893,52 @@ mod tests {
         math.remaining_formulas = 0;
         let parts = reply_parts_with_math("$$x_area_limit^2$$", &mut math);
         assert!(matches!(parts.as_slice(), [ReplyPart::Markdown(_)]));
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn streaming_timer_reparses_the_pending_reply_at_interval_expiry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Render};
+
+        struct StreamingReplyView {
+            source: SharedString,
+            palette: Palette,
+        }
+
+        impl Render for StreamingReplyView {
+            fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().child(assistant_reply(0, self.source.clone(), self.palette))
+            }
+        }
+
+        cx.update(crate::initialize_app);
+        let (view, cx) = cx.add_window_view(|_, cx| StreamingReplyView {
+            source: "First $x_timer^2$.".into(),
+            palette: Palette::for_theme(cx),
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("assistant-math-line").is_some());
+
+        // A streaming append inside the interval is held back: the display
+        // formula from the new chunk is not parsed yet.
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.source = "First $x_timer^2$.\n\n$$y_timer^2$$".into();
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("assistant-formula-1").is_none());
+
+        // The single re-parse timer fires at expiry and re-renders the
+        // pending reply without any further source change.
+        cx.background_executor
+            .advance_clock(REPARSE_INTERVAL + Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("assistant-formula-1").is_some());
     }
 
     #[test]
