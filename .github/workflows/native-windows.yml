@@ -296,9 +296,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Install Linux build dependencies
         if: runner.os == 'Linux' && (github.event_name != 'push' || steps.rust-cache.outputs.cache-hit != 'true')
+        env:
+          VISUAL: ${{ needs.scope.outputs.visual }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-liberation libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev mold
+          packages=(fonts-liberation libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev mold)
+          options=(-y --no-install-recommends)
+          if [[ "$VISUAL" == 'true' ]]; then
+            packages+=(dbus-x11 dconf-gsettings-backend gsettings-desktop-schemas imagemagick mesa-vulkan-drivers xauth xdg-desktop-portal xdg-desktop-portal-gtk xdotool xvfb)
+          fi
+          sudo apt-get install "${options[@]}" "${packages[@]}"
       - name: Test project library and PDF rendering
         if: github.event_name != 'push'
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
@@ -342,7 +349,7 @@ jobs:
         if: github.event_name == 'push' && steps.rust-cache.outputs.cache-hit != 'true'
         run: cargo build --locked --bin refract-native
       - name: Check the native application
-        if: runner.os == 'macOS' && github.event_name != 'push'
+        if: runner.os == 'macOS' && github.event_name != 'push' && needs.scope.outputs.visual != 'true'
         run: cargo check --locked --bin refract-native
       - name: Test the macOS dependency installer
         if: runner.os == 'macOS' && needs.scope.outputs.installer == 'true'
@@ -373,7 +380,6 @@ jobs:
         if: runner.os == 'Linux' && needs.scope.outputs.visual == 'true'
         run: |
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
-          sudo apt-get install -y --no-install-recommends dbus-x11 dconf-gsettings-backend gsettings-desktop-schemas imagemagick mesa-vulkan-drivers xauth xdg-desktop-portal xdg-desktop-portal-gtk xdotool xvfb
           output="$RUNNER_TEMP/refract-native-reference"
           fixture="$(mktemp -d "$RUNNER_TEMP/refract-native-fixture.XXXXXX")"
           export REFRACT_CAPTURE_PROVIDER_BIN="$fixture/providers"
