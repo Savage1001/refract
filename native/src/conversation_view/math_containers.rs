@@ -26,7 +26,7 @@ pub(super) struct ListItem {
 
 impl Container {
     pub(super) fn element(
-        self,
+        &self,
         id: SharedString,
         layout: &ReplyLayout,
         list_depth: usize,
@@ -54,12 +54,12 @@ impl Container {
                 .role(Role::List)
                 .debug_selector(|| "assistant-math-list".into())
                 .pl(LIST_INDENT)
-                .when(spread, |list| list.gap(px(9.75)))
-                .children(items.into_iter().enumerate().map(|(index, item)| {
+                .when(*spread, |list| list.gap(px(9.75)))
+                .children(items.iter().enumerate().map(|(index, item)| {
                     let number = start.map(|start| u64::from(start) + index as u64);
                     let scope = format!("{id}/item/{index}");
                     let mut children = layout
-                        .elements(item.parts, &scope, list_depth + 1, window, cx)
+                        .elements(&item.parts, &scope, list_depth + 1, window, cx)
                         .into_iter();
                     let first = children.next();
                     div()
@@ -69,7 +69,7 @@ impl Container {
                         .flex()
                         .flex_col()
                         .min_h(REPLY_LINE_HEIGHT)
-                        .when(spread, |item| item.gap(px(9.75)))
+                        .when(*spread, |item| item.gap(px(9.75)))
                         .child(list_marker(number, list_depth, layout.palette.text))
                         .child(
                             div()

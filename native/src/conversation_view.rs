@@ -21,7 +21,8 @@ use refract_native::conversation::{
 use refract_native::workspace_layout::Divider;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     io,
     rc::{Rc, Weak},
     time::Instant,
@@ -63,6 +64,10 @@ pub(super) struct ConversationPane {
     scroll: ScrollHandle,
     prompt_anchor: Rc<Cell<Option<usize>>>,
     arriving_message: Cell<Option<(usize, Instant)>>,
+    /// `SharedString` conversions of assistant reply texts, keyed by message
+    /// index, so rendering an unchanged reply does not allocate a fresh
+    /// string copy every frame. Cleared whenever a conversation is shown.
+    reply_sources: RefCell<HashMap<usize, CachedReplySource>>,
     welcome_dismissed: bool,
     draft: Option<NameDraft>,
     composer: Option<Composer>,
@@ -76,6 +81,14 @@ pub(super) struct ConversationPane {
     running: Option<RunningTurn>,
     announcement: Option<&'static str>,
     error: Option<String>,
+}
+
+/// One cached reply text conversion. `identity` is `(buffer address, len,
+/// content hash)` of the source `String`: validity is rechecked on every
+/// render, so a same-length edit or a reused allocation still misses.
+struct CachedReplySource {
+    identity: (usize, usize, u64),
+    source: SharedString,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -319,7 +332,32 @@ impl ConversationPane {
             .find(|provider| provider.kind() == kind)
     }
 
+    /// Returns the cached `SharedString` for the assistant reply at `index`
+    /// when its source text is unchanged, allocating a conversion only on
+    /// the first render (or after the text at that index changes).
+    fn reply_source(&self, index: usize, text: &str) -> SharedString {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let identity = (text.as_ptr() as usize, text.len(), hasher.finish());
+        let mut cache = self.reply_sources.borrow_mut();
+        if let Some(cached) = cache.get(&index)
+            && cached.identity == identity
+        {
+            return cached.source.clone();
+        }
+        let source = SharedString::from(text);
+        cache.insert(
+            index,
+            CachedReplySource {
+                identity,
+                source: source.clone(),
+            },
+        );
+        source
+    }
+
     fn show_history(&mut self, history: Conversation) {
+        self.reply_sources.borrow_mut().clear();
         self.arriving_message.set(None);
         self.scroll = ScrollHandle::new();
         self.prompt_anchor = Rc::new(Cell::new(
@@ -1782,7 +1820,7 @@ impl Library {
             None
         });
         let render_message = |index, message: &Message| {
-            message_content(index, message, &previews, palette, cx).when_some(
+            message_content(index, message, &previews, pane, palette, cx).when_some(
                 arrival.filter(|(target, _)| *target == index),
                 |block, (_, progress)| {
                     block
@@ -2117,6 +2155,7 @@ fn message_content(
     index: usize,
     message: &Message,
     previews: &AttachmentPreviews<'_>,
+    pane: &ConversationPane,
     palette: Palette,
     cx: &Context<Library>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -2147,9 +2186,11 @@ fn message_content(
                         }),
                 )
         }
-        Message::Assistant { text } => block
-            .pr_3()
-            .child(markdown::assistant_reply(index, text, palette)),
+        Message::Assistant { text } => block.pr_3().child(markdown::assistant_reply(
+            index,
+            pane.reply_source(index, text),
+            palette,
+        )),
         Message::Error { text } => block
             .px_3()
             .bg(rgb(palette.error_surface))
@@ -2180,6 +2221,35 @@ fn provider_name(provider: &str) -> &str {
         "codex" => "Codex",
         "opencode" => "OpenCode",
         _ => provider,
+    }
+}
+
+#[cfg(test)]
+mod reply_source_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_reply_reuses_the_cached_shared_string_and_edits_recache() {
+        let pane = ConversationPane::default();
+        let mut text = "An assistant reply with enough text to heap-allocate.".to_string();
+        let first = pane.reply_source(3, &text);
+        let second = pane.reply_source(3, &text);
+        // Same underlying buffer: no allocation or copy on the second call.
+        assert!(std::ptr::eq(first.as_str(), second.as_str()));
+
+        // Equal content in a different allocation is a different source
+        // string, so it converts (and caches) afresh.
+        let other = text.clone();
+        let third = pane.reply_source(3, &other);
+        assert_eq!(third, first);
+        assert!(!std::ptr::eq(third.as_str(), first.as_str()));
+
+        // An in-place edit keeps the buffer address and length but changes
+        // the hash, so the cache must not serve the stale conversion.
+        text.replace_range(..1, "X");
+        let fourth = pane.reply_source(3, &text);
+        assert!(fourth.starts_with('X'));
+        assert!(!std::ptr::eq(fourth.as_str(), third.as_str()));
     }
 }
 
