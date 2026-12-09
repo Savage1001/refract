@@ -242,7 +242,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
       - name: Verify managed ChatGPT accounts and credential isolation
         run: |
-          cargo test --locked --no-default-features --features codex-account --lib codex_account:: managed_codex::
+          cargo test --locked --no-default-features --features codex-account --lib -- codex_account:: managed_codex::
           cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
 
   unix:
