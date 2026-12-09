@@ -12,8 +12,10 @@ use gpui_component::{
 use regex::Regex;
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::HashMap,
     ops::Range,
+    rc::Rc,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -30,12 +32,14 @@ mod math_containers;
 pub(super) fn assistant_reply(
     index: usize,
     scope: SharedString,
+    pending_parses: Rc<Cell<usize>>,
     source: SharedString,
     palette: Palette,
 ) -> impl IntoElement {
     AssistantReply {
         index,
         scope,
+        pending_parses,
         source,
         palette,
     }
@@ -48,6 +52,10 @@ struct AssistantReply {
     /// chats reuses message indexes, and an unscoped key would briefly
     /// display the previous chat's reply at the same index.
     scope: SharedString,
+    /// Count of this conversation's reply parses currently in flight,
+    /// shared with the pane so its scroll anchor can wait until landed
+    /// parses have final heights.
+    pending_parses: Rc<Cell<usize>>,
     source: SharedString,
     palette: Palette,
 }
@@ -111,6 +119,10 @@ struct ReplyState {
     generation: u64,
     /// Generation of the background parse currently in flight, or 0.
     parse_generation: u64,
+    /// Conversation-wide count of in-flight reply parses (shared with
+    /// the pane's scroll anchor, which must not measure heights while
+    /// a parse that could change them is still running).
+    pending_parses: Rc<Cell<usize>>,
     parse_task: Option<Task<()>>,
     /// The single outstanding timer that starts the throttled re-parse
     /// once the interval elapses. Dropping it cancels the timer.
@@ -147,7 +159,7 @@ impl ReplyState {
     /// Blank state for the UI thread: nothing parsed yet, so the first
     /// `refresh` schedules a background parse and this frame shows no
     /// parts instead of blocking on Markdown/KaTeX work.
-    fn empty(color: u32) -> Self {
+    fn empty(color: u32, pending_parses: Rc<Cell<usize>>) -> Self {
         Self {
             source: "".into(),
             desired_source: "".into(),
@@ -158,6 +170,7 @@ impl ReplyState {
             last_parse: None,
             generation: 0,
             parse_generation: 0,
+            pending_parses,
             parse_task: None,
             reparse_task: None,
         }
@@ -184,6 +197,7 @@ impl ReplyState {
             last_parse: Some(now),
             generation: 0,
             parse_generation: 0,
+            pending_parses: Rc::new(Cell::new(0)),
             parse_task: None,
             reparse_task: None,
         }
@@ -262,6 +276,7 @@ impl ReplyState {
         let committed = self.committed.clone();
         let executor = cx.background_executor().clone();
         self.parse_generation = generation;
+        self.pending_parses.set(self.pending_parses.get() + 1);
         let worker = executor.spawn(async move {
             let parsed = parse_reply(&source, color, &base, &committed);
             (source, color, parsed)
@@ -326,6 +341,8 @@ impl ReplyState {
         if generation == self.parse_generation {
             self.parse_generation = 0;
             self.parse_task = None;
+            self.pending_parses
+                .set(self.pending_parses.get().saturating_sub(1));
         }
         let current = generation == self.generation
             && source == self.desired_source
@@ -376,7 +393,7 @@ impl RenderOnce for AssistantReply {
         let state = window.use_keyed_state(
             SharedString::from(format!("assistant-format/{}/{}", self.scope, self.index)),
             cx,
-            |_, _| ReplyState::empty(self.palette.text),
+            |_, _| ReplyState::empty(self.palette.text, self.pending_parses.clone()),
         );
         state.update(cx, |state, cx| {
             let now = cx.background_executor().now();
@@ -1867,6 +1884,7 @@ mod tests {
                 div().child(assistant_reply(
                     0,
                     "".into(),
+                    std::rc::Rc::new(std::cell::Cell::new(0)),
                     self.source.clone(),
                     self.palette,
                 ))
@@ -1924,6 +1942,7 @@ mod tests {
                 div().child(assistant_reply(
                     0,
                     "".into(),
+                    std::rc::Rc::new(std::cell::Cell::new(0)),
                     self.source.clone(),
                     self.palette,
                 ))
