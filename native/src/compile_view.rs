@@ -104,6 +104,9 @@ impl WorkspaceBuild {
 
 impl Library {
     pub(super) fn start_queued_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Compiling reads the project from disk: flush debounced edits now
+        // (the build then waits for the save like any other write lane).
+        self.flush_pending_saves(window, cx);
         if self.busy(WriteLane::PROJECT_IDLE) || window.has_active_dialog(cx) {
             return;
         }
@@ -691,6 +694,7 @@ mod tests {
             editor.update(app, |input, cx| input.focus(window, cx));
         });
         cx.simulate_input("New draft");
+        cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().unwrap();

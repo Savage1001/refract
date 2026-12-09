@@ -141,7 +141,7 @@ impl Library {
                     .editor
                     .as_ref()
                     .and_then(|editor| editor.as_ref().ok())
-                    .is_some_and(|editor| editor.saved != editor.state.read(cx).value().as_ref())
+                    .is_some_and(|editor| !editor.matches_saved(cx))
         });
         if !ready || has_edits {
             self.show_toast(

@@ -892,7 +892,7 @@ fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
         let selection = library.read(app).selection.as_ref().unwrap();
         let document = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(document.state.read(app).value().as_ref(), "Original\n");
-        assert_eq!(document.saved, "Original\n");
+        assert_eq!(&*document.saved, "Original\n");
         assert_eq!(
             selection.versions.as_ref().unwrap().as_ref().unwrap().len(),
             3
@@ -1096,11 +1096,20 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
         window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), app);
     });
     cx.update(|window, app| {
-        assert!(library.read(app).save_task.is_some());
+        // Autosave is debounced: the edit queues behind the timer instead
+        // of starting a write immediately.
+        assert!(library.read(app).save_task.is_none());
+        assert!(library.read(app).save_debounce_timer.is_some());
         window.dispatch_keystroke(gpui::Keystroke::parse("A").unwrap(), app);
     });
     cx.update(|_, app| assert_eq!(library.read(app).save_queue.len(), 1));
     cx.simulate_input(" draft");
+    assert_eq!(
+        fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
+        "An abstract\n"
+    );
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
     assert_eq!(
         fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
         "An abstract\nA draft\n"
@@ -1201,6 +1210,8 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
     });
     fs::write(project.join("sections/abstract.tex"), "An external edit\n").unwrap();
     cx.simulate_input("x");
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
     cx.update(|window, app| {
         let library = library.read(app);
         let selection = library.selection.as_ref().unwrap();
@@ -1243,6 +1254,164 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
         fs::read_to_string(project.join("sections/abstract.tex")).unwrap(),
         "An external edit\n"
     );
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+fn debounce_fixture_compile(
+    projects: &std::path::Path,
+    project: &Project,
+    _cancel: &std::sync::atomic::AtomicBool,
+    _force: bool,
+) -> io::Result<refract_native::tex::BuildResult> {
+    let root = projects.join(&project.id);
+    let source = fs::read_to_string(root.join("main.tex"))?;
+    let pdf = root.join(".refract-build/main.pdf");
+    fs::create_dir_all(pdf.parent().unwrap())?;
+    fs::write(&pdf, format!("%PDF-fixture\n{source}"))?;
+    Ok(refract_native::tex::BuildResult {
+        cached: false,
+        arguments: Vec::new(),
+        exit_code: Some(0),
+        log: "Fixture build output".into(),
+        pdf: Some(pdf),
+        cancelled: false,
+    })
+}
+
+#[gpui::test]
+fn debounced_autosave_coalesces_bursts_and_flushes_on_save_compile_and_close(
+    cx: &mut TestAppContext,
+) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+    let project_dir = projects.join(id);
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::write(
+        project_dir.join(".refract.json"),
+        serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+    )
+    .unwrap();
+    let source_path = project_dir.join("main.tex");
+    fs::write(&source_path, "Original\n").unwrap();
+    let project = list_projects(&projects).unwrap().pop().unwrap();
+
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.test_compiler = Some(debounce_fixture_compile);
+            view.open_project(project, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        let editor = library.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| {
+            editor.set_cursor_position(gpui_component::input::Position::new(0, 8), window, cx);
+            editor.focus(window, cx);
+        });
+    });
+    let disk = || fs::read_to_string(&source_path).unwrap();
+
+    // Rapid edits reset the debounce timer: no write at A+500ms, one
+    // coalesced write carries both edits at B+500ms.
+    cx.simulate_input("A");
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.save_task.is_none());
+        assert!(library.save_debounce_timer.is_some());
+        assert_eq!(library.save_queue.len(), 1);
+    });
+    assert_eq!(disk(), "Original\n");
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.simulate_input("B");
+    assert_eq!(disk(), "Original\n");
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(disk(), "Original\n");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(disk(), "OriginalAB\n");
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.save_debounce_timer.is_none());
+        assert!(library.save_queue.is_empty());
+        let document = library.selection.as_ref().unwrap().tabs[0]
+            .editor
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert!(!document.dirty);
+        assert_eq!(&*document.saved, "OriginalAB\n");
+    });
+
+    // Explicit save flushes the pending debounce immediately.
+    cx.simulate_input("C");
+    assert_eq!(disk(), "OriginalAB\n");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    });
+    cx.run_until_parked();
+    assert_eq!(disk(), "OriginalABC\n");
+    cx.update(|_, app| {
+        assert!(
+            library
+                .read(app)
+                .toasts
+                .iter()
+                .any(|toast| toast.message == "File saved")
+        );
+    });
+
+    // Compiling flushes first, so the build reads the latest text from disk.
+    cx.simulate_input("D");
+    assert_eq!(disk(), "OriginalABC\n");
+    click(cx, "compile");
+    cx.run_until_parked();
+    assert_eq!(disk(), "OriginalABCD\n");
+    cx.update(|_, app| {
+        let selection = library.read(app).selection.as_ref().unwrap();
+        let pdf = selection.build.pdf().expect("build should have run");
+        assert!(fs::read_to_string(pdf).unwrap().contains("OriginalABCD\n"));
+    });
+
+    // Closing the tab flushes the pending debounce before the tab goes away.
+    cx.update(|window, app| {
+        let editor = library.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.simulate_input("E");
+    assert_eq!(disk(), "OriginalABCD\n");
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.request_navigation(
+                Navigation::CloseFile(ProjectFilePath::new("main.tex").unwrap()),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(disk(), "OriginalABCDE\n");
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.save_debounce_timer.is_none());
+        let selection = library.selection.as_ref().unwrap();
+        assert!(selection.tabs.is_empty());
+        assert!(selection.file.is_none());
+    });
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
