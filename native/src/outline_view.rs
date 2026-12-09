@@ -15,14 +15,14 @@ use gpui_component::{
 use katex_native::katex::KatexContext;
 use refract_native::outline::{TitlePart, sections, title_parts};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -48,8 +48,11 @@ pub(super) struct OutlinePane {
     divider_focus: FocusHandle,
     measurement: Rc<Cell<Option<OutlineMeasurement>>>,
     pub(super) file_scroll: ScrollHandle,
-    math_context: Arc<KatexContext>,
+    math_context: Arc<OnceLock<Arc<KatexContext>>>,
     retired_images: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    theme_task: Rc<RefCell<Option<Task<()>>>>,
+    theme_pending: Rc<Cell<Option<(Theme, u64)>>>,
+    theme_generation: Rc<Cell<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,11 +90,35 @@ enum OutlineLabel {
 }
 
 impl OutlineLabel {
-    /// The formula rasterized for `theme`, rasterizing it on first use in
-    /// that theme. Only the active theme is ever rendered; a theme switch
-    /// re-renders lazily here and queues the superseded image for the next
-    /// `replace_rows` cleanup.
-    fn formula_image(&self, theme: Theme) -> Option<MathImage> {
+    /// The rasterization to display right now, in whatever theme it was
+    /// rendered. Never rasterizes: KaTeX work must not run synchronously
+    /// during render.
+    fn cached_image(&self) -> Option<MathImage> {
+        let OutlineLabel::Formula { rendered, .. } = self else {
+            return None;
+        };
+        rendered
+            .lock()
+            .expect("outline formula cache")
+            .as_ref()
+            .and_then(|(_, image)| image.clone())
+    }
+
+    fn cached_theme(&self) -> Option<Theme> {
+        let OutlineLabel::Formula { rendered, .. } = self else {
+            return None;
+        };
+        rendered
+            .lock()
+            .expect("outline formula cache")
+            .as_ref()
+            .map(|(theme, _)| *theme)
+    }
+
+    /// Background contexts only: rasterize for `theme` if the cache holds
+    /// another theme, install the result, and queue the superseded image
+    /// for `window.drop_image` cleanup.
+    fn rasterize_for(&self, theme: Theme) -> Option<MathImage> {
         let OutlineLabel::Formula {
             formula,
             context,
@@ -116,6 +143,23 @@ impl OutlineLabel {
         image
     }
 
+    /// Install a rasterization produced on a background worker.
+    fn install(&self, theme: Theme, image: Option<MathImage>) {
+        let OutlineLabel::Formula {
+            rendered, retired, ..
+        } = self
+        else {
+            return;
+        };
+        let mut cache = rendered.lock().expect("outline formula cache");
+        if let Some((_, Some(previous))) = cache.replace((theme, image)) {
+            retired
+                .lock()
+                .expect("retired outline images")
+                .push(previous.image);
+        }
+    }
+
     fn image(&self) -> Option<Arc<RenderImage>> {
         let OutlineLabel::Formula { rendered, .. } = self else {
             return None;
@@ -126,6 +170,35 @@ impl OutlineLabel {
             .as_ref()
             .and_then(|(_, image)| image.as_ref().map(|image| image.image.clone()))
     }
+}
+
+/// The pane's shared KaTeX context, built on first use rather than when
+/// the outline pane is created. Outline rasterization runs on background
+/// workers, so it shares this one context and drains its own retired
+/// queue instead of using `math_image::render_cached`, whose thread-local
+/// cache and pending drops only drain on the UI thread that rendered them.
+fn shared_math_context(context: &Arc<OnceLock<Arc<KatexContext>>>) -> Arc<KatexContext> {
+    context
+        .get_or_init(|| Arc::new(KatexContext::default()))
+        .clone()
+}
+
+/// Rasterize every formula for `theme` on the calling (background) thread.
+fn rasterize_formulas(
+    formulas: &[SharedString],
+    theme: Theme,
+    context: &Arc<OnceLock<Arc<KatexContext>>>,
+) -> Vec<(SharedString, Option<MathImage>)> {
+    let context = shared_math_context(context);
+    formulas
+        .iter()
+        .map(|formula| {
+            (
+                formula.clone(),
+                math_image::render(&context, formula, false, MATH_FONT_SIZE, theme.color()),
+            )
+        })
+        .collect()
 }
 
 impl OutlineRow {
@@ -161,17 +234,69 @@ impl OutlinePane {
             divider_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             measurement: Rc::default(),
             file_scroll: ScrollHandle::new(),
-            math_context: Arc::new(KatexContext::default()),
+            math_context: Arc::new(OnceLock::new()),
             retired_images: Arc::default(),
+            theme_task: Rc::default(),
+            theme_pending: Rc::default(),
+            theme_generation: Rc::default(),
         }
     }
 
     pub(super) fn clear(&mut self, window: &mut Window) {
         self.request = None;
+        self.theme_task.borrow_mut().take();
+        self.theme_pending.set(None);
+        self.theme_generation
+            .set(self.theme_generation.get().wrapping_add(1));
         self.editor = None;
         self.replace_rows(Vec::new(), window);
         self.rows_current = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// Formulas whose cached raster is not for `theme`, claiming the next
+    /// theme re-render generation. Returns `None` when a re-render is
+    /// already pending or every formula is current.
+    fn pending_theme_formulas(&self, theme: Theme) -> Option<(u64, Vec<SharedString>)> {
+        if self.theme_pending.get().is_some() {
+            return None;
+        }
+        let mut formulas: Vec<SharedString> = Vec::new();
+        for part in self.rows.iter().flat_map(|row| row.label.iter()) {
+            if let OutlineLabel::Formula { formula, .. } = part
+                && part.cached_theme() != Some(theme)
+                && !formulas.contains(formula)
+            {
+                formulas.push(formula.clone());
+            }
+        }
+        if formulas.is_empty() {
+            return None;
+        }
+        let generation = self.theme_generation.get().wrapping_add(1);
+        self.theme_generation.set(generation);
+        self.theme_pending.set(Some((theme, generation)));
+        Some((generation, formulas))
+    }
+
+    /// Release every queued superseded texture that no current row still
+    /// displays. Runs on theme re-render completion as well as row
+    /// replacement, so a bare theme switch cannot accumulate textures.
+    fn drain_retired_images(&mut self, window: &mut Window) {
+        let current_images: HashSet<_> = self
+            .rows
+            .iter()
+            .flat_map(OutlineRow::images)
+            .map(|image| image.id)
+            .collect();
+        let retired =
+            std::mem::take(&mut *self.retired_images.lock().expect("retired outline images"));
+        let mut dropped = HashSet::new();
+        for image in retired {
+            if !current_images.contains(&image.id) && dropped.insert(image.id) {
+                let _ = window.drop_image(image);
+            }
+        }
     }
 
     pub(super) fn reload_height(&mut self) {
@@ -284,6 +409,63 @@ impl Library {
         });
     }
 
+    /// Schedule background re-rasterization of every formula whose cached
+    /// image is for another theme. Called from render; it only records the
+    /// request and spawns work, never rasterizes on the render thread.
+    /// Rows keep showing their previous-theme images until the worker
+    /// finishes, and stale results (theme or file changed meanwhile) are
+    /// rejected and their textures released on completion.
+    fn schedule_theme_rerender(&self, theme: Theme, window: &Window, cx: &Context<Self>) {
+        let outline = &self.outline;
+        if !outline.expanded || !outline.rows_current {
+            return;
+        }
+        let Some((generation, formulas)) = outline.pending_theme_formulas(theme) else {
+            return;
+        };
+        let editor = outline.editor;
+        let executor = cx.background_executor().clone();
+        let context = outline.math_context.clone();
+        let task = cx.spawn_in(window, async move |library, cx| {
+            let rendered = executor
+                .spawn(async move { rasterize_formulas(&formulas, theme, &context) })
+                .await;
+            let _ = library.update_in(cx, |library, window, cx| {
+                let outline = &mut library.outline;
+                let pending = outline.theme_pending.get();
+                outline.theme_pending.set(None);
+                let stale = pending != Some((theme, generation))
+                    || outline.editor != editor
+                    || Theme::from_palette(Palette::for_theme(cx)) != theme;
+                if stale {
+                    let mut dropped = HashSet::new();
+                    for image in rendered.iter().filter_map(|(_, image)| image.as_ref()) {
+                        if dropped.insert(image.image.id) {
+                            let _ = window.drop_image(image.image.clone());
+                        }
+                    }
+                    outline.drain_retired_images(window);
+                    cx.notify();
+                    return;
+                }
+                for row in &mut outline.rows {
+                    for part in row.label.iter() {
+                        if let OutlineLabel::Formula { formula, .. } = part
+                            && part.cached_theme() != Some(theme)
+                            && let Some((_, image)) =
+                                rendered.iter().find(|(tex, _)| tex == formula)
+                        {
+                            part.install(theme, image.clone());
+                        }
+                    }
+                }
+                outline.drain_retired_images(window);
+                cx.notify();
+            });
+        });
+        *outline.theme_task.borrow_mut() = Some(task);
+    }
+
     fn select_outline_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_editor() else {
             return;
@@ -388,12 +570,14 @@ impl Library {
         geometry: SidebarGeometry,
         motion: Option<&DisclosureFrame>,
         palette: Palette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let outline = &self.outline;
         let expanded = outline.expanded;
         let motion = motion.filter(|frame| frame.target == DisclosureTarget::Outline);
         let mode = Theme::from_palette(palette);
+        self.schedule_theme_rerender(mode, window, cx);
         div()
             .id("outline")
             .relative()
@@ -441,42 +625,45 @@ impl Library {
             .when(expanded || motion.is_some(), |panel| {
                 let scroll = outline.scroll.clone();
                 let measurement = outline.measurement.clone();
-                let list = div()
-                    .when(motion.is_none(), |list| {
-                        list.on_children_prepainted(move |_, _, _| {
-                            measurement.set(Some(OutlineMeasurement {
-                                geometry,
-                                height: scroll.bounds().size.height,
-                            }));
+                let list =
+                    div()
+                        .when(motion.is_none(), |list| {
+                            list.on_children_prepainted(move |_, _, _| {
+                                measurement.set(Some(OutlineMeasurement {
+                                    geometry,
+                                    height: scroll.bounds().size.height,
+                                }));
+                            })
                         })
-                    })
-                    .id("outline-list")
-                    .debug_selector(|| "outline-list".into())
-                    .track_scroll(&outline.scroll)
-                    .min_h(px(0.))
-                    .on_scroll(cx.listener(|view, _, _, cx| {
-                        if view.settle_sidebar_disclosure() {
-                            cx.notify();
-                        }
-                    }))
-                    .when(expanded, |list| {
-                        list.track_focus(&outline.rows_focus).overflow_y_scroll()
-                    })
-                    .when(!expanded, |list| list.overflow_hidden())
-                    .when_some(motion.map(|frame| frame.extent), |list, height| {
-                        list.h(height)
-                    })
-                    .when(motion.is_none(), |list| {
-                        list.when_some(outline.height, |list, height| list.max_h(height))
-                    })
-                    .when(selection.file.is_some(), |list| {
-                        list.children(outline.rows.iter().enumerate().map(|(index, row)| {
-                            outline_row(row, index, mode, palette, expanded, cx)
+                        .id("outline-list")
+                        .debug_selector(|| "outline-list".into())
+                        .track_scroll(&outline.scroll)
+                        .min_h(px(0.))
+                        .on_scroll(cx.listener(|view, _, _, cx| {
+                            if view.settle_sidebar_disclosure() {
+                                cx.notify();
+                            }
                         }))
-                        .when(!outline.rows.is_empty(), |list| {
-                            list.child(div().h(px(8.)).flex_none())
+                        .when(expanded, |list| {
+                            list.track_focus(&outline.rows_focus).overflow_y_scroll()
                         })
-                    });
+                        .when(!expanded, |list| list.overflow_hidden())
+                        .when_some(motion.map(|frame| frame.extent), |list, height| {
+                            list.h(height)
+                        })
+                        .when(motion.is_none(), |list| {
+                            list.when_some(outline.height, |list, height| list.max_h(height))
+                        })
+                        .when(selection.file.is_some(), |list| {
+                            list.children(
+                                outline.rows.iter().enumerate().map(|(index, row)| {
+                                    outline_row(row, index, palette, expanded, cx)
+                                }),
+                            )
+                            .when(!outline.rows.is_empty(), |list| {
+                                list.child(div().h(px(8.)).flex_none())
+                            })
+                        });
                 if let Some(motion) = motion {
                     panel.child(
                         div()
@@ -589,7 +776,6 @@ impl Theme {
 fn outline_row(
     row: &OutlineRow,
     index: usize,
-    theme: Theme,
     palette: Palette,
     interactive: bool,
     cx: &Context<Library>,
@@ -626,7 +812,7 @@ fn outline_row(
                     .whitespace_normal()
                     .child(text.clone())
                     .into_any_element(),
-                OutlineLabel::Formula { source, .. } => match part.formula_image(theme) {
+                OutlineLabel::Formula { source, .. } => match part.cached_image() {
                     Some(image) => img(image.image.clone())
                         .w(image.width)
                         .h(image.height)
@@ -647,7 +833,7 @@ fn outline_rows(
     source: &str,
     mut existing: HashMap<String, Arc<[OutlineLabel]>>,
     theme: Theme,
-    context: Arc<KatexContext>,
+    context: Arc<OnceLock<Arc<KatexContext>>>,
     retired: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     cancel: &AtomicBool,
 ) -> Vec<OutlineRow> {
@@ -667,7 +853,7 @@ fn outline_rows(
                     // Re-rasterize on this worker if the cached formula was
                     // rendered for the other theme.
                     for part in entry.get().iter() {
-                        let _ = part.formula_image(theme);
+                        let _ = part.rasterize_for(theme);
                     }
                     entry.get().clone()
                 }
@@ -684,23 +870,26 @@ fn outline_rows(
 fn outline_label(
     title: &str,
     theme: Theme,
-    context: &Arc<KatexContext>,
+    context: &Arc<OnceLock<Arc<KatexContext>>>,
     retired: &Arc<Mutex<Vec<Arc<RenderImage>>>>,
 ) -> Arc<[OutlineLabel]> {
     title_parts(title)
         .into_iter()
         .map(|part| match part {
             TitlePart::Text(text) => OutlineLabel::Text(text.to_owned().into()),
-            TitlePart::Math { formula, source } => match render_formula(context, formula, theme) {
-                Some(image) => OutlineLabel::Formula {
-                    formula: formula.to_owned().into(),
-                    source: source.to_owned().into(),
-                    context: context.clone(),
-                    rendered: Mutex::new(Some((theme, Some(image)))),
-                    retired: retired.clone(),
-                },
-                None => OutlineLabel::Text(source.to_owned().into()),
-            },
+            TitlePart::Math { formula, source } => {
+                let context = shared_math_context(context);
+                match render_formula(&context, formula, theme) {
+                    Some(image) => OutlineLabel::Formula {
+                        formula: formula.to_owned().into(),
+                        source: source.to_owned().into(),
+                        context,
+                        rendered: Mutex::new(Some((theme, Some(image)))),
+                        retired: retired.clone(),
+                    },
+                    None => OutlineLabel::Text(source.to_owned().into()),
+                }
+            }
         })
         .collect::<Vec<_>>()
         .into()
@@ -860,25 +1049,90 @@ mod tests {
         };
         cx.update(|_, app| gpui_component::Theme::change(other_mode, None, app));
         cx.refresh().unwrap();
+        // Rendering records the mismatch and schedules background work; it
+        // must not rasterize synchronously, so the previous theme's images
+        // are still the ones displayed.
         cx.update(|_, app| {
-            let rows = &library.read(app).outline.rows;
-            let images = rows
+            let outline = &library.read(app).outline;
+            let images = outline
+                .rows
+                .iter()
+                .flat_map(|row| row.images())
+                .map(|image| image.id)
+                .collect::<Vec<_>>();
+            assert_eq!(images, initial_images);
+            for part in outline.rows[1].label.iter() {
+                if let OutlineLabel::Formula { .. } = part {
+                    assert_eq!(part.cached_theme(), Some(initial_theme));
+                }
+            }
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let other_images = cx.update(|_, app| {
+            let outline = &library.read(app).outline;
+            let images = outline
+                .rows
                 .iter()
                 .flat_map(|row| row.images())
                 .map(|image| image.id)
                 .collect::<Vec<_>>();
             assert_ne!(images, initial_images);
-            for part in rows[1].label.iter() {
-                if let OutlineLabel::Formula { rendered, .. } = part {
-                    assert_eq!(
-                        rendered.lock().unwrap().as_ref().map(|(theme, _)| *theme),
-                        Some(other_theme)
-                    );
+            for part in outline.rows[1].label.iter() {
+                if let OutlineLabel::Formula { .. } = part {
+                    assert_eq!(part.cached_theme(), Some(other_theme));
                 }
             }
+            assert!(outline.retired_images.lock().unwrap().is_empty());
+            images
         });
+        // Toggle away and back while a re-render is pending: the pending
+        // result targets the intermediate theme and must be rejected, not
+        // installed over the now-current theme's images.
         cx.update(|_, app| gpui_component::Theme::change(initial_mode, None, app));
         cx.refresh().unwrap();
+        cx.update(|_, app| gpui_component::Theme::change(other_mode, None, app));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let outline = &library.read(app).outline;
+            let images = outline
+                .rows
+                .iter()
+                .flat_map(|row| row.images())
+                .map(|image| image.id)
+                .collect::<Vec<_>>();
+            assert_eq!(images, other_images);
+            for part in outline.rows[1].label.iter() {
+                if let OutlineLabel::Formula { .. } = part {
+                    assert_eq!(part.cached_theme(), Some(other_theme));
+                }
+            }
+            assert!(outline.retired_images.lock().unwrap().is_empty());
+        });
+        // A final toggle completes cleanly and drains its superseded images
+        // on completion, with no file edit involved.
+        cx.update(|_, app| gpui_component::Theme::change(initial_mode, None, app));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let outline = &library.read(app).outline;
+            let images = outline
+                .rows
+                .iter()
+                .flat_map(|row| row.images())
+                .map(|image| image.id)
+                .collect::<Vec<_>>();
+            assert_ne!(images, other_images);
+            for part in outline.rows[1].label.iter() {
+                if let OutlineLabel::Formula { .. } = part {
+                    assert_eq!(part.cached_theme(), Some(initial_theme));
+                }
+            }
+            assert!(outline.retired_images.lock().unwrap().is_empty());
+        });
     }
 
     #[gpui::test]

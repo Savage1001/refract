@@ -457,6 +457,7 @@ impl Library {
                                                 sidebar_geometry,
                                                 sidebar_disclosure.as_ref(),
                                                 palette,
+                                                window,
                                                 cx,
                                             ))
                                         })
