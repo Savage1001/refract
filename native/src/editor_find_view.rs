@@ -84,6 +84,12 @@ pub(super) struct EditorFind {
     find_generation: u64,
     find_task: Option<Task<()>>,
     find_cancelled: Option<Arc<AtomicBool>>,
+    /// Cache key the pending debounced recomputation is computing for, so
+    /// repeated requests for the same key keep (not restart) that task.
+    pending_key: Option<FindCacheKey>,
+    /// Navigation queued while the cache was stale, applied against the
+    /// recomputed matches when the background task lands.
+    pending_seek: Option<FindDirection>,
     _query_changed: Subscription,
 }
 
@@ -103,10 +109,12 @@ impl EditorFind {
         }
         self.find_cancelled = None;
         self.find_task = None;
+        self.pending_key = None;
     }
 
     pub(super) fn reset_selection(&mut self, cx: &mut App) {
         self.invalidate_pending_find();
+        self.pending_seek = None;
         self.previous_selection = None;
         self.clear_highlight(cx);
     }
@@ -142,6 +150,8 @@ impl EditorFind {
             find_generation: 0,
             find_task: None,
             find_cancelled: None,
+            pending_key: None,
+            pending_seek: None,
             _query_changed: query_changed,
         }
     }
@@ -195,6 +205,7 @@ impl Library {
         // A new query supersedes any debounced recomputation for the old
         // one; `seek_find` then rebuilds the cache for the new key once.
         self.editor_find.invalidate_pending_find();
+        self.editor_find.pending_seek = None;
         let query = self.editor_find.query.read(cx).value();
         self.editor_find.pattern = FindQuery::new(
             query.as_ref(),
@@ -271,6 +282,7 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.editor_find.invalidate_pending_find();
+        self.editor_find.pending_seek = None;
         let content = editor.read(cx).value();
         let matches = self
             .editor_find
@@ -290,11 +302,21 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = self.find_cache_key(&editor, cx);
+        if self.editor_find.pending_key.as_ref() == Some(&key)
+            && self.editor_find.find_task.is_some()
+        {
+            // A recomputation for this exact key is already pending:
+            // keep it (and its deadline) instead of restarting the
+            // debounce, e.g. on cursor movement after an edit. It
+            // resolves against the latest selection when it completes.
+            return;
+        }
         self.editor_find.invalidate_pending_find();
         let generation = self.editor_find.find_generation;
         let cancelled = Arc::new(AtomicBool::new(false));
         self.editor_find.find_cancelled = Some(cancelled.clone());
-        let key = self.find_cache_key(&editor, cx);
+        self.editor_find.pending_key = Some(key.clone());
         let executor = cx.background_executor().clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             executor.timer(FIND_EDIT_DELAY).await;
@@ -340,7 +362,26 @@ impl Library {
                 library.editor_find.cache_key = Some(key);
                 library.editor_find.find_task = None;
                 library.editor_find.find_cancelled = None;
-                if library.editor_find.visible {
+                library.editor_find.pending_key = None;
+                if !library.editor_find.visible {
+                    library.editor_find.pending_seek = None;
+                    return;
+                }
+                if let Some(direction) = library.editor_find.pending_seek.take() {
+                    // Navigation queued while the cache was stale: apply
+                    // it now, against the ranges just recomputed.
+                    let edge = if matches!(direction, FindDirection::Before(_)) {
+                        "Start of file"
+                    } else {
+                        "End of file"
+                    };
+                    let results = find_in_matches(
+                        &library.editor_find.matches,
+                        direction,
+                        library.editor_find.wrap,
+                    );
+                    library.apply_seek_result(&editor, &results, edge, window, cx);
+                } else {
                     let selection = selected_bytes(&editor, window, cx);
                     library.editor_find.previous_selection = Some(selection.clone());
                     let results = find_in_matches(
@@ -361,6 +402,8 @@ impl Library {
     fn invalidate_find_cache_after_edit(&mut self) {
         self.editor_find.doc_revision = self.editor_find.doc_revision.wrapping_add(1);
         self.editor_find.invalidate_pending_find();
+        // Any queued navigation was computed against pre-edit offsets.
+        self.editor_find.pending_seek = None;
     }
 
     pub(super) fn refresh_find_for_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -416,9 +459,36 @@ impl Library {
         }
     }
 
+    fn apply_seek_result(
+        &mut self,
+        editor: &Entity<EditorState>,
+        results: &FindResults,
+        edge: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(found) = &results.current {
+            self.editor_find.previous_selection = Some(found.bytes.clone());
+            select_editor_bytes(
+                editor,
+                found.bytes.clone(),
+                self.focus_handle.clone(),
+                window,
+                cx,
+            );
+        }
+        self.update_find_status(editor, results, Some(edge), cx);
+    }
+
     fn navigate_find(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // F3 / Shift+F3 resolve against the cached ranges via `seek_find`:
-        // on a cache hit this allocates no editor text and runs no regex.
+        // F3 / Shift+F3 resolve against the cached ranges: on a cache hit
+        // this allocates no editor text and runs no regex. On a miss (an
+        // edit debounce is still pending) the step is queued against the
+        // current cache key and applied when the background recomputation
+        // lands, so navigation never scans on the UI thread either.
+        if !self.editor_find.visible {
+            return;
+        }
         if let Some(editor) = self.active_editor() {
             let range = selected_bytes(&editor, window, cx);
             let direction = if backward {
@@ -426,7 +496,19 @@ impl Library {
             } else {
                 FindDirection::AtOrAfter(range.end)
             };
-            self.seek_find(direction, window, cx);
+            if self.cache_is_current(&editor, cx) {
+                let edge = if matches!(direction, FindDirection::Before(_)) {
+                    "Start of file"
+                } else {
+                    "End of file"
+                };
+                let results =
+                    find_in_matches(&self.editor_find.matches, direction, self.editor_find.wrap);
+                self.apply_seek_result(&editor, &results, edge, window, cx);
+            } else {
+                self.schedule_find_recompute(editor.clone(), window, cx);
+                self.editor_find.pending_seek = Some(direction);
+            }
         }
     }
 
@@ -450,17 +532,7 @@ impl Library {
             self.recompute_find_matches_sync(&editor, cx);
         }
         let results = find_in_matches(&self.editor_find.matches, direction, self.editor_find.wrap);
-        if let Some(found) = &results.current {
-            self.editor_find.previous_selection = Some(found.bytes.clone());
-            select_editor_bytes(
-                &editor,
-                found.bytes.clone(),
-                self.focus_handle.clone(),
-                window,
-                cx,
-            );
-        }
-        self.update_find_status(&editor, &results, Some(edge), cx);
+        self.apply_seek_result(&editor, &results, edge, window, cx);
     }
 
     fn update_find_status(
@@ -516,8 +588,12 @@ impl Library {
         let replacement = self.editor_find.replacement.read(cx).value();
         if all {
             if let Some(value) = query.replace_all(content.as_ref(), replacement.as_ref()) {
+                // Replace already materialized the new text; seed the
+                // cache from it so later navigation needs no scan.
+                let new_matches = query.collect_matches(&value);
                 replace_editor_bytes(&editor, 0..content.len(), &value, window, cx);
                 self.invalidate_find_cache_after_edit();
+                self.store_find_matches(&editor, new_matches, cx);
             }
         } else {
             let selection = selected_bytes(&editor, window, cx);
@@ -527,8 +603,16 @@ impl Library {
                 false,
             );
             if results.current.is_some() {
+                let new_text = format!(
+                    "{}{}{}",
+                    &content[..selection.start],
+                    replacement.as_ref(),
+                    &content[selection.end..]
+                );
+                let new_matches = query.collect_matches(&new_text);
                 replace_editor_bytes(&editor, selection, replacement.as_ref(), window, cx);
                 self.invalidate_find_cache_after_edit();
+                self.store_find_matches(&editor, new_matches, cx);
             }
             self.navigate_find(false, window, cx);
         }
@@ -956,6 +1040,10 @@ mod tests {
         });
         cx.simulate_click(wrap.center(), Modifiers::none());
         cx.simulate_keystrokes("f3");
+        // The replace echo invalidates the cache and debounces the
+        // recomputation; settle it so the queued F3 step lands.
+        cx.executor().advance_clock(FIND_EDIT_DELAY);
+        cx.run_until_parked();
         let highlight = cx.update(|_, app| {
             let highlight = library.read(app).editor_find.highlight.as_ref().unwrap();
             assert_eq!(highlight.get_ranges(app), vec![0..6]);
@@ -1044,25 +1132,34 @@ mod tests {
             let len = other_editor.read(app).value().len();
             replace_editor_bytes(&other_editor, len..len, " needle\n", window, app);
         });
-        cx.update(|_, app| {
+        let generation = cx.update(|_, app| {
             let view = library.read(app);
             assert!(view.editor_find.doc_revision > revision_before);
+            assert!(!view.cache_is_current(&other_editor, app));
+            view.editor_find.find_generation
+        });
+
+        // F3 during the debounce must not scan synchronously: it queues
+        // the step and keeps the pending same-key recomputation (its
+        // generation is unchanged) instead of restarting the debounce.
+        cx.simulate_keystrokes("f3");
+        cx.update(|_, app| {
+            let view = library.read(app);
+            assert_eq!(view.editor_find.find_generation, generation);
+            assert_eq!(view.editor_find.matches.len(), 3);
+            assert!(view.editor_find.pending_seek.is_some());
             assert!(!view.cache_is_current(&other_editor, app));
         });
         cx.executor().advance_clock(FIND_EDIT_DELAY);
         cx.run_until_parked();
+
+        // The queued step lands with the recomputed cache, wrapping from
+        // the appended text to the first match.
         cx.update(|_, app| {
             let view = library.read(app);
             assert_eq!(view.editor_find.matches.len(), 4);
             assert!(view.cache_is_current(&other_editor, app));
-            assert_eq!(view.editor_find.status, "– / 4");
-        });
-
-        // F3 now navigates the recomputed cache (wrapping to the first
-        // match after the appended text).
-        cx.simulate_keystrokes("f3");
-        cx.update(|_, app| {
-            let view = library.read(app);
+            assert!(view.editor_find.pending_seek.is_none());
             assert_eq!(view.editor_find.status, "1 / 4");
             assert_eq!(
                 view.editor_find.highlight.as_ref().unwrap().get_ranges(app),

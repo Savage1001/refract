@@ -9,6 +9,7 @@ pub struct FindQuery {
     whole_word: bool,
 }
 
+#[derive(Clone)]
 pub enum FindDirection {
     AtOrAfter(usize),
     Before(usize),
@@ -70,17 +71,6 @@ impl FindQuery {
     pub fn find(&self, text: &str, direction: FindDirection, wrap: bool) -> FindResults {
         let matches = self.collect_matches(text);
         find_in_matches(&matches, direction, wrap)
-    }
-
-    /// Resolve `direction` against a previously collected, sorted match
-    /// list (see `collect_matches`) without touching the document again.
-    pub fn find_in_matches(
-        &self,
-        matches: &[Range<usize>],
-        direction: FindDirection,
-        wrap: bool,
-    ) -> FindResults {
-        find_in_matches(matches, direction, wrap)
     }
 
     pub fn replace_all(&self, text: &str, replacement: &str) -> Option<String> {
@@ -277,6 +267,15 @@ mod tests {
         for whole_word in [false, true] {
             let query = FindQuery::new("cat", false, whole_word).unwrap();
             let matches = query.collect_matches(text);
+            // Explicit expectations, independent of the resolver below, so
+            // a shared collector/resolver regression cannot pass both sides
+            // of the cross-checks that follow.
+            let expected: Vec<Range<usize>> = if whole_word {
+                vec![0..3, 12..15, 33..36, 37..40]
+            } else {
+                vec![0..3, 5..8, 12..15, 16..19, 27..30, 33..36, 37..40]
+            };
+            assert_eq!(matches, expected, "whole_word={whole_word}");
             assert_eq!(
                 query.find(text, FindDirection::AtOrAfter(0), false).count,
                 matches.len()
