@@ -395,7 +395,7 @@ jobs:
           done
           export WAYLAND_DISPLAY= ZED_ALLOW_EMULATED_GPU=1 XDG_CURRENT_DESKTOP=GNOME
           capture_theme() {
-          local theme=$1 scheme=$2 scheme_id=$3 background=$4 border=$5
+          local theme=$1 scheme=$2 scheme_id=$3 background=$4 border=$5 display=$6
           export REFRACT_DATA_DIR="$fixture/$theme"
           export XDG_CONFIG_HOME="$fixture/$theme/config" XDG_RUNTIME_DIR="$fixture/$theme/runtime"
           install -d -m 700 "$XDG_CONFIG_HOME/xdg-desktop-portal" "$XDG_RUNTIME_DIR"
@@ -413,7 +413,7 @@ jobs:
             printf '%% Research notes\nA stable spectral approximation.\n' > "$folder/sections/abstract.tex"
           done
           target/debug/examples/capture_versions "$REFRACT_DATA_DIR/projects/2b98e215-1a9f-4f24-972b-000000000000"
-          xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- bash -e -u -o pipefail -s -- "$output" "$theme" "$scheme" "$scheme_id" "$background" "$border" <<'CAPTURE'
+          xvfb-run -n "$display" -s '-screen 0 1600x1000x24' dbus-run-session -- bash -e -u -o pipefail -s -- "$output" "$theme" "$scheme" "$scheme_id" "$background" "$border" <<'CAPTURE'
           output=$1 theme=$2 scheme=$3 scheme_id=$4 background=$5 border=$6
           gsettings set org.gnome.desktop.interface color-scheme "$scheme"
           gsettings set org.gnome.desktop.interface enable-animations false
@@ -767,8 +767,15 @@ jobs:
           xdotool key Escape
           CAPTURE
           }
-          capture_theme light prefer-light 2 '#FCFCFC' '#E4E4E7'
-          capture_theme dark prefer-dark 1 '#000000' '#191919'
+          capture_theme light prefer-light 2 '#FCFCFC' '#E4E4E7' 98 >"$RUNNER_TEMP/refract-native-capture-light.log" 2>&1 &
+          light_pid=$!
+          capture_theme dark prefer-dark 1 '#000000' '#191919' 99 >"$RUNNER_TEMP/refract-native-capture-dark.log" 2>&1 &
+          dark_pid=$!
+          capture_status=0
+          wait "$light_pid" || capture_status=1
+          wait "$dark_pid" || capture_status=1
+          cat "$RUNNER_TEMP/refract-native-capture-light.log" "$RUNNER_TEMP/refract-native-capture-dark.log"
+          exit "$capture_status"
       - name: Upload native visual verification artifacts
         if: always() && runner.os == 'Linux' && needs.scope.outputs.visual == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
