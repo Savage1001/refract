@@ -11,7 +11,7 @@ use std::{
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -23,6 +23,15 @@ const MAX_PNG_BYTES: u64 = 4_000_000;
 const RASTER_LIMIT: u32 = 320;
 const INDEX_FILE: &str = "index.json";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// Upper bound on the background thumbnail workers pulling from the scan
+/// queue; see `thumbnail_worker_count`.
+const MAX_THUMBNAIL_WORKERS: usize = 4;
+/// Bounded result channel between the workers and the UI drain task, so a
+/// fast scan cannot queue unbounded thumbnails ahead of the UI.
+const THUMBNAIL_CHANNEL_CAPACITY: usize = 8;
+/// Results merged (and notified) per batch on the UI task while a scan
+/// streams in, so cards populate progressively.
+const THUMBNAIL_BATCH_SIZE: usize = 4;
 
 /// Metadata of a compiled PDF, captured before it is read for a thumbnail,
 /// so an unchanged file can skip the read and hash entirely.
@@ -139,6 +148,13 @@ pub(super) struct ProjectThumbnails {
     /// cancelled scan must not drop the pending migration) and cleared
     /// only after `save_cache` succeeds.
     migrated_from_legacy: bool,
+    /// Entries as last loaded from or saved to the split cache: the
+    /// baseline `should_save_cache` and `save_cache` compare against.
+    /// Advanced only by the initial cache load or a successful save —
+    /// never by streamed merges — so a cancelled scan's partial entries
+    /// cannot make the next scan skip persisting them, or write an
+    /// index whose records point at stale PNG files.
+    persisted: HashMap<String, Thumbnail>,
     scan: Option<Scan>,
 }
 
@@ -176,6 +192,43 @@ impl ProjectThumbnails {
             }
         }
         self.loaded = true;
+    }
+
+    /// Merge one streamed batch into the live entries, releasing the GPU
+    /// image of any entry it replaces. Entries the scan has not reached
+    /// yet keep showing their previous thumbnails; `finish_scan`
+    /// reconciles the map with the completed scan.
+    fn merge_entries(&mut self, batch: Vec<(String, Thumbnail)>) {
+        for (id, thumbnail) in batch {
+            let replaced = self.entries.insert(id.clone(), thumbnail);
+            if let Some(previous) = replaced
+                && !Arc::ptr_eq(&previous.image, &self.entries[&id].image)
+            {
+                self.released.push(previous.image);
+            }
+        }
+        self.loaded = true;
+    }
+
+    /// Publish a completed scan: replace the live entries with exactly the
+    /// scanned thumbnails and, only when the cache was saved, clear the
+    /// pending legacy migration and advance the persisted baseline to
+    /// what is now on disk. A cancelled scan never reaches here (its
+    /// partial merges stay live but unpersisted), so both the migration
+    /// flag and the baseline survive cancellation untouched and the next
+    /// refresh still saves the split cache.
+    fn finish_scan(&mut self, entries: HashMap<String, Thumbnail>, saved: bool) {
+        self.set_entries(entries);
+        if saved {
+            self.migrated_from_legacy = false;
+            self.persisted = self.entries.clone();
+        }
+    }
+
+    fn is_current_scan(&self, cancel: &Arc<AtomicBool>) -> bool {
+        self.scan
+            .as_ref()
+            .is_some_and(|scan| Arc::ptr_eq(&scan.cancel, cancel))
     }
 
     pub(super) fn preview(&self, id: &str) -> Option<Arc<RenderImage>> {
@@ -229,6 +282,18 @@ impl Library {
             return;
         };
         let projects = projects.clone();
+        // Scan what is on screen first: the queue follows the home
+        // screen's rendered order (expanded folder sections, then root
+        // cards), then the remaining visible projects, then the rest of
+        // the library, capped at MAX_ENTRIES.
+        let query = self.project_query.read(cx).value().to_lowercase();
+        let visible = self.catalog.visible_projects(&projects, &query);
+        let rendered = self.catalog.folders.rendered_order(
+            &visible,
+            &self.catalog.expanded_folders,
+            !query.is_empty(),
+        );
+        let queue_projects = scan_queue(&projects, &visible, &rendered);
         let root = self.projects_dir.clone();
         let legacy_path = refract_native::profile_path::Profile::from_projects_dir(&root)
             .project_thumbnails_file();
@@ -237,13 +302,17 @@ impl Library {
             .thumbnails
             .loaded
             .then(|| self.thumbnails.entries.clone());
+        // Persisted baseline for the save decision: what the split cache
+        // on disk currently holds, regardless of any live partial merges
+        // from a cancelled scan.
+        let persisted = self.thumbnails.persisted.clone();
         let pending_migration = self.thumbnails.migrated_from_legacy;
         let cancel = Arc::new(AtomicBool::new(false));
         let executor = cx.background_executor().clone();
         let guard = cancel.clone();
         let task = cx.spawn_in(window, async move |library, cx| {
-            let (existing, migrated_from_legacy) = match existing {
-                Some(existing) => (existing, pending_migration),
+            let (existing, persisted, migrated_from_legacy) = match existing {
+                Some(existing) => (existing, persisted, pending_migration),
                 None => {
                     let load_dir = cache_dir.clone();
                     let load_legacy = legacy_path.clone();
@@ -255,41 +324,105 @@ impl Library {
                     }
                     let _ = library.update_in(cx, |library, window, cx| {
                         library.thumbnails.set_entries(cached.clone());
+                        library.thumbnails.persisted = cached.clone();
                         library.thumbnails.migrated_from_legacy = migrated;
                         library.thumbnails.release_replaced(window);
                         cx.notify();
                     });
-                    (cached, migrated)
+                    (cached.clone(), cached, migrated)
                 }
             };
-            let worker_cancel = guard.clone();
-            let (entries, saved) = executor
-                .spawn(async move {
-                    let entries =
-                        load_project_thumbnails(&root, &projects, &existing, &worker_cancel);
-                    let saved = !worker_cancel.load(Ordering::Relaxed)
-                        && should_save_cache(migrated_from_legacy, &existing, &entries)
-                        && save_cache(
-                            &cache_dir,
-                            &legacy_path,
-                            &projects,
-                            migrated_from_legacy,
-                            &existing,
-                            &entries,
-                        )
-                        .is_ok();
-                    (entries, saved)
-                })
-                .await;
+            // Bounded worker pool on the background executor, mirroring
+            // `refresh_file_thumbnails`: workers pull projects from the
+            // shared queue in scan order and stream finished thumbnails
+            // over a bounded channel; this task merges small batches into
+            // the live entries as they arrive instead of waiting for the
+            // whole scan.
+            let existing = Arc::new(existing);
+            let worker_count = thumbnail_worker_count(queue_projects.len());
+            let queue = Arc::new(Mutex::new(queue_projects.into_iter()));
+            let (send, receive) = async_channel::bounded(THUMBNAIL_CHANNEL_CAPACITY);
+            let mut workers = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                workers.push(executor.spawn(thumbnail_worker(
+                    Arc::clone(&queue),
+                    root.clone(),
+                    Arc::clone(&existing),
+                    send.clone(),
+                    guard.clone(),
+                )));
+            }
+            drop(send);
+            let mut scanned: HashMap<String, Thumbnail> = HashMap::new();
+            while let Ok(first) = receive.recv().await {
+                if guard.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut batch = vec![first];
+                batch.extend((0..THUMBNAIL_BATCH_SIZE - 1).map_while(|_| receive.try_recv().ok()));
+                for (id, thumbnail) in &batch {
+                    scanned.insert(id.clone(), thumbnail.clone());
+                }
+                if library
+                    .update_in(cx, |library, window, cx| {
+                        if library.thumbnails.is_current_scan(&guard) {
+                            library.thumbnails.merge_entries(batch);
+                            library.thumbnails.release_replaced(window);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if guard.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            // Dropping the receiver closes the channel, so workers still
+            // blocked on a send (or about to pop the next project) stop
+            // promptly when the scan was cancelled.
+            drop(receive);
+            for worker in workers {
+                worker.await;
+            }
+            // Persist the split cache only once the scan completed without
+            // cancellation, comparing against the persisted baseline (not
+            // the live entries, which may hold a cancelled scan's partial
+            // merges that never reached disk); a cancelled scan keeps its
+            // partial merges and the pending-migration flag for the next
+            // refresh. The background task rechecks cancellation before
+            // writing, in case the scan was cancelled after being queued.
+            let mut saved = false;
+            if !guard.load(Ordering::Relaxed)
+                && should_save_cache(migrated_from_legacy, &persisted, &scanned)
+            {
+                let previous = persisted.clone();
+                let entries = scanned.clone();
+                let save_cancel = guard.clone();
+                saved = executor
+                    .spawn(async move {
+                        !save_cancel.load(Ordering::Relaxed)
+                            && save_cache(
+                                &cache_dir,
+                                &legacy_path,
+                                &projects,
+                                migrated_from_legacy,
+                                &previous,
+                                &entries,
+                            )
+                            .is_ok()
+                    })
+                    .await;
+            }
             if !guard.load(Ordering::Relaxed) {
                 let _ = library.update_in(cx, |library, window, cx| {
-                    library.thumbnails.set_entries(entries);
-                    if saved {
-                        library.thumbnails.migrated_from_legacy = false;
+                    if library.thumbnails.is_current_scan(&guard) {
+                        library.thumbnails.finish_scan(scanned, saved);
+                        library.thumbnails.release_replaced(window);
+                        library.thumbnails.scan = None;
+                        cx.notify();
                     }
-                    library.thumbnails.release_replaced(window);
-                    library.thumbnails.scan = None;
-                    cx.notify();
                 });
             }
         });
@@ -300,24 +433,170 @@ impl Library {
     }
 }
 
+/// Projects to scan, in the order thumbnails should appear: first the
+/// projects whose cards the home screen renders (`rendered_order`, in
+/// rendered folder/card order, so top-of-screen cards populate first
+/// and hidden collapsed-folder members cannot crowd them out under the
+/// cap), then the remaining visible projects in display order, then
+/// every other project in library order — capped at `MAX_ENTRIES` so
+/// the scan never queues more work than the cache can hold. Keeping the
+/// later tiers queued means clearing a search filter or expanding a
+/// folder does not leave unscanned cards thumbnail-less until the next
+/// refresh whenever room remains under the cap.
+fn scan_queue(
+    projects: &[Project],
+    visible: &[&Project],
+    rendered_order: &[String],
+) -> Vec<Project> {
+    let by_id: HashMap<&str, &Project> = projects
+        .iter()
+        .map(|project| (project.id.as_str(), project))
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut queue: Vec<Project> = Vec::new();
+    for id in rendered_order {
+        if let Some(project) = by_id.get(id.as_str())
+            && seen.insert(project.id.as_str())
+        {
+            queue.push((*project).clone());
+        }
+    }
+    for project in visible {
+        if seen.insert(project.id.as_str()) {
+            queue.push((*project).clone());
+        }
+    }
+    for project in projects {
+        if seen.insert(project.id.as_str()) {
+            queue.push(project.clone());
+        }
+    }
+    queue.truncate(MAX_ENTRIES);
+    queue
+}
+
+/// Workers for a scan queue: none for an empty queue, otherwise 2 up to
+/// `MAX_THUMBNAIL_WORKERS`, so short queues still overlap the first
+/// rasterizes instead of streaming strictly one card at a time.
+fn thumbnail_worker_count(queue_len: usize) -> usize {
+    if queue_len == 0 {
+        0
+    } else {
+        queue_len.clamp(2, MAX_THUMBNAIL_WORKERS)
+    }
+}
+
+async fn thumbnail_worker(
+    queue: Arc<Mutex<std::vec::IntoIter<Project>>>,
+    root: PathBuf,
+    existing: Arc<HashMap<String, Thumbnail>>,
+    send: async_channel::Sender<(String, Thumbnail)>,
+    cancelled: Arc<AtomicBool>,
+) {
+    loop {
+        if cancelled.load(Ordering::Relaxed) || send.is_closed() {
+            break;
+        }
+        let Some(item) = next_thumbnail(&queue, &root, &existing, &cancelled, &load_thumbnail)
+        else {
+            break;
+        };
+        if send.send(item).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Pull the next queued project that yields a thumbnail. Returns `None`
+/// when the queue is exhausted or the scan was cancelled; projects
+/// without a usable thumbnail are skipped. Cancellation is checked
+/// before every pop so all workers stop promptly (a rasterize already
+/// in flight still finishes, then its result is dropped when the
+/// closed result channel rejects the send).
+fn next_thumbnail<F>(
+    queue: &Mutex<std::vec::IntoIter<Project>>,
+    root: &Path,
+    existing: &HashMap<String, Thumbnail>,
+    cancelled: &AtomicBool,
+    load: &F,
+) -> Option<(String, Thumbnail)>
+where
+    F: Fn(&Path, &Project, Option<&Thumbnail>, &AtomicBool) -> io::Result<Option<Thumbnail>>,
+{
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let project = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next()?;
+        let cached = existing.get(&project.id);
+        if let Some(thumbnail) =
+            load(root, &project, cached, cancelled).unwrap_or_else(|_| cached.cloned())
+        {
+            return Some((project.id, thumbnail));
+        }
+    }
+}
+
+/// Synchronous worker-pool scan for the tests (which have no GPUI
+/// executor to drive the async workers deterministically). Production
+/// refresh uses `thumbnail_worker` on the background executor and
+/// streams the same per-project results to the UI; both drivers share
+/// `next_thumbnail` and its cancellation checks, differing only in the
+/// result transport.
+#[cfg(all(test, feature = "ui-tests"))]
 fn load_project_thumbnails(
     root: &Path,
     projects: &[Project],
     existing: &HashMap<String, Thumbnail>,
     cancelled: &AtomicBool,
 ) -> HashMap<String, Thumbnail> {
+    load_project_thumbnails_with(root, projects.to_vec(), existing, cancelled, load_thumbnail)
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+fn load_project_thumbnails_with<F>(
+    root: &Path,
+    mut projects: Vec<Project>,
+    existing: &HashMap<String, Thumbnail>,
+    cancelled: &AtomicBool,
+    load: F,
+) -> HashMap<String, Thumbnail>
+where
+    F: Fn(&Path, &Project, Option<&Thumbnail>, &AtomicBool) -> io::Result<Option<Thumbnail>> + Sync,
+{
+    projects.truncate(MAX_ENTRIES);
+    let worker_count = thumbnail_worker_count(projects.len());
+    let queue = Mutex::new(projects.into_iter());
+    let (send, receive) = std::sync::mpsc::sync_channel(THUMBNAIL_CHANNEL_CAPACITY);
     let mut entries = HashMap::new();
-    for project in projects {
-        if entries.len() == MAX_ENTRIES || cancelled.load(Ordering::Relaxed) {
-            break;
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let send = send.clone();
+            let queue = &queue;
+            let load = &load;
+            scope.spawn(move || {
+                while let Some(item) = next_thumbnail(queue, root, existing, cancelled, load) {
+                    if send.send(item).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        let cached = existing.get(&project.id);
-        if let Some(thumbnail) =
-            load_thumbnail(root, project, cached).unwrap_or_else(|_| cached.cloned())
-        {
-            entries.insert(project.id.clone(), thumbnail);
+        drop(send);
+        while let Ok((id, thumbnail)) = receive.recv() {
+            entries.insert(id, thumbnail);
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
         }
-    }
+        // Drop the receiver before the scope joins the workers, so a
+        // worker blocked on a full channel fails its send and exits
+        // instead of hanging a cancelled scan.
+        drop(receive);
+    });
     entries
 }
 
@@ -364,6 +643,7 @@ fn load_thumbnail(
     root: &Path,
     project: &Project,
     existing: Option<&Thumbnail>,
+    cancelled: &AtomicBool,
 ) -> io::Result<Option<Thumbnail>> {
     // Capture the stamp before reading the PDF. If the file is replaced
     // while it is being read the stamp lags the content, so the next lookup
@@ -386,6 +666,13 @@ fn load_thumbnail(
     });
     if let Some(existing) = existing.filter(|entry| entry.record.digest == digest) {
         return Ok(Some(existing.with_stamp(stamp)));
+    }
+    // Recheck cancellation immediately before submitting the render: on
+    // Windows every PDF job shares one FIFO worker, so a render queued
+    // after the user opened a project would sit ahead of the
+    // interactive request that follows.
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(None);
     }
     let (image, png) = rasterize_thumbnail(
         Arc::new(pdf),
@@ -438,6 +725,20 @@ fn rasterize_thumbnail(
     Ok((asset_image::frame_image(buffer), png))
 }
 
+/// Serializes thumbnail renders on Windows, where every PDF job shares
+/// one FIFO worker thread (`pdf_view::windows_pdf`): without it, each
+/// of the scan workers could queue a render ahead of an interactive
+/// PDF request. The portable renderers used elsewhere already run
+/// concurrent workers of their own, so thumbnails stay parallel there.
+#[cfg(all(
+    windows,
+    not(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "portable-pdf"
+    ))
+))]
+static WINDOWS_THUMBNAIL_RENDER: Mutex<()> = Mutex::new(());
+
 #[cfg(not(all(
     any(target_os = "linux", target_os = "macos"),
     feature = "portable-pdf"
@@ -446,6 +747,10 @@ fn rasterize_thumbnail(
     pdf: Arc<Vec<u8>>,
     request: PageRequest,
 ) -> io::Result<(Arc<RenderImage>, Vec<u8>)> {
+    #[cfg(windows)]
+    let _render_guard = WINDOWS_THUMBNAIL_RENDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let page = super::pdf_view::raster_pdf_bytes(pdf, request)?;
     let image = page.image;
     let size = image.size(0);
@@ -918,9 +1223,14 @@ mod tests {
         set_modified_time(&path, modified);
         assert_eq!(pdf_stamp(&projects, &project), Some(stamp));
 
-        let loaded = load_thumbnail(&projects, &project, Some(&thumbnail))
-            .unwrap()
-            .unwrap();
+        let loaded = load_thumbnail(
+            &projects,
+            &project,
+            Some(&thumbnail),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(Arc::ptr_eq(&loaded.image, &thumbnail.image));
         assert!(Arc::ptr_eq(&loaded.record, &thumbnail.record));
     }
@@ -958,9 +1268,14 @@ mod tests {
         write_project_pdf(&projects, &project, &changed);
         // Distinct mtime explicitly, not whatever the filesystem tick gives.
         set_modified_time(&path, original_modified + Duration::from_secs(61));
-        let loaded = load_thumbnail(&projects, &project, Some(&thumbnail))
-            .unwrap()
-            .unwrap();
+        let loaded = load_thumbnail(
+            &projects,
+            &project,
+            Some(&thumbnail),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(!Arc::ptr_eq(&loaded.image, &thumbnail.image));
         assert_eq!(loaded.record.digest, *blake3::hash(&changed).as_bytes());
         assert_ne!(loaded.record.digest, thumbnail.record.digest);
@@ -1218,5 +1533,240 @@ mod tests {
             reloaded.get(&project.id).unwrap().record.as_ref(),
             entries.get(&project.id).unwrap().record.as_ref()
         );
+    }
+
+    fn fake_thumbnail(project: &Project) -> Thumbnail {
+        let png = encode_thumbnail_png(&[255, 0, 0, 255], 1, 1, false).unwrap();
+        Thumbnail {
+            record: Arc::new(ThumbnailRecord {
+                id: project.id.clone(),
+                digest: [7u8; 32],
+                mtime_secs: 1,
+                mtime_nanos: 0,
+                byte_len: 1,
+                png_digest: *blake3::hash(&png).as_bytes(),
+            }),
+            image: asset_image::frame_image(image::RgbaImage::new(1, 1)),
+            png: Arc::from(png),
+        }
+    }
+
+    #[test]
+    fn scan_queue_puts_rendered_projects_first_and_caps_at_max_entries() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects_dir = profile.path().join("projects");
+        let projects: Vec<Project> = (0..MAX_ENTRIES + 5)
+            .map(|index| create_project(&projects_dir, &format!("Project {index}")).unwrap())
+            .collect();
+        // Display order interleaves projects hidden in collapsed folders
+        // (here projects[0] and projects[1]); only projects[2] and the
+        // last project are rendered as cards.
+        let visible: Vec<&Project> = vec![
+            projects.last().unwrap(),
+            &projects[0],
+            &projects[1],
+            &projects[2],
+        ];
+        let rendered = vec![projects[2].id.clone(), projects.last().unwrap().id.clone()];
+        let queue = scan_queue(&projects, &visible, &rendered);
+        assert_eq!(queue.len(), MAX_ENTRIES);
+        assert_eq!(queue[0].id, projects[2].id);
+        assert_eq!(queue[1].id, projects.last().unwrap().id);
+        // Visible-but-not-rendered projects follow in display order,
+        // ahead of the rest of the library: hidden projects must not
+        // consume the capped queue ahead of rendered cards.
+        assert_eq!(queue[2].id, projects[0].id);
+        assert_eq!(queue[3].id, projects[1].id);
+        assert_eq!(queue[4].id, projects[3].id);
+        let ids: HashSet<&str> = queue.iter().map(|project| project.id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            queue.len(),
+            "projects must not repeat in the queue"
+        );
+    }
+
+    #[test]
+    fn thumbnail_worker_count_stays_bounded() {
+        assert_eq!(thumbnail_worker_count(0), 0);
+        assert_eq!(thumbnail_worker_count(1), 2);
+        assert_eq!(thumbnail_worker_count(3), 3);
+        assert_eq!(thumbnail_worker_count(MAX_ENTRIES), MAX_THUMBNAIL_WORKERS);
+        assert_eq!(MAX_THUMBNAIL_WORKERS, 4);
+    }
+
+    /// A cancelled scan must stop its workers early (the injected loader
+    /// flips the cancel flag on its third call, so only the workers
+    /// already holding an item can still finish), its partial streamed
+    /// merges must leave `migrated_from_legacy` pending and the persisted
+    /// baseline unadvanced, and no cache may be written. A following
+    /// uncancelled scan then persists a split
+    /// cache whose `index.json` records match the published entries and
+    /// the per-project PNG files exactly.
+    #[test]
+    fn cancelled_scan_preserves_pending_migration_and_completed_scan_persists_consistent_index() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects_dir = profile.path().join("projects");
+        let all_projects: Vec<Project> = (0..12)
+            .map(|index| create_project(&projects_dir, &format!("Project {index}")).unwrap())
+            .collect();
+
+        // Legacy monolithic cache holding only the first project.
+        let legacy_path = profile.path().join(".refract-native-thumbnails.json");
+        let cache_dir = cache_dir_for(&legacy_path);
+        let legacy_thumbnail = fake_thumbnail(&all_projects[0]);
+        let legacy = vec![LegacyThumbnailRecord {
+            id: all_projects[0].id.clone(),
+            digest: [7u8; 32],
+            png: STANDARD.encode(&legacy_thumbnail.png),
+        }];
+        fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let (existing, migrated) = load_cache(&cache_dir, &legacy_path);
+        assert!(migrated);
+        assert_eq!(existing.len(), 1);
+
+        let mut thumbnails = ProjectThumbnails::default();
+        thumbnails.set_entries(existing.clone());
+        thumbnails.persisted = existing.clone();
+        thumbnails.migrated_from_legacy = migrated;
+        let legacy_first = existing.get(&all_projects[0].id).cloned();
+
+        // Cancelled scan: the loader cancels on its third call.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let load_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelling_calls = Arc::clone(&load_calls);
+        let cancelling_flag = Arc::clone(&cancelled);
+        let partial = load_project_thumbnails_with(
+            &projects_dir,
+            all_projects.clone(),
+            &existing,
+            &cancelled,
+            move |_, project, _, _| {
+                if cancelling_calls.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+                    cancelling_flag.store(true, Ordering::Relaxed);
+                }
+                Ok(Some(fake_thumbnail(project)))
+            },
+        );
+        assert!(
+            partial.len() < all_projects.len(),
+            "cancelled scan must stop early, got {} of {}",
+            partial.len(),
+            all_projects.len()
+        );
+        assert!(!partial.is_empty());
+        assert!(
+            load_calls.load(Ordering::Relaxed) <= 3 + MAX_THUMBNAIL_WORKERS,
+            "workers kept loading after cancellation: {} calls",
+            load_calls.load(Ordering::Relaxed)
+        );
+
+        // The UI task merges streamed batches as they arrive; merging the
+        // partial results must not clear the pending migration, must keep
+        // every merged entry, and must queue the replaced legacy image
+        // for release when its project was rescanned.
+        thumbnails.merge_entries(
+            partial
+                .iter()
+                .map(|(id, thumbnail)| (id.clone(), thumbnail.clone()))
+                .collect(),
+        );
+        assert!(thumbnails.migrated_from_legacy);
+        assert!(partial.keys().all(|id| thumbnails.entries.contains_key(id)));
+        if let (Some(previous), true) = (&legacy_first, partial.contains_key(&all_projects[0].id)) {
+            assert!(
+                thumbnails
+                    .released
+                    .iter()
+                    .any(|image| Arc::ptr_eq(image, &previous.image)),
+                "replaced legacy image was not queued for release"
+            );
+        }
+        // Nothing was persisted for the cancelled scan: the legacy cache
+        // is intact, no split index exists yet, the persisted baseline
+        // still holds only the legacy entry, and the next refresh still
+        // owes a save — against the baseline under both the migration
+        // flag and plain record changes. (Against the live entries a
+        // rescan that reproduces them would see no change and skip the
+        // save forever, leaving the merged thumbnails unpersisted.)
+        assert!(legacy_path.exists());
+        assert!(!index_path(&cache_dir).exists());
+        assert_eq!(thumbnails.persisted.len(), existing.len());
+        assert_eq!(
+            thumbnails.persisted[&all_projects[0].id].record.as_ref(),
+            existing[&all_projects[0].id].record.as_ref()
+        );
+        assert!(!should_save_cache(
+            false,
+            &thumbnails.entries,
+            &thumbnails.entries
+        ));
+        assert!(should_save_cache(
+            false,
+            &thumbnails.persisted,
+            &thumbnails.entries
+        ));
+        assert!(should_save_cache(
+            thumbnails.migrated_from_legacy,
+            &thumbnails.persisted,
+            &thumbnails.entries
+        ));
+
+        // Uncancelled scan to completion, persisted exactly as refresh
+        // does: workers see the live entries (partial merges included),
+        // the save compares against the persisted baseline, then finish
+        // with the saved flag advances that baseline.
+        let scanned = load_project_thumbnails_with(
+            &projects_dir,
+            all_projects.clone(),
+            &thumbnails.entries,
+            &AtomicBool::new(false),
+            |_, project, _, _| Ok(Some(fake_thumbnail(project))),
+        );
+        assert_eq!(scanned.len(), all_projects.len());
+        let saved = should_save_cache(
+            thumbnails.migrated_from_legacy,
+            &thumbnails.persisted,
+            &scanned,
+        ) && save_cache(
+            &cache_dir,
+            &legacy_path,
+            &all_projects,
+            thumbnails.migrated_from_legacy,
+            &thumbnails.persisted,
+            &scanned,
+        )
+        .is_ok();
+        assert!(saved);
+        thumbnails.finish_scan(scanned.clone(), saved);
+        assert!(!thumbnails.migrated_from_legacy);
+        assert_eq!(thumbnails.entries.len(), scanned.len());
+        assert!(scanned.keys().all(|id| thumbnails.entries.contains_key(id)));
+        assert_eq!(thumbnails.persisted.len(), scanned.len());
+        assert!(scanned.iter().all(|(id, thumbnail)| {
+            thumbnails.persisted[id].record.as_ref() == thumbnail.record.as_ref()
+        }));
+
+        // index.json, the per-project PNGs, and a cache reload all agree.
+        assert!(!legacy_path.exists());
+        let records: Vec<ThumbnailRecord> =
+            serde_json::from_reader(File::open(index_path(&cache_dir)).unwrap()).unwrap();
+        assert_eq!(records.len(), scanned.len());
+        for record in &records {
+            let expected = &scanned[&record.id];
+            assert_eq!(record, &*expected.record);
+            let png = fs::read(png_path(&cache_dir, &record.id).unwrap()).unwrap();
+            assert_eq!(png.as_slice(), &expected.png[..]);
+            assert_eq!(*blake3::hash(&png).as_bytes(), record.png_digest);
+        }
+        let (reloaded, migrated_after) = load_cache(&cache_dir, &legacy_path);
+        assert!(!migrated_after);
+        assert_eq!(reloaded.len(), scanned.len());
+        for (id, thumbnail) in &scanned {
+            assert_eq!(
+                reloaded.get(id).unwrap().record.as_ref(),
+                thumbnail.record.as_ref()
+            );
+        }
     }
 }
