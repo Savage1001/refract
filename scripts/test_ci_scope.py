@@ -13,6 +13,21 @@ class ScopeTests(unittest.TestCase):
         selected = scope(["native/src/project_management/archive.rs"])
         self.assertFalse(any(selected.values()))
 
+    def test_project_store_change_runs_library_checks_only(self):
+        selected = scope(["native/src/project_store.rs"])
+        self.assertTrue(selected["library"])
+        self.assertFalse(selected["visual"])
+        self.assertFalse(selected["latex"])
+        self.assertFalse(selected["tex"])
+        self.assertFalse(selected["installer"])
+        self.assertFalse(selected["account"])
+        self.assertFalse(selected["parser"])
+        self.assertFalse(selected["dependency-policy"])
+        self.assertFalse(selected["notices"])
+        self.assertFalse(selected["windows-lifecycle"])
+        self.assertFalse(selected["macos-lifecycle"])
+        self.assertFalse(selected["linux-lifecycle"])
+
     def test_desktop_thumbnail_change_enables_visual_checks(self):
         selected = scope(["native/src/project_thumbnails.rs"])
         self.assertTrue(selected["visual"])
