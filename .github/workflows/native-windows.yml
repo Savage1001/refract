@@ -274,9 +274,11 @@ jobs:
       # Faster Linux linking in CI only. Deliberately not set in
       # .cargo/config.toml: plain developer checkouts may not have mold
       # installed. This target-specific variable is inert on the macOS
-      # leg (its rustc target is not x86_64-unknown-linux-gnu); on Linux
-      # it applies to every cargo build/test step below, all of which run
-      # after the install step installs mold.
+      # leg (its rustc target is not x86_64-unknown-linux-gnu). The
+      # gated install step below runs right after the cache restore and
+      # before every Linux cargo step; on a warm-cache push no Linux
+      # cargo step runs (tests are not push checks and the cache-seed
+      # build is skipped on a hit), so mold is not installed then.
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - name: Check out source
@@ -284,11 +286,6 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y fonts-liberation libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev mold
       - name: Restore Rust build dependencies
         id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -297,6 +294,11 @@ jobs:
           shared-key: unix-desktop-${{ matrix.os }}
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux' && (github.event_name != 'push' || steps.rust-cache.outputs.cache-hit != 'true')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-liberation libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev mold
       - name: Test project library and PDF rendering
         if: github.event_name != 'push'
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile,portable-pdf,pdf-links,pdf-text
