@@ -133,12 +133,27 @@ impl Search<'_> {
         if !is_text_asset(path, &self.bytes) {
             return Ok(());
         }
-        file.take(MAX_SEARCH_BYTES + 1 - self.bytes.len() as u64)
-            .read_to_end(&mut self.bytes)?;
-        // Re-check the whole buffer so binary bytes past the prefix still
-        // skip the file, exactly as a single whole-file check did before.
-        if self.bytes.len() as u64 > MAX_SEARCH_BYTES || !is_text_asset(path, &self.bytes) {
-            return Ok(());
+        // A short prefix read (`< SEARCH_PREFIX_BYTES`) reached EOF, so the
+        // prefix is the whole file and the check above already settled it:
+        // skip both the remaining read and a repeat classification.
+        let prefix_len = self.bytes.len();
+        if prefix_len == SEARCH_PREFIX_BYTES as usize {
+            file.take(MAX_SEARCH_BYTES + 1 - prefix_len as u64)
+                .read_to_end(&mut self.bytes)?;
+            if self.bytes.len() as u64 > MAX_SEARCH_BYTES {
+                return Ok(());
+            }
+            // The prefix check settled the extension and leading-magic
+            // classification, so only control bytes in the remainder can
+            // still reclassify the file. Scanning just the remainder also
+            // keeps magic bytes at the boundary from being mistaken for
+            // leading magic. The byte set mirrors `file_preview::kind`.
+            if self.bytes[prefix_len..]
+                .iter()
+                .any(|&byte| matches!(byte, 0..=8 | 11 | 14..=31 | 127))
+            {
+                return Ok(());
+            }
         }
         let Ok(text) = std::str::from_utf8(&self.bytes) else {
             return Ok(());
@@ -348,6 +363,7 @@ mod tests {
 
     #[test]
     fn reads_past_the_prefix_but_still_skips_late_binary_bytes() {
+        let prefix_len = SEARCH_PREFIX_BYTES as usize;
         let projects = tempfile::tempdir().unwrap();
         let project = create_project(projects.path(), "Paper").unwrap();
         let folder = projects.path().join(&project.id);
@@ -356,18 +372,44 @@ mod tests {
             format!("{}\nneedle here\n", "x".repeat(9_000)),
         )
         .unwrap();
+        // Control byte as the first byte past the prefix still skips.
         fs::write(
             folder.join("late-binary.dat"),
-            format!("{}needle\0", "y".repeat(9_000)),
+            format!("{}\0needle", "y".repeat(prefix_len)),
+        )
+        .unwrap();
+        // Leading-magic bytes at the boundary are not leading magic: the
+        // file starts with text, so it stays searchable.
+        fs::write(
+            folder.join("boundary-magic.dat"),
+            format!("{}%PDF-needle\n", "z".repeat(prefix_len)),
+        )
+        .unwrap();
+        // Exactly one prefix long: the remainder read yields nothing.
+        fs::write(
+            folder.join("exact-prefix.tex"),
+            format!("{}needle", "x".repeat(prefix_len - "needle".len())),
         )
         .unwrap();
         let cancelled = AtomicBool::new(false);
 
         let hits = search_project(projects.path(), &project, "needle", &cancelled).unwrap();
-        assert_eq!(hits.len(), 1);
         assert_eq!(
-            (hits[0].file.as_str(), hits[0].line, hits[0].column),
-            ("big.tex", 2, 0)
+            hits.len(),
+            3,
+            "hits: {:?}",
+            hits.iter().map(|h| h.file.to_string()).collect::<Vec<_>>()
         );
+        for expected in [
+            ("big.tex", 2, 0),
+            ("boundary-magic.dat", 1, prefix_len + "%PDF-".len()),
+            ("exact-prefix.tex", 1, prefix_len - "needle".len()),
+        ] {
+            assert!(
+                hits.iter()
+                    .any(|hit| (hit.file.as_str(), hit.line as usize, hit.column) == expected),
+                "missing hit {expected:?}"
+            );
+        }
     }
 }
