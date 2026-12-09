@@ -1,66 +1,1153 @@
+use super::sidebar_disclosure::FolderFocus;
 use super::*;
+use gpui::{
+    App, Bounds, Context, Div, FocusHandle, ListAlignment, ListOffset, ListState, Pixels, Point,
+    Render, RenderImage, SharedString, Stateful, Subscription, WeakEntity, Window, canvas, div,
+    img, list, px, rgb, svg,
+};
+use refract_native::file_preview::ThumbnailStamp;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
+
+/// A snapshot of the file-tree list's scroll geometry, taken from the
+/// pane's `ListState`. Replaces the old shared `ScrollHandle` (which
+/// lived on the outline pane): drag hit-testing, folder-disclosure
+/// extents, and the outline resize all read geometry through here.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FileTreeScroll {
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) offset: Point<Pixels>,
+    pub(super) max_offset: Point<Pixels>,
+}
 
 impl Library {
-    pub(super) fn file_tree(
-        &self,
-        selection: &Selection,
-        disclosure: Option<&DisclosureFrame>,
-        palette: Palette,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let drag_active = selection.file_drag.is_some();
-        if drag_active {
-            selection.file_drag_rows.borrow_mut().clear();
-        }
-        let tree = div()
-            .id("file-tree")
-            .track_scroll(&self.outline.read(cx).file_scroll)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .on_drag_move(cx.listener(
-                |library, event: &gpui::DragMoveEvent<FileTreeDrag>, window, cx| {
-                    let drag = event.drag(cx).clone();
-                    library.preview_file_drop(&drag, window, cx);
-                },
-            ))
-            .on_drop(cx.listener(|library, drag: &FileTreeDrag, window, cx| {
-                library.finish_file_drop(drag, window, cx);
-            }))
-            .on_scroll(cx.listener(|view, _, window, cx| {
-                if view.settle_sidebar_disclosure() {
+    pub(super) fn file_tree_scroll(&self, cx: &App) -> FileTreeScroll {
+        self.selection
+            .as_ref()
+            .map_or_else(FileTreeScroll::default, |selection| {
+                selection.file_tree.read(cx).scroll_snapshot()
+            })
+    }
+}
+
+/// Order-independent fingerprint of the expanded-folder set, computed
+/// from the set itself so every mutation site (toggle, create, move,
+/// trash, restore) is picked up without threading a revision through
+/// each of them. Hashing the folder paths is far cheaper than
+/// rebuilding rows for every unrelated Library render.
+pub(super) fn expanded_folders_fingerprint(expanded: &HashSet<ProjectFilePath>) -> u64 {
+    let (mut xor, mut sum) = (0u64, 0u64);
+    for path in expanded {
+        let mut hasher = DefaultHasher::new();
+        path.as_str().hash(&mut hasher);
+        let value = hasher.finish();
+        xor ^= value;
+        sum = sum.wrapping_add(value);
+    }
+    xor ^ sum.rotate_left(32) ^ (expanded.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// One row of the cached flattened file tree: everything the row
+/// renderer needs, extracted from the tree entry at flatten time.
+/// The whole visible tree is flattened into these only when the tree
+/// or the expanded set changes (see `RowsKey`).
+#[derive(Clone)]
+pub(super) struct VisibleTreeRow {
+    pub(super) path: ProjectFilePath,
+    pub(super) name: SharedString,
+    pub(super) depth: usize,
+    pub(super) is_folder: bool,
+    pub(super) expanded: bool,
+    /// False for rows inside a collapsing folder's subtree, which the
+    /// old recursive renderer built without interactive handlers.
+    pub(super) live: bool,
+    /// Pre-formatted `tree/<path>` element/debug id.
+    pub(super) id: SharedString,
+    /// Pre-formatted `entry/<path>` wrapper id.
+    pub(super) node_id: SharedString,
+    /// Full row height (folder / thumbnail / regular).
+    pub(super) height: Pixels,
+    /// Set only on the partially revealed row at a folder-disclosure
+    /// clip boundary; the wrapper clips the row to this height.
+    pub(super) clip_height: Option<Pixels>,
+    pub(super) thumbnail: Option<Arc<RenderImage>>,
+    pub(super) thumbnail_stamp: Option<ThumbnailStamp>,
+    /// Disclosure focus for live folder rows (trigger + children).
+    pub(super) focus: Option<FolderFocus>,
+    /// Stable focus handle for live file rows, registered with the
+    /// list so a focused row scrolled out of view keeps its focus.
+    pub(super) row_focus: Option<FocusHandle>,
+    /// Stable focus handle for the row's actions button. Stored per
+    /// row so collapse can tell whether focus is inside the folder's
+    /// subtree (see `folder_contains_focused`); the old nested
+    /// renderer got that from the folder's tracked children handle,
+    /// which cannot span flat list siblings.
+    pub(super) actions_focus: Option<FocusHandle>,
+}
+
+impl VisibleTreeRow {
+    fn focus_handle(&self) -> Option<FocusHandle> {
+        self.focus
+            .as_ref()
+            .map(|focus| focus.trigger.clone())
+            .or_else(|| self.row_focus.clone())
+    }
+}
+
+/// What the flattened rows depend on. A disclosure frame's target is
+/// part of the key (a collapsing folder's children stay listed while
+/// it collapses); the frame's height only moves the clip boundary,
+/// which is applied to the existing rows in place.
+#[derive(PartialEq)]
+struct RowsKey {
+    tree_revision: u64,
+    expanded_fingerprint: u64,
+    disclosure_target: Option<SharedString>,
+}
+
+/// Per-row animation state sampled from the Library at pane render
+/// time (drag highlight/offsets, landing reveal, reorder offset).
+struct RowAnimation {
+    highlight: Option<f32>,
+    source_opacity: Option<f32>,
+    landing_opacity: Option<f32>,
+    offset: Option<Pixels>,
+    child_names: Rc<[String]>,
+}
+
+/// Everything a list row needs that is not in the row itself,
+/// snapshotted from the owner Library once per pane render.
+struct RowEnv {
+    palette: Palette,
+    owner: WeakEntity<Library>,
+    active_file: Option<ProjectFilePath>,
+    project_id: String,
+    project_directory: PathBuf,
+    drag_active: bool,
+    drag_rows: Rc<RefCell<HashMap<ProjectFilePath, file_move_view::EntryDropRow>>>,
+    drag_scheduled: Rc<Cell<bool>>,
+    snapshot_pending: bool,
+    root_names: Rc<[String]>,
+    disclosure: Option<Rc<DisclosureFrame>>,
+    entry_action_focus: Option<(ProjectFilePath, FocusHandle)>,
+}
+
+pub(super) struct FileTreePane {
+    /// The Library that owns this pane through `Selection`. Read for
+    /// tree/selection state during render and bridged to for discrete
+    /// actions (open file, folder toggle, entry menu, drag/drop);
+    /// list scrolling notifies only this entity.
+    owner: Option<WeakEntity<Library>>,
+    list_state: ListState,
+    pub(super) rows: Rc<Vec<VisibleTreeRow>>,
+    rows_key: Option<RowsKey>,
+    disclosure_height: Option<Pixels>,
+    thumbnail_revision: u64,
+    /// Stable focus handles for live file rows, kept across reflattens
+    /// so a focused row does not lose its handle identity.
+    row_focus: RefCell<HashMap<ProjectFilePath, FocusHandle>>,
+    /// Stable focus handles for live rows' actions buttons, kept
+    /// across reflattens for the same reason.
+    actions_focus: RefCell<HashMap<ProjectFilePath, FocusHandle>>,
+    /// Disclosure motion frame, set by the parent Library render
+    /// (which owns the sidebar disclosure timeline) each frame.
+    pub(super) motion: RefCell<Option<Rc<DisclosureFrame>>>,
+    /// Selection state as of this pane's last render, compared by
+    /// the parent render (`needs_sync`) to bust the cache. The
+    /// parent must compare against these pane-owned values, not
+    /// its own mirrors: a notify issued during a Library render
+    /// can miss that frame's pane prepaint, and only a comparison
+    /// against state the pane has actually consumed retries on
+    /// the next render instead of losing the update forever.
+    synced_active_file: RefCell<Option<ProjectFilePath>>,
+    synced_drag_active: Cell<bool>,
+    /// Viewport size as of the parent's last render (background
+    /// item height input; a resize also changes the cached
+    /// element's bounds, which busts it on its own).
+    pub(super) prop_viewport: Cell<(f32, f32)>,
+    /// Renders of this pane; lets tests prove pane-local notifications.
+    pub(super) render_count: usize,
+    /// Global theme changes bust the cached subtree (palette colors
+    /// are read at render time and are not part of the cache key).
+    _theme_subscription: Option<Subscription>,
+}
+
+impl FileTreePane {
+    pub(super) fn new(owner: WeakEntity<Library>, cx: &mut Context<Self>) -> Self {
+        let theme_subscription =
+            cx.observe_global::<gpui_component::Theme>(|_view, cx| cx.notify());
+        let list_state = ListState::new(0, ListAlignment::Top, px(200.));
+        // Scrolling rearms drag row measurement and settles any folder
+        // disclosure, exactly as the old scroll div's on_scroll did.
+        // The handler bridges straight to the Library (no pane update
+        // in between, so the Library can safely read this pane's
+        // scroll snapshot while handling it).
+        let scroll_owner = owner.clone();
+        list_state.set_scroll_handler(move |_, window, app| {
+            let _ = scroll_owner.update(app, |library, cx| {
+                if library.settle_sidebar_disclosure() {
                     cx.notify();
                 }
-                view.handle_file_tree_scrolled(window, cx);
-            }));
-        let background = div()
-            .id("file-tree-background")
-            .debug_selector(|| "file-tree-background".into())
-            .role(gpui::Role::Group)
-            .aria_label("File list background")
-            .flex_grow(1.)
-            .flex_shrink_0()
-            .min_h(px(48.));
-        let background = if drag_active {
-            Self::measure_file_drop_row(
-                background,
-                selection,
-                ProjectFilePath::ROOT,
-                Some(true),
-                selection.tree_root_names.clone(),
-                cx.weak_entity(),
-            )
-        } else {
-            background
+                library.handle_file_tree_scrolled(window, cx);
+            });
+        });
+        Self {
+            owner: Some(owner),
+            list_state,
+            rows: Rc::new(Vec::new()),
+            rows_key: None,
+            disclosure_height: None,
+            thumbnail_revision: 0,
+            row_focus: RefCell::default(),
+            actions_focus: RefCell::default(),
+            motion: RefCell::default(),
+            synced_active_file: RefCell::default(),
+            synced_drag_active: Cell::new(false),
+            prop_viewport: Cell::new((0., 0.)),
+            render_count: 0,
+            _theme_subscription: Some(theme_subscription),
+        }
+    }
+
+    /// Whether selection state has moved past what this pane last
+    /// rendered. The parent calls this every Library render and
+    /// notifies the pane when it returns true; because the
+    /// comparison is against state only updated by an actual pane
+    /// render, a notify lost to that frame's cache reuse is
+    /// retried on the next render rather than dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn needs_sync(
+        &self,
+        tree_revision: u64,
+        expanded_fp: u64,
+        thumbnail_revision: u64,
+        disclosure_target: Option<&SharedString>,
+        disclosure_height: Option<Pixels>,
+        active_file: Option<&ProjectFilePath>,
+        drag_active: bool,
+    ) -> bool {
+        self.synced_drag_active.get() != drag_active
+            || self.synced_active_file.borrow().as_ref() != active_file
+            || self.thumbnail_revision != thumbnail_revision
+            || self.disclosure_height != disclosure_height
+            || match &self.rows_key {
+                None => true,
+                Some(key) => {
+                    key.tree_revision != tree_revision
+                        || key.expanded_fingerprint != expanded_fp
+                        || key.disclosure_target.as_ref() != disclosure_target
+                }
+            }
+    }
+
+    pub(super) fn scroll_snapshot(&self) -> FileTreeScroll {
+        FileTreeScroll {
+            bounds: self.list_state.viewport_bounds(),
+            offset: self.list_state.scroll_px_offset_for_scrollbar(),
+            max_offset: self.list_state.max_offset_for_scrollbar(),
+        }
+    }
+
+    /// Capture the scroll anchor (as a row path, so it survives the
+    /// index shifts a re-list produces) plus the old rows to walk
+    /// back from when the anchored row itself disappears.
+    fn capture_anchor(&self) -> (Rc<Vec<VisibleTreeRow>>, usize, Pixels) {
+        let top = self.list_state.logical_scroll_top();
+        (self.rows.clone(), top.item_ix, top.offset_in_item)
+    }
+
+    fn restore_anchor(&self, old: &Rc<Vec<VisibleTreeRow>>, item_ix: usize, offset: Pixels) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let mut restored: Option<(usize, Pixels)> = None;
+        if let Some(row) = old.get(item_ix) {
+            if let Some(index) = self
+                .rows
+                .iter()
+                .position(|candidate| candidate.path == row.path)
+            {
+                restored = Some((index, offset));
+            } else {
+                for candidate in old[..item_ix].iter().rev() {
+                    if let Some(index) = self.rows.iter().position(|row| row.path == candidate.path)
+                    {
+                        restored = Some((index, px(0.)));
+                        break;
+                    }
+                }
+            }
+        }
+        let (item_ix, offset) = restored.unwrap_or((0, px(0.)));
+        self.list_state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: offset,
+        });
+    }
+
+    fn splice_rows(&mut self, tree_ok: bool) {
+        let old_count = self.list_state.item_count();
+        let mut focus_handles: Vec<Option<FocusHandle>> =
+            self.rows.iter().map(VisibleTreeRow::focus_handle).collect();
+        if tree_ok {
+            focus_handles.push(None);
+        }
+        self.list_state
+            .splice_focusable(0..old_count, focus_handles);
+        // Seed uniform height hints so the scrollbar thumb is sized
+        // from the first frame; rendered rows replace their hint.
+        let _ = self.list_state.clone().with_uniform_item_height(px(35.5));
+    }
+
+    /// Recompute the flattened rows when the tree, expanded set, or
+    /// disclosure frame changed; refresh thumbnails in place when
+    /// only a thumbnail revision bumped (no reflatten).
+    fn sync_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner.clone() else {
+            return;
         };
-        let gap = selection
-            .file_drag
+        let frame = self.motion.borrow().clone();
+        let meta = owner
+            .read_with(cx, |library, _| {
+                let selection = library.selection.as_ref()?;
+                Some((
+                    selection.tree_revision,
+                    expanded_folders_fingerprint(&selection.expanded_folders),
+                    selection.file_thumbnails.revision(),
+                    matches!(selection.tree, Some(Ok(_))),
+                ))
+            })
+            .ok()
+            .flatten();
+        let Some((tree_revision, expanded_fp, thumbnail_revision, tree_ok)) = meta else {
+            if self.rows_key.is_some() {
+                let (old_rows, item_ix, offset) = self.capture_anchor();
+                self.rows = Rc::new(Vec::new());
+                self.rows_key = None;
+                self.disclosure_height = None;
+                self.splice_rows(false);
+                self.restore_anchor(&old_rows, item_ix, offset);
+            }
+            return;
+        };
+        let disclosure_target = frame.as_ref().and_then(|frame| match &frame.target {
+            DisclosureTarget::Folder(path) => Some(path.clone()),
+            DisclosureTarget::Outline => None,
+        });
+        let disclosure_height = disclosure_target
             .as_ref()
-            .and_then(|drag| drag.gap(&self.outline.read(cx).file_scroll, window, cx));
-        let outline = gap.map(|(bounds, is_root, opacity)| {
+            .map(|_| frame.as_ref().expect("folder frame").height);
+        let key = RowsKey {
+            tree_revision,
+            expanded_fingerprint: expanded_fp,
+            disclosure_target: disclosure_target.clone(),
+        };
+        if self.rows_key.as_ref() != Some(&key) {
+            let mut row_focus = self.row_focus.borrow_mut();
+            let mut actions_focus = self.actions_focus.borrow_mut();
+            let frame_ref = frame.as_deref();
+            let flattened = owner
+                .read_with(cx, |library, cx| {
+                    let mut rows = Vec::new();
+                    if let Some(selection) = library.selection.as_ref()
+                        && let Some(Ok(entries)) = &selection.tree
+                    {
+                        flatten_into(
+                            entries,
+                            0,
+                            true,
+                            selection,
+                            frame_ref,
+                            &mut row_focus,
+                            &mut actions_focus,
+                            cx,
+                            &mut rows,
+                        );
+                    }
+                    rows
+                })
+                .unwrap_or_default();
+            drop(row_focus);
+            drop(actions_focus);
+            let mut rows = flattened;
+            apply_disclosure_clip(&mut rows, frame.as_deref());
+            let (old_rows, item_ix, offset) = self.capture_anchor();
+            self.rows = Rc::new(rows);
+            self.rows_key = Some(key);
+            self.disclosure_height = disclosure_height;
+            self.splice_rows(tree_ok);
+            self.restore_anchor(&old_rows, item_ix, offset);
+            self.thumbnail_revision = thumbnail_revision;
+            return;
+        }
+        if self.disclosure_height != disclosure_height
+            && let Some(target) = &disclosure_target
+            && let Ok(target_path) = ProjectFilePath::new(target.as_ref())
+        {
+            // Only the disclosure clip boundary moved: re-clip the
+            // existing rows in place instead of reflattening.
+            self.disclosure_height = disclosure_height;
+            let rows = Rc::make_mut(&mut self.rows);
+            let range = reset_disclosure_clips(rows, &target_path);
+            apply_disclosure_clip(rows, frame.as_deref());
+            if let Some((start, end)) = range {
+                self.list_state.remeasure_items(start..end + 1);
+            }
+        }
+        if thumbnail_revision != self.thumbnail_revision {
+            self.thumbnail_revision = thumbnail_revision;
+            if !tree_ok || self.rows.is_empty() {
+                return;
+            }
+            let thumbnails = owner
+                .read_with(cx, |library, _| {
+                    let Some(selection) = library.selection.as_ref() else {
+                        return Vec::new();
+                    };
+                    self.rows
+                        .iter()
+                        .map(|row| {
+                            selection
+                                .file_thumbnails
+                                .get_by_stamp(&row.path, row.thumbnail_stamp)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if thumbnails.len() != self.rows.len() {
+                return;
+            }
+            let (old_rows, item_ix, offset) = self.capture_anchor();
+            let rows = Rc::make_mut(&mut self.rows);
+            let mut changed: Option<(usize, usize)> = None;
+            for (index, thumbnail) in thumbnails.into_iter().enumerate() {
+                let row = &mut rows[index];
+                let height = file_tree_row_height(row.is_folder, thumbnail.is_some());
+                if !same_thumbnail(&row.thumbnail, &thumbnail) || row.height != height {
+                    row.thumbnail = thumbnail;
+                    row.height = height;
+                    row.clip_height = None;
+                    match &mut changed {
+                        Some((start, end)) => {
+                            *start = (*start).min(index);
+                            *end = (*end).max(index);
+                        }
+                        None => changed = Some((index, index)),
+                    }
+                }
+            }
+            if let Some((start, end)) = changed {
+                let old_len = rows.len();
+                if let Some(target) = &disclosure_target
+                    && let Ok(target_path) = ProjectFilePath::new(target.as_ref())
+                {
+                    reset_disclosure_clips(rows, &target_path);
+                }
+                apply_disclosure_clip(rows, frame.as_deref());
+                if rows.len() != old_len {
+                    self.splice_rows(tree_ok);
+                    self.restore_anchor(&old_rows, item_ix, offset);
+                } else {
+                    self.list_state.remeasure_items(start..end + 1);
+                }
+            }
+        }
+    }
+}
+
+fn same_thumbnail(a: &Option<Arc<RenderImage>>, b: &Option<Arc<RenderImage>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.id == b.id,
+        _ => false,
+    }
+}
+
+/// Depth-first flatten of the visible tree. A folder's children are
+/// included when it is expanded, or while its own disclosure frame
+/// is animating (collapsing children stay listed, non-live, until
+/// the frame settles). `live` is true only when every ancestor
+/// folder is expanded.
+#[allow(clippy::too_many_arguments)]
+fn flatten_into(
+    entries: &[ProjectEntry],
+    depth: usize,
+    live: bool,
+    selection: &Selection,
+    frame: Option<&DisclosureFrame>,
+    row_focus: &mut HashMap<ProjectFilePath, FocusHandle>,
+    actions_focus: &mut HashMap<ProjectFilePath, FocusHandle>,
+    cx: &App,
+    out: &mut Vec<VisibleTreeRow>,
+) {
+    let disclosed = |path: &ProjectFilePath| {
+        frame.is_some_and(|frame| match &frame.target {
+            DisclosureTarget::Folder(target) => target.as_ref() == path.as_str(),
+            DisclosureTarget::Outline => false,
+        })
+    };
+    for entry in entries {
+        let is_folder = entry.children.is_some();
+        let expanded = selection.expanded_folders.contains(&entry.path);
+        let path = SharedString::from(entry.path.as_str());
+        let thumbnail = selection.file_thumbnails.get(entry).cloned();
+        let focus =
+            (is_folder && live).then(|| selection.sidebar_disclosure.folder_focus(&path, cx));
+        let file_focus = (!is_folder && live).then(|| {
+            row_focus
+                .entry(entry.path.clone())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(1))
+                .clone()
+        });
+        let row_actions_focus = live.then(|| {
+            actions_focus
+                .entry(entry.path.clone())
+                .or_insert_with(|| {
+                    cx.focus_handle()
+                        .tab_stop(true)
+                        .tab_index(if is_folder { 2 } else { 1 })
+                })
+                .clone()
+        });
+        out.push(VisibleTreeRow {
+            path: entry.path.clone(),
+            name: SharedString::from(entry.name.clone()),
+            depth,
+            is_folder,
+            expanded,
+            live,
+            id: SharedString::from(format!("tree/{}", entry.path)),
+            node_id: SharedString::from(format!("entry/{}", entry.path)),
+            height: file_tree_row_height(is_folder, thumbnail.is_some()),
+            clip_height: None,
+            thumbnail,
+            thumbnail_stamp: entry.thumbnail_stamp,
+            focus,
+            row_focus: file_focus,
+            actions_focus: row_actions_focus,
+        });
+        if let Some(children) = &entry.children
+            && (expanded || disclosed(&entry.path))
+        {
+            let children_live = live && expanded;
+            flatten_into(
+                children,
+                depth + 1,
+                children_live,
+                selection,
+                frame,
+                row_focus,
+                actions_focus,
+                cx,
+                out,
+            );
+        }
+    }
+}
+
+/// Clear clip heights on `target`'s descendant rows, returning
+/// their index range for list remeasurement.
+fn reset_disclosure_clips(
+    rows: &mut [VisibleTreeRow],
+    target: &ProjectFilePath,
+) -> Option<(usize, usize)> {
+    let mut range: Option<(usize, usize)> = None;
+    for (index, row) in rows.iter_mut().enumerate() {
+        let descendant = row
+            .path
+            .strip_prefix(target)
+            .is_some_and(|rest| !rest.is_root());
+        if descendant {
+            row.clip_height = None;
+            match &mut range {
+                Some((_, end)) => *end = index,
+                None => range = Some((index, index)),
+            }
+        }
+    }
+    range
+}
+
+/// Clip the disclosed folder's descendant rows to the frame height:
+/// full rows while the budget lasts, one partially clipped row at
+/// the boundary, and zero-height rows past it. Rows past the
+/// boundary stay in the list (zero-height) exactly as the old
+/// renderer kept them inside its overflow-hidden container, so
+/// they remain painted and tabbable while the folder opens.
+/// Following rows keep their positions because the kept heights
+/// sum to the frame height.
+fn apply_disclosure_clip(rows: &mut [VisibleTreeRow], frame: Option<&DisclosureFrame>) {
+    let Some(frame) = frame else { return };
+    let DisclosureTarget::Folder(target) = &frame.target else {
+        return;
+    };
+    let Ok(target_path) = ProjectFilePath::new(target.as_ref()) else {
+        return;
+    };
+    let Some(start) = rows.iter().position(|row| row.path == target_path) else {
+        return;
+    };
+    let mut budget = frame.height;
+    for row in rows.iter_mut().skip(start + 1) {
+        let descendant = row
+            .path
+            .strip_prefix(&target_path)
+            .is_some_and(|rest| !rest.is_root());
+        if !descendant {
+            break;
+        }
+        if budget <= px(0.) {
+            row.clip_height = Some(px(0.));
+        } else if row.height <= budget {
+            budget -= row.height;
+        } else {
+            row.clip_height = Some(budget);
+            budget = px(0.);
+        }
+    }
+}
+
+/// Whether keyboard focus is on a row inside `path`'s subtree.
+///
+/// The nested renderer answered this with the folder's tracked
+/// children focus handle, but one handle tracked on many flat list
+/// siblings cannot represent containment (GPUI keeps only the last
+/// element's dispatch node per handle). Checking the descendant
+/// rows' own stable handles (row, folder trigger, actions button)
+/// is the flat equivalent.
+pub(super) fn folder_contains_focused(
+    selection: &Selection,
+    path: &str,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    let Ok(folder) = ProjectFilePath::new(path) else {
+        return false;
+    };
+    selection
+        .file_tree
+        .read(cx)
+        .rows
+        .iter()
+        .filter(|row| {
+            row.path
+                .strip_prefix(&folder)
+                .is_some_and(|rest| !rest.is_root())
+        })
+        .any(|row| {
+            row.row_focus
+                .as_ref()
+                .is_some_and(|handle| handle.is_focused(window))
+                || row
+                    .focus
+                    .as_ref()
+                    .is_some_and(|focus| focus.trigger.is_focused(window))
+                || row
+                    .actions_focus
+                    .as_ref()
+                    .is_some_and(|handle| handle.is_focused(window))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_file_drop_row(
+    row: Stateful<Div>,
+    rows: Rc<RefCell<HashMap<ProjectFilePath, file_move_view::EntryDropRow>>>,
+    scheduled: Rc<Cell<bool>>,
+    snapshot_pending: bool,
+    target: ProjectFilePath,
+    folder_expanded: Option<bool>,
+    child_names: Rc<[String]>,
+    owner: WeakEntity<Library>,
+) -> Stateful<Div> {
+    row.relative().child(
+        canvas(
+            move |bounds, window, cx| {
+                rows.borrow_mut().insert(
+                    target.clone(),
+                    file_move_view::EntryDropRow {
+                        bounds,
+                        folder_expanded,
+                        child_names: child_names.clone(),
+                    },
+                );
+                // The first drag frame has no drop preview yet: its rows
+                // exist only after this paint. Re-preview once they are
+                // measured so the gap appears without another pointer move.
+                if snapshot_pending && !scheduled.replace(true) {
+                    let owner = owner.clone();
+                    let scheduled = scheduled.clone();
+                    window.defer(cx, move |window, cx| {
+                        scheduled.set(false);
+                        let _ = owner.update(cx, |library, cx| {
+                            library.refresh_file_drop_after_measure(window, cx);
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+fn activate_row(
+    owner: &WeakEntity<Library>,
+    path: ProjectFilePath,
+    is_folder: bool,
+    row_bottom: Pixels,
+    window: &mut Window,
+    app: &mut App,
+) {
+    let _ = owner.update(app, |library, cx| {
+        if is_folder {
+            library.toggle_folder(path.as_str(), row_bottom, window, cx);
+        } else {
+            library.reveal_workspace_pane(Pane::Editor, window, cx);
+            library.open_file(path, window, cx);
+        }
+    });
+}
+
+fn visible_tree_row(row: &VisibleTreeRow, anim: &RowAnimation, env: &RowEnv) -> AnyElement {
+    let palette = env.palette;
+    let active = env.active_file.as_deref() == Some(row.path.as_str());
+    let inset = if row.is_folder { 4. } else { 10. } + 12. * row.depth as f32;
+    let frame = env.disclosure.as_deref().filter(|frame| {
+        matches!(&frame.target, DisclosureTarget::Folder(target) if target.as_ref() == row.path.as_str())
+    });
+    let palette_hover = palette;
+    let row_id = row.id.to_string();
+    let thumb_selector = format!("thumbnail/{}", row.path);
+    let mut row_div = div()
+        .id(row.id.clone())
+        .debug_selector(move || row_id.clone())
+        .w_full()
+        .flex()
+        .items_center()
+        .relative()
+        .overflow_hidden()
+        .gap_2()
+        .rounded(px(if row.is_folder { 5. } else { 6. }))
+        .pl(px(inset))
+        .pr(px(32.))
+        .h(row.height)
+        .text_size(px(13.))
+        .line_height(px(19.5))
+        .when(active, |this| {
+            this.bg(rgb(palette.selection))
+                .font_weight(FontWeight(550.))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(rgb(palette.accent)),
+                )
+        })
+        .when(row.is_folder, |this| {
+            this.text_color(rgb(palette.muted))
+                .child(
+                    sidebar_disclosure::disclosure_chevron(row.expanded, frame)
+                        .size(px(14.))
+                        .flex_none()
+                        .text_color(rgb(palette.muted)),
+                )
+                .child(
+                    svg()
+                        .path("refract/folder.svg")
+                        .size(px(15.))
+                        .flex_none()
+                        .text_color(rgb(palette.muted)),
+                )
+        })
+        .when_some(row.thumbnail.as_ref(), |this, image| {
+            this.child(
+                div()
+                    .id("file-thumbnail")
+                    .debug_selector(move || thumb_selector.clone())
+                    .flex_none()
+                    .size(px(32.))
+                    .rounded(px(4.))
+                    .bg(gpui::rgba(0x88888822))
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .rounded(px(4.))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    ),
+            )
+        })
+        .when(!row.is_folder && row.thumbnail.is_none(), |this| {
+            let extension: String = row
+                .name
+                .rsplit('.')
+                .next()
+                .unwrap_or("file")
+                .chars()
+                .take(4)
+                .collect();
+            this.child(
+                div()
+                    .flex_none()
+                    .rounded(px(3.))
+                    .px(px(3.))
+                    .py(px(1.))
+                    .border_1()
+                    .border_color(rgb(palette.input_border))
+                    .font_family(monospace_font())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(8.))
+                    .line_height(px(9.))
+                    .text_color(rgb(palette.muted))
+                    .child(extension.to_uppercase()),
+            )
+        })
+        .child(div().min_w(px(0.)).truncate().child(row.name.clone()));
+    let nesting_selector = format!("file-tree-nesting/{}", row.path);
+    row_div = row_div.when_some(anim.highlight, |this, opacity| {
+        this.child(
+            div()
+                .id("file-tree-nesting")
+                .debug_selector(move || nesting_selector.clone())
+                .absolute()
+                .inset_0()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(palette.accent).opacity(opacity * 3.))
+                .bg(rgb(palette.accent).opacity(opacity)),
+        )
+    });
+    let row_element: AnyElement = if row.live {
+        let row_bottom = Rc::new(Cell::<Pixels>::default());
+        let is_folder = row.is_folder;
+        let path = row.path.clone();
+        let temp_entry = ProjectEntry {
+            name: row.name.to_string(),
+            path: row.path.clone(),
+            children: is_folder.then(Vec::new),
+            thumbnail_stamp: row.thumbnail_stamp,
+        };
+        let drag = FileTreeDrag {
+            project: env.project_id.clone(),
+            project_directory: env.project_directory.clone(),
+            path: row.path.clone(),
+            preview: Rc::new(project_drag::ProjectDrag::for_entry(
+                &temp_entry,
+                row.thumbnail.clone(),
+                palette,
+            )),
+            is_folder,
+        };
+        let mut row_div = row_div;
+        if env.drag_active {
+            row_div = measure_file_drop_row(
+                row_div,
+                env.drag_rows.clone(),
+                env.drag_scheduled.clone(),
+                env.snapshot_pending,
+                row.path.clone(),
+                is_folder.then_some(row.expanded),
+                anim.child_names.clone(),
+                env.owner.clone(),
+            );
+        }
+        let owner_drag = env.owner.clone();
+        let canvas_bottom = row_bottom.clone();
+        let owner_click = env.owner.clone();
+        let click_path = path.clone();
+        let click_bottom = row_bottom.clone();
+        let owner_key = env.owner.clone();
+        let key_path = path.clone();
+        let key_bottom = row_bottom.clone();
+        let row_name = row.name.clone();
+        let expanded = row.expanded;
+        let mut row_div = row_div
+            .cursor(grab_cursor())
+            .on_drag(drag, move |drag, offset, window, app| {
+                let now = app.background_executor().now();
+                let animate = !app.reduce_motion();
+                let preview = app.new(|_| drag.preview.lift(offset, now, animate));
+                let _ = owner_drag.update(app, |library, cx| {
+                    library.begin_file_drag(drag, window, cx);
+                });
+                preview
+            })
+            .tab_index(1)
+            .role(gpui::Role::Button)
+            .hover(move |style| style.bg(rgb(palette_hover.hover)))
+            .focus(move |style| style.text_color(rgb(palette_hover.focus)));
+        if let Some(focus) = &row.focus {
+            row_div = row_div
+                .track_focus(&focus.trigger)
+                .aria_label(row_name)
+                .aria_expanded(expanded)
+                .child(
+                    canvas(
+                        move |bounds, _, _| canvas_bottom.set(bounds.bottom()),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+        }
+        if let Some(focus) = &row.row_focus {
+            row_div = row_div.track_focus(focus);
+        }
+        let row_div = row_div
+            .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
+            .on_click(move |_, window, app| {
+                activate_row(
+                    &owner_click,
+                    click_path.clone(),
+                    is_folder,
+                    click_bottom.get(),
+                    window,
+                    app,
+                );
+            })
+            .on_key_down(move |event: &gpui::KeyDownEvent, window, app| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    window.prevent_default();
+                    activate_row(
+                        &owner_key,
+                        key_path.clone(),
+                        is_folder,
+                        key_bottom.get(),
+                        window,
+                        app,
+                    );
+                }
+            });
+        let actions_focus = env
+            .entry_action_focus
+            .as_ref()
+            .filter(|(path, _)| *path == row.path)
+            .map(|(_, focus)| focus)
+            .or(row.actions_focus.as_ref());
+        Library::entry_menu(
+            row_div,
+            row.path.clone(),
+            is_folder,
+            active,
+            actions_focus,
+            palette,
+            &env.owner,
+        )
+        .into_any_element()
+    } else {
+        row_div.into_any_element()
+    };
+    let inner = row_element;
+    let node = div()
+        .id(row.node_id.clone())
+        .w_full()
+        .flex_none()
+        .when(row.live, |this| {
+            this.tab_index(1).tab_stop(false).tab_group()
+        })
+        .when_some(anim.source_opacity, |this, opacity| this.opacity(opacity))
+        .when_some(anim.landing_opacity, |this, opacity| this.opacity(opacity))
+        .when_some(anim.offset, |this, offset| this.relative().top(offset))
+        .child(inner);
+    if let Some(clip) = row.clip_height {
+        // The clip wrapper is the list item root; the node (with its
+        // id) stays inside it, clipped to the disclosure boundary.
+        return div()
+            .w_full()
+            .h(clip)
+            .overflow_hidden()
+            .child(node)
+            .into_any_element();
+    }
+    node.into_any_element()
+}
+
+fn background_row(env: &RowEnv, height: Pixels) -> AnyElement {
+    let background = div()
+        .id("file-tree-background")
+        .debug_selector(|| "file-tree-background".into())
+        .role(gpui::Role::Group)
+        .aria_label("File list background")
+        .w_full()
+        .flex_grow(1.)
+        .flex_shrink_0()
+        .min_h(px(48.))
+        .h(height);
+    if env.drag_active {
+        measure_file_drop_row(
+            background,
+            env.drag_rows.clone(),
+            env.drag_scheduled.clone(),
+            env.snapshot_pending,
+            ProjectFilePath::ROOT.clone(),
+            Some(true),
+            env.root_names.clone(),
+            env.owner.clone(),
+        )
+        .into_any_element()
+    } else {
+        background.into_any_element()
+    }
+}
+
+struct PaneSnapshot {
+    tree_kind: u8,
+    error: Option<String>,
+    env: RowEnv,
+    animations: Vec<RowAnimation>,
+    gap: Option<(Bounds<Pixels>, bool, f32)>,
+}
+
+impl Render for FileTreePane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
+        self.sync_rows(cx);
+        let palette_base = Palette::for_theme(cx);
+        let palette = Palette {
+            muted: palette_base.sidebar_muted,
+            ..palette_base
+        };
+        let Some(owner) = self.owner.clone() else {
+            return div().size_full().flex_1().min_h(px(0.));
+        };
+        let row_paths: Vec<ProjectFilePath> =
+            self.rows.iter().map(|row| row.path.clone()).collect();
+        let scroll = self.scroll_snapshot();
+        let snapshot = owner
+            .read_with(cx, |library, cx| {
+                let selection = library.selection.as_ref()?;
+                let now = cx.background_executor().now();
+                let gap_scroll = FileTreeScroll {
+                    bounds: scroll.bounds,
+                    offset: scroll.offset,
+                    max_offset: scroll.max_offset,
+                };
+                let animations = row_paths
+                    .iter()
+                    .map(|path| RowAnimation {
+                        highlight: selection
+                            .file_drag
+                            .as_ref()
+                            .and_then(|drag| drag.highlight_opacity(path, now)),
+                        source_opacity: selection
+                            .file_drag
+                            .as_ref()
+                            .filter(|drag| drag.source == *path)
+                            .map(|drag| drag.source_opacity(now)),
+                        landing_opacity: selection
+                            .entry_landing
+                            .as_ref()
+                            .filter(|(_, _, target)| target == path)
+                            .map(|(motion, _, _)| motion.reveal(now)),
+                        offset: selection
+                            .file_drag
+                            .as_ref()
+                            .and_then(|drag| drag.offset(path, now))
+                            .or_else(|| {
+                                selection
+                                    .entry_reorder
+                                    .as_ref()
+                                    .and_then(|reorder| reorder.offset(path, now))
+                            }),
+                        child_names: selection
+                            .tree_child_names
+                            .get(path)
+                            .cloned()
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                let (tree_kind, error) = match &selection.tree {
+                    None => (0, None),
+                    Some(Err(error)) => (1, Some(error.to_string())),
+                    Some(Ok(_)) => (2, None),
+                };
+                Some(PaneSnapshot {
+                    tree_kind,
+                    error,
+                    env: RowEnv {
+                        palette,
+                        owner: owner.clone(),
+                        active_file: selection.file.clone(),
+                        project_id: selection.project.id.clone(),
+                        project_directory: selection.project_directory.clone(),
+                        drag_active: selection.file_drag.is_some(),
+                        drag_rows: selection.file_drag_rows.clone(),
+                        drag_scheduled: selection.file_drag_measure_scheduled.clone(),
+                        snapshot_pending: selection
+                            .file_drag
+                            .as_ref()
+                            .is_some_and(|drag| drag.snapshot_pending()),
+                        root_names: selection.tree_root_names.clone(),
+                        disclosure: self.motion.borrow().clone(),
+                        entry_action_focus: selection.entry_action_focus.clone(),
+                    },
+                    animations,
+                    gap: selection
+                        .file_drag
+                        .as_ref()
+                        .and_then(|drag| drag.gap(&gap_scroll, now, window)),
+                })
+            })
+            .ok()
+            .flatten();
+        let Some(snapshot) = snapshot else {
+            return div().size_full().flex_1().min_h(px(0.));
+        };
+        self.synced_active_file
+            .replace(snapshot.env.active_file.clone());
+        self.synced_drag_active.set(snapshot.env.drag_active);
+        if snapshot.env.drag_active {
+            snapshot.env.drag_rows.borrow_mut().clear();
+        }
+        let tree_ok = snapshot.tree_kind == 2;
+        let content: AnyElement = match snapshot.tree_kind {
+            0 => div()
+                .text_color(rgb(palette.muted))
+                .child("Loading files…")
+                .into_any_element(),
+            1 => div()
+                .child(format!(
+                    "Couldn’t list project files: {}",
+                    snapshot.error.as_deref().unwrap_or_default()
+                ))
+                .into_any_element(),
+            _ => {
+                let rows = self.rows.clone();
+                let animations = Rc::new(snapshot.animations);
+                let env = Rc::new(snapshot.env);
+                let total_height = rows
+                    .iter()
+                    .map(|row| row.clip_height.unwrap_or(row.height))
+                    .fold(px(0.), |sum, height| sum + height);
+                let viewport_height = self.list_state.viewport_bounds().size.height;
+                let background_height = if viewport_height > px(0.) {
+                    (viewport_height - total_height).max(px(48.))
+                } else {
+                    px(48.)
+                };
+                list(self.list_state.clone(), move |index, _, _| {
+                    if index < rows.len() {
+                        visible_tree_row(&rows[index], &animations[index], &env)
+                    } else {
+                        background_row(&env, background_height)
+                    }
+                })
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .into_any_element()
+            }
+        };
+        let gap_outline = snapshot.gap.map(|(bounds, is_root, opacity)| {
             div()
                 .id(if is_root {
                     "file-tree-root-slot"
@@ -75,8 +1162,8 @@ impl Library {
                     }
                 })
                 .absolute()
-                .left(bounds.left() - self.outline.read(cx).file_scroll.bounds().left())
-                .top(bounds.top() - self.outline.read(cx).file_scroll.bounds().top())
+                .left(bounds.left() - scroll.bounds.left())
+                .top(bounds.top() - scroll.bounds.top())
                 .w(bounds.size.width)
                 .h(bounds.size.height)
                 .rounded_md()
@@ -85,14 +1172,11 @@ impl Library {
                 .bg(rgb(palette.accent).opacity(0.09))
                 .opacity(opacity)
         });
-        let tree = match &selection.tree {
-            None => tree.child(div().text_color(rgb(palette.muted)).child("Loading files…")),
-            Some(Err(error)) => tree.child(format!("Couldn’t list project files: {error}")),
-            Some(Ok(entries)) => tree.children(entries.iter().map(|entry| {
-                Self::file_tree_entry(entry, selection, palette, 0, disclosure, true, cx)
-            })),
-        };
+        let owner_drag_move = owner.clone();
+        let owner_drop = owner.clone();
+        let list_state_for_scrollbar = self.list_state.clone();
         div()
+            .size_full()
             .flex()
             .flex_col()
             .flex_1()
@@ -100,354 +1184,39 @@ impl Library {
             .pt(px(10.))
             .child(
                 div()
+                    .id("file-tree")
                     .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_hidden()
-                    .child(tree.child(background))
-                    .children(outline),
-            )
-    }
-
-    fn measure_file_drop_row(
-        row: gpui::Stateful<gpui::Div>,
-        selection: &Selection,
-        target: ProjectFilePath,
-        folder_expanded: Option<bool>,
-        child_names: Rc<[String]>,
-        owner: gpui::WeakEntity<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let rows = selection.file_drag_rows.clone();
-        let scheduled = selection.file_drag_measure_scheduled.clone();
-        let snapshot_pending = selection
-            .file_drag
-            .as_ref()
-            .is_some_and(|motion| motion.snapshot_pending());
-        row.relative().child(
-            canvas(
-                move |bounds, window, cx| {
-                    rows.borrow_mut().insert(
-                        target.clone(),
-                        file_move_view::EntryDropRow {
-                            bounds,
-                            folder_expanded,
-                            child_names: child_names.clone(),
-                        },
-                    );
-                    // The first drag frame has no drop preview yet: its rows
-                    // exist only after this paint. Re-preview once they are
-                    // measured so the gap appears without another pointer move.
-                    if snapshot_pending && !scheduled.replace(true) {
-                        let owner = owner.clone();
-                        let scheduled = scheduled.clone();
-                        window.defer(cx, move |window, cx| {
-                            scheduled.set(false);
-                            let _ = owner.update(cx, |library, cx| {
-                                library.refresh_file_drop_after_measure(window, cx);
+                    .on_drag_move(
+                        move |event: &gpui::DragMoveEvent<FileTreeDrag>, window, app| {
+                            let drag = event.drag(app).clone();
+                            let _ = owner_drag_move.update(app, |library, cx| {
+                                library.preview_file_drop(&drag, window, cx);
                             });
+                        },
+                    )
+                    .on_drop(move |drag: &FileTreeDrag, window, app| {
+                        let _ = owner_drop.update(app, |library, cx| {
+                            library.finish_file_drop(drag, window, cx);
                         });
-                    }
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        )
-    }
-
-    fn file_tree_entry(
-        entry: &ProjectEntry,
-        selection: &Selection,
-        palette: Palette,
-        depth: usize,
-        disclosure: Option<&DisclosureFrame>,
-        live: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let path = SharedString::from(entry.path.as_str());
-        let is_folder = entry.children.is_some();
-        let expanded = selection.expanded_folders.contains(&entry.path);
-        let active = selection.file.as_deref() == Some(entry.path.as_str());
-        let thumbnail = selection.file_thumbnails.get(entry);
-        let inset = if is_folder { 4. } else { 10. } + 12. * depth as f32;
-        let height = file_tree_row_height(is_folder, thumbnail.is_some());
-        let folder_focus =
-            (is_folder && live).then(|| selection.sidebar_disclosure.folder_focus(&path, cx));
-        let frame = disclosure.filter(
-            |frame| matches!(&frame.target, DisclosureTarget::Folder(target) if target == &path),
-        );
-        let row = div()
-            .id(SharedString::from(format!("tree/{}", entry.path)))
-            .debug_selector(|| format!("tree/{}", entry.path))
-            .flex()
-            .items_center()
-            .relative()
-            .overflow_hidden()
-            .gap_2()
-            .rounded(px(if is_folder { 5. } else { 6. }))
-            .pl(px(inset))
-            .pr(px(32.))
-            .h(height)
-            .text_size(px(13.))
-            .line_height(px(19.5))
-            .when(active, |row| {
-                row.bg(rgb(palette.selection))
-                    .font_weight(FontWeight(550.))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(2.))
-                            .bg(rgb(palette.accent)),
-                    )
-            })
-            .when(is_folder, |row| {
-                row.text_color(rgb(palette.muted))
-                    .child(
-                        sidebar_disclosure::disclosure_chevron(expanded, frame)
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(rgb(palette.muted)),
-                    )
-                    .child(
-                        svg()
-                            .path("refract/folder.svg")
-                            .size(px(15.))
-                            .flex_none()
-                            .text_color(rgb(palette.muted)),
-                    )
-            })
-            .when_some(thumbnail, |row, image| {
-                row.child(
-                    div()
-                        .id("file-thumbnail")
-                        .debug_selector(|| format!("thumbnail/{}", entry.path))
-                        .flex_none()
-                        .size(px(32.))
-                        .rounded(px(4.))
-                        .bg(gpui::rgba(0x88888822))
-                        .child(
-                            img(image.clone())
-                                .size_full()
-                                .rounded(px(4.))
-                                .object_fit(gpui::ObjectFit::Contain),
-                        ),
-                )
-            })
-            .when(!is_folder && thumbnail.is_none(), |row| {
-                let extension: String = entry
-                    .name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or("file")
-                    .chars()
-                    .take(4)
-                    .collect();
-                row.child(
-                    div()
-                        .flex_none()
-                        .rounded(px(3.))
-                        .px(px(3.))
-                        .py(px(1.))
-                        .border_1()
-                        .border_color(rgb(palette.input_border))
-                        .font_family(monospace_font())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(8.))
-                        .line_height(px(9.))
-                        .text_color(rgb(palette.muted))
-                        .child(extension.to_uppercase()),
-                )
-            })
-            .child(div().min_w(px(0.)).truncate().child(entry.name.clone()));
-        let row = row.when_some(
-            selection.file_drag.as_ref().and_then(|drag| {
-                drag.highlight_opacity(&entry.path, cx.background_executor().now())
-            }),
-            |row, opacity| {
-                row.child(
-                    div()
-                        .id("file-tree-nesting")
-                        .debug_selector(|| format!("file-tree-nesting/{path}"))
-                        .absolute()
-                        .inset_0()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(palette.accent).opacity(opacity * 3.))
-                        .bg(rgb(palette.accent).opacity(opacity)),
-                )
-            },
-        );
-        let row = if live {
-            let row_bottom = Rc::new(Cell::<Pixels>::default());
-            let action_path = entry.path.clone();
-            let action_bottom = row_bottom.clone();
-            let activate = move |library: &mut Self,
-                                 window: &mut Window,
-                                 cx: &mut Context<Self>| {
-                if is_folder {
-                    library.toggle_folder(action_path.as_str(), action_bottom.get(), window, cx);
-                } else {
-                    library.reveal_workspace_pane(Pane::Editor, window, cx);
-                    library.open_file(action_path.clone(), window, cx);
-                }
-            };
-            let click = activate.clone();
-            let drag = FileTreeDrag {
-                project: selection.project.id.clone(),
-                project_directory: selection.project_directory.clone(),
-                path: entry.path.clone(),
-                preview: Rc::new(project_drag::ProjectDrag::for_entry(
-                    entry,
-                    thumbnail.cloned(),
-                    palette,
-                )),
-                is_folder,
-            };
-            let owner = cx.weak_entity();
-            let mut row = row;
-            if selection.file_drag.is_some() {
-                let child_names = selection
-                    .tree_child_names
-                    .get(&entry.path)
-                    .cloned()
-                    .unwrap_or_default();
-                row = Self::measure_file_drop_row(
-                    row,
-                    selection,
-                    entry.path.clone(),
-                    is_folder.then_some(expanded),
-                    child_names,
-                    owner.clone(),
-                );
-            }
-            let row = row
-                .cursor(grab_cursor())
-                .on_drag(drag, move |drag, offset, window, cx| {
-                    let now = cx.background_executor().now();
-                    let animate = !cx.reduce_motion();
-                    let preview = cx.new(|_| drag.preview.lift(offset, now, animate));
-                    let _ =
-                        owner.update(cx, |library, cx| library.begin_file_drag(drag, window, cx));
-                    preview
-                })
-                .tab_index(1)
-                .role(gpui::Role::Button)
-                .hover(move |style| style.bg(rgb(palette.hover)))
-                .focus(move |style| style.text_color(rgb(palette.focus)))
-                .when_some(folder_focus.as_ref(), |row, focus| {
-                    row.track_focus(&focus.trigger)
-                        .aria_label(entry.name.clone())
-                        .aria_expanded(expanded)
-                        .child(
-                            canvas(
-                                move |bounds, _, _| row_bottom.set(bounds.bottom()),
-                                |_, (), _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
-                })
-                .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
-                .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
-                .on_key_down(cx.listener(
-                    move |library, event: &gpui::KeyDownEvent, window, cx| {
-                        if !event.keystroke.modifiers.modified()
-                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                        {
-                            window.prevent_default();
-                            activate(library, window, cx);
-                        }
-                    },
-                ));
-            let actions_focus = selection
-                .entry_action_focus
-                .as_ref()
-                .filter(|(path, _)| *path == entry.path)
-                .map(|(_, focus)| focus);
-            Self::entry_menu(
-                row,
-                entry.path.clone(),
-                is_folder,
-                active,
-                actions_focus,
-                palette,
-                cx,
-            )
-            .into_any_element()
-        } else {
-            row.into_any_element()
-        };
-        let mut node = div()
-            .id(SharedString::from(format!("entry/{}", entry.path)))
-            .flex_none()
-            .when_some(
-                selection
-                    .file_drag
-                    .as_ref()
-                    .filter(|drag| drag.source.as_str() == path.as_ref()),
-                |node, drag| node.opacity(drag.source_opacity(cx.background_executor().now())),
-            )
-            .when_some(
-                selection
-                    .entry_landing
-                    .as_ref()
-                    .filter(|(_, _, target)| target == entry.path),
-                |node, (motion, _, _)| node.opacity(motion.reveal(cx.background_executor().now())),
-            )
-            .when_some(
-                selection
-                    .file_drag
-                    .as_ref()
-                    .and_then(|drag| drag.offset(&entry.path, cx.background_executor().now()))
-                    .or_else(|| {
-                        selection.entry_reorder.as_ref().and_then(|reorder| {
-                            reorder.offset(&entry.path, cx.background_executor().now())
-                        })
-                    }),
-                |node, offset| node.relative().top(offset),
-            )
-            .when(is_folder && live, |node| {
-                node.tab_index(1).tab_stop(false).tab_group()
-            })
-            .child(row);
-        if let Some(children) = entry
-            .children
-            .as_ref()
-            .filter(|_| expanded || frame.is_some())
-        {
-            let live_children = live && expanded;
-            node = node.child(
-                div()
-                    .id("folder-children")
-                    .debug_selector(|| format!("folder-children/{path}"))
-                    .when_some(
-                        folder_focus.as_ref().filter(|_| live_children),
-                        |body, focus| body.track_focus(&focus.children),
-                    )
-                    .when_some(frame, |body, frame| {
-                        body.h(frame.height).min_h(px(0.)).overflow_hidden()
                     })
-                    .children(children.iter().map(|entry| {
-                        Self::file_tree_entry(
-                            entry,
-                            selection,
-                            palette,
-                            depth + 1,
-                            disclosure,
-                            live_children,
-                            cx,
+                    .child(content)
+                    .when(tree_ok, |tree| {
+                        tree.child(
+                            desktop_scrollbar(&list_state_for_scrollbar, palette)
+                                .axis(gpui_component::scroll::ScrollbarAxis::Vertical),
                         )
-                    })),
-            );
-        }
-        node.into_any_element()
+                    })
+                    .children(gap_outline),
+            )
     }
+}
 
+impl Library {
     fn file_tabs(
         &self,
         selection: &Selection,
@@ -853,4 +1622,108 @@ pub(super) fn preferred_source<'a>(
         first = first.or(file);
     }
     first
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use crate::{Root, initialize_app};
+    use gpui::{TestAppContext, size};
+    use refract_native::create_project;
+    use std::fs;
+
+    /// The file tree is a cached pane entity: an unrelated Library
+    /// update (a bare `cx.notify()` that changes no tree prop) must
+    /// not re-render it, while a real tree change (toggling a folder)
+    /// must.
+    #[gpui::test]
+    fn file_tree_pane_skips_unrelated_library_renders(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let root = projects.join(&project.id);
+        fs::create_dir(root.join("sections")).unwrap();
+        fs::write(root.join("sections/abstract.tex"), "An abstract").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let pane = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .file_tree
+                .clone()
+        });
+        // The flattened rows are cached and depth-first.
+        let row_paths = cx.update(|_, app| {
+            pane.read(app)
+                .rows
+                .iter()
+                .map(|row| row.path.to_string())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(row_paths, ["sections", "sections/abstract.tex", "main.tex"]);
+        // Settle transient motions and focus so the backend's
+        // follow-up frame cannot mask a real re-render (mirrors
+        // `pane_notifications_skip_sibling_renders`).
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.update(|window, app| window.blur(app));
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let before = cx.update(|_, app| pane.read(app).render_count);
+        cx.update(|_, app| {
+            library.update(app, |_, cx| cx.notify());
+        });
+        cx.refresh().unwrap();
+        let after = cx.update(|_, app| pane.read(app).render_count);
+        assert!(
+            after <= before + 1,
+            "unrelated Library render must skip the file-tree pane \
+             (modulo one backend follow-up frame): {before} -> {after}"
+        );
+        // A real tree change still re-renders it.
+        let folder = cx.debug_bounds("tree/sections").unwrap().center();
+        cx.simulate_click(folder, gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let after_toggle = cx.update(|_, app| pane.read(app).render_count);
+        assert!(
+            after_toggle > after,
+            "toggling a folder must re-render the file-tree pane: {after} -> {after_toggle}"
+        );
+        let (expanded, row_paths) = cx.update(|_, app| {
+            let library = library.read(app);
+            let selection = library.selection.as_ref().unwrap();
+            (
+                selection.expanded_folders.contains("sections"),
+                selection
+                    .file_tree
+                    .read(app)
+                    .rows
+                    .iter()
+                    .map(|row| row.path.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert!(!expanded, "clicking the folder must collapse it");
+        assert_eq!(row_paths, ["sections", "main.tex"]);
+        assert!(cx.debug_bounds("tree/sections/abstract.tex").is_none());
+    }
 }

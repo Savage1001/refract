@@ -481,13 +481,91 @@ impl Library {
                                             )
 
                                             .child(self.file_search_panel(selection, window, palette, cx))
-                                            .child(self.file_tree(
-                                                selection,
-                                                sidebar_disclosure.as_ref(),
-                                                palette,
-                                                window,
-                                                cx,
-                                            ))
+                                            .child({
+                                                // Hand the Library-side props to
+                                                // the file-tree pane entity and
+                                                // render it as a cached child:
+                                                // the backend reuses the subtree
+                                                // until the pane itself is
+                                                // notified, so unrelated Library
+                                                // updates never rebuild its rows.
+                                                // Any selection change the pane
+                                                // has not yet rendered (active
+                                                // file, tree, expanded set,
+                                                // thumbnails, disclosure frame,
+                                                // viewport, or an in-flight
+                                                // drag/landing/reorder) busts it.
+                                                let pane = selection.file_tree.clone();
+                                                let props = pane.read(cx);
+                                                let expanded_fp = expanded_folders_fingerprint(
+                                                    &selection.expanded_folders,
+                                                );
+                                                let thumbnail_revision =
+                                                    selection.file_thumbnails.revision();
+                                                let viewport = window.viewport_size();
+                                                let viewport_key = (
+                                                    f32::from(viewport.width),
+                                                    f32::from(viewport.height),
+                                                );
+                                                let (disclosure_target, disclosure_height) =
+                                                    match sidebar_disclosure.as_ref() {
+                                                        Some(frame) => match &frame.target {
+                                                            DisclosureTarget::Folder(path) => {
+                                                                (Some(path.clone()), Some(frame.height))
+                                                            }
+                                                            DisclosureTarget::Outline => (None, None),
+                                                        },
+                                                        None => (None, None),
+                                                    };
+                                                // Compare against the pane's own
+                                                // last-rendered state (needs_sync),
+                                                // not parent-side mirrors: a notify
+                                                // issued during this render can miss
+                                                // the pane's prepaint this frame, and
+                                                // comparing against consumed state
+                                                // retries on the next render instead
+                                                // of dropping the update.
+                                                let changed = props.needs_sync(
+                                                    selection.tree_revision,
+                                                    expanded_fp,
+                                                    thumbnail_revision,
+                                                    disclosure_target.as_ref(),
+                                                    disclosure_height,
+                                                    selection.file.as_ref(),
+                                                    selection.file_drag.is_some(),
+                                                ) || props.prop_viewport.get() != viewport_key
+                                                    || selection.file_drag.is_some()
+                                                    || selection.entry_landing.is_some()
+                                                    || selection.entry_reorder.is_some();
+                                                props.prop_viewport.set(viewport_key);
+                                                props.motion.replace(
+                                                    sidebar_disclosure
+                                                        .as_ref()
+                                                        .filter(|frame| {
+                                                            matches!(
+                                                                frame.target,
+                                                                DisclosureTarget::Folder(_)
+                                                            )
+                                                        })
+                                                        .map(|frame| {
+                                                            std::rc::Rc::new(DisclosureFrame {
+                                                                target: frame.target.clone(),
+                                                                height: frame.height,
+                                                                extent: frame.extent,
+                                                            })
+                                                        }),
+                                                );
+                                                if changed {
+                                                    gpui::App::notify(cx, pane.entity_id());
+                                                }
+                                                div()
+                                                    .flex_1()
+                                                    .min_h(px(0.))
+                                                    .overflow_hidden()
+                                                    .child(pane.cached(
+                                                        StyleRefinement::default().size_full(),
+                                                    ))
+                                            })
                                             .child({
                                                 self.outline.read(cx).motion.replace(
                                                     sidebar_disclosure

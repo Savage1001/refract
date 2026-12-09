@@ -1074,6 +1074,13 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
         let selection = library.read(app).selection.as_ref().unwrap();
         assert!(selection.expanded_folders.contains("sections"));
     });
+    // Draw the expanded tree before tabbing into it: tab stops
+    // come from the last drawn frame, and the harness does not
+    // draw between the space dispatch above and this tab. The
+    // update flushes pending foreground work, then draws it.
+    cx.update(|window, app| {
+        let _ = window.draw(app);
+    });
     cx.simulate_keystrokes("tab enter");
     cx.update(|window, app| {
         let selection = library.read(app).selection.as_ref().unwrap();

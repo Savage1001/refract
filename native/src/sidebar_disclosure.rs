@@ -73,7 +73,6 @@ pub(super) fn rotating_chevron(openness: f32) -> Svg {
 #[derive(Clone)]
 pub(super) struct FolderFocus {
     pub(super) trigger: FocusHandle,
-    pub(super) children: FocusHandle,
 }
 
 #[derive(Default)]
@@ -89,7 +88,6 @@ impl SidebarDisclosure {
             .entry(path.clone())
             .or_insert_with(|| FolderFocus {
                 trigger: cx.focus_handle().tab_stop(true).tab_index(1),
-                children: cx.focus_handle(),
             })
             .clone()
     }
@@ -247,6 +245,12 @@ mod tests {
         cx.executor().advance_clock(duration);
         cx.update(|window, app| window.simulate_next_frame(app));
         cx.refresh().unwrap();
+        // Flush pending foreground work and draw it: the cached
+        // file-tree pane repaints its clipped rows on the flushed
+        // frame, which is the frame debug_bounds below reads.
+        cx.update(|window, app| {
+            let _ = window.draw(app);
+        });
     }
 
     #[gpui::test]
@@ -304,7 +308,17 @@ mod tests {
                     .folder_focus(&path, cx);
                 window.focus(&focus.trigger, cx);
                 window.focus_next(cx);
-                assert!(focus.children.contains_focused(window, cx));
+                assert!(
+                    crate::folder_contains_focused(
+                        view.selection.as_ref().unwrap(),
+                        path.as_ref(),
+                        window,
+                        cx,
+                    ),
+                    "focused={:?} trigger={:?}",
+                    window.focused(cx),
+                    focus.trigger,
+                );
                 view.toggle_folder(&path, folder.bottom(), window, cx);
                 assert!(focus.trigger.is_focused(window));
             });
@@ -332,19 +346,15 @@ mod tests {
         cx.simulate_keystrokes("tab");
         cx.refresh().unwrap();
         cx.update(|window, app| {
-            let disclosure = &library
-                .read(app)
-                .selection
-                .as_ref()
-                .unwrap()
-                .sidebar_disclosure;
-            assert!(!disclosure.is_animating());
-            assert!(
-                disclosure
-                    .folder_focus(&path, app)
-                    .children
-                    .contains_focused(window, app)
-            );
+            let library = library.read(app);
+            let selection = library.selection.as_ref().unwrap();
+            assert!(!selection.sidebar_disclosure.is_animating());
+            assert!(crate::folder_contains_focused(
+                selection,
+                path.as_ref(),
+                window,
+                app,
+            ));
         });
         cx.simulate_keystrokes("tab enter");
         cx.refresh().unwrap();
@@ -386,47 +396,27 @@ mod tests {
         assert_eq!(cx.debug_bounds("workspace-resize").unwrap(), workspace);
 
         let large_folder = cx.debug_bounds("tree/z-many").unwrap();
-        let limit = cx.update(|_, app| {
-            library
-                .read(app)
-                .outline
-                .read(app)
-                .file_scroll
-                .bounds()
-                .bottom()
-        }) - large_folder.bottom();
+        let limit = cx.update(|_, app| library.read(app).file_tree_scroll(app).bounds.bottom())
+            - large_folder.bottom();
         assert!(limit > px(0.));
         cx.simulate_click(large_folder.center(), Modifiers::none());
         cx.refresh().unwrap();
         advance(cx, LAYOUT_DURATION / 2);
-        let animated_height = cx
-            .debug_bounds("folder-children/z-many")
-            .unwrap()
-            .size
-            .height;
+        // The flattened list has no per-folder container: the
+        // animation extent is where the following row sits.
+        let animated_height =
+            cx.debug_bounds("tree/main.tex").unwrap().top() - large_folder.bottom();
         assert!(animated_height > px(0.) && animated_height < limit);
         advance(cx, LAYOUT_DURATION);
-        let intrinsic_height = cx
-            .debug_bounds("folder-children/z-many")
-            .unwrap()
-            .size
-            .height;
+        let intrinsic_height =
+            cx.update(|_, app| library.read(app).file_tree_scroll(app).max_offset.y);
         assert!(intrinsic_height > limit * 3.);
         cx.update(|_, app| {
-            assert!(
-                library
-                    .read(app)
-                    .outline
-                    .read(app)
-                    .file_scroll
-                    .max_offset()
-                    .y
-                    > limit * 2.
-            );
+            assert!(library.read(app).file_tree_scroll(app).max_offset.y > limit * 2.);
             app.set_reduce_motion(true);
         });
         cx.simulate_click(large_folder.center(), Modifiers::none());
         cx.refresh().unwrap();
-        assert!(cx.debug_bounds("folder-children/z-many").is_none());
+        assert!(cx.debug_bounds("tree/z-many/000.tex").is_none());
     }
 }

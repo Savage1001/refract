@@ -110,8 +110,10 @@ use file_move_view::{EntryMenu, EntryMoveDraft};
 use file_search_view::{FileSearch, RefractAssets};
 use file_thumbnails::FileThumbnails;
 use file_trash_view::DeletedFilesDialog;
+use file_tree_view::FileTreePane;
 pub(crate) use file_tree_view::{
-    FileDropZone, FileTreeDrag, collect_expanded_folders, file_tree_row_height, folder_children,
+    FileDropZone, FileTreeDrag, FileTreeScroll, collect_expanded_folders,
+    expanded_folders_fingerprint, file_tree_row_height, folder_children, folder_contains_focused,
     preferred_source, visible_folder_extent,
 };
 pub(crate) use library_list_view::{PROJECT_ACTIONS_GAP, PROJECT_DATE_WIDTH};
@@ -271,7 +273,13 @@ struct Selection {
     project: Project,
     project_directory: PathBuf,
     tree: Option<io::Result<Vec<ProjectEntry>>>,
+    /// Bumped by every `set_tree`, so the file-tree pane can recompute
+    /// its flattened rows only when the tree actually changed.
+    tree_revision: u64,
     file_thumbnails: FileThumbnails,
+    /// The sidebar file tree as its own entity (see `OutlinePane`):
+    /// rendered as a cached child, so unrelated Library updates skip it.
+    file_tree: Entity<FileTreePane>,
 
     expanded_folders: HashSet<ProjectFilePath>,
     tree_root_names: Rc<[String]>,
@@ -327,6 +335,7 @@ impl Selection {
         self.sidebar_disclosure
             .tree_changed(tree.as_deref().unwrap_or_default());
         self.tree = Some(tree);
+        self.tree_revision = self.tree_revision.wrapping_add(1);
         self.refresh_tree_name_cache();
         if let Some(motion) = &mut self.file_drag {
             motion.rearm_rows();
@@ -677,7 +686,12 @@ impl Library {
             project: project.clone(),
             project_directory: self.projects_dir.join(&project.id),
             tree: None,
+            tree_revision: 0,
             file_thumbnails: FileThumbnails::default(),
+            file_tree: {
+                let owner = cx.weak_entity();
+                cx.new(move |cx| FileTreePane::new(owner, cx))
+            },
 
             expanded_folders: HashSet::new(),
             tree_root_names: Rc::default(),
@@ -1079,10 +1093,10 @@ impl Library {
         }
         let shared = SharedString::from(path);
         let focus = selection.sidebar_disclosure.folder_focus(&shared, cx);
-        if !expanded && focus.children.contains_focused(window, cx) {
+        if !expanded && folder_contains_focused(selection, path, window, cx) {
             window.focus(&focus.trigger, cx);
         }
-        let scroll_bounds = self.outline.read(cx).file_scroll.bounds();
+        let scroll_bounds = selection.file_tree.read(cx).scroll_snapshot().bounds;
         let limit = (scroll_bounds.bottom() - row_bottom).max(px(0.));
         let extent = if row_bottom > scroll_bounds.top()
             && let Some(Ok(entries)) = &selection.tree

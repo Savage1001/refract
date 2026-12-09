@@ -20,6 +20,10 @@ pub(super) struct FileThumbnails {
     entries: HashMap<ProjectFilePath, Thumbnail>,
     dirty: bool,
     scan: Option<Task<()>>,
+    /// Bumped whenever the cached entries change, so the file-tree pane
+    /// can tell (cheaply, from its parent render) that a thumbnail
+    /// arrived or was dropped without scanning the tree.
+    revision: u64,
 }
 
 struct Thumbnail {
@@ -31,6 +35,11 @@ impl FileThumbnails {
     pub(super) fn tree_changed(&mut self) {
         self.scan = None;
         self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(super) fn get(&self, entry: &ProjectEntry) -> Option<&Arc<RenderImage>> {
@@ -40,8 +49,20 @@ impl FileThumbnails {
             .flatten()
     }
 
+    pub(super) fn get_by_stamp(
+        &self,
+        path: &ProjectFilePath,
+        stamp: Option<ThumbnailStamp>,
+    ) -> Option<Arc<RenderImage>> {
+        let thumbnail = self.entries.get(path)?;
+        (Some(thumbnail.stamp) == stamp)
+            .then_some(())
+            .and_then(|()| thumbnail.image.clone())
+    }
+
     pub(super) fn clear(&mut self, window: &mut Window) {
         self.scan = None;
+        self.revision = self.revision.wrapping_add(1);
         for thumbnail in self.entries.drain().map(|(_, thumbnail)| thumbnail) {
             if let Some(image) = thumbnail.image {
                 let _ = window.drop_image(image);
@@ -79,6 +100,7 @@ impl Library {
             }
             keep
         });
+        thumbnails.revision = thumbnails.revision.wrapping_add(1);
         requests.retain(|(path, _)| !thumbnails.entries.contains_key(path));
         if requests.is_empty() {
             return;
@@ -135,6 +157,7 @@ impl Library {
                             let ready =
                                 batch.iter().any(|(_, thumbnail)| thumbnail.image.is_some());
                             thumbnails.entries.extend(batch);
+                            thumbnails.revision = thumbnails.revision.wrapping_add(1);
                             if ready {
                                 cx.notify();
                             }
