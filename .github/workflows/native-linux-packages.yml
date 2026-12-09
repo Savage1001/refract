@@ -111,6 +111,13 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
+      - name: Cache downloaded apt and pacman packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pkg-cache
+          key: ${{ matrix.distro }}-pkg-cache-${{ hashFiles('scripts/native-linux/**') }}
+          restore-keys: |
+            ${{ matrix.distro }}-pkg-cache-
       - name: Resolve the previous published stable release
         if: ${{ !inputs.release-ref || inputs.full-lifecycle }}
         id: previous
@@ -164,11 +171,21 @@ jobs:
           if [[ "$FULL_LIFECYCLE" == true ]]; then
             previous=(-v "$RUNNER_TEMP/refract-previous:/previous:ro")
           fi
-          docker run --rm --init -i -e PACKAGE_MANAGER -e PREVIOUS_VERSION -e FULL_LIFECYCLE "${apt_tls[@]}" "${previous[@]}" \
+          package_cache=()
+          mkdir -p "$RUNNER_TEMP/pkg-cache"
+          if [[ "$PACKAGE_MANAGER" = apt ]]; then
+            package_cache=(-v "$RUNNER_TEMP/pkg-cache:/var/cache/apt/archives")
+          else
+            package_cache=(-v "$RUNNER_TEMP/pkg-cache:/var/cache/pacman/pkg")
+          fi
+          docker run --rm --init -i -e PACKAGE_MANAGER -e PREVIOUS_VERSION -e FULL_LIFECYCLE "${apt_tls[@]}" "${previous[@]}" "${package_cache[@]}" \
             -v "$RUNNER_TEMP/refract-native-linux-packages:/packages:ro" \
             -v "$PWD/test/fixtures:/fixtures:ro" "$IMAGE" bash -euxo pipefail -s <<'LINUX'
           export DEBIAN_FRONTEND=noninteractive
           if [[ "$PACKAGE_MANAGER" = apt ]]; then
+            # Keep downloaded .debs in the bind-mounted cache for the next run.
+            rm -f /etc/apt/apt.conf.d/docker-clean
+            mkdir -p /var/cache/apt/archives/partial
             if [[ -f /ci-ca-certificates.crt ]]; then
               # Use Ubuntu's Azure mirror over TLS. Keep the image's suites and archive keyring.
               sed -i -E 's~http://(archive|security)[.]ubuntu[.]com/ubuntu~https://azure.archive.ubuntu.com/ubuntu~g' \
@@ -325,6 +342,12 @@ jobs:
           upgraded_source=$(sha256sum < "$profile/projects/2b98e215-1a9f-4f24-972b-000000000000/main.tex")
           test "$upgraded_source" = "$fixture_source"
           LINUX
+      - name: Make downloaded packages readable for the cache
+        if: always()
+        run: |
+          if [[ -d "$RUNNER_TEMP/pkg-cache" ]]; then
+            sudo chmod -R a+rX "$RUNNER_TEMP/pkg-cache"
+          fi
 
   release-assets:
     if: inputs.release-ref != ''
