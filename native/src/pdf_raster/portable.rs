@@ -13,11 +13,12 @@ use hayro::{
 };
 use std::{
     any::Any,
+    collections::VecDeque,
     io,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -30,22 +31,71 @@ pub struct Page {
     pub rgba: Vec<u8>,
 }
 
-/// Number of dedicated portable-render workers. Each owns one parsed
-/// document and its render cache, so concurrent page renders spread over
-/// the workers and stay warm once a worker has opened the document.
-const WORKER_COUNT: usize = 2;
+/// Number of dedicated portable-render workers, scaled to the machine
+/// (2..=4). The preview schedules background renders with the same bound
+/// (see `max_concurrent_page_renders` in `pdf_view.rs`), so every
+/// in-flight render has a worker without oversubscribing the machine.
+/// Each worker owns one parsed document and its render cache at a time.
+fn worker_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2)
+    })
+}
 
 /// Bumped every time the viewport supersedes its document. Jobs carry the
-/// generation from dispatch time; a worker that receives an older
-/// generation renders it through a scoped parse instead of caching it.
+/// generation from dispatch time; workers drop their cached document once
+/// the global generation moves past the one they cached under. A stale
+/// render is aborted outright, while stale sizes/parsed reads still run
+/// through a scoped parse instead of caching anything.
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-static WORKERS: OnceLock<Mutex<Vec<mpsc::Sender<Job>>>> = OnceLock::new();
-static NEXT_WORKER: AtomicUsize = AtomicUsize::new(0);
+/// The shared work queue every job is dispatched onto. Any idle worker
+/// pulls the next job, so a slow page on one worker never blocks jobs
+/// queued behind it for the others (no round-robin head-of-line blocking).
+struct SharedQueue {
+    state: Mutex<QueueState>,
+    available: Condvar,
+}
+
+struct QueueState {
+    jobs: VecDeque<Job>,
+    alive_workers: usize,
+}
+
+impl SharedQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                jobs: VecDeque::new(),
+                alive_workers: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+}
+
+static WORK_QUEUE: OnceLock<Arc<SharedQueue>> = OnceLock::new();
+
+/// Decrements the shared queue's live-worker count when a worker exits
+/// (including by panicking out of its loop), so the next dispatch spawns
+/// a replacement and the pool returns to `worker_count()`.
+struct WorkerGuard(Arc<SharedQueue>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut state = locked(&self.0.state);
+        state.alive_workers = state.alive_workers.saturating_sub(1);
+    }
+}
 
 /// A borrowed-document read running on a worker: takes the parsed `Pdf`
-/// and returns its result type-erased for the reply channel.
-type BorrowedPdfJob = Box<dyn FnOnce(&Pdf) -> Result<Box<dyn Any + Send>, io::Error> + Send>;
+/// and the page sizes the worker already computed for it, and returns its
+/// result type-erased for the reply channel.
+type BorrowedPdfJob =
+    Box<dyn FnOnce(&Pdf, &[PageSize]) -> Result<Box<dyn Any + Send>, io::Error> + Send>;
 
 enum Job {
     Sizes {
@@ -57,6 +107,10 @@ enum Job {
         document: RetainedPdf,
         generation: u64,
         request: PageRequest,
+        /// Viewport renders opt into superseded-render abortion; renders
+        /// for unrelated callers (thumbnails, asset previews) must not be
+        /// cancelled by the preview's generation bumps, so they stay false.
+        abort_if_superseded: bool,
         reply: mpsc::Sender<io::Result<Page>>,
     },
     Parsed {
@@ -64,9 +118,6 @@ enum Job {
         generation: u64,
         use_pdf: BorrowedPdfJob,
         reply: mpsc::Sender<Result<Box<dyn Any + Send>, io::Error>>,
-    },
-    Forget {
-        generation: u64,
     },
 }
 
@@ -95,16 +146,24 @@ impl Action {
     }
 }
 
-/// Drop every cached portable document on every worker right away. The
-/// preview calls this when a new PDF revision replaces the current one, so
-/// superseded snapshots and render caches are not held by idle workers.
+/// Supersede every cached portable document. The preview calls this when
+/// a new PDF revision replaces the current one. The generation is bumped
+/// under the queue lock and every worker is woken, so idle workers drop
+/// their cached document right away instead of holding the superseded
+/// parse until their next job; busy workers observe it before their next
+/// job. No per-worker forget message has to chase them.
 pub fn forget_cached_documents() {
-    let generation = CACHE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Some(workers) = WORKERS.get() {
-        for sender in locked(workers).iter() {
-            let _ = sender.send(Job::Forget { generation });
-        }
-    }
+    // Always go through `shared_queue()` (which only allocates the queue,
+    // starting no workers) instead of skipping the notification when the
+    // queue does not exist yet: a concurrent first dispatch could
+    // otherwise initialize the queue, cache a document, and put its
+    // worker to sleep before an un-notified bump. Holding the lock while
+    // bumping closes the lost-wakeup window for workers that do exist.
+    let queue = shared_queue();
+    let state = locked(&queue.state);
+    CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    drop(state);
+    queue.available.notify_all();
 }
 
 /// Lock without cascading a poisoned lock into the next PDF operation; these
@@ -138,8 +197,12 @@ impl PortablePdfDocument {
         check_page_count(self.sizes.clone())
     }
 
+    /// Render one page through this preview-bound handle. A render
+    /// superseded while queued (the preview moved to a new revision)
+    /// aborts with `Interrupted` instead of spending a worker on a page
+    /// nobody will show.
     pub fn render(&self, request: PageRequest) -> io::Result<Page> {
-        dispatch_render(&self.document, request)
+        dispatch_render(&self.document, request, true)
     }
 
     /// Borrow the parsed document on a worker thread. This is the reusable
@@ -166,8 +229,22 @@ pub fn read_retained_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSi
     check_page_count(dispatch_sizes(document)?)
 }
 
+/// Render one page for a caller whose result must survive the preview
+/// superseding its document (project thumbnails, asset previews): a
+/// queued render still executes through a scoped parse when its
+/// generation is stale, and only the cache check observes generations.
 pub fn render_retained(document: &RetainedPdf, request: PageRequest) -> io::Result<Page> {
-    dispatch_render(document, request)
+    dispatch_render(document, request, false)
+}
+
+/// Render one page for the preview viewport: if the render is superseded
+/// while queued, abort it with `Interrupted` rather than rasterizing a
+/// page the viewport has already moved past.
+pub fn render_retained_cancellable(
+    document: &RetainedPdf,
+    request: PageRequest,
+) -> io::Result<Page> {
+    dispatch_render(document, request, true)
 }
 
 /// Page sizes and links from the one cached parse of the document.
@@ -176,11 +253,13 @@ pub fn render_retained(document: &RetainedPdf, request: PageRequest) -> io::Resu
 pub fn read_retained_document(
     document: &RetainedPdf,
 ) -> io::Result<(Vec<PageSize>, Vec<Vec<super::links::PdfLink>>)> {
-    let sizes = read_retained_page_sizes(document)?;
-    let links = with_parsed_document(document, |pdf| {
-        Ok(super::links::document_links_from_pdf(pdf))
-    })?;
-    Ok((sizes, links))
+    dispatch_borrowed(document, current_generation(), |pdf, sizes| {
+        // Reuse the sizes the worker computed when it parsed the
+        // document, and refuse oversized documents before walking
+        // their links.
+        let sizes = check_page_count(sizes.to_vec())?;
+        Ok((sizes, super::links::document_links_from_pdf(pdf)))
+    })
 }
 
 /// Text of one page from the one cached parse of the document.
@@ -234,12 +313,17 @@ fn dispatch_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Couldn’t open PDF."))?
 }
 
-fn dispatch_render(document: &RetainedPdf, request: PageRequest) -> io::Result<Page> {
+fn dispatch_render(
+    document: &RetainedPdf,
+    request: PageRequest,
+    abort_if_superseded: bool,
+) -> io::Result<Page> {
     let (reply, result) = mpsc::channel();
     dispatch(Job::Render {
         document: clone_retained(document),
         generation: current_generation(),
         request,
+        abort_if_superseded,
         reply,
     })?;
     result
@@ -252,8 +336,16 @@ fn dispatch_with_pdf_at<T: Send + 'static>(
     generation: u64,
     use_pdf: impl FnOnce(&Pdf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    dispatch_borrowed(document, generation, move |pdf, _sizes| use_pdf(pdf))
+}
+
+fn dispatch_borrowed<T: Send + 'static>(
+    document: &RetainedPdf,
+    generation: u64,
+    use_pdf: impl FnOnce(&Pdf, &[PageSize]) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let use_pdf: BorrowedPdfJob =
-        Box::new(move |pdf| Ok(Box::new(use_pdf(pdf)) as Box<dyn Any + Send>));
+        Box::new(move |pdf, sizes| Ok(Box::new(use_pdf(pdf, sizes)) as Box<dyn Any + Send>));
     let (reply, result) = mpsc::channel();
     dispatch(Job::Parsed {
         document: clone_retained(document),
@@ -271,67 +363,111 @@ fn dispatch_with_pdf_at<T: Send + 'static>(
 }
 
 fn dispatch(job: Job) -> io::Result<()> {
-    let senders = worker_senders()?;
-    let index = NEXT_WORKER.fetch_add(1, Ordering::SeqCst) % senders.len();
-    match senders[index].send(job) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // The worker stopped (its reply channel is gone with it); swap
-            // in a replacement and retry this job once on it.
-            let replacement = spawn_worker()?;
-            let workers = WORKERS.get().expect("workers were just initialized");
-            locked(workers)[index] = replacement.clone();
-            replacement
-                .send(error.0)
-                .map_err(|_| io::Error::other("The portable PDF worker stopped unexpectedly."))
+    let queue = ensure_workers()?;
+    {
+        let mut state = locked(&queue.state);
+        state.jobs.push_back(job);
+    }
+    queue.available.notify_one();
+    Ok(())
+}
+
+fn shared_queue() -> Arc<SharedQueue> {
+    WORK_QUEUE
+        .get_or_init(|| Arc::new(SharedQueue::new()))
+        .clone()
+}
+
+/// Top the pool back up to `worker_count()` live workers (replacing any
+/// that stopped) and return the shared queue to dispatch onto. The queue
+/// lock is held for the whole top-up, so concurrent dispatches serialize
+/// here instead of enqueueing against slots that are merely reserved:
+/// `alive_workers` only counts threads that were actually spawned. New
+/// workers block on the queue lock until the top-up releases it.
+fn ensure_workers() -> io::Result<Arc<SharedQueue>> {
+    let queue = shared_queue();
+    let mut state = locked(&queue.state);
+    while state.alive_workers < worker_count() {
+        let worker_queue = queue.clone();
+        match thread::Builder::new()
+            .name("refract-portable-pdf".into())
+            .spawn(move || run_worker(worker_queue))
+        {
+            Ok(_) => state.alive_workers += 1,
+            Err(error) => return Err(io::Error::other(error)),
         }
     }
+    drop(state);
+    Ok(queue)
 }
 
-fn worker_senders() -> io::Result<Vec<mpsc::Sender<Job>>> {
-    let workers = WORKERS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = locked(workers);
-    while guard.len() < WORKER_COUNT {
-        guard.push(spawn_worker()?);
-    }
-    Ok(guard.clone())
-}
-
-fn spawn_worker() -> io::Result<mpsc::Sender<Job>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::Builder::new()
-        .name("refract-portable-pdf".into())
-        .spawn(move || run_worker(receiver))
-        .map_err(io::Error::other)?;
-    Ok(sender)
+#[cfg(test)]
+fn live_worker_count() -> usize {
+    locked(&shared_queue().state).alive_workers
 }
 
 /// The worker loop. It owns the parsed document, its `RenderCache`, and its
 /// rasterizer `Resources` as locals for as long as it handles jobs for that
 /// document, which is what lets hayro's borrowed cache lifetimes stay sound
 /// without the cache ever leaving this thread. A job for a different
-/// document (or a `Forget`) drops the cache before the PDF it references.
-fn run_worker(receiver: mpsc::Receiver<Job>) {
+/// document drops the cache before the PDF it references, and so does the
+/// generation check before each job.
+fn run_worker(queue: Arc<SharedQueue>) {
+    let _guard = WorkerGuard(queue.clone());
     let mut resources = Resources::new();
     let mut generation = 0u64;
     let mut anchor: Option<DocumentAnchor> = None;
     let mut pdf: Option<Pdf> = None;
     let mut cache: Option<RenderCache> = None;
     let mut sizes: Vec<PageSize> = Vec::new();
-    while let Ok(job) = receiver.recv() {
-        let (document, job_generation, panic_message, action) = match job {
-            Job::Forget {
-                generation: forgotten,
-            } => {
-                if forgotten > generation {
-                    generation = forgotten;
+    loop {
+        // Drop the cached document if the global generation moved past
+        // the one it was cached under while this worker was busy or idle.
+        // `forget_cached_documents` wakes idle workers so this runs even
+        // when no further job arrives.
+        let global_generation = CACHE_GENERATION.load(Ordering::Acquire);
+        if global_generation > generation {
+            generation = global_generation;
+            cache = None;
+            pdf = None;
+            anchor = None;
+            sizes.clear();
+        }
+        // Pull the next job off the shared queue; any idle worker wakes
+        // for work instead of sitting behind another worker's queue. The
+        // generation is re-checked before every wait, so a forget that
+        // lands while the queue is empty breaks out with no job and the
+        // loop above releases the cache.
+        let job = {
+            let mut state = locked(&queue.state);
+            loop {
+                if let Some(job) = state.jobs.pop_front() {
+                    break Some(job);
                 }
-                cache = None;
-                pdf = None;
-                anchor = None;
-                sizes.clear();
-                continue;
+                if CACHE_GENERATION.load(Ordering::Acquire) > generation {
+                    break None;
+                }
+                state = queue
+                    .available
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
+        };
+        let Some(job) = job else {
+            continue;
+        };
+        // Before handling the job, drop the cached document if the global
+        // generation moved past the one it was cached under after the
+        // dequeue above.
+        let global_generation = CACHE_GENERATION.load(Ordering::Acquire);
+        if global_generation > generation {
+            generation = global_generation;
+            cache = None;
+            pdf = None;
+            anchor = None;
+            sizes.clear();
+        }
+        let (document, job_generation, panic_message, abort_if_superseded, action) = match job {
             Job::Sizes {
                 document,
                 generation: job_generation,
@@ -340,17 +476,20 @@ fn run_worker(receiver: mpsc::Receiver<Job>) {
                 document,
                 job_generation,
                 "Couldn’t open PDF.",
+                false,
                 Action::Sizes(reply),
             ),
             Job::Render {
                 document,
                 generation: job_generation,
                 request,
+                abort_if_superseded,
                 reply,
             } => (
                 document,
                 job_generation,
                 "Couldn’t render this PDF page.",
+                abort_if_superseded,
                 Action::Render(request, reply),
             ),
             Job::Parsed {
@@ -362,9 +501,22 @@ fn run_worker(receiver: mpsc::Receiver<Job>) {
                 document,
                 job_generation,
                 "Couldn’t open PDF.",
+                false,
                 Action::Parsed(use_pdf, reply),
             ),
         };
+        // A render superseded while queued is not worth opening, parsing,
+        // and rasterizing: abort it immediately and let the caller drop
+        // it. Only viewport renders opt in; every other job (including
+        // thumbnail and asset renders) answers below through the scoped
+        // or cached path regardless of generation.
+        if abort_if_superseded
+            && matches!(&action, Action::Render(..))
+            && job_generation < generation.max(CACHE_GENERATION.load(Ordering::Acquire))
+        {
+            action.reply_err(io::Error::new(io::ErrorKind::Interrupted, "superseded"));
+            continue;
+        }
         // The mapped or buffered input is immutable. Parser state is local
         // to the worker; hayro calls below catch their own panics, and a
         // panicking render resets the render cache afterwards.
@@ -476,7 +628,7 @@ fn run_action<'a>(
         Action::Parsed(use_pdf, reply) => {
             // The mapped or buffered input is immutable. Parser state is
             // local to the operation.
-            let result = std::panic::catch_unwind(AssertUnwindSafe(|| use_pdf(pdf)));
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| use_pdf(pdf, sizes)));
             match result {
                 Ok(result) => {
                     let _ = reply.send(result);
@@ -519,7 +671,48 @@ impl DocumentAnchor {
     }
 }
 
+/// Test-only count of document parses, keyed by a hash of the retained
+/// snapshot, so tests can prove a read parsed its document once (or, for
+/// an aborted superseded render, not at all) without other tests' parses
+/// polluting the count.
+#[cfg(test)]
+static PARSE_COUNT: OnceLock<Mutex<std::collections::HashMap<u64, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+fn parse_counts() -> &'static Mutex<std::collections::HashMap<u64, usize>> {
+    PARSE_COUNT.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn parse_count_key(document: &RetainedPdf) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match document {
+        RetainedPdf::Bytes(bytes) => bytes.as_slice().hash(&mut hasher),
+        RetainedPdf::File(file) => (Arc::as_ptr(file) as usize).hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+fn record_document_parse(document: &RetainedPdf) {
+    let key = parse_count_key(document);
+    *locked(parse_counts()).entry(key).or_insert(0) += 1;
+}
+
+#[cfg(not(test))]
+fn record_document_parse(_document: &RetainedPdf) {}
+
+#[cfg(test)]
+fn parse_count(document: &RetainedPdf) -> usize {
+    locked(parse_counts())
+        .get(&parse_count_key(document))
+        .copied()
+        .unwrap_or(0)
+}
+
 fn open_document(document: &RetainedPdf, panic_message: &'static str) -> io::Result<Pdf> {
+    record_document_parse(document);
     // The mapped or buffered input is immutable. Parser state is local to the operation.
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         let data = document.pdf_data()?;
@@ -614,12 +807,14 @@ mod tests {
     use crate::tex::disk_pdf_fixture;
     use std::sync::Arc;
 
-    /// Serializes the tests that bump the shared cache generation, so their
-    /// generation assertions cannot race each other.
-    static FORGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Serializes every test that uses the shared worker pool. Superseded
+    /// renders now abort based on the global cache generation, so a test
+    /// bumping that generation (or dispatching renders another test then
+    /// supersedes) must not interleave with the others.
+    static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn forget_test_lock() -> MutexGuard<'static, ()> {
-        locked(&FORGET_TEST_LOCK)
+    fn pool_test_lock() -> MutexGuard<'static, ()> {
+        locked(&POOL_TEST_LOCK)
     }
 
     fn fixture() -> Arc<Vec<u8>> {
@@ -658,6 +853,7 @@ mod tests {
 
     #[test]
     fn renders_the_requested_page_with_crop_and_rotation() {
+        let _guard = pool_test_lock();
         let pdf = fixture();
         let disk = disk_pdf_fixture(pdf.as_slice()).unwrap();
         let sizes = read_retained_page_sizes(&disk).unwrap();
@@ -686,6 +882,7 @@ mod tests {
 
     #[test]
     fn cached_document_renders_multiple_pages_identically() {
+        let _guard = pool_test_lock();
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<PortablePdfDocument>();
 
@@ -721,7 +918,7 @@ mod tests {
 
     #[test]
     fn retained_rendering_reuses_then_forgets_the_cached_document() {
-        let _guard = forget_test_lock();
+        let _guard = pool_test_lock();
         let retained = RetainedPdf::Bytes(fixture());
         let first = render_retained(&retained, PageRequest::project_file(0)).unwrap();
         let second = render_retained(&retained, PageRequest::project_file(1)).unwrap();
@@ -742,7 +939,7 @@ mod tests {
 
     #[test]
     fn superseded_lookup_renders_uncached_without_disturbing_the_cache() {
-        let _guard = forget_test_lock();
+        let _guard = pool_test_lock();
         forget_cached_documents();
         let stale_generation = CACHE_GENERATION.load(Ordering::SeqCst);
         let newer = RetainedPdf::Bytes(fixture_with_fill("0 0 1 rg"));
@@ -767,6 +964,7 @@ mod tests {
 
     #[test]
     fn concurrent_renders_and_reads_stay_correct() {
+        let _guard = pool_test_lock();
         let red = RetainedPdf::Bytes(fixture());
         let blue = RetainedPdf::Bytes(fixture_with_fill("0 0 1 rg"));
         let expected_red = [
@@ -810,12 +1008,16 @@ mod tests {
 
     #[test]
     fn worker_pool_is_bounded() {
+        let _guard = pool_test_lock();
         render_retained(&RetainedPdf::Bytes(fixture()), PageRequest::project_file(0)).unwrap();
-        assert_eq!(worker_senders().unwrap().len(), WORKER_COUNT);
+        ensure_workers().unwrap();
+        assert_eq!(live_worker_count(), worker_count());
+        assert!((2..=4).contains(&worker_count()));
     }
 
     #[test]
     fn cached_document_rejects_invalid_pdfs_without_panicking() {
+        let _guard = pool_test_lock();
         let valid = fixture();
         let mut truncated = (*valid).clone();
         truncated.truncate(valid.len() / 2);
@@ -855,9 +1057,136 @@ mod tests {
         assert!(document.render(PageRequest::project_file(0)).is_err());
     }
 
+    #[cfg(feature = "pdf-links")]
+    #[test]
+    fn read_retained_document_parses_the_document_once() {
+        let _guard = pool_test_lock();
+        forget_cached_documents();
+        let retained = RetainedPdf::Bytes(fixture());
+        let parses_before = parse_count(&retained);
+        let (sizes, links) = read_retained_document(&retained).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(links.len(), 2);
+        // Sizes and links come from one borrowed-document call, so a cold
+        // load parses the document exactly once instead of once per read.
+        assert_eq!(parse_count(&retained), parses_before + 1);
+    }
+
+    #[test]
+    fn superseded_render_is_aborted_without_parsing() {
+        let _guard = pool_test_lock();
+        forget_cached_documents();
+        let stale_generation = CACHE_GENERATION.load(Ordering::SeqCst);
+        render_retained(
+            &RetainedPdf::Bytes(fixture_with_fill("0 0 1 rg")),
+            PageRequest::project_file(0),
+        )
+        .unwrap();
+        forget_cached_documents();
+
+        // An unparseable document proves the point: a superseded render
+        // is aborted before the worker even tries to open it.
+        let stale = RetainedPdf::Bytes(Arc::new(b"not a pdf superseded render probe".to_vec()));
+        let parses_before = parse_count(&stale);
+        let (reply, result) = mpsc::channel();
+        dispatch(Job::Render {
+            document: clone_retained(&stale),
+            generation: stale_generation,
+            request: PageRequest::project_file(0),
+            abort_if_superseded: true,
+            reply,
+        })
+        .unwrap();
+        let result = result.recv().unwrap();
+        assert!(result.is_err(), "superseded render must not succeed");
+        let error = result.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(error.to_string(), "superseded");
+        assert_eq!(parse_count(&stale), parses_before);
+    }
+
+    #[test]
+    fn stale_render_that_did_not_opt_in_still_renders() {
+        let _guard = pool_test_lock();
+        forget_cached_documents();
+        let stale_generation = CACHE_GENERATION.load(Ordering::SeqCst);
+        let retained = RetainedPdf::Bytes(fixture());
+        let expected = render_retained(&retained, PageRequest::project_file(0)).unwrap();
+        forget_cached_documents();
+
+        // Thumbnail/asset renders never opt into abortion: even with a
+        // stale generation they execute (through a scoped parse) and
+        // return the page, so a preview forget cannot fail them.
+        let (reply, result) = mpsc::channel();
+        dispatch(Job::Render {
+            document: clone_retained(&retained),
+            generation: stale_generation,
+            request: PageRequest::project_file(0),
+            abort_if_superseded: false,
+            reply,
+        })
+        .unwrap();
+        let page = result.recv().unwrap().unwrap();
+        assert_same_page(&page, &expected);
+    }
+
+    #[test]
+    fn forget_releases_the_cached_document_on_idle_workers() {
+        let _guard = pool_test_lock();
+        let bytes = fixture_with_fill("0.25 0.75 0 rg");
+        read_retained_page_sizes(&RetainedPdf::Bytes(bytes.clone())).unwrap();
+        // The worker that parsed the document keeps an anchor clone of
+        // the retained bytes alive in its cache.
+        assert!(
+            Arc::strong_count(&bytes) > 1,
+            "worker cache should retain the parsed document"
+        );
+
+        forget_cached_documents();
+
+        // No further job is dispatched: the forget wakes idle workers,
+        // which drop their cache and with it the anchor clone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&bytes) > 1 && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            Arc::strong_count(&bytes),
+            1,
+            "idle workers must release the cached document on forget"
+        );
+    }
+
+    #[test]
+    fn worker_recovers_after_a_panicking_borrowed_read() {
+        let _guard = pool_test_lock();
+        let retained = RetainedPdf::Bytes(fixture());
+        let expected = render_retained(&retained, PageRequest::project_file(0)).unwrap();
+
+        let result: io::Result<usize> =
+            with_parsed_document(&retained, |_pdf| panic!("borrowed read boom"));
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // The panicking read neither kills its worker nor corrupts its
+        // cache: the same pixels render afterwards, borrowed reads work
+        // again, and the pool is still topped up to its bound.
+        assert_same_page(
+            &render_retained(&retained, PageRequest::project_file(0)).unwrap(),
+            &expected,
+        );
+        assert_eq!(
+            with_parsed_document(&retained, |pdf| Ok(pdf.pages().len())).unwrap(),
+            2
+        );
+        ensure_workers().unwrap();
+        assert_eq!(live_worker_count(), worker_count());
+    }
+
     #[cfg(all(feature = "pdf-links", feature = "pdf-text"))]
     #[test]
     fn cached_document_is_shared_across_metadata_text_and_render() {
+        let _guard = pool_test_lock();
         let retained = RetainedPdf::Bytes(fixture());
 
         // Metadata, text, and rendering all resolve through the cached
