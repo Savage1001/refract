@@ -518,6 +518,15 @@ impl Library {
         if self.preparing_exit() {
             return;
         }
+        // A warm Codex process is bound to the connection mode and account
+        // identity it was spawned with; changing either (or signing out)
+        // tears it down now instead of at the next turn or idle expiry.
+        if matches!(
+            action,
+            AccountAction::SignOut | AccountAction::SignIn { .. } | AccountAction::Select(_)
+        ) {
+            self.invalidate_warm_process();
+        }
         let account = &mut self.settings.account;
         if account.work.is_some() {
             return;

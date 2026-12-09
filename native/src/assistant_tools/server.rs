@@ -6,7 +6,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -19,33 +19,43 @@ const MAX_HEADERS: usize = 16 * 1024;
 const MAX_BODY: usize = 6 * MAX_BYTES;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
+struct ToolTurnState {
+    tools: Option<AssistantTools>,
+    authorization: Option<Zeroizing<String>>,
+}
+
+/// Loopback MCP tool server that stays bound across turns of one warm
+/// project session. Between turns it holds no tools and no credential, so
+/// every request is rejected; [`Self::begin_turn`] atomically installs the
+/// next turn's tools with a freshly minted token.
 pub struct AssistantToolServer {
     address: SocketAddr,
     url: String,
-    token: Zeroizing<String>,
+    state: Arc<Mutex<ToolTurnState>>,
+    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     stop: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<Project>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn lock_state(state: &Arc<Mutex<ToolTurnState>>) -> MutexGuard<'_, ToolTurnState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl AssistantToolServer {
-    pub fn start(mut tools: AssistantTools) -> io::Result<Self> {
+    pub fn start() -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
         let host = address.to_string();
         let url = format!("http://{host}/mcp");
-        let mut random = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(&mut *random)
-            .map_err(|_| io::Error::other("Couldn’t create an assistant tool capability"))?;
-        let mut token = String::with_capacity(64);
-        for byte in random.iter() {
-            write!(token, "{byte:02x}").expect("string writes succeed");
-        }
-        let token = Zeroizing::new(token);
-        let authorization = Zeroizing::new(format!("Bearer {}", *token));
+        let state = Arc::new(Mutex::new(ToolTurnState {
+            tools: None,
+            authorization: None,
+        }));
         let stop = Arc::new(AtomicBool::new(false));
+        let worker_state = state.clone();
         let worker_stop = stop.clone();
-        let cancel = tools.cancel.clone();
         let worker = thread::Builder::new()
             .name("refract-assistant-tools".into())
             .spawn(move || {
@@ -59,18 +69,17 @@ impl AssistantToolServer {
                     if stream.set_read_timeout(Some(CONNECTION_TIMEOUT)).is_ok()
                         && stream.set_write_timeout(Some(CONNECTION_TIMEOUT)).is_ok()
                     {
-                        let _ = serve(&mut stream, &host, authorization.as_bytes(), &mut tools);
+                        let _ = serve(&mut stream, &host, &worker_state);
                     }
                 }
-                tools.project
             })?;
         Ok(Self {
             address,
             url,
-            token,
+            state,
+            active_cancel: Arc::new(Mutex::new(None)),
             stop,
-            cancel,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
         })
     }
 
@@ -78,41 +87,144 @@ impl AssistantToolServer {
         &self.url
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    /// Activate one turn: install its tools and a new random capability
+    /// token, replacing (and cancelling) any turn that was somehow still
+    /// active. Returns the token to hand to the provider for this turn.
+    pub fn begin_turn(&self, tools: AssistantTools) -> io::Result<String> {
+        let token = new_token()?;
+        let cancel = tools.cancel.clone();
+        {
+            let mut state = lock_state(&self.state);
+            if let Some(previous) = state.tools.take() {
+                previous.cancel.store(true, Ordering::Release);
+            }
+            state.authorization = Some(Zeroizing::new(format!("Bearer {token}")));
+            state.tools = Some(tools);
+        }
+        *self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel);
+        Ok(token)
     }
 
-    pub fn finish(mut self) -> Option<Project> {
-        self.stop_worker()
+    /// End the active turn: clear its credential and tools so requests
+    /// between turns are rejected, and return the project as the turn left
+    /// it (engine changes included).
+    pub fn end_turn(&self) -> Option<Project> {
+        // Cancel first, through the separate slot, so a tool call still in
+        // flight (holding the state lock) aborts instead of blocking us.
+        self.cancel_active();
+        let tools = {
+            let mut state = lock_state(&self.state);
+            state.authorization = None;
+            state.tools.take()
+        };
+        *self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        tools.map(|tools| tools.project)
     }
 
-    fn stop_worker(&mut self) -> Option<Project> {
-        let worker = self.worker.take()?;
+    pub fn finish(self) -> Option<Project> {
+        self.close();
+        self.end_turn()
+    }
+
+    /// Stop the listener and join the worker. Used when the warm session
+    /// (and its project) is being torn down for good.
+    pub fn close(&self) {
+        self.request_stop();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+
+    /// Stop accepting and cancel any active turn without joining the
+    /// worker, for callers on the UI thread (project switch/close). The
+    /// detached worker exits once its current connection ends.
+    pub fn discard(&self) {
+        self.request_stop();
+        let _ = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
+    fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
-        self.cancel.store(true, Ordering::Release);
+        self.cancel_active();
         let _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(250));
-        worker.join().ok()
+    }
+
+    fn cancel_active(&self) {
+        if let Some(cancel) = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            cancel.store(true, Ordering::Release);
+        }
     }
 }
 
 impl Drop for AssistantToolServer {
     fn drop(&mut self) {
-        self.stop_worker();
+        self.discard();
     }
 }
 
-fn serve(
-    stream: &mut TcpStream,
-    host: &str,
-    authorization: &[u8],
-    tools: &mut AssistantTools,
-) -> io::Result<()> {
-    let request = receive_request(&mut BufReader::new(&mut *stream), host, authorization);
+fn new_token() -> io::Result<String> {
+    let mut random = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut *random)
+        .map_err(|_| io::Error::other("Couldn’t create an assistant tool capability"))?;
+    let mut token = String::with_capacity(64);
+    for byte in random.iter() {
+        write!(token, "{byte:02x}").expect("string writes succeed");
+    }
+    Ok(token)
+}
+
+fn serve(stream: &mut TcpStream, host: &str, state: &Arc<Mutex<ToolTurnState>>) -> io::Result<()> {
+    let authorization = {
+        let state = lock_state(state);
+        state
+            .authorization
+            .as_ref()
+            .map(|authorization| authorization.as_bytes().to_vec())
+    };
+    let Some(authorization) = authorization else {
+        // No turn is active: the credential a warm provider process may
+        // still remember is expired, whatever it presents.
+        return send_response(stream, "403 Forbidden", None);
+    };
+    let request = receive_request(&mut BufReader::new(&mut *stream), host, &authorization);
     match request {
-        Ok(request) => match response(request, tools) {
-            Some(response) => send_response(stream, "200 OK", Some(response)),
-            None => send_response(stream, "202 Accepted", None),
-        },
+        Ok(request) => {
+            let mut state = lock_state(state);
+            // Re-check the credential under the dispatch lock: the turn may
+            // have ended (or rotated to a new token) while this request was
+            // still being parsed, and a stale credential must never reach
+            // the next turn's tools.
+            let authorized = state.authorization.as_ref().is_some_and(|active| {
+                bool::from(active.as_bytes().ct_eq(authorization.as_slice()))
+            });
+            let Some(tools) = state.tools.as_mut().filter(|_| authorized) else {
+                return send_response(stream, "403 Forbidden", None);
+            };
+            match response(request, tools) {
+                Some(response) => send_response(stream, "200 OK", Some(response)),
+                None => send_response(stream, "202 Accepted", None),
+            }
+        }
         Err(failure) => send_response(stream, failure.status(), None),
     }
 }
@@ -511,41 +623,111 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opens a loopback listener for CI"]
-    fn serves_an_authenticated_turn_and_releases_its_listener() {
+    fn rejects_requests_without_an_active_turn() {
         let root = tempfile::tempdir().unwrap();
         let project = create_project(root.path(), "Paper").unwrap();
+        let server = AssistantToolServer::start().unwrap();
+        {
+            let state = lock_state(&server.state);
+            assert!(state.tools.is_none());
+            assert!(state.authorization.is_none());
+        }
         let tools = AssistantTools::new(
             root.path().to_owned(),
             project.clone(),
             ConversationId::default(),
             Arc::new(AtomicBool::new(false)),
         );
-        let server = AssistantToolServer::start(tools).unwrap();
+        let first_token = server.begin_turn(tools).unwrap();
+        {
+            let state = lock_state(&server.state);
+            assert_eq!(
+                state.authorization.as_ref().map(|auth| auth.as_str()),
+                Some(format!("Bearer {first_token}").as_str())
+            );
+        }
+        assert_eq!(server.end_turn().unwrap().id, project.id);
+        {
+            let state = lock_state(&server.state);
+            assert!(state.tools.is_none());
+            assert!(state.authorization.is_none());
+        }
+        let tools = AssistantTools::new(
+            root.path().to_owned(),
+            project,
+            ConversationId::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let second_token = server.begin_turn(tools).unwrap();
+        assert_ne!(first_token, second_token);
+        let state = lock_state(&server.state);
+        assert_eq!(
+            state.authorization.as_ref().map(|auth| auth.as_str()),
+            Some(format!("Bearer {second_token}").as_str())
+        );
+    }
+
+    #[test]
+    #[ignore = "opens a loopback listener for CI"]
+    fn serves_an_authenticated_turn_and_releases_its_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let make_tools = || {
+            AssistantTools::new(
+                root.path().to_owned(),
+                project.clone(),
+                ConversationId::default(),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let server = AssistantToolServer::start().unwrap();
         assert!(server.address.ip().is_loopback());
-        let body =
-            r#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"project_list"}}"#;
-        let mut client = TcpStream::connect(server.address).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(3)))
+        let call = |token: &str| -> String {
+            let body = r#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"project_list"}}"#;
+            let mut client = TcpStream::connect(server.address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                client,
+                "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                server.address,
+                token,
+                body.len(),
+                body,
+            )
             .unwrap();
-        write!(
-            client,
-            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            server.address,
-            server.token(),
-            body.len(),
-            body,
-        ).unwrap();
-        let mut reply = String::new();
-        client.read_to_string(&mut reply).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 200"));
+            let mut reply = String::new();
+            // A rejection closes with unread request bytes; keep whatever
+            // arrived instead of failing on the reset.
+            let _ = client.read_to_string(&mut reply);
+            reply
+        };
+
+        // No turn is active yet: even a well-formed request is rejected.
+        assert!(call("stale-token").starts_with("HTTP/1.1 403"));
+
+        let first_token = server.begin_turn(make_tools()).unwrap();
+        let reply = call(&first_token);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         let (_, reply) = reply.split_once("\r\n\r\n").unwrap();
         let result: Value = serde_json::from_str(reply).unwrap();
         assert_eq!(
             result["result"]["content"][0]["text"],
             r#"{"files":["main.tex"]}"#
         );
+        assert!(call("wrong-token").starts_with("HTTP/1.1 403"));
+
+        // Between turns the previous credential is expired.
+        assert_eq!(server.end_turn().unwrap().id, project.id);
+        assert!(call(&first_token).starts_with("HTTP/1.1 403"));
+
+        // The next turn rotates the token; the old one stays rejected.
+        let second_token = server.begin_turn(make_tools()).unwrap();
+        assert_ne!(first_token, second_token);
+        assert!(call(&first_token).starts_with("HTTP/1.1 403"));
+        assert!(call(&second_token).starts_with("HTTP/1.1 200"));
+
         let address = server.address;
         assert_eq!(server.finish().unwrap().id, project.id);
         assert!(TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_err());

@@ -1,0 +1,478 @@
+use crate::provider_error::ProviderError;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How long a warm provider process may sit idle between turns before the
+/// pool reclaims it.
+pub const WARM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Identity of a warm slot: one live provider process per project and
+/// provider/mode. A turn whose key differs never reuses the stored process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WarmKey {
+    project_root: PathBuf,
+    provider: String,
+}
+
+impl WarmKey {
+    pub fn new(project_root: &Path, provider: impl Into<String>) -> Self {
+        Self {
+            project_root: project_root.to_path_buf(),
+            provider: provider.into(),
+        }
+    }
+}
+
+/// A provider process that can survive between turns. Dropping the session
+/// must terminate its process tree.
+pub trait WarmSession: Send {
+    fn is_alive(&mut self) -> bool {
+        true
+    }
+}
+
+struct WarmEntry<S> {
+    key: WarmKey,
+    session: S,
+    last_used: Instant,
+}
+
+struct PoolInner<S> {
+    entry: Option<WarmEntry<S>>,
+    generation: u64,
+}
+
+/// Project-scoped pool holding at most one warm provider process.
+///
+/// A checked-out session is owned by the running turn. [`Self::invalidate`]
+/// bumps the generation, so a session checked out before an invalidation
+/// (project switch, provider change) is discarded on check-in instead of
+/// resurrecting a stale process. A background reaper drops the stored
+/// process once it has been idle for the configured timeout; checkout
+/// applies the same expiry lazily.
+pub struct WarmAssistantPool<S: WarmSession> {
+    inner: Arc<Mutex<PoolInner<S>>>,
+    idle_timeout: Duration,
+}
+
+impl<S: WarmSession + 'static> WarmAssistantPool<S> {
+    pub fn new(idle_timeout: Duration) -> Self {
+        let inner = Arc::new(Mutex::new(PoolInner {
+            entry: None,
+            generation: 0,
+        }));
+        spawn_reaper(&inner, idle_timeout);
+        Self {
+            inner,
+            idle_timeout,
+        }
+    }
+}
+
+impl<S: WarmSession> WarmAssistantPool<S> {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, PoolInner<S>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock_inner().generation
+    }
+
+    /// Take the stored session when it matches `key`, has not expired, and
+    /// is still alive. A mismatched, expired, or dead entry is dropped.
+    fn checkout(&self, key: &WarmKey) -> Option<(S, u64)> {
+        let mut discarded = None;
+        let checked_out = {
+            let mut inner = self.lock_inner();
+            let generation = inner.generation;
+            match inner.entry.take() {
+                Some(mut entry) => {
+                    let usable = entry.key == *key
+                        && !expired(entry.last_used, self.idle_timeout, Instant::now())
+                        && entry.session.is_alive();
+                    if usable {
+                        Some((entry.session, generation))
+                    } else {
+                        discarded = Some(entry.session);
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        drop(discarded);
+        checked_out
+    }
+
+    fn checkin(&self, key: &WarmKey, session: S, generation: u64) {
+        let mut session = Some(session);
+        {
+            let mut inner = self.lock_inner();
+            if inner.generation == generation
+                && inner.entry.is_none()
+                && session.as_mut().is_some_and(WarmSession::is_alive)
+            {
+                inner.entry = Some(WarmEntry {
+                    key: key.clone(),
+                    session: session.take().expect("checked alive above"),
+                    last_used: Instant::now(),
+                });
+            }
+        }
+        drop(session);
+    }
+
+    /// Tear down the warm process immediately and prevent any session
+    /// currently checked out by a turn from being stored again.
+    pub fn invalidate(&self) {
+        let discarded = {
+            let mut inner = self.lock_inner();
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.entry.take().map(|entry| entry.session)
+        };
+        drop(discarded);
+    }
+
+    /// Drop the stored session when it expired at `now`. Returns whether a
+    /// session was reclaimed.
+    pub fn reap_expired_at(&self, now: Instant) -> bool {
+        let discarded = {
+            let mut inner = self.lock_inner();
+            take_expired(&mut inner, self.idle_timeout, now)
+        };
+        let reclaimed = discarded.is_some();
+        drop(discarded);
+        reclaimed
+    }
+
+    pub fn has_warm_for(&self, key: &WarmKey) -> bool {
+        let inner = self.lock_inner();
+        inner.entry.as_ref().is_some_and(|entry| {
+            entry.key == *key && !expired(entry.last_used, self.idle_timeout, Instant::now())
+        })
+    }
+}
+
+impl<S: WarmSession + 'static> Default for WarmAssistantPool<S> {
+    fn default() -> Self {
+        Self::new(WARM_IDLE_TIMEOUT)
+    }
+}
+
+fn expired(last_used: Instant, idle_timeout: Duration, now: Instant) -> bool {
+    now.saturating_duration_since(last_used) >= idle_timeout
+}
+
+/// Take the stored session out when it has expired at `now`. Shared by the
+/// background reaper and [`WarmAssistantPool::reap_expired_at`].
+fn take_expired<S>(inner: &mut PoolInner<S>, idle_timeout: Duration, now: Instant) -> Option<S> {
+    match &inner.entry {
+        Some(entry) if expired(entry.last_used, idle_timeout, now) => {
+            inner.entry.take().map(|entry| entry.session)
+        }
+        _ => None,
+    }
+}
+
+fn spawn_reaper<S: WarmSession + 'static>(
+    inner: &Arc<Mutex<PoolInner<S>>>,
+    idle_timeout: Duration,
+) {
+    let weak: Weak<Mutex<PoolInner<S>>> = Arc::downgrade(inner);
+    let poll = (idle_timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(30));
+    let _ = thread::Builder::new()
+        .name("refract-warm-assistant-reaper".into())
+        .spawn(move || {
+            loop {
+                thread::sleep(poll);
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let discarded = {
+                    let mut inner = inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    take_expired(&mut inner, idle_timeout, Instant::now())
+                };
+                drop(discarded);
+            }
+        });
+}
+
+/// Run one turn on the warm session for `key`, spawning a fresh process
+/// when the pool holds none (or holds a stale one). The session is kept
+/// for the next turn only when the turn succeeded and was not cancelled;
+/// any error, cancellation, or dead process tears it down so the next turn
+/// falls back to a fresh process.
+pub fn with_warm_session<S: WarmSession, R>(
+    pool: &WarmAssistantPool<S>,
+    key: &WarmKey,
+    spawn: impl FnOnce() -> Result<S, ProviderError>,
+    run: impl FnOnce(&mut S) -> Result<R, ProviderError>,
+    cancel: &AtomicBool,
+) -> Result<R, ProviderError> {
+    let (mut session, generation) = match pool.checkout(key) {
+        Some(checked_out) => checked_out,
+        // Capture the generation before spawning: an invalidation during
+        // the (slow) spawn must still discard the fresh session.
+        None => {
+            let generation = pool.generation();
+            (spawn()?, generation)
+        }
+    };
+    let result = run(&mut session);
+    match result {
+        Ok(value) => {
+            if !cancel.load(Ordering::Acquire) && session.is_alive() {
+                pool.checkin(key, session, generation);
+            }
+            Ok(value)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct MockCounters {
+        spawned: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+
+    struct MockSession {
+        id: usize,
+        alive: Arc<AtomicBool>,
+        counters: Arc<MockCounters>,
+    }
+
+    impl WarmSession for MockSession {
+        fn is_alive(&mut self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for MockSession {
+        fn drop(&mut self) {
+            self.counters.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Mock provider's spawn: each new process gets the next id.
+    fn spawn_mock(counters: &Arc<MockCounters>) -> impl Fn() -> Result<MockSession, ProviderError> {
+        let counters = counters.clone();
+        move || {
+            let id = counters.spawned.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(MockSession {
+                id,
+                alive: Arc::new(AtomicBool::new(true)),
+                counters: counters.clone(),
+            })
+        }
+    }
+
+    fn key(project: &str) -> WarmKey {
+        WarmKey::new(Path::new(project), "mock-provider")
+    }
+
+    #[test]
+    fn two_sequential_turns_reuse_one_process() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = WarmAssistantPool::new(Duration::from_secs(60));
+        let cancel = AtomicBool::new(false);
+        let first = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        let second = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(second, 1);
+        assert_eq!(counters.spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 0);
+        assert!(pool.has_warm_for(&key("project-a")));
+    }
+
+    #[test]
+    fn a_cancelled_turn_tears_the_process_down() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = WarmAssistantPool::new(Duration::from_secs(60));
+        let cancel = AtomicBool::new(false);
+        let first = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| {
+                cancel.store(true, Ordering::Release);
+                Ok(session.id)
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+        assert!(!pool.has_warm_for(&key("project-a")));
+
+        let cancel = AtomicBool::new(false);
+        let second = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(second, 2);
+    }
+
+    #[test]
+    fn an_errored_turn_tears_the_process_down() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = WarmAssistantPool::new(Duration::from_secs(60));
+        let cancel = AtomicBool::new(false);
+        let error = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |_| Err::<usize, ProviderError>(ProviderError::protocol("provider exploded")),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "provider exploded");
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+        assert!(!pool.has_warm_for(&key("project-a")));
+
+        let second = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(second, 2);
+    }
+
+    #[test]
+    fn a_different_project_never_reuses_the_warm_process() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = WarmAssistantPool::new(Duration::from_secs(60));
+        let cancel = AtomicBool::new(false);
+        let first = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        let second = with_warm_session(
+            &pool,
+            &key("project-b"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+        assert!(!pool.has_warm_for(&key("project-a")));
+        assert!(pool.has_warm_for(&key("project-b")));
+    }
+
+    #[test]
+    fn invalidation_during_a_turn_prevents_checkin() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = Arc::new(WarmAssistantPool::new(Duration::from_secs(60)));
+        let cancel = AtomicBool::new(false);
+        let invalidating_pool = pool.clone();
+        let result = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| {
+                invalidating_pool.invalidate();
+                Ok(session.id)
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(result, 1);
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+        assert!(!pool.has_warm_for(&key("project-a")));
+    }
+
+    #[test]
+    fn an_idle_session_is_reaped_after_the_timeout() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = WarmAssistantPool::new(Duration::from_secs(30));
+        let cancel = AtomicBool::new(false);
+        with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        assert!(pool.has_warm_for(&key("project-a")));
+        assert!(!pool.reap_expired_at(Instant::now()));
+        assert!(pool.reap_expired_at(Instant::now() + Duration::from_secs(31)));
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+        assert!(!pool.has_warm_for(&key("project-a")));
+    }
+
+    #[test]
+    fn a_session_that_died_between_turns_is_not_reused() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = WarmAssistantPool::new(Duration::from_secs(60));
+        let cancel = AtomicBool::new(false);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_clone = alive.clone();
+        with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| {
+                session.alive = alive_clone;
+                Ok(session.id)
+            },
+            &cancel,
+        )
+        .unwrap();
+        // The still-alive session was checked in; simulate its death while idle.
+        alive.store(false, Ordering::Release);
+        let second = with_warm_session(
+            &pool,
+            &key("project-a"),
+            spawn_mock(&counters),
+            |session| Ok(session.id),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(second, 2);
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+    }
+}

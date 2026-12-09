@@ -11,6 +11,8 @@ use gpui_component::{
     input::{EditorState, Input, InputEvent, InputState},
     scroll::ScrollbarAxis,
 };
+use refract_native::assistant_runtime::{CodexWarmSession, WarmAssistantPool};
+use refract_native::assistant_tools::AssistantToolServer;
 use refract_native::comments::{Comment, read_comments};
 use refract_native::profile_path::Profile;
 use refract_native::project_catalog::matches_query;
@@ -200,6 +202,8 @@ struct Library {
     keyboard_focus: bool,
     rename_draft: Option<RenameDraft>,
     selection: Option<Selection>,
+    warm_pool: std::sync::Arc<WarmAssistantPool<CodexWarmSession>>,
+    warm_tool_server: Option<std::sync::Arc<AssistantToolServer>>,
     tree_task: Option<Task<()>>,
     entry_write_task: Option<Task<()>>,
     pending_file_orders: HashMap<String, file_move_view::FileOrder>,
@@ -605,6 +609,8 @@ impl Library {
             keyboard_focus: false,
             rename_draft: None,
             selection: None,
+            warm_pool: std::sync::Arc::new(WarmAssistantPool::default()),
+            warm_tool_server: None,
             tree_task: None,
             entry_write_task: None,
             pending_file_orders: HashMap::new(),
@@ -675,6 +681,7 @@ impl Library {
         self.project_menu = None;
         self.entry_menu = None;
         self.project_open_sequence = self.project_open_sequence.wrapping_add(1);
+        self.discard_warm_assistant();
         let file = project
             .root_path()
             .unwrap_or_else(|| ProjectFilePath::new("main.tex").expect("valid fallback root"));
@@ -1025,6 +1032,7 @@ impl Library {
     }
 
     fn return_to_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_warm_assistant();
         self.tree_task = None;
         self.divider_drag = None;
         self.entry_menu = None;

@@ -438,6 +438,9 @@ enum Change {
 }
 
 impl ConversationPane {
+    /// Display a chat, returning whether the selected provider changed.
+    /// Callers run inside a `Library` update (where re-updating the owner
+    /// would panic), so they invalidate the warm process themselves.
     fn display(
         &mut self,
         id: ConversationId,
@@ -445,7 +448,7 @@ impl ConversationPane {
         draft: io::Result<ConversationDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.active = id;
         self.announcement = None;
         self.image_task = None;
@@ -458,16 +461,21 @@ impl ConversationPane {
             .provider
             .as_deref()
             .and_then(|name| Provider::parse(name).ok());
-        self.provider = draft
+        let provider = draft
             .provider
             .as_deref()
             .and_then(|name| Provider::parse(name).ok())
             .or(saved)
             .or_else(|| self.providers.first().map(InstalledProvider::kind));
+        // Opening a chat can change the selected provider (saved draft or
+        // history); a warm process belongs to the previous provider.
+        let provider_changed = provider != self.provider;
+        self.provider = provider;
         self.model_menu = None;
         self.model_trigger = Some(cx.focus_handle().tab_stop(true));
         self.show_history(history);
         self.composer = Some(Composer::new(draft, window, cx));
+        provider_changed
     }
 
     pub(super) fn clear_thumbnails(&mut self, window: &mut Window) {
@@ -795,7 +803,7 @@ impl Library {
                     && let Some(selection) = &library.selection
                 {
                     let pane_entity = selection.conversation.clone();
-                    let opened = pane_entity.update(cx, |pane, cx| {
+                    let (opened, provider_changed) = pane_entity.update(cx, |pane, cx| {
                         pane.load_task = None;
                         if let Some(providers) = providers {
                             pane.providers = providers;
@@ -804,15 +812,18 @@ impl Library {
                         cx.notify();
                         match result {
                             Ok(history) => {
-                                pane.display(id.clone(), history, draft, window, cx);
-                                true
+                                let changed = pane.display(id.clone(), history, draft, window, cx);
+                                (true, changed)
                             }
                             Err(error) => {
                                 pane.error = Some(format!("Couldn’t open chat. {error}"));
-                                false
+                                (false, false)
                             }
                         }
                     });
+                    if provider_changed {
+                        library.invalidate_warm_process();
+                    }
                     if opened {
                         if remember_open {
                             library.change_chat_sidebar(&id, ChatSidebarAction::Open, cx);
@@ -956,8 +967,8 @@ impl Library {
                                     });
                                 }
                             } else if let Some(id) = id {
-                                pane_entity.update(cx, |pane, cx| {
-                                    pane.display(
+                                let provider_changed = pane_entity.update(cx, |pane, cx| {
+                                    let changed = pane.display(
                                         id,
                                         Conversation::default(),
                                         Ok(ConversationDraft::default()),
@@ -965,7 +976,11 @@ impl Library {
                                         cx,
                                     );
                                     cx.notify();
+                                    changed
                                 });
+                                if provider_changed {
+                                    library.invalidate_warm_process();
+                                }
                             }
                             if pane_entity.read(cx).sidebar_open {
                                 library.refresh_conversation_list(cx);

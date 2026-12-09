@@ -28,6 +28,15 @@ impl CodexCli {
         command
     }
 
+    /// Stable identity of this installation for warm-session keys: a warm
+    /// process is only reused for the exact CLI that spawned it.
+    pub fn warm_discriminator(&self) -> String {
+        match &self.npm_script {
+            Some(script) => format!("codex-cli:{}:{}", self.program.display(), script.display()),
+            None => format!("codex-cli:{}", self.program.display()),
+        }
+    }
+
     pub fn app_server_command(&self, cwd: &Path) -> Command {
         let mut command = self.command();
         command.current_dir(cwd).args([
