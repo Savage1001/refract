@@ -774,7 +774,10 @@ jobs:
           capture_status=0
           wait "$light_pid" || capture_status=1
           wait "$dark_pid" || capture_status=1
-          cat "$RUNNER_TEMP/refract-native-capture-light.log" "$RUNNER_TEMP/refract-native-capture-dark.log"
+          echo '=== light capture ==='
+          cat "$RUNNER_TEMP/refract-native-capture-light.log"
+          echo '=== dark capture ==='
+          cat "$RUNNER_TEMP/refract-native-capture-dark.log"
           exit "$capture_status"
       - name: Upload native visual verification artifacts
         if: always() && runner.os == 'Linux' && needs.scope.outputs.visual == 'true'
