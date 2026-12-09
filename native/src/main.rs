@@ -636,7 +636,7 @@ impl Library {
             file_search: FileSearch::new(window, cx),
             conversation: {
                 let owner = cx.weak_entity();
-                cx.new(move |_| ConversationPane::new(owner))
+                cx.new(move |cx| ConversationPane::new(owner, cx))
             },
             file: None,
             asset_preview: None,

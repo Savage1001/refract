@@ -102,12 +102,18 @@ pub(super) struct ConversationPane {
     pub(super) idle_busy: Cell<bool>,
     /// Renders of this pane; lets tests prove pane-local notifications.
     pub(super) render_count: usize,
+    /// Global theme changes bust the cached subtree (palette colors are
+    /// read at render time and are not part of the cache key).
+    _theme_subscription: Option<Subscription>,
 }
 
 impl ConversationPane {
-    pub(super) fn new(owner: WeakEntity<Library>) -> Self {
+    pub(super) fn new(owner: WeakEntity<Library>, cx: &mut Context<Self>) -> Self {
+        let theme_subscription =
+            cx.observe_global::<gpui_component::Theme>(|_view, cx| cx.notify());
         Self {
             owner: Some(owner),
+            _theme_subscription: Some(theme_subscription),
             ..Self::default()
         }
     }
@@ -795,7 +801,6 @@ impl Library {
                             pane.providers = providers;
                             pane.providers_loaded = true;
                         }
-                        cx.notify();
                         cx.notify();
                         match result {
                             Ok(history) => {

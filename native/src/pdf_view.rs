@@ -1,8 +1,9 @@
 use super::{Library, Palette, desktop_scrollbar};
 use gpui::{
     App, Bounds, BoxShadow, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, RenderImage, ScrollHandle, Size, Task, TestSupportExt as _, WeakEntity,
-    Window, canvas, div, img, point, prelude::*, px, rgb, rgba, size,
+    Pixels, Point, Render, RenderImage, ScrollHandle, Size, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, canvas, div, img, point, prelude::*, px, rgb, rgba,
+    size,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::{
@@ -107,8 +108,16 @@ pub(super) struct PdfViewport {
     /// Pages opacity for the current workspace slide, set by the parent
     /// Library render (which owns the motion timeline) before rendering.
     pub(super) pages_opacity: Cell<Option<f32>>,
+    /// SyncTeX readiness inputs, set by the parent Library render with
+    /// pages_opacity: cached renders cannot re-read the Library for
+    /// these without going stale when only library-side state flips.
+    pub(super) sync_input_ready: Cell<bool>,
+    pub(super) sidebar_moving: Cell<bool>,
     /// Renders of this viewport; lets tests prove pane-local notifications.
     pub(super) render_count: usize,
+    /// Global theme changes bust the cached subtree (palette colors are
+    /// read at render time and are not part of the cache key).
+    _theme_subscription: Option<Subscription>,
 }
 
 pub(super) struct RasterizedPage {
@@ -162,9 +171,12 @@ enum PdfTaskSlot {
 }
 
 impl PdfViewport {
-    pub(super) fn new(owner: WeakEntity<Library>) -> Self {
+    pub(super) fn new(owner: WeakEntity<Library>, cx: &mut Context<Self>) -> Self {
+        let theme_subscription =
+            cx.observe_global::<gpui_component::Theme>(|_view, cx| cx.notify());
         Self {
             owner: Some(owner),
+            _theme_subscription: Some(theme_subscription),
             ..Self::default()
         }
     }
@@ -1085,25 +1097,22 @@ impl Render for PdfViewport {
         // Slow-changing workspace inputs are read from the owning Library;
         // everything high-churn (scroll, zoom, page/text arrivals) lives on
         // this entity and re-renders only it.
-        let (sidebar_moving, pdf_focus, sync_input_ready) = self
+        let pdf_focus = self
             .owner
             .as_ref()
             .and_then(|owner| {
                 owner
                     .read_with(cx, |library, _| {
-                        let selection = library.selection.as_ref();
-                        let sidebar_moving = selection
-                            .is_some_and(|selection| selection.sidebar_slide.get().is_some());
-                        let pdf_focus =
-                            selection.map(|selection| selection.workspace_motion.pdf_focus.clone());
-                        let sync_input_ready = selection
-                            .is_some_and(|selection| selection.build.pdf().is_some())
-                            && library.sync_task.is_none();
-                        (sidebar_moving, pdf_focus, sync_input_ready)
+                        library
+                            .selection
+                            .as_ref()
+                            .map(|selection| selection.workspace_motion.pdf_focus.clone())
                     })
                     .ok()
             })
-            .unwrap_or((false, None, false));
+            .flatten();
+        let sidebar_moving = self.sidebar_moving.get();
+        let sync_input_ready = self.sync_input_ready.get();
         let _ = window;
         self.body(palette, sync_input_ready, sidebar_moving, pdf_focus, cx)
     }

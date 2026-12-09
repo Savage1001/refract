@@ -1068,3 +1068,79 @@ fn pane_notifications_skip_sibling_renders(cx: &mut TestAppContext) {
         "conversation must skip PDF scroll modulo one follow-up frame: {conversation4} -> {conversation5}"
     );
 }
+
+/// Cached pane subtrees do not include palette colors in their cache
+/// key, so a global theme change must invalidate them explicitly via
+/// their observe_global subscriptions; otherwise the PDF and
+/// conversation keep painting the previous theme at the same bounds.
+#[gpui::test]
+fn cached_panes_rerender_on_theme_toggle(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.test_compiler = Some(pane_fixture_compile);
+            view.open_project(project, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let (conversation, preview) = cx.update(|_, app| {
+        let library = library.read(app);
+        let selection = library.selection.as_ref().unwrap();
+        (
+            selection.conversation.clone(),
+            selection.build.preview.clone(),
+        )
+    });
+    let counts = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            (
+                conversation.read(app).render_count,
+                preview.read(app).render_count,
+            )
+        })
+    };
+    let (conversation0, preview0) = counts(cx);
+    cx.update(|_, app| {
+        Theme::change(ThemeMode::Dark, None, app);
+        assert_eq!(Palette::for_theme(app).canvas, 0x0a0a0a);
+    });
+    cx.refresh().unwrap();
+    let (conversation1, preview1) = counts(cx);
+    assert!(
+        conversation1 > conversation0,
+        "conversation must re-render on dark toggle: {conversation0} -> {conversation1}"
+    );
+    assert!(
+        preview1 > preview0,
+        "preview must re-render on dark toggle: {preview0} -> {preview1}"
+    );
+    cx.update(|_, app| {
+        Theme::change(ThemeMode::Light, None, app);
+        assert_eq!(Palette::for_theme(app).canvas, 0xfcfcfc);
+    });
+    cx.refresh().unwrap();
+    let (conversation2, preview2) = counts(cx);
+    assert!(
+        conversation2 > conversation1,
+        "conversation must re-render on light toggle: {conversation1} -> {conversation2}"
+    );
+    assert!(
+        preview2 > preview1,
+        "preview must re-render on light toggle: {preview1} -> {preview2}"
+    );
+}

@@ -69,7 +69,7 @@ impl WorkspaceBuild {
             outcome: None,
             show_error_log: false,
             sync_error: None,
-            preview: cx.new(move |_| PdfViewport::new(owner)),
+            preview: cx.new(move |cx| PdfViewport::new(owner, cx)),
         }
     }
 
@@ -306,8 +306,19 @@ impl Library {
             // backend reuses the subtree until the preview itself is
             // notified, so scroll, zoom, and page arrivals re-render only
             // the preview. An opacity change busts that cache explicitly.
-            if build.preview.read(cx).pages_opacity.get() != pages_opacity {
+            let sync_input_ready = build.pdf().is_some() && self.sync_task.is_none();
+            let sidebar_moving = selection.sidebar_slide.get().is_some();
+            if build.preview.read(cx).pages_opacity.get() != pages_opacity
+                || build.preview.read(cx).sync_input_ready.get() != sync_input_ready
+                || build.preview.read(cx).sidebar_moving.get() != sidebar_moving
+            {
                 build.preview.read(cx).pages_opacity.set(pages_opacity);
+                build
+                    .preview
+                    .read(cx)
+                    .sync_input_ready
+                    .set(sync_input_ready);
+                build.preview.read(cx).sidebar_moving.set(sidebar_moving);
                 gpui::App::notify(cx, build.preview.entity_id());
             }
             build
