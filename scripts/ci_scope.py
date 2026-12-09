@@ -10,6 +10,7 @@ SHARED = (
     "native/build.rs", "native/src/lib.rs", ".cargo/*", "native/.cargo/*",
     "rust-toolchain.toml",
 )
+PROJECT_STORE = ("native/src/project_store.rs", "native/src/project_store/*")
 LATEX = (
     "native/latex-syntax/*", "native/crates/refract-latex-syntax/*",
     "native/src/latex_syntax.rs",
@@ -63,7 +64,7 @@ def scope(paths, full=False):
     )
     return {
         "visual": visual,
-        "library": desktop or changed("native/src/legacy_profile*", *LATEX),
+        "library": desktop or changed("native/src/legacy_profile*", *PROJECT_STORE, *LATEX),
         "latex": desktop or changed(*LATEX),
         "tex": desktop or changed(*TEX, "scripts/native-windows/*"),
         "installer": desktop or changed(*TEX, *UPDATER, *ACCOUNT, "native/src/pdf_*"),
