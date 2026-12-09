@@ -19,6 +19,20 @@ pub(super) struct TextSelection {
     dragging: bool,
 }
 
+/// A drag that started on a page whose text had not been extracted
+/// yet. Positions are normalized to the page slot (like the glyph
+/// bounds), so the pending drag stays valid if the view scrolls or
+/// resizes while the extraction lands. Attached as a real selection
+/// when the text arrives and the pointer is still down; cleared on
+/// pointer release, Escape, or document change.
+#[derive(Clone, Copy)]
+pub(super) struct PendingDrag {
+    pub(super) index: u32,
+    origin: Point<f32>,
+    current: Point<f32>,
+    shift_anchor: Option<Caret>,
+}
+
 impl TextSelection {
     fn ends(self) -> (Caret, Caret) {
         (self.anchor.min(self.end), self.anchor.max(self.end))
@@ -42,9 +56,40 @@ impl TextSelection {
 
 impl PdfViewport {
     pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        if self.text_selection.take().is_some() {
+        let had_selection = self.text_selection.take().is_some();
+        self.pending_drag = None;
+        self.pending_sync = None;
+        if had_selection {
             cx.notify();
         }
+    }
+
+    /// Attach a pending first drag now that its page's text has landed.
+    /// No-op when no drag is pending for this page (or the pointer was
+    /// already released, which clears the pending drag).
+    pub(super) fn attach_pending_drag(&mut self, index: u32) {
+        let pending = self
+            .pending_drag
+            .as_ref()
+            .is_some_and(|pending| pending.index == index)
+            .then(|| self.pending_drag.take())
+            .flatten();
+        let Some(pending) = pending else {
+            return;
+        };
+        let anchor = pending.shift_anchor.or_else(|| {
+            caret_at_normalized(self, index, pending.origin.x, pending.origin.y, false)
+        });
+        let Some(anchor) = anchor else {
+            return;
+        };
+        let end = caret_at_normalized(self, index, pending.current.x, pending.current.y, true)
+            .unwrap_or(anchor);
+        self.text_selection = Some(TextSelection {
+            anchor,
+            end,
+            dragging: true,
+        });
     }
 
     pub(super) fn begin_selection(
@@ -57,9 +102,26 @@ impl PdfViewport {
     ) {
         let hit = caret_at(self, index, bounds, event.position, false);
         // First pointer-down on a page whose text has not been
-        // extracted yet: queue the lazy extraction. The drag starts
-        // on the next pointer-down once the text lands.
+        // extracted yet: record the pending drag and queue the lazy
+        // extraction. It attaches as a selection when the text
+        // lands, as long as the pointer is still down.
         let needs_text = hit.is_none() && !self.text_pages.contains_key(&index);
+        if needs_text {
+            let shift_anchor = event
+                .modifiers
+                .shift
+                .then_some(self.text_selection)
+                .flatten()
+                .map(|existing| existing.anchor);
+            self.pending_drag = normalized(bounds, event.position).map(|origin| PendingDrag {
+                index,
+                origin,
+                current: origin,
+                shift_anchor,
+            });
+        } else {
+            self.pending_drag = None;
+        }
         self.text_selection = hit.map(|hit| TextSelection {
             anchor: self
                 .text_selection
@@ -87,7 +149,17 @@ impl PdfViewport {
         cx: &mut Context<Self>,
     ) {
         let mut needs_text = false;
-        if let Some(mut selected) = self.text_selection.filter(|selected| selected.dragging) {
+        if let Some(pending) = &mut self.pending_drag {
+            // Still waiting for the first page's text: track where
+            // the drag currently points so the selection attaches
+            // at the right place when the text lands.
+            if pending.index == index
+                && let Some(position) = normalized(bounds, event.position)
+            {
+                pending.current = position;
+            }
+        } else if let Some(mut selected) = self.text_selection.filter(|selected| selected.dragging)
+        {
             match caret_at(self, index, bounds, event.position, true) {
                 Some(hit) if hit != selected.end => {
                     selected.end = hit;
@@ -110,6 +182,9 @@ impl PdfViewport {
     }
 
     pub(super) fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        // Releasing the pointer abandons a drag that is still
+        // waiting for its first page's text.
+        self.pending_drag = None;
         if let Some(text) = &mut self.text_selection
             && text.dragging
         {
@@ -150,13 +225,29 @@ fn caret_at(
     position: Point<Pixels>,
     outside: bool,
 ) -> Option<Caret> {
+    let normalized = normalized(bounds, position)?;
+    caret_at_normalized(preview, index, normalized.x, normalized.y, outside)
+}
+
+fn normalized(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<Point<f32>> {
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
     if width <= 0. || height <= 0. {
         return None;
     }
-    let x = f32::from(position.x - bounds.origin.x) / width;
-    let y = f32::from(position.y - bounds.origin.y) / height;
+    Some(Point {
+        x: f32::from(position.x - bounds.origin.x) / width,
+        y: f32::from(position.y - bounds.origin.y) / height,
+    })
+}
+
+fn caret_at_normalized(
+    preview: &PdfViewport,
+    index: u32,
+    x: f32,
+    y: f32,
+    outside: bool,
+) -> Option<Caret> {
     let offset = preview.text_pages.get(&index)?.caret(x, y, outside)?;
     Some(Caret {
         page: index,
