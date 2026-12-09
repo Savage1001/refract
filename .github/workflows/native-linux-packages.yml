@@ -67,11 +67,6 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
-      - name: Install build and packaging tools
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends dpkg-dev imagemagick libarchive-tools pkg-config \
-            libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Restore Rust build dependencies
         id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -80,6 +75,12 @@ jobs:
           shared-key: debian-bookworm-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install build and packaging tools
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends dpkg-dev imagemagick libarchive-tools pkg-config \
+            libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Build on the Debian 12 library baseline
         if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
         run: cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
