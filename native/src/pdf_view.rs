@@ -1648,16 +1648,6 @@ mod tests {
             let last = text.bounds(text.len() - 1..text.len()).next().unwrap();
             (first, last)
         });
-        let page = cx.debug_bounds("pdf-page-1").unwrap();
-        let glyph = |x: f32, y: f32| page.origin + point(page.size.width * x, page.size.height * y);
-        let start = glyph(
-            first.left * 0.75 + first.right * 0.25,
-            (first.top + first.bottom) * 0.5,
-        );
-        let end = glyph(
-            last.left * 0.25 + last.right * 0.75,
-            (last.top + last.bottom) * 0.5,
-        );
         // Make the page cold again: with lazy extraction its text is
         // not there until an interaction or the background warm pass
         // requests it.

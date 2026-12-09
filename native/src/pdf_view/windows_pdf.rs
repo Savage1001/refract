@@ -100,8 +100,6 @@ enum PdfJob {
     },
 }
 
-pub(super) fn forget_cached_documents() {}
-
 pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::PageSizes {
