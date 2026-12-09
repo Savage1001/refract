@@ -1,6 +1,14 @@
 name: Native Linux packages
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/**/Cargo.toml
+      - .cargo/**
+      - native/Cargo.lock
+      - rust-toolchain.toml
   pull_request:
     paths:
       - .github/workflows/native-linux-packages.yml
@@ -65,6 +73,7 @@ jobs:
           apt-get install -y --no-install-recommends dpkg-dev imagemagick libarchive-tools pkg-config \
             libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Restore Rust build dependencies
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
@@ -72,8 +81,10 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build on the Debian 12 library baseline
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
         run: cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
       - name: Package the native executable for apt and pacman
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         shell: bash
         env:
           RELEASE_REF: ${{ inputs.release-ref }}
@@ -83,6 +94,7 @@ jobs:
           bash scripts/native-linux/package.sh \
             native/target/release/refract-native dist/native-linux "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         with:
           name: refract-native-linux-packages
           path: dist/native-linux/Refract-*
@@ -90,6 +102,7 @@ jobs:
 
   verify:
     name: Verify installer (${{ matrix.distro }})
+    if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30

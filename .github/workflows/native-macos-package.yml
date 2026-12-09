@@ -1,6 +1,14 @@
 name: Native macOS package
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/**/Cargo.toml
+      - .cargo/**
+      - native/Cargo.lock
+      - rust-toolchain.toml
   pull_request:
     paths:
       - .github/workflows/native-macos-package.yml
@@ -53,6 +61,7 @@ jobs:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
       - name: Restore Rust build dependencies
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
@@ -63,13 +72,16 @@ jobs:
       # never compiles refract-native under a second feature set (and never
       # links GPUI/hayro/resvg/...) into the small standalone helper.
       - name: Build the app and the dependency installer
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
         working-directory: native
         run: |
           cargo build --locked --release --bin refract-native
           cargo build --locked --release -p refract-installer --bin refract-install-dependencies
       - name: Stage and package Refract
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         run: bash scripts/native-macos/package.sh --release-assets
       - name: Verify installation and TeX setup without launching the app
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         env:
           FULL_LIFECYCLE: ${{ !inputs.release-ref || inputs.full-lifecycle }}
         run: |
@@ -109,19 +121,21 @@ jobs:
           test "$(stat -f '%i' "$tex/synctex")" = "$inode"
           codesign --verify --deep --strict "$bundle"
       - name: Test native updater selection and installer handoff
-        if: ${{ !inputs.release-ref || inputs.full-lifecycle }}
+        if: ${{ (!inputs.release-ref || inputs.full-lifecycle) && (github.event_name != 'push' || inputs.release-ref != '') }}
         working-directory: native
         run: cargo test --locked --no-default-features --features windows-updater --lib updates
       - name: Exercise automatic TeX discovery and SyncTeX
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         working-directory: native
         run: cargo test --locked --no-default-features --lib tex::tests::compiles_with_the_configured_toolchain -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.release-ref == ''
+        if: ${{ inputs.release-ref == '' && github.event_name != 'push' }}
         with:
           name: refract-native-macos-arm64
           path: dist/native-macos/Refract-native-*-mac-arm64.pkg
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         with:
           name: ${{ inputs.release-ref && 'macos-arm64-installer' || 'refract-native-macos-arm64-dmg' }}
           path: |

@@ -1,6 +1,14 @@
 name: Native Windows package
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - native/Cargo.toml
+      - native/**/Cargo.toml
+      - .cargo/**
+      - native/Cargo.lock
+      - rust-toolchain.toml
   pull_request:
     paths:
       - .github/workflows/native-windows-package.yml
@@ -58,6 +66,7 @@ jobs:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
       - name: Restore Rust build dependencies
+        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
@@ -66,6 +75,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The Chocolatey fallback installs a pinned NSIS version (RF-044).
       - name: Find NSIS
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         shell: pwsh
         run: |
           $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
@@ -79,14 +89,17 @@ jobs:
       # never compiles refract-native under a second feature set (and never
       # links GPUI/hayro/resvg/...) into the small standalone helper.
       - name: Build native application and dependency installer
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
         run: |
           cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --manifest-path native/Cargo.toml -p refract-installer --bin refract-install-dependencies
       - name: Package Windows update assets
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         run: |
           ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows-release-assets -ReleaseAssets
       - name: Verify the installer and its TeX toolchain
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           FULL_LIFECYCLE: ${{ !inputs.release-ref || inputs.full-lifecycle }}
@@ -95,17 +108,18 @@ jobs:
           if ($env:FULL_LIFECYCLE -ne 'true') { $verifyArguments += '--smoke' }
           python scripts/native-windows/verify.py @verifyArguments
       - name: Stage the verified installer under the PR artifact filename
-        if: inputs.release-ref == ''
+        if: ${{ inputs.release-ref == '' && github.event_name != 'push' }}
         run: |
           $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
           Copy-Item -LiteralPath "native/target/installer/windows-release-assets/Refract-Setup-$version.exe" -Destination "native/target/installer/windows-release-assets/Refract-Native-Setup-$version.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.release-ref == ''
+        if: ${{ inputs.release-ref == '' && github.event_name != 'push' }}
         with:
           name: refract-native-windows-x64
           path: native/target/installer/windows-release-assets/Refract-Native-Setup-*.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}
         with:
           name: ${{ inputs.release-ref && 'windows-installer' || 'refract-native-windows-release-assets' }}
           path: |
