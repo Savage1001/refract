@@ -111,11 +111,18 @@ jobs:
         with:
           ref: ${{ inputs.release-ref || github.sha }}
           persist-credentials: false
+      # Arch is a rolling release and saved cache keys are immutable, so
+      # rotate the pacman cache weekly instead of letting it freeze at the
+      # first snapshot and drift away from the Arch repositories.
+      - name: Resolve the weekly pacman cache rotation
+        if: ${{ matrix.package-manager == 'pacman' }}
+        id: pacman-rotation
+        run: printf 'suffix=-%s\n' "$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - name: Cache downloaded apt and pacman packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/pkg-cache
-          key: ${{ matrix.distro }}-pkg-cache-${{ hashFiles('scripts/native-linux/**') }}
+          key: ${{ matrix.distro }}-pkg-cache-${{ hashFiles('scripts/native-linux/**', '.github/workflows/native-linux-packages.yml') }}${{ matrix.package-manager == 'pacman' && steps.pacman-rotation.outputs.suffix || '' }}
           restore-keys: |
             ${{ matrix.distro }}-pkg-cache-
       - name: Resolve the previous published stable release
@@ -342,10 +349,15 @@ jobs:
           upgraded_source=$(sha256sum < "$profile/projects/2b98e215-1a9f-4f24-972b-000000000000/main.tex")
           test "$upgraded_source" = "$fixture_source"
           LINUX
-      - name: Make downloaded packages readable for the cache
+      - name: Prune incomplete downloads from the package cache
         if: always()
         run: |
           if [[ -d "$RUNNER_TEMP/pkg-cache" ]]; then
+            # Complete .deb/.pkg.tar.* downloads stay; drop apt's lock and
+            # partial downloads and pacman's .part files. sudo handles the
+            # root- and _apt-owned remnants the container leaves behind.
+            sudo rm -rf -- "$RUNNER_TEMP/pkg-cache/lock" "$RUNNER_TEMP/pkg-cache/partial"
+            sudo find "$RUNNER_TEMP/pkg-cache" -type f -name '*.part' -delete
             sudo chmod -R a+rX "$RUNNER_TEMP/pkg-cache"
           fi
 
