@@ -817,6 +817,29 @@ fn lock_version_writes() -> io::Result<std::sync::MutexGuard<'static, ()>> {
         .map_err(|_| io::Error::other("Version history is unavailable"))
 }
 
+/// Options for one snapshot entry. Already-compressed files gain nothing
+/// from DEFLATE, so store them; everything else deflates at the fastest
+/// level local history needs. The defaults otherwise stay as before, so
+/// archive metadata remains deterministic and older archives restore
+/// unchanged.
+fn snapshot_file_options(path: &str) -> SimpleFileOptions {
+    const ALREADY_COMPRESSED: [&str; 12] = [
+        "png", "jpg", "jpeg", "webp", "gif", "pdf", "zip", "gz", "bz2", "xz", "zst", "woff2",
+    ];
+    let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
+    if extension.is_some_and(|extension| {
+        ALREADY_COMPRESSED
+            .iter()
+            .any(|compressed| extension.eq_ignore_ascii_case(compressed))
+    }) {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+    } else {
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(1))
+    }
+}
+
 pub fn snapshot_project(projects_dir: &Path, project: &Project) -> io::Result<Version> {
     snapshot_project_with_retention(projects_dir, project).map(|(version, _)| version)
 }
@@ -890,10 +913,8 @@ fn snapshot_project_inner(
         .tempfile_in(&versions_dir)?;
     let mut zip = ZipWriter::new(archive.as_file_mut());
     for (name, expected) in tree.files.iter().zip(fingerprints) {
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .compression_level(Some(3))
-            .large_file(expected.0 >= u64::from(u32::MAX));
+        let options =
+            snapshot_file_options(name.as_str()).large_file(expected.0 >= u64::from(u32::MAX));
         zip.start_file(name.as_str(), options)
             .map_err(io::Error::other)?;
         let file = open_local_file(&folder, &source_path(&folder, name)?)?;
@@ -1213,6 +1234,59 @@ mod tests {
         assert!(restore_version_file(root.path(), &project, &original.id, image).is_err());
         assert_eq!(fs::read(folder.join(image)).unwrap(), [0, 1]);
         assert_eq!(list_versions(root.path(), &project).unwrap().len(), before);
+    }
+
+    #[test]
+    fn snapshot_stores_png_and_deflates_tex_and_restores_both() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join(".refract.json"),
+            serde_json::json!({"id":id,"name":"Paper"}).to_string(),
+        )
+        .unwrap();
+        let tex = "Draft\n";
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+            .to_vec()
+            .into_iter()
+            .chain(0..=255u8)
+            .collect();
+        fs::write(folder.join("main.tex"), tex).unwrap();
+        fs::write(folder.join("figure.png"), &png).unwrap();
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+        let version = snapshot_project(root.path(), &project).unwrap();
+
+        let zip_path = version_zip(&folder, &version.id);
+        let mut archive = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut methods = Vec::new();
+        for index in 0..archive.len() {
+            let method = {
+                let entry = archive.by_index(index).unwrap();
+                entry
+                    .is_file()
+                    .then(|| (entry.name().unwrap().into_owned(), entry.compression()))
+            };
+            if let Some(pair) = method {
+                methods.push(pair);
+            }
+        }
+        let method = |name: &str| {
+            methods
+                .iter()
+                .find(|(entry_name, _)| entry_name == name)
+                .map(|(_, method)| *method)
+        };
+        assert_eq!(method("figure.png"), Some(CompressionMethod::Stored));
+        assert_eq!(method("main.tex"), Some(CompressionMethod::Deflated));
+
+        fs::write(folder.join("main.tex"), "Keep this edit\n").unwrap();
+        fs::write(folder.join("figure.png"), b"changed").unwrap();
+        restore_version_file(root.path(), &project, &version.id, "main.tex").unwrap();
+        restore_version_file(root.path(), &project, &version.id, "figure.png").unwrap();
+        assert_eq!(fs::read(folder.join("main.tex")).unwrap(), tex.as_bytes());
+        assert_eq!(fs::read(folder.join("figure.png")).unwrap(), png);
     }
 
     #[test]
@@ -1552,11 +1626,8 @@ mod tests {
     fn write_archive(zip_path: &Path, entries: &[(String, Vec<u8>)]) {
         let mut zip = ZipWriter::new(File::create(zip_path).unwrap());
         for (name, bytes) in entries {
-            zip.start_file(
-                name.as_str(),
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
-            )
-            .unwrap();
+            zip.start_file(name.as_str(), snapshot_file_options(name.as_str()))
+                .unwrap();
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap();
@@ -1674,10 +1745,7 @@ mod tests {
         let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
         for (name, bytes) in &entries {
             writer
-                .start_file(
-                    name.as_str(),
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
-                )
+                .start_file(name.as_str(), snapshot_file_options(name.as_str()))
                 .unwrap();
             writer.write_all(bytes).unwrap();
         }
