@@ -2484,6 +2484,7 @@ fn message_content(
         }
         Message::Assistant { text } => block.pr_3().child(markdown::assistant_reply(
             index,
+            pane.active.as_str().into(),
             pane.reply_source(index, text),
             palette,
         )),
