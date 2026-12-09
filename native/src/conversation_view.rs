@@ -64,9 +64,11 @@ pub(super) struct ConversationPane {
     title_jobs: HashMap<ConversationId, titles::TitleJob>,
     image_task: Option<Task<()>>,
     thumbnails: ConversationThumbnails,
-    /// Virtualized message list state. Bottom alignment keeps the tail in
-    /// view when no scroll anchor is set, matching the old
-    /// scroll-to-bottom default for histories without a user prompt.
+    /// Virtualized message list state. Top alignment preserves the old
+    /// scroll behaviour in every regime (top-packing when the history
+    /// fits the viewport, prompt anchoring when the tail fills it, and
+    /// walk-up filling in between — the old max-offset clamp outcomes);
+    /// histories without a prompt scroll to the end explicitly.
     message_list: ListState,
     /// Pending scroll anchor to the latest prompt: `(message index,
     /// painted)`. The anchor stays set through the first application
@@ -143,7 +145,7 @@ impl Default for ConversationPane {
             title_jobs: Default::default(),
             image_task: Default::default(),
             thumbnails: Default::default(),
-            message_list: ListState::new(0, ListAlignment::Bottom, px(MESSAGE_LIST_OVERDRAW)),
+            message_list: ListState::new(0, ListAlignment::Top, px(MESSAGE_LIST_OVERDRAW)),
             prompt_anchor: Default::default(),
             reply_parses: Default::default(),
             arriving_message: Default::default(),
@@ -592,11 +594,13 @@ impl ConversationPane {
         );
         self.history = Some(history);
         // A fresh history invalidates every measured item height, so the
-        // list resets instead of splicing. With bottom alignment and no
-        // user prompt there is no anchor to apply and the tail stays in
-        // view, matching the old scroll-to-bottom default.
+        // list resets instead of splicing. Without a user prompt there
+        // is no anchor to apply, so scroll to the end explicitly,
+        // matching the old scroll-to-bottom default.
         self.message_list.reset(self.message_list_item_count());
-        self.apply_prompt_anchor();
+        if !self.apply_prompt_anchor() {
+            self.message_list.scroll_to_end();
+        }
     }
 
     /// Number of list items: one per history message, plus the pending
@@ -616,13 +620,15 @@ impl ConversationPane {
     /// padding supplies the gap above it) and consume the anchor. This
     /// replaces the old prepaint pass that nudged a `ScrollHandle`
     /// offset until the prompt sat 12px from the viewport top.
-    fn apply_prompt_anchor(&self) {
-        if let Some((index, _)) = self.prompt_anchor.take() {
-            self.message_list.scroll_to(ListOffset {
-                item_ix: index,
-                offset_in_item: px(0.),
-            });
-        }
+    fn apply_prompt_anchor(&self) -> bool {
+        let Some((index, _)) = self.prompt_anchor.take() else {
+            return false;
+        };
+        self.message_list.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
+        true
     }
 
     /// Keep the list's item count in step with the history and the
@@ -3366,9 +3372,9 @@ mod tests {
                         messages.push(Message::Assistant {
                             text: if pair == 59 {
                                 // A long final reply, so the anchored
-                                // prompt's tail fills the viewport (with a
-                                // short tail the bottom-aligned list packs
-                                // the tail at the bottom instead).
+                                // prompt's tail fills the viewport and
+                                // the 12px anchor holds (short-tail
+                                // regimes are exercised below).
                                 format!(
                                     "Unique reply {pair}\n\n{}",
                                     "Supporting detail. ".repeat(60)
@@ -3519,10 +3525,9 @@ mod tests {
             "expected the 16px tail spacer below the last message, got {last_gap:?}"
         );
 
-        // A short latest exchange bottom-packs instead of anchoring the
-        // prompt at the top: the anchored tail cannot fill the viewport,
-        // so layout drops the anchor (the same outcome as the old
-        // max-offset clamp). Both messages stay painted.
+        // A conversation that fits the viewport top-packs with its
+        // prompt 12px from the top, as the old max-offset clamp did
+        // (offset 0 when nothing can scroll).
         cx.update(|_window, app| {
             library.update(app, |view, cx| {
                 let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
@@ -3546,13 +3551,54 @@ mod tests {
         cx.refresh().unwrap();
         let (count, top, _, first_gap, _, last_rendered, last_gap) = read_state(cx);
         assert_eq!(count, 2);
-        assert_eq!(top, 2);
-        assert!(first_gap.is_some());
+        assert_eq!(top, 0);
+        assert_eq!(first_gap, Some(px(12.)));
         assert!(last_rendered);
         assert!(
             last_gap.is_some_and(|gap| gap >= px(16.)),
             "expected the 16px tail spacer below the last message, got {last_gap:?}"
         );
+
+        // A long history whose latest exchange is short cannot anchor
+        // the prompt 12px from the top either: layout walks up into
+        // earlier messages to fill the viewport (again the old clamp
+        // outcome), so the prompt sits below the top with earlier
+        // messages filling the space above it.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    let mut messages = Vec::new();
+                    for pair in 0..60 {
+                        messages.push(Message::User {
+                            text: format!("Unique prompt {pair}"),
+                            attachments: None,
+                        });
+                        messages.push(Message::Assistant {
+                            text: format!("Unique reply {pair}"),
+                        });
+                    }
+                    pane.show_history(Conversation {
+                        messages,
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        let (count, top, _, first_gap, prompt_gap, last_rendered, _) = read_state(cx);
+        assert_eq!(count, 120);
+        assert!(
+            top > 0 && top < 118,
+            "expected walk-up above the prompt, top={top}"
+        );
+        assert_eq!(first_gap, None);
+        assert!(
+            prompt_gap.is_some_and(|gap| gap > px(12.)),
+            "expected the prompt below the viewport top, got {prompt_gap:?}"
+        );
+        assert!(last_rendered);
     }
 
     #[gpui::test]
