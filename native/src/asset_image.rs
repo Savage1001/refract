@@ -219,7 +219,11 @@ fn decode_still(
 /// Downscale for a thumbnail preview. Triangle is the cheap proper
 /// filter and is adequate at sidebar thumbnail sizes, unlike the
 /// heavier Lanczos/Catmull-Rom filters meant for full-size previews.
+/// Never upscale: an image that already fits is returned as-is.
 fn thumbnail_buffer(image: image::DynamicImage, side: u32) -> RgbaImage {
+    if image.width() <= side && image.height() <= side {
+        return image.into_rgba8();
+    }
     image.resize(side, side, FilterType::Triangle).into_rgba8()
 }
 
@@ -284,8 +288,9 @@ pub(super) fn frame_image(mut buffer: RgbaImage) -> Arc<RenderImage> {
 }
 
 /// Like `frame_image`, for a buffer whose bytes are already in GPUI's
-/// BGRA render order (the direct PDF BMP path) and must not be swapped.
-#[cfg(windows)]
+/// BGRA render order (the direct PDF BMP and SVG paths) and must not
+/// be swapped. Unconditional because the SVG path uses it on every
+/// platform, not only Windows.
 pub(crate) fn frame_image_bgra(buffer: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(buffer)]))
 }
@@ -357,7 +362,7 @@ fn render_svg_tree(tree: &resvg::usvg::Tree, scale: f32) -> io::Result<Arc<Rende
         .collect();
     let buffer = RgbaImage::from_raw(pixmap.width(), pixmap.height(), bgra)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid SVG bitmap"))?;
-    Ok(Arc::new(RenderImage::new([Frame::new(buffer)])))
+    Ok(frame_image_bgra(buffer))
 }
 
 #[cfg(test)]
@@ -469,5 +474,19 @@ mod tests {
         let bottom_up = bmp_bytes(2, 1, 24, &[255, 0, 0, 0, 0, 255, 0, 0]);
         let image = decode_pdf_bmp(bottom_up, 2, 1).unwrap();
         assert_eq!(image.as_bytes(0).unwrap(), [255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn thumbnail_buffer_never_upscales_small_images() {
+        let small =
+            image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 16, Rgba([255, 0, 0, 255])));
+        let buffer = thumbnail_buffer(small, 64);
+        assert_eq!(buffer.dimensions(), (32, 16));
+        assert_eq!(buffer.as_raw()[..4], [255, 0, 0, 255]);
+
+        let large =
+            image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(128, 64, Rgba([255, 0, 0, 255])));
+        let buffer = thumbnail_buffer(large, 64);
+        assert_eq!(buffer.dimensions(), (64, 32));
     }
 }
