@@ -683,6 +683,7 @@ fn load_thumbnail(
             pixel_budget: 80_000,
             display_scale: 1.,
         },
+        cancelled,
     )?;
     let png_digest = *blake3::hash(&png).as_bytes();
     Ok(Some(Thumbnail {
@@ -706,6 +707,7 @@ fn load_thumbnail(
 fn rasterize_thumbnail(
     pdf: Arc<Vec<u8>>,
     request: PageRequest,
+    _cancelled: &AtomicBool,
 ) -> io::Result<(Arc<RenderImage>, Vec<u8>)> {
     let page = refract_native::pdf_raster::portable::render_retained(
         &refract_native::tex::RetainedPdf::Bytes(pdf),
@@ -746,11 +748,23 @@ static WINDOWS_THUMBNAIL_RENDER: Mutex<()> = Mutex::new(());
 fn rasterize_thumbnail(
     pdf: Arc<Vec<u8>>,
     request: PageRequest,
+    _cancelled: &AtomicBool,
 ) -> io::Result<(Arc<RenderImage>, Vec<u8>)> {
     #[cfg(windows)]
     let _render_guard = WINDOWS_THUMBNAIL_RENDER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Workers queued on the lock above passed the pre-render recheck in
+    // `load_thumbnail` before cancellation landed; recheck now so they
+    // bail instead of submitting a render ahead of the interactive
+    // request that follows a cancelled scan.
+    #[cfg(windows)]
+    if _cancelled.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Thumbnail scan cancelled",
+        ));
+    }
     let page = super::pdf_view::raster_pdf_bytes(pdf, request)?;
     let image = page.image;
     let size = image.size(0);
