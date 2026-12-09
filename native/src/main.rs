@@ -296,18 +296,31 @@ impl Selection {
     fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>) {
         if let Ok(entries) = &mut tree {
             self.file_order.apply(&ProjectFilePath::ROOT, entries);
-            self.tree_root_names = entries.iter().map(|entry| entry.name.clone()).collect();
-            self.tree_child_names.clear();
-            cache_tree_child_names(entries, &mut self.tree_child_names);
-        } else {
-            self.tree_root_names = Rc::default();
-            self.tree_child_names.clear();
         }
         self.entry_reorder = None;
         self.sidebar_disclosure
             .tree_changed(tree.as_deref().unwrap_or_default());
         self.tree = Some(tree);
+        self.refresh_tree_name_cache();
+        if let Some(motion) = &mut self.file_drag {
+            motion.rearm_rows();
+            self.file_drag_rows.borrow_mut().clear();
+        }
         self.file_thumbnails.tree_changed();
+    }
+
+    fn refresh_tree_name_cache(&mut self) {
+        match &self.tree {
+            Some(Ok(entries)) => {
+                self.tree_root_names = entries.iter().map(|entry| entry.name.clone()).collect();
+                self.tree_child_names.clear();
+                cache_tree_child_names(entries, &mut self.tree_child_names);
+            }
+            _ => {
+                self.tree_root_names = Rc::default();
+                self.tree_child_names.clear();
+            }
+        }
     }
 }
 

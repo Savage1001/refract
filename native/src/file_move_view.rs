@@ -234,10 +234,31 @@ pub(super) struct EntryDragMotion {
 }
 
 impl EntryDragMotion {
-    fn take_row_snapshot(&mut self, measured: &HashMap<ProjectFilePath, EntryDropRow>) {
+    pub(super) fn snapshot_pending(&self) -> bool {
+        self.rows_pending
+    }
+
+    pub(super) fn rearm_rows(&mut self) {
+        self.rows.clear();
+        self.rows_pending = true;
+        self.target = None;
+        self.last_hit = None;
+        self.gap = None;
+        self.before.clear();
+        self.after.clear();
+    }
+
+    fn take_row_snapshot(
+        &mut self,
+        measured: &HashMap<ProjectFilePath, EntryDropRow>,
+        scroll: Point<Pixels>,
+    ) {
         if self.rows_pending && measured.contains_key(&self.source) {
             self.rows = measured.clone();
             self.rows_pending = false;
+            // Pair the snapshot with the scroll offset it was measured at so
+            // hit-test deltas stay correct after a scroll-before-first-paint.
+            self.scroll = scroll;
             // The preview at drag start ran against empty rows and cached
             // that pointer position as a miss; force it to hit-test again.
             self.last_hit = None;
@@ -436,7 +457,7 @@ impl EntryDragMotion {
     }
 }
 
-fn sync_pending_file_drag_rows(selection: &mut Selection) {
+fn sync_pending_file_drag_rows(selection: &mut Selection, scroll: Point<Pixels>) {
     if selection
         .file_drag
         .as_ref()
@@ -444,7 +465,7 @@ fn sync_pending_file_drag_rows(selection: &mut Selection) {
     {
         let measured = selection.file_drag_rows.borrow().clone();
         if let Some(motion) = &mut selection.file_drag {
-            motion.take_row_snapshot(&measured);
+            motion.take_row_snapshot(&measured, scroll);
         }
     }
 }
@@ -986,16 +1007,30 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let scroll = self.outline.file_scroll.offset();
         let pending = self.selection.as_ref().is_some_and(|selection| {
             selection
                 .file_drag
                 .as_ref()
-                .is_some_and(|motion| motion.rows_pending)
+                .is_some_and(|motion| motion.snapshot_pending())
                 && !selection.file_drag_rows.borrow().is_empty()
         });
         if pending {
+            if let Some(selection) = &mut self.selection {
+                sync_pending_file_drag_rows(selection, scroll);
+            }
             self.refresh_file_drop(window, cx);
         }
+    }
+
+    pub(super) fn handle_file_tree_scrolled(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(selection) = &mut self.selection {
+            if let Some(motion) = &mut selection.file_drag {
+                motion.rearm_rows();
+            }
+            selection.file_drag_rows.borrow_mut().clear();
+        }
+        self.refresh_file_drop(window, cx);
     }
 
     pub(super) fn preview_file_drop(
@@ -1004,13 +1039,6 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(selection) = self
-            .selection
-            .as_mut()
-            .filter(|selection| selection.project.id == drag.project)
-        {
-            sync_pending_file_drag_rows(selection);
-        }
         if let Some(motion) = self
             .selection
             .as_mut()
@@ -1034,12 +1062,13 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let scroll_offset = self.outline.file_scroll.offset();
         if let Some(selection) = self
             .selection
             .as_mut()
             .filter(|selection| selection.project.id == drag.project)
         {
-            sync_pending_file_drag_rows(selection);
+            sync_pending_file_drag_rows(selection, scroll_offset);
         }
         let Some(motion) = self
             .selection
@@ -1085,6 +1114,7 @@ impl Library {
     }
 
     pub(super) fn return_file_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let scroll_offset = self.outline.file_scroll.offset();
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -1095,7 +1125,7 @@ impl Library {
         {
             return;
         }
-        sync_pending_file_drag_rows(selection);
+        sync_pending_file_drag_rows(selection, scroll_offset);
         let Some(drag) = selection.file_drag.take() else {
             return;
         };
@@ -1253,6 +1283,7 @@ impl Library {
         self.pending_file_orders.remove(&selection.project.id);
         if let Some(Ok(tree)) = &mut selection.tree {
             selection.file_order.apply(&ProjectFilePath::ROOT, tree);
+            selection.refresh_tree_name_cache();
         }
         let landed = motion.is_some();
         if let Some((reorder, landing)) = motion {
@@ -2005,6 +2036,198 @@ mod tests {
         let mut tree = project_tree(&projects, &project).unwrap();
         FileOrder::load(&projects, &project.id).apply(&ProjectFilePath::ROOT, &mut tree);
         assert_eq!(tree[0].name, "sections");
+    }
+
+    #[gpui::test]
+    fn file_drag_rearms_after_scroll_and_tree_change(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let folder = projects.join(&project.id);
+        fs::create_dir(folder.join("archive")).unwrap();
+        fs::create_dir(folder.join("sections")).unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let start = cx.debug_bounds("tree/sections").unwrap().center();
+        let archive = cx.debug_bounds("tree/archive").unwrap();
+        let end = point(archive.center().x, archive.top() + px(3.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("file-tree-reorder-gap").is_some());
+        let pending = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                library
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .file_drag
+                    .as_ref()
+                    .is_some_and(|motion| motion.snapshot_pending())
+            })
+        };
+        assert!(!pending(cx), "first drag frame should take the snapshot");
+
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.handle_file_tree_scrolled(window, cx);
+                assert!(
+                    view.selection
+                        .as_ref()
+                        .unwrap()
+                        .file_drag
+                        .as_ref()
+                        .is_some_and(|motion| motion.snapshot_pending()),
+                    "scroll should re-arm the row snapshot"
+                );
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("file-tree-reorder-gap").is_some());
+        assert!(!pending(cx), "re-armed snapshot should be retaken once");
+
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                view.selection
+                    .as_mut()
+                    .unwrap()
+                    .set_tree(project_tree(&projects, &project));
+                assert!(
+                    view.selection
+                        .as_ref()
+                        .unwrap()
+                        .file_drag
+                        .as_ref()
+                        .is_some_and(|motion| motion.snapshot_pending()),
+                    "tree change should re-arm the row snapshot"
+                );
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("file-tree-reorder-gap").is_some());
+        assert!(!pending(cx));
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(!selection.file_drag_measure_scheduled.get());
+        });
+
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("tree/sections").unwrap().top()
+                < cx.debug_bounds("tree/archive").unwrap().top()
+        );
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            let names: Vec<&str> = selection
+                .tree
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            assert_eq!(selection.tree_root_names.as_ref(), names.as_slice());
+        });
+    }
+
+    #[gpui::test]
+    fn tree_name_cache_follows_set_tree_and_in_place_reorder(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let folder = projects.join(&project.id);
+        fs::create_dir(folder.join("sections")).unwrap();
+        fs::write(folder.join("sections/intro.tex"), "Introduction").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(!selection.tree_child_names["sections"].is_empty());
+            assert_eq!(
+                selection.tree_child_names["sections"].as_ref(),
+                ["intro.tex".to_owned()].as_slice()
+            );
+            assert!(
+                selection
+                    .tree_root_names
+                    .iter()
+                    .any(|name| name == "sections")
+            );
+        });
+
+        fs::create_dir(folder.join("appendix")).unwrap();
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                view.selection
+                    .as_mut()
+                    .unwrap()
+                    .set_tree(project_tree(&projects, &project));
+            });
+        });
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(
+                selection
+                    .tree_root_names
+                    .iter()
+                    .any(|name| name == "appendix"),
+                "set_tree should rebuild the root-name cache"
+            );
+        });
+
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                let selection = view.selection.as_mut().unwrap();
+                selection.tree.as_mut().unwrap().as_mut().unwrap().reverse();
+                selection.refresh_tree_name_cache();
+            });
+        });
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            let names: Vec<String> = selection
+                .tree
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            assert_eq!(selection.tree_root_names.as_ref(), names.as_slice());
+        });
     }
 
     #[gpui::test]
