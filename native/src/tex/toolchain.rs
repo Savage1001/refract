@@ -128,7 +128,13 @@ impl TexToolchain {
     /// Forget the toolchain remembered by [`Self::discover`]. Settings or
     /// installer code that updates TeX in-process can call this so the
     /// next discovery reprobes the filesystem instead of reusing the
-    /// previously found bin directory.
+    /// previously found bin directory. Audited callers: none today —
+    /// no code in the app process changes `REFRACT_TEX_BIN` (or the
+    /// platform probe variables), and managed TeX setup runs in the
+    /// separate installer binary, after which the app starts fresh.
+    /// The hook is kept for future in-process callers; until then the
+    /// discovery-key and completeness checks in `discover` cover
+    /// environment and on-disk changes.
     pub fn invalidate_cache() {
         let mut cache = match TOOLCHAIN_CACHE.lock() {
             Ok(cache) => cache,

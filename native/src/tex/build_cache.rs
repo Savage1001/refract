@@ -42,7 +42,9 @@ struct MemoEntry {
     recorded_at: SystemTime,
 }
 
-/// Bounded memo of source content hashes keyed by path and file stamp.
+/// Bounded memo of source content hashes, one stamp and entry per
+/// path. Recording a path again overwrites its previous stamp, so
+/// stale stamps for edited files never accumulate against the bound.
 ///
 /// Recomputing a build key used to re-read and re-hash every project file
 /// on every compile, which is dominated by large binary figures. A
@@ -50,27 +52,30 @@ struct MemoEntry {
 /// unchanged, so the remembered hash can be reused without touching the
 /// file contents.
 struct HashMemo {
-    hashes: HashMap<(PathBuf, FileStamp), MemoEntry>,
-    /// Insertion order of the keys in `hashes`, oldest first, so eviction
-    /// drops the least recently inserted entry. Hits do not reorder:
-    /// access is a cyclic scan over the same project files each compile,
-    /// so promotion would only tax the fast path it exists to serve.
-    order: VecDeque<(PathBuf, FileStamp)>,
+    entries: HashMap<PathBuf, (FileStamp, MemoEntry)>,
+    /// Insertion order of the paths in `entries`, oldest first, so
+    /// eviction drops the least recently inserted path. Hits and
+    /// overwrites do not reorder: access is a cyclic scan over the same
+    /// project files each compile, so promotion would only tax the
+    /// fast path it exists to serve.
+    order: VecDeque<PathBuf>,
     capacity: usize,
 }
 
 impl HashMemo {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            hashes: HashMap::new(),
+            entries: HashMap::new(),
             order: VecDeque::new(),
             capacity,
         }
     }
 
     fn get(&self, path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
-        let key = (path.to_path_buf(), stamp.clone());
-        let entry = self.hashes.get(&key)?;
+        let (recorded_stamp, entry) = self.entries.get(path)?;
+        if recorded_stamp != stamp {
+            return None;
+        }
         let settled = entry
             .recorded_at
             .duration_since(stamp.latest())
@@ -79,16 +84,16 @@ impl HashMemo {
     }
 
     fn insert(&mut self, path: PathBuf, stamp: FileStamp, hash: [u8; 32], recorded_at: SystemTime) {
-        let key = (path, stamp);
-        if !self.hashes.contains_key(&key) {
-            self.order.push_back(key.clone());
+        if !self.entries.contains_key(&path) {
+            self.order.push_back(path.clone());
         }
-        self.hashes.insert(key, MemoEntry { hash, recorded_at });
-        while self.hashes.len() > self.capacity {
+        self.entries
+            .insert(path, (stamp, MemoEntry { hash, recorded_at }));
+        while self.entries.len() > self.capacity {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.hashes.remove(&oldest);
+            self.entries.remove(&oldest);
         }
     }
 }
@@ -357,8 +362,10 @@ fn read_sources(
 /// Hash one already-open source file, reusing the memoized hash when the
 /// stamp captured from this handle matches a settled previous hash of
 /// the same path (see [`STABLE_STAMP_AGE`]). Newly hashed files keep the
-/// post-read stamp verification, taken from the same open handle
-/// instead of reopening the path a second time.
+/// post-read stamp verification: the open handle's stamp catches an
+/// in-place change during the read, and reopening the path catches an
+/// atomic replacement of the path (rename or directory swap) that the
+/// handle, still bound to the old file, cannot see.
 fn hash_source_file(
     path: &Path,
     file: &mut File,
@@ -391,7 +398,7 @@ fn hash_source_file(
             .ok_or_else(|| invalid("The project is too large to cache"))?;
         hash.update(&chunk[..bytes]);
     }
-    if before != &file_stamp(file)? {
+    if before != &file_stamp(file)? || before != &file_stamp(&build_file(path)?)? {
         return Err(invalid("A project input changed during verification"));
     }
     let digest = *hash.finalize().as_bytes();
@@ -757,7 +764,7 @@ impl FileStamp {
             if seconds <= 0 {
                 UNIX_EPOCH
             } else {
-                UNIX_EPOCH + Duration::new(seconds as u64, nanos as u32)
+                UNIX_EPOCH + Duration::new(seconds as u64, nanos.clamp(0, 999_999_999) as u32)
             }
         }
         #[cfg(windows)]
@@ -1022,8 +1029,8 @@ mod tests {
             HASH_MEMO
                 .lock()
                 .unwrap()
-                .hashes
-                .contains_key(&(dir.join("figure.bin"), stamp.clone()))
+                .entries
+                .contains_key(&dir.join("figure.bin"))
         );
 
         // Second pass over the unchanged file reports the same stamp
@@ -1054,6 +1061,52 @@ mod tests {
         assert_eq!(memo.get(Path::new("a.bin"), &stamp(1)), None);
         assert_eq!(memo.get(Path::new("b.bin"), &stamp(2)), Some([2; 32]));
         assert_eq!(memo.get(Path::new("c.bin"), &stamp(3)), Some([3; 32]));
-        assert_eq!(memo.hashes.len(), 2);
+        assert_eq!(memo.entries.len(), 2);
+    }
+
+    #[test]
+    fn hash_memo_overwriting_a_path_replaces_its_previous_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("figure.bin");
+        fs::write(&path, b"x").unwrap();
+        let base = file_stamp(&build_file(&path).unwrap()).unwrap();
+        let stamp = |size: u64| FileStamp {
+            size,
+            ..base.clone()
+        };
+        let settled = base.latest() + Duration::from_secs(3600);
+        let mut memo = HashMemo::with_capacity(4);
+        memo.insert(PathBuf::from("a.bin"), stamp(1), [1; 32], settled);
+        memo.insert(PathBuf::from("a.bin"), stamp(2), [2; 32], settled);
+        // One entry per path: the previous stamp no longer hits and
+        // does not consume capacity.
+        assert_eq!(memo.entries.len(), 1);
+        assert_eq!(memo.get(Path::new("a.bin"), &stamp(1)), None);
+        assert_eq!(memo.get(Path::new("a.bin"), &stamp(2)), Some([2; 32]));
+    }
+
+    #[test]
+    fn hash_miss_rejects_a_path_replaced_during_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("figure.bin");
+        let cancel = AtomicBool::new(false);
+        let mut remaining = MAX_SOURCE_BYTES;
+
+        fs::write(&path, b"figure-v1").unwrap();
+        let mut file = build_file(&path).unwrap();
+        let stamp = file_stamp(&file).unwrap();
+        // Atomically replace the path's contents while the original
+        // handle is still open: the handle keeps validating against the
+        // old file, so only reopening the path can see the swap.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"figure-v2-longer").unwrap();
+        let error = hash_source_file(&path, &mut file, &stamp, &mut remaining, &cancel)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("changed during verification"),
+            "{error}"
+        );
     }
 }
