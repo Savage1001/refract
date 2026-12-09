@@ -622,7 +622,6 @@ impl Library {
             self.show_source_in_pdf(window, cx);
         }
     }
-
 }
 
 impl Render for OutlinePane {
@@ -695,55 +694,53 @@ impl Render for OutlinePane {
                     .child(crate::tracked_label::tracked_label("OUTLINE", 0.05))
                     .on_click(cx.listener(|pane, _, window, cx| pane.toggle(window, cx))),
             )
-            .when(expanded, |panel| {
-                panel.child(self.divider(palette, cx))
-            })
+            .when(expanded, |panel| panel.child(self.divider(palette, cx)))
             .when(expanded || motion.is_some(), |panel| {
                 let scroll = self.scroll.clone();
                 let measurement = self.measurement.clone();
-                let list =
-                    div()
-                        .when(motion.is_none(), |list| {
-                            list.on_children_prepainted(move |_, _, _| {
-                                measurement.set(Some(OutlineMeasurement {
-                                    geometry,
-                                    height: scroll.bounds().size.height,
-                                }));
-                            })
+                let list = div()
+                    .when(motion.is_none(), |list| {
+                        list.on_children_prepainted(move |_, _, _| {
+                            measurement.set(Some(OutlineMeasurement {
+                                geometry,
+                                height: scroll.bounds().size.height,
+                            }));
                         })
-                        .id("outline-list")
-                        .debug_selector(|| "outline-list".into())
-                        .track_scroll(&self.scroll)
-                        .min_h(px(0.))
-                        .on_scroll(cx.listener(|pane, _, _, cx| {
-                            if let Some(owner) = pane.owner.clone() {
-                                let _ = owner.update(cx, |library, cx| {
-                                    if library.settle_sidebar_disclosure() {
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        }))
-                        .when(expanded, |list| {
-                            list.track_focus(&self.rows_focus).overflow_y_scroll()
+                    })
+                    .id("outline-list")
+                    .debug_selector(|| "outline-list".into())
+                    .track_scroll(&self.scroll)
+                    .min_h(px(0.))
+                    .on_scroll(cx.listener(|pane, _, _, cx| {
+                        if let Some(owner) = pane.owner.clone() {
+                            let _ = owner.update(cx, |library, cx| {
+                                if library.settle_sidebar_disclosure() {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }))
+                    .when(expanded, |list| {
+                        list.track_focus(&self.rows_focus).overflow_y_scroll()
+                    })
+                    .when(!expanded, |list| list.overflow_hidden())
+                    .when_some(motion.as_ref().map(|frame| frame.extent), |list, height| {
+                        list.h(height)
+                    })
+                    .when(motion.is_none(), |list| {
+                        list.when_some(self.height, |list, height| list.max_h(height))
+                    })
+                    .when(file_some, |list| {
+                        list.children(
+                            self.rows
+                                .iter()
+                                .enumerate()
+                                .map(|(index, row)| outline_row(row, index, palette, expanded, cx)),
+                        )
+                        .when(!self.rows.is_empty(), |list| {
+                            list.child(div().h(px(8.)).flex_none())
                         })
-                        .when(!expanded, |list| list.overflow_hidden())
-                        .when_some(motion.as_ref().map(|frame| frame.extent), |list, height| {
-                            list.h(height)
-                        })
-                        .when(motion.is_none(), |list| {
-                            list.when_some(self.height, |list, height| list.max_h(height))
-                        })
-                        .when(file_some, |list| {
-                            list.children(
-                                self.rows.iter().enumerate().map(|(index, row)| {
-                                    outline_row(row, index, palette, expanded, cx)
-                                }),
-                            )
-                            .when(!self.rows.is_empty(), |list| {
-                                list.child(div().h(px(8.)).flex_none())
-                            })
-                        });
+                    });
                 if let Some(motion) = motion {
                     panel.child(
                         div()
@@ -769,7 +766,6 @@ impl Render for OutlinePane {
                 }
             })
     }
-
 }
 
 impl OutlinePane {
@@ -791,8 +787,7 @@ impl OutlinePane {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|pane, event: &MouseDownEvent, _, _| {
-                    pane.resize =
-                        Some((event.position.y, pane.scroll.bounds().size.height));
+                    pane.resize = Some((event.position.y, pane.scroll.bounds().size.height));
                 }),
             )
             .on_drag(OutlineDrag, |_, _, _, cx| cx.new(|_| OutlineDrag))
@@ -1298,8 +1293,14 @@ mod tests {
         cx.simulate_click(row.center(), Modifiers::none());
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                assert!(view.outline.read(cx).rows_focus.contains_focused(window, cx));
-                view.outline.update(cx, |outline, cx| outline.toggle(window, cx));
+                assert!(
+                    view.outline
+                        .read(cx)
+                        .rows_focus
+                        .contains_focused(window, cx)
+                );
+                view.outline
+                    .update(cx, |outline, cx| outline.toggle(window, cx));
                 assert!(view.outline.read(cx).toggle_focus.is_focused(window));
             });
         });
