@@ -6,7 +6,7 @@ impl Library {
         selection: &Selection,
         window: &Window,
         palette: Palette,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
         let collapsed = self.workspace_layout.sidebar_collapsed;
@@ -36,13 +36,13 @@ impl Library {
             selection.sidebar_fade.frame(window, cx)
         };
         let sidebar_geometry = SidebarGeometry::new(window, sidebar);
-        let sidebar_disclosure = if collapsed || selection.conversation.sidebar_open {
+        let sidebar_disclosure = if collapsed || selection.conversation.read(cx).sidebar_open {
             selection.sidebar_disclosure.settle();
             None
         } else {
             selection.sidebar_disclosure.frame(
                 sidebar_geometry,
-                self.outline.has_measurement(),
+                self.outline.read(cx).has_measurement(),
                 &self.sidebar_body_focus,
                 window,
                 cx,
@@ -62,7 +62,8 @@ impl Library {
         let agent_height = if !visible.agent {
             0.
         } else if visible.editor {
-            (self.docked_agent_height(selection, window) + margin).min(content_height)
+            (self.docked_agent_height(selection.conversation.read(cx), window, cx) + margin)
+                .min(content_height)
         } else {
             content_height
         };
@@ -139,15 +140,50 @@ impl Library {
                             }
                         })
                         .when(visible.agent || sizes.agent > 0., |pane| {
-                            let conversation = self.conversation_pane(
-                                selection,
-                                visible.editor,
-                                pane_slide.is_some(),
-                                window,
-                                palette,
-                                opacity.for_surface(Surface::ChatMessages),
-                                cx,
-                            );
+                            // Hand the slide props to the conversation pane
+                            // entity (the Library render owns the timeline)
+                            // and render it as a cached child view: the
+                            // backend reuses the subtree until the pane is
+                            // notified, so streaming tokens re-render only
+                            // the pane. A prop change (slide opacity in
+                            // particular, which the cache key cannot see)
+                            // busts the cache explicitly.
+                            let conversation = &selection.conversation;
+                            let props = conversation.read(cx);
+                            let entry_busy = self.entry_write_task.is_some();
+                            let idle_busy = self.busy(WriteLane::PROJECT_IDLE);
+                            let changed = props.editor_shown.get() != visible.editor
+                                || props.animated.get() != pane_slide.is_some()
+                                || props.messages_opacity.get()
+                                    != opacity.for_surface(Surface::ChatMessages)
+                                || props.entry_write_busy.get() != entry_busy
+                                || props.idle_busy.get() != idle_busy;
+                            props.editor_shown.set(visible.editor);
+                            props.animated.set(pane_slide.is_some());
+                            props
+                                .messages_opacity
+                                .set(opacity.for_surface(Surface::ChatMessages));
+                            props.entry_write_busy.set(entry_busy);
+                            props.idle_busy.set(idle_busy);
+                            if changed {
+                                gpui::App::notify(cx, conversation.entity_id());
+                            }
+                            // The cached style must give the pane a definite
+                            // size: fill the slide wrapper while animating,
+                            // else the docked height (editor shown) or the
+                            // remaining column height (chat only), matching
+                            // the root div's own h/flex classes in its render.
+                            let conversation_style = if pane_slide.is_some() {
+                                StyleRefinement::default().size_full()
+                            } else if visible.editor {
+                                StyleRefinement::default()
+                                    .w_full()
+                                    .h(px((agent_height - margin).max(0.)))
+                            } else {
+                                StyleRefinement::default()
+                                    .w_full()
+                                    .h(px((content_height - 2. * margin).max(0.)))
+                            };
                             if pane_slide.is_some() {
                                 pane.child(
                                     div()
@@ -157,10 +193,10 @@ impl Library {
                                         .h(px(sizes.agent))
                                         .pt(px(sizes.agent_top))
                                         .overflow_hidden()
-                                        .child(conversation),
+                                        .child(conversation.clone().cached(conversation_style)),
                                 )
                             } else {
-                                pane.child(conversation)
+                                pane.child(conversation.clone().cached(conversation_style))
                             }
                         }),
                 )
@@ -415,7 +451,7 @@ impl Library {
                                         .flex_1()
                                         .min_h(px(0.))
                                         .when_some(sidebar_opacity, |sidebar, opacity| sidebar.opacity(opacity))
-                                        .when(!selection.conversation.sidebar_open, |sidebar| {
+                                        .when(!selection.conversation.read(cx).sidebar_open, |sidebar| {
                                             sidebar
                                             .capture_any_mouse_down(cx.listener(
                                                 |view, event: &gpui::MouseDownEvent, _, _| {
@@ -452,16 +488,26 @@ impl Library {
                                                 window,
                                                 cx,
                                             ))
-                                            .child(self.outline_pane(
-                                                selection,
-                                                sidebar_geometry,
-                                                sidebar_disclosure.as_ref(),
-                                                palette,
-                                                window,
-                                                cx,
-                                            ))
+                                            .child({
+                                                self.outline.read(cx).motion.replace(
+                                                    sidebar_disclosure
+                                                        .as_ref()
+                                                        .filter(|frame| {
+                                                            frame.target
+                                                                == DisclosureTarget::Outline
+                                                        })
+                                                        .map(|frame| {
+                                                            std::rc::Rc::new(DisclosureFrame {
+                                                                target: frame.target.clone(),
+                                                                height: frame.height,
+                                                                extent: frame.extent,
+                                                            })
+                                                        }),
+                                                );
+                                                self.outline.clone()
+                                            })
                                         })
-                                        .when(selection.conversation.sidebar_open, |sidebar| {
+                                        .when(selection.conversation.read(cx).sidebar_open, |sidebar| {
                                             sidebar.child(self.conversation_list(selection, window, palette, cx))
                                         })))
                             }),

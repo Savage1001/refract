@@ -977,7 +977,7 @@ impl Library {
             drag: drag.clone(),
             rows: HashMap::new(),
             rows_pending: true,
-            scroll: self.outline.file_scroll.offset(),
+            scroll: self.outline.read(cx).file_scroll.offset(),
             target: None,
             last_hit: None,
             gap: None,
@@ -1007,7 +1007,7 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let scroll = self.outline.file_scroll.offset();
+        let scroll = self.outline.read(cx).file_scroll.offset();
         let pending = self.selection.as_ref().is_some_and(|selection| {
             selection
                 .file_drag
@@ -1046,7 +1046,7 @@ impl Library {
             .and_then(|selection| selection.file_drag.as_mut())
             .filter(|motion| motion.source == drag.path && !motion.submitted)
         {
-            let scroll = &self.outline.file_scroll;
+            let scroll = &self.outline.read(cx).file_scroll;
             let pointer = window.mouse_position();
             let now = cx.background_executor().now();
             let target = motion.target_at(scroll, pointer, now);
@@ -1062,7 +1062,7 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scroll_offset = self.outline.file_scroll.offset();
+        let scroll_offset = self.outline.read(cx).file_scroll.offset();
         if let Some(selection) = self
             .selection
             .as_mut()
@@ -1079,7 +1079,7 @@ impl Library {
         else {
             return;
         };
-        let scroll = &self.outline.file_scroll;
+        let scroll = &self.outline.read(cx).file_scroll;
         let Some(target) = motion.target_at(
             scroll,
             window.mouse_position(),
@@ -1114,7 +1114,7 @@ impl Library {
     }
 
     pub(super) fn return_file_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let scroll_offset = self.outline.file_scroll.offset();
+        let scroll_offset = self.outline.read(cx).file_scroll.offset();
         let Some(selection) = &mut self.selection else {
             return;
         };
@@ -1131,7 +1131,7 @@ impl Library {
         };
         if !cx.reduce_motion() && window.is_visible() {
             let now = cx.background_executor().now();
-            let scroll = &self.outline.file_scroll;
+            let scroll = &self.outline.read(cx).file_scroll;
             let origin = drag.rows.get(&drag.source).map(|row| {
                 let mut origin = row.bounds;
                 origin.origin += scroll.offset() - drag.scroll;
@@ -1510,7 +1510,7 @@ impl Library {
             self.pending_file_orders.remove(&selection.project.id);
         }
         selection.set_tree(moved.tree);
-        selection.build.invalidate();
+        selection.build.invalidate(cx);
         selection.versions = Some(moved.versions);
         selection.clear_comparisons();
         self.tree_task = None;
@@ -1570,7 +1570,7 @@ impl Library {
         let target = source
             .clone()
             .unwrap_or_else(|| entry.destination().clone());
-        let scroll = &self.outline.file_scroll;
+        let scroll = &self.outline.read(cx).file_scroll;
         let viewport = scroll.bounds();
         let row_top = viewport.top() + scroll.offset().y;
         let animated_destination = drop.as_ref().and_then(|drop| {

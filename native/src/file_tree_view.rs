@@ -15,7 +15,7 @@ impl Library {
         }
         let tree = div()
             .id("file-tree")
-            .track_scroll(&self.outline.file_scroll)
+            .track_scroll(&self.outline.read(cx).file_scroll)
             .flex()
             .flex_col()
             .flex_1()
@@ -59,7 +59,7 @@ impl Library {
         let gap = selection
             .file_drag
             .as_ref()
-            .and_then(|drag| drag.gap(&self.outline.file_scroll, window, cx));
+            .and_then(|drag| drag.gap(&self.outline.read(cx).file_scroll, window, cx));
         let outline = gap.map(|(bounds, is_root, opacity)| {
             div()
                 .id(if is_root {
@@ -75,8 +75,8 @@ impl Library {
                     }
                 })
                 .absolute()
-                .left(bounds.left() - self.outline.file_scroll.bounds().left())
-                .top(bounds.top() - self.outline.file_scroll.bounds().top())
+                .left(bounds.left() - self.outline.read(cx).file_scroll.bounds().left())
+                .top(bounds.top() - self.outline.read(cx).file_scroll.bounds().top())
                 .w(bounds.size.width)
                 .h(bounds.size.height)
                 .rounded_md()

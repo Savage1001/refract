@@ -1,4 +1,6 @@
-use super::{Attachment, Library, Palette, asset_image, chat_button, read_conversation_image};
+use super::{
+    Attachment, ConversationPane, Palette, asset_image, chat_button, read_conversation_image,
+};
 use gpui::{
     Context, ObjectFit, RenderImage, SharedString, Task, Window, canvas, div, img, prelude::*, px,
     rgb,
@@ -47,32 +49,23 @@ impl<'a> AttachmentPreviews<'a> {
     pub(super) fn observe(
         &self,
         panel: gpui::Div,
-        library: &Library,
-        cx: &Context<Library>,
+        pane: &ConversationPane,
+        cx: &Context<ConversationPane>,
     ) -> gpui::Div {
         let visible = self.visible.clone();
         let had_visible = !self.images.visible.is_empty();
-        let project = library.project_open_sequence;
-        let chat = library
-            .selection
-            .as_ref()
-            .map(|selection| selection.conversation.active.clone());
-        let library = cx.entity().downgrade();
+        let project = pane.owner_project_sequence(cx);
+        let chat = pane.active.clone();
+        let view = cx.weak_entity();
         panel.on_children_prepainted(move |_, window, cx| {
             let visible = visible.take();
             if !visible.is_empty() || had_visible {
-                let library = library.clone();
+                let view = view.clone();
                 let chat = chat.clone();
                 window.defer(cx, move |window, cx| {
-                    let _ = library.update(cx, |library, cx| {
-                        if library.project_open_sequence == project
-                            && library
-                                .selection
-                                .as_ref()
-                                .map(|selection| &selection.conversation.active)
-                                == chat.as_ref()
-                        {
-                            library.refresh_conversation_thumbnails(visible, window, cx);
+                    let _ = view.update(cx, |pane, cx| {
+                        if pane.owner_project_sequence(cx) == project && pane.active == chat {
+                            pane.refresh_thumbnails(visible, window, cx);
                         }
                     });
                 });
@@ -84,7 +77,7 @@ impl<'a> AttachmentPreviews<'a> {
         &self,
         file: &Attachment,
         palette: Palette,
-        cx: &Context<Library>,
+        cx: &Context<ConversationPane>,
     ) -> gpui::Stateful<gpui::Div> {
         let row = div()
             .id(SharedString::from(file.token.clone()))
@@ -132,8 +125,15 @@ impl<'a> AttachmentPreviews<'a> {
                 "preview-attachment",
                 palette,
                 cx,
-                move |library, window, cx| {
-                    library.preview_conversation_image(file.clone(), window, cx);
+                move |pane, window, cx| {
+                    if let Some(owner) = pane.owner.clone() {
+                        let file = file.clone();
+                        window.defer(cx, move |window, app| {
+                            let _ = owner.update(app, |library, cx| {
+                                library.preview_conversation_image(file, window, cx)
+                            });
+                        });
+                    }
                 },
             )
             .aria_label(label.clone())
@@ -156,69 +156,68 @@ impl<'a> AttachmentPreviews<'a> {
     }
 }
 
-impl Library {
-    fn refresh_conversation_thumbnails(
+impl ConversationPane {
+    fn refresh_thumbnails(
         &mut self,
         visible: HashSet<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(selection) = &mut self.selection else {
-            return;
-        };
-        let thumbnails = &mut selection.conversation.thumbnails;
-        if thumbnails.visible == visible {
+        if self.thumbnails.visible == visible {
             return;
         }
-        thumbnails.images.retain(|token, image| {
+        self.thumbnails.images.retain(|token, image| {
             let keep = visible.contains(token);
             if !keep && let Some(image) = image.take() {
                 let _ = window.drop_image(image);
             }
             keep
         });
-        thumbnails.visible = visible;
-        self.load_next_conversation_thumbnail(window, cx);
+        self.thumbnails.visible = visible;
+        self.load_next_thumbnail(window, cx);
     }
 
-    fn load_next_conversation_thumbnail(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(selection) = &mut self.selection else {
-            return;
-        };
-        let thumbnails = &mut selection.conversation.thumbnails;
-        if thumbnails.load.is_some() {
+    fn load_next_thumbnail(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.thumbnails.load.is_some() {
             return;
         }
-        let Some(token) = thumbnails
+        let Some(token) = self
+            .thumbnails
             .visible
             .iter()
-            .find(|token| !thumbnails.images.contains_key(*token))
+            .find(|token| !self.thumbnails.images.contains_key(*token))
             .cloned()
         else {
             return;
         };
-
-        let project = selection.project.clone();
-        let projects = self.projects_dir.clone();
+        let Some((projects, project)) = self.owner.as_ref().and_then(|owner| {
+            owner
+                .read_with(cx, |library, _| {
+                    library
+                        .selection
+                        .as_ref()
+                        .map(|selection| (library.projects_dir.clone(), selection.project.clone()))
+                })
+                .ok()
+                .flatten()
+        }) else {
+            return;
+        };
         let worker = cx.background_executor().spawn(async move {
             let image = read_conversation_image(&projects, &project, &token)
                 .and_then(|(kind, bytes)| asset_image::decode_thumbnail(bytes, kind, RASTER_SIDE))
                 .ok();
             (token, image)
         });
-        thumbnails.load = Some(cx.spawn_in(window, async move |library, cx| {
+        self.thumbnails.load = Some(cx.spawn_in(window, async move |view, cx| {
             let (token, image) = worker.await;
-            let _ = library.update_in(cx, |library, window, cx| {
-                let Some(selection) = &mut library.selection else {
-                    return;
-                };
-                let thumbnails = &mut selection.conversation.thumbnails;
-                thumbnails.load = None;
-                if thumbnails.visible.contains(&token) {
-                    thumbnails.images.insert(token, image);
+            let _ = view.update_in(cx, |pane, window, cx| {
+                pane.thumbnails.load = None;
+                if pane.thumbnails.visible.contains(&token) {
+                    pane.thumbnails.images.insert(token, image);
                     cx.notify();
                 }
-                library.load_next_conversation_thumbnail(window, cx);
+                pane.load_next_thumbnail(window, cx);
             });
         }));
     }

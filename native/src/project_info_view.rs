@@ -125,7 +125,7 @@ impl Library {
             .retain(|queued| std::mem::discriminant(queued) != std::mem::discriminant(&setting));
         info.pending.push_back(setting);
         info.error = None;
-        selection.build.invalidate();
+        selection.build.invalidate(cx);
         self.start_pending_project_setting(window, cx);
         cx.notify();
     }

@@ -382,12 +382,21 @@ impl ModelPicker {
     fn update_parent(&self, cx: &mut Context<Self>) {
         cx.notify();
         let _ = self.parent.update(cx, |library, cx| {
-            if let Some(menu) = library
-                .selection
-                .as_ref()
-                .and_then(|selection| selection.conversation.model_menu.as_ref())
-            {
-                gpui::App::notify(cx, menu.entity_id());
+            let menu_id = library.selection.as_ref().and_then(|selection| {
+                selection
+                    .conversation
+                    .read(cx)
+                    .model_menu
+                    .as_ref()
+                    .map(|menu| menu.entity_id())
+            });
+            if let Some(menu_id) = menu_id {
+                gpui::App::notify(cx, menu_id);
+            }
+            if let Some(selection) = &library.selection {
+                // The picker trigger label lives in the cached conversation
+                // pane; bust its cache so the new selection paints.
+                gpui::App::notify(cx, selection.conversation.entity_id());
             }
             cx.notify();
         });
@@ -470,9 +479,9 @@ impl ModelPicker {
         if self.loading.is_some()
             || self
                 .parent
-                .read_with(cx, |parent, _| {
+                .read_with(cx, |parent, app| {
                     parent.selection.as_ref().is_none_or(|selection| {
-                        let pane = &selection.conversation;
+                        let pane = selection.conversation.read(app);
                         pane.running.is_some() || pane.models.get(&self.kind) != Some(&source)
                     })
                 })
@@ -743,8 +752,10 @@ fn preferred_effort(efforts: &[String], default: Option<&str>) -> Option<String>
 
 impl Library {
     pub(crate) fn refresh_account_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selection) = &mut self.selection {
-            selection.conversation.models.remove(&Provider::Codex);
+        if let Some(selection) = &self.selection {
+            selection
+                .conversation
+                .update(cx, |pane, _| pane.models.remove(&Provider::Codex));
             self.prepare_model_picker(window, cx);
         }
     }
@@ -753,7 +764,7 @@ impl Library {
         if let Some(kind) = self
             .selection
             .as_ref()
-            .and_then(|selection| selection.conversation.provider)
+            .and_then(|selection| selection.conversation.read(cx).provider)
         {
             self.prepare_model_catalog(kind, cx);
         }
@@ -763,13 +774,15 @@ impl Library {
         let Some(selection) = &mut self.selection else {
             return;
         };
-        let pane = &mut selection.conversation;
-        if let Some(picker) = pane.models.get(&kind) {
+        let pane_entity = selection.conversation.clone();
+        let existing = pane_entity.read(cx).models.get(&kind).cloned();
+        if let Some(picker) = existing {
             if picker.read(cx).catalog.is_none() {
                 picker.update(cx, |picker, cx| picker.load(cx));
             }
             return;
         }
+        let pane = pane_entity.read(cx);
         let provider = pane
             .providers
             .iter()
@@ -791,7 +804,7 @@ impl Library {
         );
         let picker =
             cx.new(|_| ModelPicker::new(provider, kind, mode, workspace, profile.clone(), parent));
-        pane.models.insert(kind, picker.clone());
+        pane_entity.update(cx, |pane, _| pane.models.insert(kind, picker.clone()));
         picker.update(cx, |picker, cx| picker.load(cx));
         cx.notify();
     }

@@ -367,7 +367,7 @@ impl Library {
                     selection.set_tree(tree);
                     match result {
                         Ok(path) => {
-                            selection.build.invalidate();
+                            selection.build.invalidate(cx);
                             selection.expanded_folders.extend(path.ancestors());
                             if kind == ProjectEntryKind::File {
                                 library.open_file(path, window, cx);
@@ -455,7 +455,7 @@ impl Library {
                     if let Some(tree) = tree {
                         library.tree_task = None;
                         selection.set_tree(tree);
-                        selection.build.invalidate();
+                        selection.build.invalidate(cx);
                     }
                     if let Some(error) = error {
                         let action = if select_files {

@@ -392,7 +392,7 @@ impl WorkspaceMotion {
             Some(WorkspaceTool::Comments) => selection.comments.is_some(),
             None => false,
         };
-        let pdf_ready = selection.build.preview.has_document();
+        let pdf_ready = selection.build.preview.read(cx).has_document();
         let entry = if tools_ready && self.tools_entry.take() {
             Some(Surface::Tools)
         } else if panes.preview && pdf_ready && !self.pdf_seen.replace(true) {

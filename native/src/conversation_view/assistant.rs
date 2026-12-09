@@ -410,31 +410,35 @@ fn run_turn(
     })
 }
 
-impl Library {
-    fn cancel_assistant_turn(&mut self, cx: &mut Context<Self>) {
-        if let Some(assistant) = self
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.conversation.running.as_ref())
+impl ConversationPane {
+    fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(assistant) = &self.running
             && !assistant.cancel.swap(true, Ordering::AcqRel)
         {
             cx.notify();
         }
     }
+}
 
+impl Library {
     pub(super) fn send_assistant_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy(WriteLane::PROJECT_IDLE) || self.has_pending_navigation() {
             return;
         }
         let has_edits = self.has_unsaved_changes(&super::super::Navigation::Projects, cx);
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        let pane = &mut selection.conversation;
+        let pane_entity = selection.conversation.clone();
+        let pane = pane_entity.read(cx);
         let Some(provider) = pane.selected_provider().cloned() else {
             return;
         };
-        let Some(composer) = pane.composer.as_mut() else {
+        let Some(input) = pane
+            .composer
+            .as_ref()
+            .map(|composer| composer.input.clone())
+        else {
             return;
         };
         let Some(model_selection) = pane
@@ -444,57 +448,71 @@ impl Library {
         else {
             return;
         };
-        let prompt = composer.input.read(cx).value().to_string();
+        let prompt = input.read(cx).value().to_string();
         if prompt.trim().is_empty() || pane.load_task.is_some() {
             return;
         }
+        let projects = self.projects_dir.clone();
+        let project = selection.project.clone();
+        let id = pane.active.clone();
         if has_edits {
             self.save_active_file(window, cx);
-            if let Some(selection) = &mut self.selection {
-                selection.conversation.error =
-                    Some("Save pending source changes before sending.".into());
+            pane_entity.update(cx, |pane, cx| {
+                pane.error = Some("Save pending source changes before sending.".into());
                 cx.notify();
-            }
+            });
+            cx.notify();
             return;
         }
-        let pending = PendingPrompt {
-            text: prompt,
-            attachments: std::mem::take(&mut composer.attachments),
-        };
-        composer.sync_attachment_focus(cx);
-        let work = TurnWork {
-            projects: self.projects_dir.clone(),
-            project: selection.project.clone(),
-            id: pane.active.clone(),
-            provider,
-            model_selection,
-            prompt: pending.clone(),
-        };
         let sequence = self.project_open_sequence;
         let cancel = Arc::new(AtomicBool::new(false));
         let (notify, events) = async_channel::bounded(8);
         let background_cancel = cancel.clone();
-        pane.error = None;
-        pane.announcement = None;
-        if let Some(history) = &pane.history {
-            pane.prompt_anchor.set(Some(history.messages.len()));
-            pane.arriving_message.set(
-                (!cx.reduce_motion())
-                    .then(|| (history.messages.len(), cx.background_executor().now())),
-            );
-        }
-        pane.running = Some(RunningTurn {
-            cancel,
-            progress: "Preparing…",
-            stop_focus: cx.focus_handle(),
-            permission: None,
-            pending: Some(pending),
+        let prompt_text = prompt.clone();
+        let pending = pane_entity.update(cx, |pane, cx| {
+            let Some(composer) = &mut pane.composer else {
+                return None;
+            };
+            let pending = PendingPrompt {
+                text: prompt_text,
+                attachments: std::mem::take(&mut composer.attachments),
+            };
+            composer.sync_attachment_focus(cx);
+            pane.error = None;
+            pane.announcement = None;
+            if let Some(history) = &pane.history {
+                pane.prompt_anchor.set(Some(history.messages.len()));
+                pane.arriving_message.set(
+                    (!cx.reduce_motion())
+                        .then(|| (history.messages.len(), cx.background_executor().now())),
+                );
+            }
+            pane.running = Some(RunningTurn {
+                cancel: cancel.clone(),
+                progress: "Preparing…",
+                stop_focus: cx.focus_handle(),
+                permission: None,
+                pending: Some(pending.clone()),
+            });
+            composer
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            composer.focus(window, cx);
+            composer.dirty = true;
+            cx.notify();
+            Some(pending)
         });
-        composer
-            .input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        composer.focus(window, cx);
-        composer.dirty = true;
+        let Some(pending) = pending else {
+            return;
+        };
+        let work = TurnWork {
+            projects,
+            project,
+            id,
+            provider,
+            model_selection,
+            prompt: pending.clone(),
+        };
         self.flush_chat_draft(cx);
         let run = cx
             .background_executor()
@@ -505,46 +523,65 @@ impl Library {
                     if library.project_open_sequence != sequence {
                         return;
                     }
-                    let Some(selection) = &mut library.selection else {
+                    let Some(selection) = &library.selection else {
                         return;
                     };
-                    let pane = &mut selection.conversation;
+                    let pane_entity = selection.conversation.clone();
+                    // Streaming notices land on the pane entity only: the
+                    // Library (and its whole window render) is not notified.
                     match notice {
                         TurnNotice::Saved => {
-                            if let Some(sent) =
-                                pane.running.as_mut().and_then(|turn| turn.pending.take())
-                            {
-                                if let Some(history) = &mut pane.history {
-                                    history.messages.push(sent.into_message());
+                            let saved = pane_entity.update(cx, |pane, cx| {
+                                if let Some(sent) =
+                                    pane.running.as_mut().and_then(|turn| turn.pending.take())
+                                {
+                                    if let Some(history) = &mut pane.history {
+                                        history.messages.push(sent.into_message());
+                                    }
+                                    if let Some(composer) = &mut pane.composer {
+                                        composer.dirty = true;
+                                    }
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
                                 }
-                                if let Some(composer) = &mut pane.composer {
-                                    composer.dirty = true;
-                                }
-                                let sidebar_open = pane.sidebar_open;
+                            });
+                            if saved {
                                 library.flush_chat_draft(cx);
-                                if sidebar_open {
+                                if pane_entity.read(cx).sidebar_open {
                                     library.refresh_conversation_list(cx);
                                 }
                             }
                         }
                         TurnNotice::Progress(progress) => {
-                            if let Some(running) = &mut pane.running {
-                                running.progress = progress;
-                                running.permission = None;
-                            }
+                            pane_entity.update(cx, |pane, cx| {
+                                if let Some(running) = &mut pane.running {
+                                    running.progress = progress;
+                                    running.permission = None;
+                                }
+                                cx.notify();
+                            });
                         }
                         TurnNotice::Permission(request) => {
-                            if let Some(running) = &mut pane.running {
-                                running.permission = Some(request);
-                            }
+                            pane_entity.update(cx, |pane, cx| {
+                                if let Some(running) = &mut pane.running {
+                                    running.permission = Some(request);
+                                }
+                                cx.notify();
+                            });
                         }
                         TurnNotice::ReloadAntigravityModels => {
-                            if let Some(picker) = pane.models.get(&Provider::Antigravity) {
+                            if let Some(picker) = pane_entity
+                                .read(cx)
+                                .models
+                                .get(&Provider::Antigravity)
+                                .cloned()
+                            {
                                 picker.update(cx, |picker, cx| picker.load(cx));
                             }
                         }
                     }
-                    cx.notify();
                 });
             }
             let result = run.await;
@@ -573,100 +610,119 @@ impl Library {
         let Some(selection) = &mut self.selection else {
             return;
         };
-        let pane = &mut selection.conversation;
-        let mut running = pane.running.take();
-        if running
-            .as_ref()
-            .is_some_and(|turn| turn.stop_focus.is_focused(window))
-            && let Some(composer) = &pane.composer
-        {
-            composer.focus(window, cx);
-        }
+        let pane_entity = selection.conversation.clone();
+        let mut running = pane_entity.update(cx, |pane, cx| {
+            let running = pane.running.take();
+            if running
+                .as_ref()
+                .is_some_and(|turn| turn.stop_focus.is_focused(window))
+                && let Some(composer) = &pane.composer
+            {
+                composer.focus(window, cx);
+            }
+            cx.notify();
+            running
+        });
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                let pending = running.as_mut().and_then(|turn| turn.pending.take());
-                let stopped = pending.is_some()
-                    && running
-                        .as_ref()
-                        .is_some_and(|turn| turn.cancel.load(Ordering::Acquire));
-                if pending.is_some() {
-                    pane.prompt_anchor.set(None);
-                    pane.arriving_message.set(None);
-                }
-                if stopped {
-                    pane.announcement = Some(
-                        "Message stopped before sending. The composer contains your recovered draft.",
-                    );
-                }
-                if let Some(pending) = pending
-                    && let Some(composer) = &mut pane.composer
-                {
-                    let mut draft = composer.draft(pane.provider, cx);
-                    pending.prepend_to(&mut draft);
-                    composer
-                        .input
-                        .update(cx, |input, cx| input.set_value(draft.text, window, cx));
-                    composer.attachments = draft.attachments;
-                    composer.sync_attachment_focus(cx);
-                    composer.dirty = true;
-                }
-                pane.error = Some(if stopped {
-                    "Message stopped before sending.".into()
-                } else {
-                    format!("Couldn’t send message. {error}")
+                pane_entity.update(cx, |pane, cx| {
+                    let pending = running.as_mut().and_then(|turn| turn.pending.take());
+                    let stopped = pending.is_some()
+                        && running
+                            .as_ref()
+                            .is_some_and(|turn| turn.cancel.load(Ordering::Acquire));
+                    if pending.is_some() {
+                        pane.prompt_anchor.set(None);
+                        pane.arriving_message.set(None);
+                    }
+                    if stopped {
+                        pane.announcement = Some(
+                            "Message stopped before sending. The composer contains your recovered draft.",
+                        );
+                    }
+                    if let Some(pending) = pending
+                        && let Some(composer) = &mut pane.composer
+                    {
+                        let mut draft = composer.draft(pane.provider, cx);
+                        pending.prepend_to(&mut draft);
+                        composer
+                            .input
+                            .update(cx, |input, cx| input.set_value(draft.text, window, cx));
+                        composer.attachments = draft.attachments;
+                        composer.sync_attachment_focus(cx);
+                        composer.dirty = true;
+                    }
+                    pane.error = Some(if stopped {
+                        "Message stopped before sending.".into()
+                    } else {
+                        format!("Couldn’t send message. {error}")
+                    });
+                    cx.notify();
                 });
                 self.flush_chat_draft(cx);
                 return;
             }
         };
-        let mut title_needed = false;
-        let mut save_errors: Vec<String> = Vec::new();
-        match result.history {
-            Ok(history) => {
-                let reply = history.messages.len().checked_sub(1).filter(|&last| {
-                    pane.history
-                        .as_ref()
-                        .is_none_or(|current| last >= current.messages.len())
-                        && matches!(
-                            history.messages[last],
-                            Message::Assistant { .. } | Message::Error { .. }
-                        )
-                });
-                if matches!(history.messages.last(), Some(Message::Assistant { .. })) {
-                    pane.announcement = Some("Assistant response ready.");
-                    title_needed = history.title.as_deref().is_none_or(str::is_empty);
+        let CompletedTurn {
+            history: new_history,
+            reply_text,
+            tree,
+            versions,
+            checkpoint_error,
+            project,
+        } = result;
+        let (title_id, refresh_chats) = pane_entity.update(cx, |pane, cx| {
+            let mut title_needed = false;
+            let mut save_errors: Vec<String> = Vec::new();
+            match new_history {
+                Ok(history) => {
+                    let reply = history.messages.len().checked_sub(1).filter(|&last| {
+                        pane.history
+                            .as_ref()
+                            .is_none_or(|current| last >= current.messages.len())
+                            && matches!(
+                                history.messages[last],
+                                Message::Assistant { .. } | Message::Error { .. }
+                            )
+                    });
+                    if matches!(history.messages.last(), Some(Message::Assistant { .. })) {
+                        pane.announcement = Some("Assistant response ready.");
+                        title_needed = history.title.as_deref().is_none_or(str::is_empty);
+                    }
+                    pane.show_history(history);
+                    if !cx.reduce_motion() {
+                        pane.arriving_message
+                            .set(reply.map(|index| (index, cx.background_executor().now())));
+                    }
                 }
-                pane.show_history(history);
-                if !cx.reduce_motion() {
-                    pane.arriving_message
-                        .set(reply.map(|index| (index, cx.background_executor().now())));
+                Err(error) => {
+                    save_errors.push(format!("Couldn’t save the conversation. {error}"));
+                    // Keep the reply visible even though history did not save.
+                    if let Some(text) = &reply_text
+                        && let Some(history) = &mut pane.history
+                    {
+                        history
+                            .messages
+                            .push(Message::Assistant { text: text.clone() });
+                    }
                 }
             }
-            Err(error) => {
-                save_errors.push(format!("Couldn’t save the conversation. {error}"));
-                // Keep the reply visible even though history did not save.
-                if let Some(text) = &result.reply_text
-                    && let Some(history) = &mut pane.history
-                {
-                    history
-                        .messages
-                        .push(Message::Assistant { text: text.clone() });
-                }
+            if let Some(error) = checkpoint_error {
+                save_errors.push(format!("Couldn’t save the assistant session. {error}"));
             }
-        }
-        if let Some(error) = result.checkpoint_error {
-            save_errors.push(format!("Couldn’t save the assistant session. {error}"));
-        }
-        if !save_errors.is_empty() {
-            pane.error = Some(save_errors.join(" "));
-        }
-        let title_id = title_needed.then(|| pane.active.clone());
-        let refresh_chats = pane.sidebar_open;
-        selection.set_tree(result.tree);
-        selection.versions = Some(result.versions);
-        selection.project = result.project;
-        selection.build.invalidate();
+            if !save_errors.is_empty() {
+                pane.error = Some(save_errors.join(" "));
+            }
+            let title_id = title_needed.then(|| pane.active.clone());
+            let refresh_chats = pane.sidebar_open;
+            cx.notify();
+            (title_id, refresh_chats)
+        });
+        selection.set_tree(tree);
+        selection.versions = Some(versions);
+        selection.project = project;
+        selection.build.invalidate(cx);
         for tab in &mut selection.tabs {
             tab.editor = None;
         }
@@ -682,21 +738,23 @@ impl Library {
         }
         self.refresh_file_thumbnails(window, cx);
     }
+}
 
+impl ConversationPane {
     pub(super) fn assistant_controls(
         &self,
-        pane: &ConversationPane,
         can_send: bool,
         palette: Palette,
         cx: &Context<Self>,
+        write_busy: bool,
     ) -> impl IntoElement {
-        let provider = pane.selected_provider();
+        let provider = self.selected_provider();
         let actions = div()
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(self.model_picker_button(pane, palette, cx));
-        if let Some(running) = &pane.running {
+            .child(self.model_picker_button(palette, cx));
+        if let Some(running) = &self.running {
             let stopping = running.cancel.load(Ordering::Acquire);
             // Match T3 Code's default destructive color in each theme.
             let stop_red = match gpui_component::Theme::global(cx).mode {
@@ -704,49 +762,50 @@ impl Library {
                 gpui_component::ThemeMode::Light => 0xfb2c36,
             };
             actions.child(
-                chat_button_base("stop-chat", palette, cx, |library, _, cx| {
-                    library.cancel_assistant_turn(cx)
-                })
-                .aria_label(if stopping { "Stopping…" } else { "Stop" })
-                .track_focus(&running.stop_focus)
-                .bg(gpui::rgba((stop_red << 8) | 0xe6))
-                .hover(move |style| {
-                    if stopping {
-                        style.bg(gpui::rgba((stop_red << 8) | 0xe6))
-                    } else {
-                        style.bg(rgb(stop_red))
-                    }
-                })
-                .size(px(30.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(stopping, |button| button.cursor_default().opacity(0.5))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(if stopping {
-                        "Stopping…"
-                    } else {
-                        "Stop response"
+                chat_button_base("stop-chat", palette, cx, |pane, _, cx| pane.cancel_turn(cx))
+                    .aria_label(if stopping { "Stopping…" } else { "Stop" })
+                    .track_focus(&running.stop_focus)
+                    .bg(gpui::rgba((stop_red << 8) | 0xe6))
+                    .hover(move |style| {
+                        if stopping {
+                            style.bg(gpui::rgba((stop_red << 8) | 0xe6))
+                        } else {
+                            style.bg(rgb(stop_red))
+                        }
                     })
-                    .build(window, cx)
-                })
-                .child(div().size(px(10.)).rounded(px(2.)).bg(gpui::white())),
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(stopping, |button| button.cursor_default().opacity(0.5))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(if stopping {
+                            "Stopping…"
+                        } else {
+                            "Stop response"
+                        })
+                        .build(window, cx)
+                    })
+                    .child(div().size(px(10.)).rounded(px(2.)).bg(gpui::white())),
             )
         } else {
             let model_issue =
-                provider.and_then(|provider| match pane.models.get(&provider.kind()) {
+                provider.and_then(|provider| match self.models.get(&provider.kind()) {
                     Some(picker) => picker.read(cx).send_issue(),
                     None => Some(CHECKING_MODELS),
                 });
             let enabled = can_send
                 && provider.is_some()
-                && pane.load_task.is_none()
+                && self.load_task.is_none()
                 && model_issue.is_none()
-                && !self.busy(WriteLane::PROJECT_IDLE);
+                && !write_busy;
             actions.child(
-                chat_button_base("send", palette, cx, move |library, window, cx| {
-                    if enabled {
-                        library.send_assistant_turn(window, cx);
+                chat_button_base("send", palette, cx, move |pane, window, cx| {
+                    if enabled && let Some(owner) = pane.owner.clone() {
+                        window.defer(cx, move |window, app| {
+                            let _ = owner
+                                .update(app, |library, cx| library.send_assistant_turn(window, cx));
+                        });
                     }
                 })
                 .aria_label("Send")
@@ -786,7 +845,7 @@ impl ConversationPane {
     pub(super) fn assistant_permission(
         &self,
         palette: Palette,
-        cx: &Context<Library>,
+        cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let request = self
             .running
@@ -840,13 +899,10 @@ impl ConversationPane {
                             ]
                             .map(|(id, label, allow)| {
                                 Button::new(id).small().outline().label(label).on_click(
-                                    cx.listener(move |library, _, _, cx| {
-                                        if let Some(request) = library
-                                            .selection
+                                    cx.listener(move |pane, _, _, cx| {
+                                        if let Some(request) = pane
+                                            .running
                                             .as_mut()
-                                            .and_then(|selection| {
-                                                selection.conversation.running.as_mut()
-                                            })
                                             .filter(|turn| !turn.cancel.load(Ordering::Acquire))
                                             .filter(|turn| {
                                                 turn.permission
@@ -946,19 +1002,21 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         cx.update(|window, app| {
             library.update(app, |view, cx| {
-                let pane = &mut view.selection.as_mut().unwrap().conversation;
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
                 let stop_focus = cx.focus_handle();
-                pane.running = Some(RunningTurn {
-                    cancel: cancel.clone(),
-                    progress: "Preparing…",
-                    stop_focus,
-                    permission: None,
-                    pending: Some(PendingPrompt {
-                        text: "First prompt".into(),
-                        attachments: Vec::new(),
-                    }),
+                pane_entity.update(cx, |pane, cx| {
+                    pane.running = Some(RunningTurn {
+                        cancel: cancel.clone(),
+                        progress: "Preparing…",
+                        stop_focus,
+                        permission: None,
+                        pending: Some(PendingPrompt {
+                            text: "First prompt".into(),
+                            attachments: Vec::new(),
+                        }),
+                    });
+                    pane.composer.as_ref().unwrap().focus(window, cx);
                 });
-                pane.composer.as_ref().unwrap().focus(window, cx);
                 cx.notify();
             });
         });
@@ -991,17 +1049,19 @@ mod tests {
                     190.,
                     650.,
                 );
-                let pane = &mut view.selection.as_mut().unwrap().conversation;
-                pane.running.as_mut().unwrap().permission = Some(permission);
-                let composer = pane.composer.as_mut().unwrap();
-                composer.attachments.push(screenshot);
-                composer.sync_attachment_focus(cx);
-                composer.input.update(cx, |input, cx| {
-                    input.set_value(
-                        "A multiline draft\nSecond line\nThird line\nFourth line\nFifth line",
-                        window,
-                        cx,
-                    );
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.running.as_mut().unwrap().permission = Some(permission);
+                    let composer = pane.composer.as_mut().unwrap();
+                    composer.attachments.push(screenshot);
+                    composer.sync_attachment_focus(cx);
+                    composer.input.update(cx, |input, cx| {
+                        input.set_value(
+                            "A multiline draft\nSecond line\nThird line\nFourth line\nFifth line",
+                            window,
+                            cx,
+                        );
+                    });
                 });
                 cx.notify();
             });
@@ -1024,15 +1084,17 @@ mod tests {
                     380.,
                     900.,
                 );
-                let pane = &mut view.selection.as_mut().unwrap().conversation;
-                pane.running.as_mut().unwrap().permission = None;
-                let composer = pane.composer.as_mut().unwrap();
-                composer.attachments.clear();
-                composer.sync_attachment_focus(cx);
-                composer
-                    .input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                composer.focus(window, cx);
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.running.as_mut().unwrap().permission = None;
+                    let composer = pane.composer.as_mut().unwrap();
+                    composer.attachments.clear();
+                    composer.sync_attachment_focus(cx);
+                    composer
+                        .input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    composer.focus(window, cx);
+                });
                 cx.notify();
             });
         });
@@ -1040,7 +1102,7 @@ mod tests {
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 assert!(view.flush_chat_draft(cx));
-                let pane = &view.selection.as_ref().unwrap().conversation;
+                let pane = view.selection.as_ref().unwrap().conversation.read(cx);
                 assert_eq!(
                     pane.composer
                         .as_ref()
@@ -1051,7 +1113,8 @@ mod tests {
                         .as_ref(),
                     "Second draft"
                 );
-                window.focus(&pane.running.as_ref().unwrap().stop_focus, cx);
+                let stop_focus = pane.running.as_ref().unwrap().stop_focus.clone();
+                window.focus(&stop_focus, cx);
             });
         });
         let draft =
@@ -1067,7 +1130,7 @@ mod tests {
                     window,
                     cx,
                 );
-                let pane = &view.selection.as_ref().unwrap().conversation;
+                let pane = view.selection.as_ref().unwrap().conversation.read(cx);
                 let input = pane.composer.as_ref().unwrap().input.read(cx);
                 assert_eq!(input.value().as_ref(), "First prompt\n\nSecond draft");
                 assert_eq!(

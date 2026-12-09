@@ -4,8 +4,8 @@ use super::{
     monospace_font, workspace_motion::layout_progress, workspace_tools::tool_button,
 };
 use gpui::{
-    ClickEvent, Context, FontWeight, KeyDownEvent, Task, TimedTransformation, Transformation,
-    Window, div, prelude::*, px, rgb, svg,
+    App, ClickEvent, Context, Entity, FontWeight, KeyDownEvent, StyleRefinement, Task,
+    TimedTransformation, Transformation, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::{WindowExt, tooltip::Tooltip};
 use refract_native::tex::BuildResult;
@@ -56,11 +56,12 @@ pub(super) struct WorkspaceBuild {
     outcome: Option<Result<BuildResult, String>>,
     show_error_log: bool,
     pub(super) sync_error: Option<String>,
-    pub(super) preview: PdfViewport,
+    pub(super) preview: Entity<PdfViewport>,
 }
 
 impl WorkspaceBuild {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(cx: &mut Context<Library>) -> Self {
+        let owner = cx.weak_entity();
         Self {
             banner: Cell::default(),
             queued: true,
@@ -68,16 +69,16 @@ impl WorkspaceBuild {
             outcome: None,
             show_error_log: false,
             sync_error: None,
-            preview: PdfViewport::default(),
+            preview: cx.new(move |cx| PdfViewport::new(owner, cx)),
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
+    pub(super) fn invalidate(&mut self, cx: &mut App) {
         self.queued = true;
         self.outcome = None;
         self.show_error_log = false;
         self.sync_error = None;
-        self.preview.clear_sync();
+        self.preview.update(cx, |preview, _| preview.clear_sync());
     }
 
     pub(super) fn pdf(&self) -> Option<&Path> {
@@ -231,7 +232,7 @@ impl Library {
             self.stop_build();
             cx.notify();
         } else if let Some(selection) = &mut self.selection {
-            selection.build.invalidate();
+            selection.build.invalidate(cx);
             selection.build.force_next = true;
             self.start_queued_build(window, cx);
             cx.notify();
@@ -245,11 +246,11 @@ impl Library {
         window: &Window,
         palette: Palette,
         pages_opacity: Option<f32>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let build = &selection.build;
         let compiling = self.build_task.is_some();
-        let retained = build.preview.has_content();
+        let retained = build.preview.read(cx).has_content();
         let cancelled = matches!(&build.outcome, Some(Ok(result)) if result.cancelled);
         let failure = !compiling
             && !cancelled
@@ -300,15 +301,30 @@ impl Library {
         };
         build.banner.set(banner);
         let body = if retained {
+            // Hand the slide opacity to the preview entity (which owns the
+            // pages render) and render it as a cached child view: the
+            // backend reuses the subtree until the preview itself is
+            // notified, so scroll, zoom, and page arrivals re-render only
+            // the preview. An opacity change busts that cache explicitly.
+            let sync_input_ready = build.pdf().is_some() && self.sync_task.is_none();
+            let sidebar_moving = selection.sidebar_slide.get().is_some();
+            if build.preview.read(cx).pages_opacity.get() != pages_opacity
+                || build.preview.read(cx).sync_input_ready.get() != sync_input_ready
+                || build.preview.read(cx).sidebar_moving.get() != sidebar_moving
+            {
+                build.preview.read(cx).pages_opacity.set(pages_opacity);
+                build
+                    .preview
+                    .read(cx)
+                    .sync_input_ready
+                    .set(sync_input_ready);
+                build.preview.read(cx).sidebar_moving.set(sidebar_moving);
+                gpui::App::notify(cx, build.preview.entity_id());
+            }
             build
                 .preview
-                .content(
-                    palette,
-                    build.pdf().is_some() && self.sync_task.is_none(),
-                    selection,
-                    pages_opacity,
-                    cx,
-                )
+                .clone()
+                .cached(StyleRefinement::default().size_full())
                 .into_any_element()
         } else if !failure {
             div()
@@ -375,7 +391,7 @@ impl Library {
                     )
                     .children(
                         self.pdf_controls(
-                            &build.preview,
+                            build.preview.read(cx),
                             pane_width - 1.,
                             window,
                             palette,

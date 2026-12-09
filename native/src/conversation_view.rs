@@ -3,9 +3,10 @@ use super::{
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
-    Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task,
-    Window, canvas, div, img, point, prelude::*, px, rgb, rgba, svg,
+    App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText,
+    Subscription, Task, WeakEntity, Window, canvas, div, img, point, prelude::*, px, rgb, rgba,
+    svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -81,6 +82,154 @@ pub(super) struct ConversationPane {
     running: Option<RunningTurn>,
     announcement: Option<&'static str>,
     error: Option<String>,
+    /// The Library that owns this pane through `Selection`. Read for
+    /// slow-changing workspace state and bridged to for discrete
+    /// cross-pane actions; streaming progress, composer edits, and
+    /// thumbnail loads notify only this entity.
+    owner: Option<WeakEntity<Library>>,
+    /// Layout props set by the parent Library render each frame (it owns
+    /// the pane-slide timeline and divider geometry): whether the editor
+    /// is shown beside the chat, whether the pane is mid-slide, and the
+    /// messages opacity for the current slide.
+    pub(super) editor_shown: Cell<bool>,
+    pub(super) animated: Cell<bool>,
+    pub(super) messages_opacity: Cell<Option<f32>>,
+    /// Library write-lane state for the composer controls, set by the
+    /// parent render alongside the slide props (a Library-only write
+    /// start/finish must bust the cached pane or the composer enables
+    /// stale).
+    pub(super) entry_write_busy: Cell<bool>,
+    pub(super) idle_busy: Cell<bool>,
+    /// Renders of this pane; lets tests prove pane-local notifications.
+    pub(super) render_count: usize,
+    /// Global theme changes bust the cached subtree (palette colors are
+    /// read at render time and are not part of the cache key).
+    _theme_subscription: Option<Subscription>,
+}
+
+impl ConversationPane {
+    pub(super) fn new(owner: WeakEntity<Library>, cx: &mut Context<Self>) -> Self {
+        let theme_subscription =
+            cx.observe_global::<gpui_component::Theme>(|_view, cx| cx.notify());
+        Self {
+            owner: Some(owner),
+            _theme_subscription: Some(theme_subscription),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn owner_project_sequence(&self, cx: &App) -> u64 {
+        self.owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| library.project_open_sequence)
+                    .ok()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The chat-divider handle, built here because it overlays this
+    /// pane's root; drag state itself lives on the Library and the
+    /// listeners bridge to it (discrete drags, not streaming churn).
+    fn chat_resize_handle(
+        &self,
+        palette: Palette,
+        height: f32,
+        highlighted: bool,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("chat-resize")
+            .debug_selector(|| "chat-resize".to_owned())
+            .tab_index(4)
+            .track_focus(focus)
+            .flex_none()
+            .absolute()
+            .top(px(-5.))
+            .left(gpui::relative(0.25))
+            .right(gpui::relative(0.25))
+            .h(px(18.))
+            .cursor_row_resize()
+            .group("chat-resize")
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(gpui::relative(0.5))
+                    .ml(px(-23.))
+                    .w(px(46.))
+                    .h(px(2.))
+                    .rounded(px(2.))
+                    .bg(rgb(if highlighted {
+                        palette.focus
+                    } else {
+                        palette.input_border
+                    }))
+                    .group_hover("chat-resize", move |style| style.bg(rgb(palette.focus))),
+            )
+            .tooltip(|window, cx| Tooltip::new("Resize chat").build(window, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    if let Some(owner) = view.owner.clone() {
+                        let _ = owner.update(cx, |library, cx| {
+                            library.begin_divider_drag(Divider::Chat, event.position.y, height, cx)
+                        });
+                    }
+                }),
+            )
+            .on_drag(crate::workspace_layout_view::DividerGhost, |_, _, _, cx| {
+                cx.new(|_| crate::workspace_layout_view::DividerGhost)
+            })
+            .on_drag_move(cx.listener(
+                move |view,
+                      event: &gpui::DragMoveEvent<crate::workspace_layout_view::DividerGhost>,
+                      window,
+                      cx| {
+                    if let Some(owner) = view.owner.clone() {
+                        let _ = owner.update(cx, |library, cx| {
+                            library.drag_divider_to(
+                                Divider::Chat,
+                                event.event.position.y,
+                                window,
+                                cx,
+                            )
+                        });
+                    }
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    if let Some(owner) = view.owner.clone() {
+                        let _ = owner.update(cx, |library, cx| library.end_divider_drag(cx));
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    if let Some(owner) = view.owner.clone() {
+                        let _ = owner.update(cx, |library, cx| library.end_divider_drag(cx));
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                let delta = match event.keystroke.key.as_str() {
+                    "down" => -10.,
+                    "up" => 10.,
+                    _ => return,
+                };
+                if let Some(owner) = view.owner.clone() {
+                    let _ = owner.update(cx, |library, cx| {
+                        library.nudge_divider(Divider::Chat, delta, height, window, cx)
+                    });
+                }
+                cx.stop_propagation();
+            }))
+    }
 }
 
 /// One cached reply text conversion. `identity` is `(buffer address, len,
@@ -295,7 +444,7 @@ impl ConversationPane {
         history: Conversation,
         draft: io::Result<ConversationDraft>,
         window: &mut Window,
-        cx: &mut Context<Library>,
+        cx: &mut Context<Self>,
     ) {
         self.active = id;
         self.announcement = None;
@@ -376,7 +525,7 @@ impl ConversationPane {
         &mut self,
         root: &std::path::Path,
         draft: &ConversationDraft,
-        cx: &mut Context<Library>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let (Some(history), Some(Ok(rows))) = (&self.history, &mut self.rows) else {
             return false;
@@ -411,11 +560,7 @@ impl ConversationPane {
             }));
     }
 
-    fn set_rows(
-        &mut self,
-        result: io::Result<Vec<ConversationSummary>>,
-        cx: &mut Context<Library>,
-    ) {
+    fn set_rows(&mut self, result: io::Result<Vec<ConversationSummary>>, cx: &mut Context<Self>) {
         let mut previous: HashMap<_, _> = self
             .rows
             .take()
@@ -493,9 +638,10 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
+        let pane_entity = selection.conversation.clone();
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         let sequence = self.project_open_sequence;
@@ -504,16 +650,17 @@ impl Library {
             let (kind, bytes) = read_conversation_image(&path, &project, &token)?;
             asset_image::decode(bytes, kind)
         });
-        selection.conversation.image_task = Some(cx.spawn_in(window, async move |library, cx| {
+        let pane_for_task = pane_entity.clone();
+        let image_task = cx.spawn_in(window, async move |library, cx| {
             let result = load.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 if library.project_open_sequence != sequence {
                     return;
                 }
-                let Some(selection) = &mut library.selection else {
+                if library.selection.is_none() {
                     return;
-                };
-                selection.conversation.image_task = None;
+                }
+                pane_for_task.update(cx, |pane, _| pane.image_task = None);
                 match result {
                     Ok(bitmap) => {
                         let close_focus = cx.focus_handle().tab_stop(true);
@@ -584,13 +731,16 @@ impl Library {
                         window.focus(&close_focus, cx);
                     }
                     Err(error) => {
-                        selection.conversation.error =
-                            Some(format!("Couldn’t preview {}. {error}", image.name));
+                        pane_for_task.update(cx, |pane, cx| {
+                            pane.error = Some(format!("Couldn’t preview {}. {error}", image.name));
+                            cx.notify();
+                        });
                     }
                 }
                 cx.notify();
             });
-        }));
+        });
+        pane_entity.update(cx, |pane, _| pane.image_task = Some(image_task));
     }
 
     pub(super) fn load_project_conversation(
@@ -610,14 +760,15 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.flush_chat_draft(cx);
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
+        let pane_entity = selection.conversation.clone();
         let sequence = self.project_open_sequence;
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
-        selection.conversation.error = None;
-        let needs_providers = !selection.conversation.providers_loaded;
+        pane_entity.update(cx, |pane, _| pane.error = None);
+        let needs_providers = !pane_entity.read(cx).providers_loaded;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let account = self.settings.account.service();
         let profile = self.profile.clone();
@@ -634,74 +785,88 @@ impl Library {
             });
             (id, history, draft, providers)
         });
-        selection.conversation.load_task = Some(cx.spawn_in(window, async move |library, cx| {
+        let load_task = cx.spawn_in(window, async move |library, cx| {
             let (id, result, draft, providers) = load.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 if library.project_open_sequence == sequence {
                     library.flush_chat_draft(cx);
                 }
                 if library.project_open_sequence == sequence
-                    && let Some(selection) = &mut library.selection
+                    && let Some(selection) = &library.selection
                 {
-                    let pane = &mut selection.conversation;
-                    pane.load_task = None;
-                    if let Some(providers) = providers {
-                        pane.providers = providers;
-                        pane.providers_loaded = true;
-                    }
-                    match result {
-                        Ok(history) => {
-                            pane.display(id.clone(), history, draft, window, cx);
-                            if remember_open {
-                                library.change_chat_sidebar(&id, ChatSidebarAction::Open, cx);
+                    let pane_entity = selection.conversation.clone();
+                    let opened = pane_entity.update(cx, |pane, cx| {
+                        pane.load_task = None;
+                        if let Some(providers) = providers {
+                            pane.providers = providers;
+                            pane.providers_loaded = true;
+                        }
+                        cx.notify();
+                        match result {
+                            Ok(history) => {
+                                pane.display(id.clone(), history, draft, window, cx);
+                                true
                             }
-                            if cfg!(not(all(test, feature = "ui-tests"))) {
-                                library.prepare_model_picker(window, cx);
+                            Err(error) => {
+                                pane.error = Some(format!("Couldn’t open chat. {error}"));
+                                false
                             }
                         }
-                        Err(error) => pane.error = Some(format!("Couldn’t open chat. {error}")),
+                    });
+                    if opened {
+                        if remember_open {
+                            library.change_chat_sidebar(&id, ChatSidebarAction::Open, cx);
+                        }
+                        if cfg!(not(all(test, feature = "ui-tests"))) {
+                            library.prepare_model_picker(window, cx);
+                        }
                     }
                     cx.notify();
                 }
             });
-        }));
+        });
+        pane_entity.update(cx, |pane, _| pane.load_task = Some(load_task));
         cx.notify();
     }
 
     fn refresh_conversation_list(&mut self, cx: &mut Context<Self>) {
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
+        let pane_entity = selection.conversation.clone();
         let sequence = self.project_open_sequence;
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         let list = cx
             .background_executor()
             .spawn(async move { list_conversations(&path, &project) });
-        selection.conversation.list_task = Some(cx.spawn(async move |library, cx| {
+        let task = cx.spawn(async move |library, cx| {
             let result = list.await;
             let _ = library.update(cx, |library, cx| {
                 if library.project_open_sequence == sequence
-                    && let Some(selection) = &mut library.selection
+                    && let Some(selection) = &library.selection
                 {
-                    selection.conversation.list_task = None;
-                    let pane = &mut selection.conversation;
-                    pane.set_rows(result, cx);
-                    if let Some((id, top)) = pane.chat_drop_origin.take() {
-                        pane.seed_chat_drop(id, top, cx.background_executor().now());
-                    }
+                    selection.conversation.update(cx, |pane, cx| {
+                        pane.list_task = None;
+                        pane.set_rows(result, cx);
+                        if let Some((id, top)) = pane.chat_drop_origin.take() {
+                            pane.seed_chat_drop(id, top, cx.background_executor().now());
+                        }
+                    });
                     cx.notify();
                 }
             });
-        }));
+        });
+        pane_entity.update(cx, |pane, _| pane.list_task = Some(task));
     }
 
     fn switch_project_sidebar(&mut self, chats: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selection) = &mut self.selection {
-            if selection.conversation.sidebar_open != chats {
+            let pane_entity = selection.conversation.clone();
+            if pane_entity.read(cx).sidebar_open != chats {
                 selection.sidebar_disclosure.settle();
                 selection.sidebar_fade.restart(window, cx);
-                selection.conversation.sidebar_open = chats;
+                pane_entity.update(cx, |pane, _| pane.sidebar_open = chats);
             }
             if chats {
                 selection.file_search.suspend();
@@ -716,32 +881,37 @@ impl Library {
 
     fn change_conversation(&mut self, change: Change, window: &Window, cx: &mut Context<Self>) {
         let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        let pane = &mut selection.conversation;
+        let pane_entity = selection.conversation.clone();
         if !writable {
-            pane.error = Some("Wait for the current project operation to finish.".into());
+            pane_entity.update(cx, |pane, cx| {
+                pane.error = Some("Wait for the current project operation to finish.".into());
+                cx.notify();
+            });
             cx.notify();
             return;
         }
         let creating = matches!(change, Change::Create);
-        if creating && pane.load_task.is_some() {
+        if creating && pane_entity.read(cx).load_task.is_some() {
             return;
         }
-        pane.error = None;
-        pane.list_task = None;
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         let sequence = self.project_open_sequence;
-        let renamed = match &change {
-            Change::Rename { id, title } => {
-                pane.title_jobs.remove(id);
-                Some((id.clone(), title.trim().to_string()))
+        let renamed = pane_entity.update(cx, |pane, _| {
+            pane.error = None;
+            pane.list_task = None;
+            match &change {
+                Change::Rename { id, title } => {
+                    pane.title_jobs.remove(id);
+                    Some((id.clone(), title.trim().to_string()))
+                }
+                Change::Generated { id, title, .. } => Some((id.clone(), title.title.clone())),
+                Change::Create => None,
             }
-            Change::Generated { id, title, .. } => Some((id.clone(), title.title.clone())),
-            Change::Create => None,
-        };
+        });
         let automatic = matches!(
             change,
             Change::Generated {
@@ -769,28 +939,35 @@ impl Library {
                     library.flush_chat_draft(cx);
                 }
                 if library.project_open_sequence == sequence
-                    && let Some(selection) = &mut library.selection
+                    && let Some(selection) = &library.selection
                 {
+                    let pane_entity = selection.conversation.clone();
                     match result {
                         Ok(id) => {
                             if let Some((target, title)) = renamed {
-                                if id.is_some()
-                                    && selection.conversation.active == target
-                                    && let Some(history) = &mut selection.conversation.history
-                                {
-                                    history.title = Some(title);
+                                if id.is_some() {
+                                    pane_entity.update(cx, |pane, cx| {
+                                        if pane.active == target
+                                            && let Some(history) = &mut pane.history
+                                        {
+                                            history.title = Some(title);
+                                        }
+                                        cx.notify();
+                                    });
                                 }
                             } else if let Some(id) = id {
-                                selection.conversation.display(
-                                    id,
-                                    Conversation::default(),
-                                    Ok(ConversationDraft::default()),
-                                    window,
-                                    cx,
-                                );
+                                pane_entity.update(cx, |pane, cx| {
+                                    pane.display(
+                                        id,
+                                        Conversation::default(),
+                                        Ok(ConversationDraft::default()),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
                             }
-                            let sidebar_open = selection.conversation.sidebar_open;
-                            if sidebar_open {
+                            if pane_entity.read(cx).sidebar_open {
                                 library.refresh_conversation_list(cx);
                             }
                             if creating && cfg!(not(all(test, feature = "ui-tests"))) {
@@ -805,8 +982,10 @@ impl Library {
                             } else {
                                 "rename"
                             };
-                            selection.conversation.error =
-                                Some(format!("Couldn’t {verb} chat. {error}"));
+                            pane_entity.update(cx, |pane, cx| {
+                                pane.error = Some(format!("Couldn’t {verb} chat. {error}"));
+                                cx.notify();
+                            });
                         }
                         Err(_) => {}
                     }
@@ -828,9 +1007,11 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pane) = self.selection.as_mut().map(|s| &mut s.conversation) else {
+        let Some(selection) = &self.selection else {
             return;
         };
+        let pane_entity = selection.conversation.clone();
+        let pane = pane_entity.read(cx);
         let Some(row) = pane
             .rows
             .as_ref()
@@ -840,12 +1021,13 @@ impl Library {
             return;
         };
         let title = row.summary.title.clone();
+        let rename_focus = row.rename_focus.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title.clone()));
         let events = cx.subscribe_in(&input, window, |library, input, event, window, cx| {
             if !library
                 .selection
                 .as_ref()
-                .and_then(|s| s.conversation.draft.as_ref())
+                .and_then(|s| s.conversation.read(cx).draft.as_ref())
                 .is_some_and(|draft| draft.input == *input)
             {
                 return;
@@ -858,12 +1040,14 @@ impl Library {
                 _ => {}
             }
         });
-        pane.draft = Some(NameDraft {
-            id,
-            title,
-            input: input.clone(),
-            rename_focus: row.rename_focus.clone(),
-            _events: events,
+        pane_entity.update(cx, |pane, _| {
+            pane.draft = Some(NameDraft {
+                id,
+                title,
+                input: input.clone(),
+                rename_focus,
+                _events: events,
+            });
         });
         input.update(cx, |input, cx| input.focus(window, cx));
         let focus = input.read(cx).focus_handle(cx);
@@ -883,10 +1067,12 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(draft) = self
-            .selection
-            .as_mut()
-            .and_then(|s| s.conversation.draft.take())
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let Some(draft) = selection
+            .conversation
+            .update(cx, |pane, _| pane.draft.take())
         else {
             return;
         };
@@ -914,7 +1100,7 @@ impl Library {
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let chats_open = selection.conversation.sidebar_open;
+        let chats_open = selection.conversation.read(cx).sidebar_open;
         div()
             .flex()
             .items_center()
@@ -966,15 +1152,16 @@ impl Library {
         action: ChatSidebarAction<'_>,
         cx: &mut Context<Self>,
     ) {
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
         match update_chat_sidebar(&self.projects_dir, &selection.project, id, action) {
             Ok(()) => self.refresh_conversation_list(cx),
             Err(error) => {
-                selection.conversation.chat_drop_origin = None;
-                selection.conversation.error =
-                    Some(format!("Could not update chat order. {error}"));
+                selection.conversation.update(cx, |pane, _| {
+                    pane.chat_drop_origin = None;
+                    pane.error = Some(format!("Could not update chat order. {error}"));
+                });
                 cx.notify();
             }
         }
@@ -987,7 +1174,7 @@ impl Library {
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let pane = &selection.conversation;
+        let pane = selection.conversation.read(cx);
         let list = div()
             .id("chat-list")
             .pt(px(8.))
@@ -1283,13 +1470,11 @@ impl Library {
         if drag.project_sequence != self.project_open_sequence {
             return;
         }
-        let Some(pane) = self
-            .selection
-            .as_ref()
-            .map(|selection| &selection.conversation)
-        else {
+        let Some(selection) = &self.selection else {
             return;
         };
+        let pane_entity = selection.conversation.clone();
+        let pane = pane_entity.read(cx);
         let Some(lift) = pane.chat_lift.upgrade() else {
             return;
         };
@@ -1336,14 +1521,14 @@ impl Library {
         );
         let target = top - pane.chat_list_scroll.offset().y;
         if section == drag.section && index == drag.index {
-            pane.seed_chat_drop(drag.id().clone(), target, cx.background_executor().now());
+            pane_entity.update(cx, |pane, cx| {
+                pane.seed_chat_drop(drag.id().clone(), target, cx.background_executor().now())
+            });
             return;
         }
-        self.selection
-            .as_mut()
-            .unwrap()
-            .conversation
-            .chat_drop_origin = Some((drag.id().clone(), target));
+        pane_entity.update(cx, |pane, _| {
+            pane.chat_drop_origin = Some((drag.id().clone(), target));
+        });
         self.change_chat_sidebar(drag.id(), action, cx);
     }
 
@@ -1488,10 +1673,11 @@ impl Library {
                         .on_drag(drag, move |drag, _, _, cx| {
                             let lift = library
                                 .update(cx, |library, cx| {
-                                    let pane = &mut library.selection.as_mut()?.conversation;
                                     if library.project_open_sequence != drag.project_sequence {
                                         return None;
                                     }
+                                    let pane_entity =
+                                        library.selection.as_ref()?.conversation.clone();
                                     let lift = Rc::new(ChatLift {
                                         drag: drag.clone(),
                                         grab_y: grab_y.get(),
@@ -1500,12 +1686,15 @@ impl Library {
                                             .get()
                                             .size
                                             .height,
-                                        scroll_y: pane.chat_list_scroll.offset().y,
+                                        scroll_y: pane_entity.read(cx).chat_list_scroll.offset().y,
                                         section: Cell::new(drag.section),
                                         gap: Cell::default(),
                                         gap_position: Rc::default(),
                                     });
-                                    pane.chat_lift = Rc::downgrade(&lift);
+                                    let weak = Rc::downgrade(&lift);
+                                    pane_entity.update(cx, |pane, _| {
+                                        pane.chat_lift = weak;
+                                    });
                                     cx.notify();
                                     Some(lift)
                                 })
@@ -1585,26 +1774,42 @@ impl Library {
 
     fn delete_chat(&mut self, id: ConversationId, window: &mut Window, cx: &mut Context<Self>) {
         let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
-        let Some(selection) = &mut self.selection else {
+        let Some(selection) = &self.selection else {
             return;
         };
-        let pane = &mut selection.conversation;
-        if !writable || pane.load_task.is_some() || pane.running.is_some() {
-            pane.error = Some("Wait for the current operation before deleting a chat.".into());
+        let pane_entity = selection.conversation.clone();
+        let pane = pane_entity.read(cx);
+        let busy = !writable || pane.load_task.is_some() || pane.running.is_some();
+        let was_active = pane.active == id;
+        if busy {
+            pane_entity.update(cx, |pane, cx| {
+                pane.error = Some("Wait for the current operation before deleting a chat.".into());
+                cx.notify();
+            });
             cx.notify();
             return;
         }
         match delete_conversation(&self.projects_dir, &selection.project, &id) {
             Ok(()) => {
-                pane.error = None;
-                pane.title_jobs.remove(&id);
-                if pane.active == id {
-                    pane.composer = None;
+                pane_entity.update(cx, |pane, cx| {
+                    pane.error = None;
+                    pane.title_jobs.remove(&id);
+                    if pane.active == id {
+                        pane.composer = None;
+                    }
+                    cx.notify();
+                });
+                if was_active {
                     self.load_project_conversation(ConversationId::default(), window, cx);
                 }
                 self.refresh_conversation_list(cx);
             }
-            Err(error) => pane.error = Some(format!("Could not delete chat. {error}")),
+            Err(error) => {
+                pane_entity.update(cx, |pane, cx| {
+                    pane.error = Some(format!("Could not delete chat. {error}"));
+                    cx.notify();
+                });
+            }
         }
         cx.notify();
     }
@@ -1713,8 +1918,12 @@ impl Library {
             )
     }
 
-    pub(super) fn docked_agent_height(&self, selection: &Selection, window: &Window) -> f32 {
-        let pane = &selection.conversation;
+    pub(super) fn docked_agent_height(
+        &self,
+        pane: &ConversationPane,
+        window: &Window,
+        _cx: &App,
+    ) -> f32 {
         let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let has_messages = pending.is_some()
             || pane.history.as_ref().is_some_and(|chat| {
@@ -1732,25 +1941,67 @@ impl Library {
             has_messages,
         )
     }
+}
 
-    // GPUI render helper: layout inputs come straight from the parent
-    // render pass, so a parameter struct would add churn without reuse.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn conversation_pane(
-        &self,
-        selection: &Selection,
-        editor_shown: bool,
-        animated: bool,
-        window: &Window,
-        palette: Palette,
-        messages_opacity: Option<f32>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let pane = &selection.conversation;
-        let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
+impl Render for ConversationPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
+        let palette = Palette::for_theme(cx);
+        let editor_shown = self.editor_shown.get();
+        let animated = self.animated.get();
+        let messages_opacity = self.messages_opacity.get();
+        // The docked height depends on this pane's own messages, so it is
+        // computed from `self` here rather than read back through the
+        // Library (which would re-read this entity while it renders).
+        let has_messages = self
+            .running
+            .as_ref()
+            .and_then(RunningTurn::pending_message)
+            .is_some()
+            || self.history.as_ref().is_some_and(|chat| {
+                chat.messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        Message::User { .. } | Message::Assistant { .. } | Message::Error { .. }
+                    )
+                })
+            });
+        let (height, messages_focus, chat_highlighted, chat_focus) = self
+            .owner
+            .as_ref()
+            .and_then(|owner| {
+                owner
+                    .read_with(cx, |library, _| {
+                        let selection = library.selection.as_ref();
+                        let viewport = window.viewport_size();
+                        let height = selection
+                            .map(|_| {
+                                library.workspace_layout.chat_height(
+                                    f32::from(viewport.width),
+                                    f32::from(viewport.height),
+                                    has_messages,
+                                )
+                            })
+                            .unwrap_or(0.);
+                        let messages_focus = selection.map(|selection| {
+                            selection.workspace_motion.chat_messages_focus.clone()
+                        });
+                        let chat_focus = library.chat_resize_focus.clone();
+                        (
+                            height,
+                            messages_focus,
+                            library.chat_divider_highlighted(window),
+                            chat_focus,
+                        )
+                    })
+                    .ok()
+            })
+            .unwrap_or((0., None, false, cx.focus_handle()));
+        let entry_write_busy = self.entry_write_busy.get();
+        let idle_busy = self.idle_busy.get();
+        let pending = self.running.as_ref().and_then(RunningTurn::pending_message);
         let viewport = window.viewport_size();
         let (width, viewport_height) = (f32::from(viewport.width), f32::from(viewport.height));
-        let height = self.docked_agent_height(selection, window);
         let short = viewport_height <= 720.;
         let margin = if width <= 800. { 10. } else { 16. };
         let padding = if width <= 800. { 10. } else { 12. };
@@ -1770,8 +2021,14 @@ impl Library {
                     .child("Conversation"),
             )
             .child(
-                chat_button("expand-chat", palette, cx, move |library, window, cx| {
-                    library.expand_workspace_chat(editor_shown, window, cx)
+                chat_button("expand-chat", palette, cx, move |view, window, cx| {
+                    if let Some(owner) = view.owner.clone() {
+                        window.defer(cx, move |window, app| {
+                            let _ = owner.update(app, |library, cx| {
+                                library.expand_workspace_chat(editor_shown, window, cx)
+                            });
+                        });
+                    }
                 })
                 .aria_label(if editor_shown {
                     "Expand chat"
@@ -1787,8 +2044,14 @@ impl Library {
                 }),
             )
             .child(
-                chat_button("new-chat", palette, cx, |library, window, cx| {
-                    library.change_conversation(Change::Create, window, cx)
+                chat_button("new-chat", palette, cx, |view, window, cx| {
+                    if let Some(owner) = view.owner.clone() {
+                        window.defer(cx, move |window, app| {
+                            let _ = owner.update(app, |library, cx| {
+                                library.change_conversation(Change::Create, window, cx)
+                            });
+                        });
+                    }
                 })
                 .aria_label("New chat")
                 .size(px(26.))
@@ -1799,28 +2062,27 @@ impl Library {
                 .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
                 .child("+"),
             );
-        let scroll = pane.scroll.clone();
-        let prompt_anchor = pane.prompt_anchor.clone();
-        let previews = AttachmentPreviews::new(&pane.thumbnails);
-        let arrival = pane.arriving_message.get().and_then(|(index, start)| {
+        let scroll = self.scroll.clone();
+        let prompt_anchor = self.prompt_anchor.clone();
+        let previews = AttachmentPreviews::new(&self.thumbnails);
+        let arrival = self.arriving_message.get().and_then(|(index, start)| {
             if !cx.reduce_motion()
                 && window.is_visible()
                 && !(window.last_input_was_keyboard()
-                    && selection
-                        .workspace_motion
-                        .chat_messages_focus
-                        .contains_focused(window, cx))
+                    && messages_focus
+                        .as_ref()
+                        .is_some_and(|focus| focus.contains_focused(window, cx)))
                 && let Some(progress) =
                     super::workspace_motion::layout_progress(start, cx.background_executor().now())
             {
                 window.request_animation_frame();
                 return Some((index, progress));
             }
-            pane.arriving_message.set(None);
+            self.arriving_message.set(None);
             None
         });
         let render_message = |index, message: &Message| {
-            message_content(index, message, &previews, pane, palette, cx).when_some(
+            message_content(index, message, &previews, self, palette, cx).when_some(
                 arrival.filter(|(target, _)| *target == index),
                 |block, (_, progress)| {
                     block
@@ -1854,7 +2116,9 @@ impl Library {
                 }
             })
             .id("chat-messages")
-            .track_focus(&selection.workspace_motion.chat_messages_focus)
+            .when_some(messages_focus.clone(), |messages, focus| {
+                messages.track_focus(&focus)
+            })
             .when_some(messages_opacity, |messages, opacity| {
                 messages.opacity(opacity)
             })
@@ -1866,12 +2130,12 @@ impl Library {
             .px_1()
             .pt(px(2.))
             .overflow_y_scroll()
-            .track_scroll(&pane.scroll);
-        let history = match &pane.history {
-            None if pane.error.is_none() => history.child("Loading conversation…"),
+            .track_scroll(&self.scroll);
+        let history = match &self.history {
+            None if self.error.is_none() => history.child("Loading conversation…"),
             None => history,
             Some(history_data) if history_data.messages.is_empty() && pending.is_none() => history
-                .when(!pane.welcome_dismissed, |history| {
+                .when(!self.welcome_dismissed, |history| {
                     history
                         .child(
                             div()
@@ -1890,14 +2154,12 @@ impl Library {
                                 .child("Ask about your LaTeX, research, or writing."),
                         )
                         .child(
-                            chat_button("dismiss-welcome", palette, cx, |library, window, cx| {
-                                if let Some(selection) = &mut library.selection {
-                                    selection.conversation.welcome_dismissed = true;
-                                    if let Some(composer) = &selection.conversation.composer {
-                                        composer.focus(window, cx);
-                                    }
-                                    cx.notify();
+                            chat_button("dismiss-welcome", palette, cx, |view, window, cx| {
+                                view.welcome_dismissed = true;
+                                if let Some(composer) = &view.composer {
+                                    composer.focus(window, cx);
                                 }
+                                cx.notify();
                             })
                             .aria_label("Dismiss welcome")
                             .absolute()
@@ -1929,52 +2191,73 @@ impl Library {
                         .debug_selector(|| "pending-assistant-prompt".into())
                 })),
         };
-        previews
-            .observe(div(), self, cx)
-            .id("conversation")
-            .debug_selector(|| "conversation".into())
-            .relative()
-            .flex()
-            .flex_col()
-            .mx(px(margin))
-            .mb(px(margin))
-            .p(px(padding))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(palette.border))
-            .bg(rgb(palette.surface))
-            .shadow(vec![BoxShadow {
-                inset: false,
-                color: rgba(palette.shadow).into(),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-            }])
-            .when(editor_shown && !animated, |panel| {
-                panel.h(px(height)).flex_none()
-            })
-            .when(animated, |panel| panel.flex_1().min_h(px(0.)))
-            .when(!editor_shown && !animated, |pane| {
-                pane.flex_1().min_h(px(0.)).mt(px(margin))
-            })
-            .child(header)
-            .children(
-                pane.error
-                    .clone()
-                    .map(|error| div().text_color(rgb(palette.warning)).child(error)),
-            )
-            .child(
-                history
-                    .child(pane.assistant_status(palette))
-                    .child(div().h(px(16.)).flex_none()),
-            )
-            .children(pane.assistant_permission(palette, cx))
-            .children(pane.composer.as_ref().map(|composer| {
-                self.conversation_composer(pane, composer, &previews, palette, window, cx)
-            }))
-            .when(editor_shown && !animated, |panel| {
-                panel.child(self.workspace_divider(Divider::Chat, height, palette, window, cx))
-            })
+        // As a cached view the pane is laid out at the style size without
+        // parent flex stretch, so the card sits in a full-size wrapper:
+        // the wrapper fills the column and the card's own margins apply
+        // inside it (w_full + mx on the card itself would overflow the
+        // bounds by the margins and shift the composer row right).
+        div().w_full().h_full().flex().flex_col().child(
+            previews
+                .observe(div(), self, cx)
+                .id("conversation")
+                .debug_selector(|| "conversation".into())
+                .relative()
+                .flex()
+                .flex_col()
+                .mx(px(margin))
+                .mb(px(margin))
+                .p(px(padding))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .bg(rgb(palette.surface))
+                .shadow(vec![BoxShadow {
+                    inset: false,
+                    color: rgba(palette.shadow).into(),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(16.),
+                    spread_radius: px(0.),
+                }])
+                .when(editor_shown && !animated, |panel| {
+                    panel.h(px(height)).flex_none()
+                })
+                .when(animated, |panel| panel.flex_1().min_h(px(0.)))
+                .when(!editor_shown && !animated, |pane| {
+                    pane.flex_1().min_h(px(0.)).mt(px(margin))
+                })
+                .child(header)
+                .children(
+                    self.error
+                        .clone()
+                        .map(|error| div().text_color(rgb(palette.warning)).child(error)),
+                )
+                .child(
+                    history
+                        .child(self.assistant_status(palette))
+                        .child(div().h(px(16.)).flex_none()),
+                )
+                .children(self.assistant_permission(palette, cx))
+                .children(self.composer.as_ref().map(|composer| {
+                    self.composer_view(
+                        composer,
+                        &previews,
+                        palette,
+                        window,
+                        cx,
+                        entry_write_busy,
+                        idle_busy,
+                    )
+                }))
+                .when(editor_shown && !animated, |panel| {
+                    panel.child(self.chat_resize_handle(
+                        palette,
+                        height,
+                        chat_highlighted,
+                        &chat_focus,
+                        cx,
+                    ))
+                }),
+        )
     }
 }
 
@@ -2108,20 +2391,20 @@ fn chat_timestamp(modified: std::time::SystemTime, now: chrono::DateTime<chrono:
     }
 }
 
-fn chat_button(
+fn chat_button<T: 'static>(
     id: &'static str,
     palette: Palette,
-    cx: &Context<Library>,
-    callback: impl Fn(&mut Library, &mut Window, &mut Context<Library>) + Clone + 'static,
+    cx: &Context<T>,
+    callback: impl Fn(&mut T, &mut Window, &mut Context<T>) + Clone + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     chat_button_base(id, palette, cx, callback).hover(move |style| style.bg(rgb(palette.selection)))
 }
 
-fn chat_button_base(
+fn chat_button_base<T: 'static>(
     id: &'static str,
     palette: Palette,
-    cx: &Context<Library>,
-    callback: impl Fn(&mut Library, &mut Window, &mut Context<Library>) + Clone + 'static,
+    cx: &Context<T>,
+    callback: impl Fn(&mut T, &mut Window, &mut Context<T>) + Clone + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let keyboard = callback.clone();
     div()
@@ -2134,21 +2417,19 @@ fn chat_button_base(
         .text_size(px(12.))
         .text_color(rgb(palette.muted))
         .focus(move |style| style.text_color(rgb(palette.focus)))
-        .on_click(cx.listener(move |library, event, window, cx| {
+        .on_click(cx.listener(move |view, event, window, cx| {
             if matches!(
                 event,
                 gpui::ClickEvent::Mouse(_) | gpui::ClickEvent::Touch(_)
             ) {
-                callback(library, window, cx);
+                callback(view, window, cx);
             }
         }))
-        .on_key_down(
-            cx.listener(move |library, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    keyboard(library, window, cx);
-                }
-            }),
-        )
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                keyboard(view, window, cx);
+            }
+        }))
 }
 
 fn message_content(
@@ -2157,7 +2438,7 @@ fn message_content(
     previews: &AttachmentPreviews<'_>,
     pane: &ConversationPane,
     palette: Palette,
-    cx: &Context<Library>,
+    cx: &Context<ConversationPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let block = div()
         .id(index)
@@ -2306,14 +2587,16 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|_, app| {
-            library.update(app, |view, _| {
+            library.update(app, |view, cx| {
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 let codex = InstalledProvider::CodexAccount(view.settings.account.service());
                 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 let codex = InstalledProvider::CodexAccount;
-                let pane = &mut view.selection.as_mut().unwrap().conversation;
-                pane.providers = vec![codex];
-                pane.providers_loaded = true;
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, _| {
+                    pane.providers = vec![codex];
+                    pane.providers_loaded = true;
+                });
             });
         });
 
@@ -2331,7 +2614,7 @@ mod tests {
             cx.update(|window, app| {
                 library.update(app, |view, cx| {
                     view.send_assistant_turn(window, cx);
-                    let pane = &view.selection.as_ref().unwrap().conversation;
+                    let pane = view.selection.as_ref().unwrap().conversation.read(cx);
                     assert_eq!(pane.provider, Some(Provider::OpenCode));
                     assert!(pane.selected_provider().is_none());
                     assert!(pane.running.is_none());
@@ -2396,7 +2679,13 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         cx.update(|_, app| {
-            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let chat = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert_eq!(chat.active, ConversationId::default());
             assert!(chat.scroll.max_offset().y > px(0.));
             assert_eq!(chat.scroll.offset().y, px(0.));
@@ -2446,7 +2735,13 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         cx.update(|_, app| {
-            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let chat = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert_eq!(chat.active, existing);
             assert_eq!(chat.history.as_ref().unwrap().messages.len(), 4);
             let viewport = chat.scroll.bounds();
@@ -2470,7 +2765,13 @@ mod tests {
         assert_eq!(logo.center().y, actions.center().y);
         assert_eq!(cx.update(sidebar_opacity), Some(0.8));
         cx.update(|window, app| {
-            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let chat = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let focus = chat
                 .rows
                 .as_ref()
@@ -2523,14 +2824,26 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
         let created = cx.update(|_, app| {
-            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let chat = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert_eq!(chat.rows.as_ref().unwrap().as_ref().unwrap().len(), 2);
             assert_ne!(chat.active, existing);
             assert_ne!(chat.active, ConversationId::default());
             chat.active.clone()
         });
         cx.update(|window, app| {
-            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let chat = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let input = &chat.composer.as_ref().unwrap().input;
             window.focus(&input.read(app).focus_handle(app), app);
         });
@@ -2668,15 +2981,23 @@ mod tests {
         assert!(cx.debug_bounds("chat-drop-gap").is_some());
         cx.update(|_, app| {
             library.update(app, |view, cx| {
-                view.selection.as_mut().unwrap().conversation.list_task = Some(Task::ready(()));
+                view.selection
+                    .as_mut()
+                    .unwrap()
+                    .conversation
+                    .update(cx, |pane, _| pane.list_task = Some(Task::ready(())));
                 cx.notify();
             });
         });
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("chat-drop-gap").is_none());
         cx.update(|_, app| {
-            library.update(app, |view, _| {
-                view.selection.as_mut().unwrap().conversation.list_task = None;
+            library.update(app, |view, cx| {
+                view.selection
+                    .as_mut()
+                    .unwrap()
+                    .conversation
+                    .update(cx, |pane, _| pane.list_task = None);
             });
         });
         cx.simulate_mouse_up(target, gpui::MouseButton::Left, Modifiers::none());
@@ -2708,7 +3029,13 @@ mod tests {
         cx.simulate_keystrokes("down down enter");
         cx.refresh().unwrap();
         cx.update(|window, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let draft = pane
                 .draft
                 .as_ref()
@@ -2727,7 +3054,13 @@ mod tests {
             Some("Literature review")
         );
         cx.update(|window, app| {
-            let chat = &library.read(app).selection.as_ref().unwrap().conversation;
+            let chat = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             assert!(chat.draft.is_none());
             assert!(
                 chat.rows
@@ -2764,7 +3097,13 @@ mod tests {
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("chat-section/Pinned").is_none());
         cx.update(|_, app| {
-            let pane = &library.read(app).selection.as_ref().unwrap().conversation;
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
             let lift = pane.chat_lift.upgrade().unwrap();
             assert!(
                 lift.gap

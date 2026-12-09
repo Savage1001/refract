@@ -218,7 +218,7 @@ impl Library {
                 {
                     if results.is_ok()
                         && !library.workspace_layout.sidebar_collapsed
-                        && !selection.conversation.sidebar_open
+                        && !selection.conversation.read(cx).sidebar_open
                     {
                         selection.file_search.results_fade.restart(window, cx);
                     } else {

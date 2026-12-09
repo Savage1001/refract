@@ -196,7 +196,7 @@ impl Library {
         let removed = |path: &ProjectFilePath| entry_contains(&entry.path, entry.kind(), path);
         self.tree_task = None;
         selection.set_tree(tree);
-        selection.build.invalidate();
+        selection.build.invalidate(cx);
         selection.expanded_folders.retain(|path| !removed(path));
         selection.tabs.retain(|tab| !removed(&tab.path));
         if selection.file.as_ref().is_some_and(removed) {
@@ -208,7 +208,7 @@ impl Library {
                 let path = tab.path.clone();
                 self.open_file(path, window, cx);
             } else {
-                self.outline.clear(window);
+                self.outline.update(cx, |outline, _| outline.clear(window));
                 self.commands.close();
                 if let Some(asset) = selection.asset_preview.take() {
                     asset.release(window);
@@ -423,7 +423,7 @@ impl Library {
         };
         self.tree_task = None;
         selection.set_tree(tree);
-        selection.build.invalidate();
+        selection.build.invalidate(cx);
         let root = selection
             .project
             .root_path()

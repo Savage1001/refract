@@ -900,3 +900,247 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
         "An external edit\n"
     );
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+fn pane_fixture_pdf() -> Vec<u8> {
+    let text = "BT /F1 12 Tf 30 390 Td (Retained text) Tj ET\n";
+    let objects: [String; 6] = [
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{text}endstream", text.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ];
+    crate::pdf_test_fixture::document(&objects)
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+fn pane_fixture_compile(
+    projects: &std::path::Path,
+    project: &Project,
+    _cancel: &std::sync::atomic::AtomicBool,
+    _force: bool,
+) -> io::Result<refract_native::tex::BuildResult> {
+    let pdf = projects.join(&project.id).join(".refract-build/main.pdf");
+    fs::create_dir_all(pdf.parent().unwrap())?;
+    fs::write(&pdf, pane_fixture_pdf())?;
+    Ok(refract_native::tex::BuildResult {
+        cached: false,
+        arguments: Vec::new(),
+        exit_code: Some(0),
+        log: "Fixture build output".into(),
+        pdf: Some(pdf),
+        cancelled: false,
+    })
+}
+
+/// A pane-only notification must re-render that pane and skip its cached
+/// siblings (the PDF preview and conversation pane). The outline is
+/// content-sized and stays uncached, so it may re-render on sibling
+/// notifications; the expensive subtrees must not.
+#[gpui::test]
+fn pane_notifications_skip_sibling_renders(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.test_compiler = Some(pane_fixture_compile);
+            view.open_project(project, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let (outline, conversation, preview) = cx.update(|_, app| {
+        let library = library.read(app);
+        let selection = library.selection.as_ref().unwrap();
+        (
+            library.outline.clone(),
+            selection.conversation.clone(),
+            selection.build.preview.clone(),
+        )
+    });
+    let counts = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            (
+                outline.read(app).render_count,
+                conversation.read(app).render_count,
+                preview.read(app).render_count,
+            )
+        })
+    };
+    let (outline0, conversation0, preview0) = counts(cx);
+    cx.update(|_, app| outline.update(app, |_, cx| cx.notify()));
+    cx.refresh().unwrap();
+    let (outline1, conversation1, preview1) = counts(cx);
+    assert!(
+        outline1 > outline0,
+        "outline should re-render: {outline0} -> {outline1}"
+    );
+    assert_eq!(
+        conversation1, conversation0,
+        "conversation must skip outline render"
+    );
+    assert_eq!(preview1, preview0, "preview must skip outline render");
+
+    cx.update(|_, app| preview.update(app, |_, cx| cx.notify()));
+    cx.refresh().unwrap();
+    let (outline2, conversation2, preview2) = counts(cx);
+    assert!(
+        preview2 > preview1,
+        "preview should re-render: {preview1} -> {preview2}"
+    );
+    // The preview's fresh paint schedules one follow-up frame on this
+    // backend (paint-phase animation request), and that frame runs with
+    // `refreshing` set, which busts sibling caches exactly once. So a
+    // preview notification re-renders the conversation at most once per
+    // refresh cycle — bounded, not per-frame — while an outline
+    // notification (above) skips it entirely on every frame.
+    assert!(
+        conversation2 <= conversation1 + 1,
+        "conversation must skip preview render modulo one backend follow-up frame: {conversation1} -> {conversation2}"
+    );
+    let _ = outline2;
+
+    // Steady state: after transient motions expire (the virtual clock
+    // must advance, or disclosure/fade animations request frames
+    // forever) and focus is blurred (caret blink also requests frames),
+    // an idle refresh re-renders each cached pane at most once: the
+    // backend's paint-phase opacity prediction schedules one follow-up
+    // frame per fresh paint, and that frame runs with `refreshing` set,
+    // busting sibling caches exactly once (gpui-pre view.rs
+    // prepaint_view/paint_view). The outline is uncached and always
+    // re-renders on a window draw, so it is excluded here.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.update(|window, app| window.blur(app));
+    cx.refresh().unwrap();
+    cx.refresh().unwrap();
+    let (_, conversation3, preview3) = counts(cx);
+    cx.refresh().unwrap();
+    let (_, conversation4, preview4) = counts(cx);
+    assert!(
+        conversation4 <= conversation3 + 1,
+        "conversation must skip idle frames modulo one backend follow-up: {conversation3} -> {conversation4}"
+    );
+    assert!(
+        preview4 <= preview3 + 1,
+        "preview must skip idle frames modulo one backend follow-up: {preview3} -> {preview4}"
+    );
+
+    // Scrolling the PDF re-renders the preview (backend notifies the
+    // viewport on offset change) and leaves the conversation cached apart
+    // from the same bounded follow-up frame.
+    let page_bounds = cx.debug_bounds("pdf-page-0").unwrap();
+    let page = page_bounds.center();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: page,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-300.))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    cx.refresh().unwrap();
+    let (_, conversation5, preview5) = counts(cx);
+    assert!(
+        cx.debug_bounds("pdf-page-0").unwrap().top() < page_bounds.top(),
+        "scroll event should move the PDF page up"
+    );
+    assert!(
+        preview5 > preview4,
+        "preview should re-render on scroll: {preview4} -> {preview5}"
+    );
+    assert!(
+        conversation5 <= conversation4 + 1,
+        "conversation must skip PDF scroll modulo one follow-up frame: {conversation4} -> {conversation5}"
+    );
+}
+
+/// Cached pane subtrees do not include palette colors in their cache
+/// key, so a global theme change must invalidate them explicitly via
+/// their observe_global subscriptions; otherwise the PDF and
+/// conversation keep painting the previous theme at the same bounds.
+#[gpui::test]
+fn cached_panes_rerender_on_theme_toggle(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.test_compiler = Some(pane_fixture_compile);
+            view.open_project(project, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let (conversation, preview) = cx.update(|_, app| {
+        let library = library.read(app);
+        let selection = library.selection.as_ref().unwrap();
+        (
+            selection.conversation.clone(),
+            selection.build.preview.clone(),
+        )
+    });
+    let counts = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            (
+                conversation.read(app).render_count,
+                preview.read(app).render_count,
+            )
+        })
+    };
+    let (conversation0, preview0) = counts(cx);
+    cx.update(|_, app| {
+        Theme::change(ThemeMode::Dark, None, app);
+        assert_eq!(Palette::for_theme(app).canvas, 0x0a0a0a);
+    });
+    cx.refresh().unwrap();
+    let (conversation1, preview1) = counts(cx);
+    assert!(
+        conversation1 > conversation0,
+        "conversation must re-render on dark toggle: {conversation0} -> {conversation1}"
+    );
+    assert!(
+        preview1 > preview0,
+        "preview must re-render on dark toggle: {preview0} -> {preview1}"
+    );
+    cx.update(|_, app| {
+        Theme::change(ThemeMode::Light, None, app);
+        assert_eq!(Palette::for_theme(app).canvas, 0xfcfcfc);
+    });
+    cx.refresh().unwrap();
+    let (conversation2, preview2) = counts(cx);
+    assert!(
+        conversation2 > conversation1,
+        "conversation must re-render on light toggle: {conversation1} -> {conversation2}"
+    );
+    assert!(
+        preview2 > preview1,
+        "preview must re-render on light toggle: {preview1} -> {preview2}"
+    );
+}
