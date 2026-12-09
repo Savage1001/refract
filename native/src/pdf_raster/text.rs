@@ -73,9 +73,17 @@ impl TextHit {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LineBand {
+    top: f32,
+    bottom: f32,
+    range: Range<usize>,
+}
+
 #[derive(Default)]
 pub struct TextPage {
     glyphs: Vec<GlyphText>,
+    line_bands: Vec<LineBand>,
 }
 
 impl TextPage {
@@ -87,19 +95,71 @@ impl TextPage {
         self.glyphs.is_empty()
     }
 
+    /// Append a glyph, extending the current line band or starting a new
+    /// one at a newline separator or a significant shift across the line
+    /// from the previous glyph (vertical for horizontal text, horizontal
+    /// for vertical text). Each band keeps the minimum `top` and maximum
+    /// `bottom` of its glyphs, so the bands partition `glyphs` in order.
+    fn push_glyph(&mut self, glyph: GlyphText) {
+        let index = self.glyphs.len();
+        let bounds = glyph.bounds;
+        let starts_line = glyph.separator == Some('\n')
+            || self.glyphs.last().is_some_and(|previous| {
+                let (shift, height) = if glyph.vertical {
+                    (
+                        (bounds.left + bounds.right - previous.bounds.left - previous.bounds.right)
+                            .abs()
+                            / 2.,
+                        (bounds.right - bounds.left)
+                            .max(previous.bounds.right - previous.bounds.left),
+                    )
+                } else {
+                    (
+                        (bounds.top + bounds.bottom - previous.bounds.top - previous.bounds.bottom)
+                            .abs()
+                            / 2.,
+                        (bounds.bottom - bounds.top)
+                            .max(previous.bounds.bottom - previous.bounds.top),
+                    )
+                };
+                shift > height * 0.5
+            });
+        match self.line_bands.last_mut() {
+            Some(band) if !starts_line => {
+                band.top = band.top.min(bounds.top);
+                band.bottom = band.bottom.max(bounds.bottom);
+                band.range.end = index + 1;
+            }
+            _ => self.line_bands.push(LineBand {
+                top: bounds.top,
+                bottom: bounds.bottom,
+                range: index..index + 1,
+            }),
+        }
+        self.glyphs.push(glyph);
+    }
+
     pub fn caret(&self, x: f32, y: f32, allow_outside: bool) -> Option<usize> {
-        let (index, nearest) = self.glyph_at(x, y, allow_outside)?;
-        let bounds = nearest.bounds;
-        let past_midpoint = if nearest.vertical {
+        let (index, glyph) = self.glyph_at(x, y, allow_outside)?;
+        Some(Self::caret_for(index, glyph, x, y))
+    }
+
+    fn caret_for(index: usize, glyph: &GlyphText, x: f32, y: f32) -> usize {
+        let bounds = glyph.bounds;
+        let past_midpoint = if glyph.vertical {
             y >= (bounds.top + bounds.bottom) / 2.
         } else {
             x >= (bounds.left + bounds.right) / 2.
         };
-        Some(index + usize::from(past_midpoint == nearest.forward))
+        index + usize::from(past_midpoint == glyph.forward)
     }
 
     pub fn word_at(&self, x: f32, y: f32) -> Option<TextHit> {
         let (index, glyph) = self.glyph_at(x, y, false)?;
+        self.word_at_index(index, glyph)
+    }
+
+    fn word_at_index(&self, index: usize, glyph: &GlyphText) -> Option<TextHit> {
         let start = (0..=index)
             .rev()
             .find(|&i| self.glyphs[i].separator == Some('\n'))
@@ -131,6 +191,24 @@ impl TextPage {
         })
     }
 
+    /// Whether a glyph beats the current best: strictly closer, or equally
+    /// close with an earlier glyph index (the linear scan's `min_by` tie rule).
+    fn is_better(
+        best: Option<(usize, &GlyphText)>,
+        best_distance: f32,
+        index: usize,
+        distance: f32,
+    ) -> bool {
+        match best {
+            None => true,
+            Some((best_index, _)) => {
+                distance.total_cmp(&best_distance) == std::cmp::Ordering::Less
+                    || (distance.total_cmp(&best_distance) == std::cmp::Ordering::Equal
+                        && index < best_index)
+            }
+        }
+    }
+
     fn glyph_at(&self, x: f32, y: f32, allow_outside: bool) -> Option<(usize, &GlyphText)> {
         let point = |glyph: &GlyphText| {
             let bounds = glyph.bounds;
@@ -138,11 +216,86 @@ impl TextPage {
             let dy = (bounds.top - y).max(y - bounds.bottom).max(0.);
             dx * dx + dy * dy
         };
-        self.glyphs
-            .iter()
-            .enumerate()
-            .filter(|(_, glyph)| allow_outside || point(glyph) == 0.)
-            .min_by(|(_, left), (_, right)| point(left).total_cmp(&point(right)))
+        let squared_gap = |band: &LineBand| {
+            let gap = (band.top - y).max(y - band.bottom).max(0.);
+            gap * gap
+        };
+        let mut best: Option<(usize, &GlyphText)> = None;
+        let mut best_distance = f32::INFINITY;
+        // Only bands whose squared vertical gap is zero can contain a
+        // zero-distance glyph: bands spanning `y`, plus bands a tiny
+        // distance away whose gap squares to zero in `f32` just as a
+        // glyph's own `dy` would. Scanning those in glyph order finds the
+        // first (winning) zero-distance glyph without widening the search.
+        for band in &self.line_bands {
+            if squared_gap(band) != 0. {
+                continue;
+            }
+            for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
+                let index = band.range.start + offset;
+                let distance = point(glyph);
+                if distance == 0. {
+                    return Some((index, glyph));
+                }
+                if allow_outside && Self::is_better(best, best_distance, index, distance) {
+                    best = Some((index, glyph));
+                    best_distance = distance;
+                }
+            }
+        }
+        if !allow_outside {
+            return None;
+        }
+        // No zero-distance glyph exists. Seed the best distance from the
+        // band with the smallest vertical gap (unless a zero-gap band
+        // already seeded it), then scan the remaining bands once in glyph
+        // order, pruning any band whose squared vertical gap exceeds the
+        // best distance found: no glyph there can match or beat it, since
+        // its distance is at least its squared gap. The nearest glyph
+        // overall may sit in such a band rather than on the overlapping
+        // line, because a small vertical gap can beat a large horizontal
+        // one. Ties keep the earliest glyph, as the linear scan's `min_by`
+        // did, including ties against the seed band found out of order.
+        let seed = if best.is_none() {
+            let mut seed: Option<usize> = None;
+            let mut seed_gap = f32::INFINITY;
+            for (band_index, band) in self.line_bands.iter().enumerate() {
+                let gap = (band.top - y).max(y - band.bottom).max(0.);
+                if gap.total_cmp(&seed_gap) == std::cmp::Ordering::Less {
+                    seed = Some(band_index);
+                    seed_gap = gap;
+                }
+            }
+            seed
+        } else {
+            None
+        };
+        if let Some(band_index) = seed {
+            let band = &self.line_bands[band_index];
+            for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
+                let index = band.range.start + offset;
+                let distance = point(glyph);
+                if Self::is_better(best, best_distance, index, distance) {
+                    best = Some((index, glyph));
+                    best_distance = distance;
+                }
+            }
+        }
+        for (band_index, band) in self.line_bands.iter().enumerate() {
+            let gap = squared_gap(band);
+            if Some(band_index) == seed || gap == 0. || (best.is_some() && gap > best_distance) {
+                continue;
+            }
+            for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
+                let index = band.range.start + offset;
+                let distance = point(glyph);
+                if Self::is_better(best, best_distance, index, distance) {
+                    best = Some((index, glyph));
+                    best_distance = distance;
+                }
+            }
+        }
+        best
     }
 
     pub fn bounds(&self, range: Range<usize>) -> impl Iterator<Item = TextBounds> + '_ {
@@ -302,7 +455,7 @@ impl Device<'_> for Extractor {
             } else {
                 direction.x >= 0.
             };
-            self.result.glyphs.push(GlyphText {
+            self.result.push_glyph(GlyphText {
                 bounds,
                 text,
                 separator,
@@ -328,6 +481,267 @@ mod tests {
     use crate::tex::disk_pdf_fixture;
     use std::sync::Arc;
 
+    fn glyph(character: char, left: f32, top: f32, separator: Option<char>) -> GlyphText {
+        GlyphText {
+            bounds: TextBounds {
+                left,
+                top,
+                right: left + 0.04,
+                bottom: top + 0.08,
+            },
+            text: character.to_string(),
+            separator,
+            vertical: false,
+            forward: true,
+        }
+    }
+
+    fn add_line(page: &mut TextPage, words: &[&str], top: f32) {
+        let mut left = 0.10;
+        for (word_index, word) in words.iter().enumerate() {
+            if word_index > 0 {
+                left += 0.04;
+            }
+            for (char_index, character) in word.chars().enumerate() {
+                let separator = if char_index > 0 {
+                    None
+                } else if word_index > 0 {
+                    Some(' ')
+                } else if page.is_empty() {
+                    None
+                } else {
+                    Some('\n')
+                };
+                page.push_glyph(glyph(character, left, top, separator));
+                left += 0.04;
+            }
+        }
+    }
+
+    fn multiline_page() -> TextPage {
+        let mut page = TextPage::default();
+        add_line(&mut page, &["alpha", "beta"], 0.10);
+        add_line(&mut page, &["gamma"], 0.30);
+        add_line(&mut page, &["delta", "epsilon"], 0.50);
+        page
+    }
+
+    fn linear_glyph_at(page: &TextPage, x: f32, y: f32, allow_outside: bool) -> Option<usize> {
+        let point = |glyph: &GlyphText| {
+            let bounds = glyph.bounds;
+            let dx = (bounds.left - x).max(x - bounds.right).max(0.);
+            let dy = (bounds.top - y).max(y - bounds.bottom).max(0.);
+            dx * dx + dy * dy
+        };
+        page.glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, glyph)| allow_outside || point(glyph) == 0.)
+            .min_by(|(_, left), (_, right)| point(left).total_cmp(&point(right)))
+            .map(|(index, _)| index)
+    }
+
+    fn linear_caret(page: &TextPage, x: f32, y: f32, allow_outside: bool) -> Option<usize> {
+        let index = linear_glyph_at(page, x, y, allow_outside)?;
+        Some(TextPage::caret_for(index, &page.glyphs[index], x, y))
+    }
+
+    fn linear_word_at(page: &TextPage, x: f32, y: f32) -> Option<(Vec<String>, usize)> {
+        let index = linear_glyph_at(page, x, y, false)?;
+        page.word_at_index(index, &page.glyphs[index])
+            .map(|hit| (hit.words, hit.clicked))
+    }
+
+    fn assert_matches_linear_scan_at(page: &TextPage, x: f32, y: f32) {
+        for allow_outside in [false, true] {
+            assert_eq!(
+                page.glyph_at(x, y, allow_outside).map(|(index, _)| index),
+                linear_glyph_at(page, x, y, allow_outside),
+                "glyph_at({x}, {y}, {allow_outside})"
+            );
+            assert_eq!(
+                page.caret(x, y, allow_outside),
+                linear_caret(page, x, y, allow_outside),
+                "caret({x}, {y}, {allow_outside})"
+            );
+        }
+        assert_eq!(
+            page.word_at(x, y).map(|hit| (hit.words, hit.clicked)),
+            linear_word_at(page, x, y),
+            "word_at({x}, {y})"
+        );
+    }
+
+    fn assert_matches_linear_scan(page: &TextPage) {
+        let xs = [
+            -0.25, 0., 0.07, 0.10, 0.12, 0.14, 0.24, 0.30, 0.33, 0.5, 0.85, 0.99, 1.25, 2.,
+        ];
+        let ys = [
+            -0.25, 0., 0.10, 0.14, 0.18, 0.24, 0.30, 0.34, 0.38, 0.44, 0.50, 0.54, 0.58, 0.7, 0.99,
+            1.25,
+        ];
+        for &y in &ys {
+            for &x in &xs {
+                assert_matches_linear_scan_at(page, x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn line_bands_split_at_newlines_and_cover_every_glyph() {
+        let page = multiline_page();
+        let ranges: Vec<_> = page
+            .line_bands
+            .iter()
+            .map(|band| band.range.clone())
+            .collect();
+        assert_eq!(ranges, vec![0..9, 9..14, 14..26]);
+        for (band, top) in page.line_bands.iter().zip([0.10, 0.30, 0.50]) {
+            let glyphs = &page.glyphs[band.range.clone()];
+            assert_eq!(
+                band.top,
+                glyphs
+                    .iter()
+                    .map(|glyph| glyph.bounds.top)
+                    .fold(f32::INFINITY, f32::min)
+            );
+            assert_eq!(
+                band.bottom,
+                glyphs
+                    .iter()
+                    .map(|glyph| glyph.bounds.bottom)
+                    .fold(f32::NEG_INFINITY, f32::max)
+            );
+            assert_eq!(band.top, top);
+            assert_eq!(band.bottom, top + 0.08);
+        }
+    }
+
+    #[test]
+    fn line_bands_split_when_vertical_position_shifts_without_newline() {
+        let mut page = TextPage::default();
+        page.push_glyph(glyph('a', 0.10, 0.10, None));
+        page.push_glyph(glyph('b', 0.14, 0.10, None));
+        page.push_glyph(glyph('c', 0.10, 0.30, None));
+        page.push_glyph(glyph('d', 0.14, 0.30, None));
+        let ranges: Vec<_> = page
+            .line_bands
+            .iter()
+            .map(|band| band.range.clone())
+            .collect();
+        assert_eq!(ranges, vec![0..2, 2..4]);
+        assert_matches_linear_scan(&page);
+    }
+
+    #[test]
+    fn line_bands_keep_vertical_columns_together() {
+        let mut page = TextPage::default();
+        let vertical = |character, left, top| {
+            let mut glyph = glyph(character, left, top, None);
+            glyph.vertical = true;
+            glyph
+        };
+        page.push_glyph(vertical('a', 0.30, 0.10));
+        page.push_glyph(vertical('b', 0.30, 0.18));
+        page.push_glyph(vertical('c', 0.30, 0.26));
+        page.push_glyph(vertical('d', 0.10, 0.10));
+        let ranges: Vec<_> = page
+            .line_bands
+            .iter()
+            .map(|band| band.range.clone())
+            .collect();
+        assert_eq!(ranges, vec![0..3, 3..4]);
+        assert_matches_linear_scan(&page);
+    }
+
+    #[test]
+    fn hit_testing_matches_linear_scan_on_multiline_page() {
+        assert_matches_linear_scan(&multiline_page());
+    }
+
+    #[test]
+    fn hit_testing_matches_linear_scan_when_lines_are_out_of_y_order() {
+        let mut page = TextPage::default();
+        add_line(&mut page, &["delta", "epsilon"], 0.50);
+        add_line(&mut page, &["alpha", "beta"], 0.10);
+        add_line(&mut page, &["gamma"], 0.30);
+        assert_matches_linear_scan(&page);
+    }
+
+    #[test]
+    fn hit_testing_matches_linear_scan_on_empty_page() {
+        let page = TextPage::default();
+        assert!(page.line_bands.is_empty());
+        assert_matches_linear_scan(&page);
+        assert!(page.glyph_at(0.5, 0.5, true).is_none());
+        assert_eq!(page.caret(0.5, 0.5, true), None);
+        assert!(page.word_at(0.5, 0.5).is_none());
+    }
+
+    #[test]
+    fn allow_outside_nearest_glyph_may_be_below_a_short_overlapping_line() {
+        let mut page = TextPage::default();
+        add_line(&mut page, &["alpha"], 0.10);
+        add_line(&mut page, &["abcdefghij", "klmnopqrst"], 0.30);
+        assert_matches_linear_scan_at(&page, 0.85, 0.14);
+        assert_matches_linear_scan_at(&page, 0.85, 0.24);
+        let (index, glyph) = page.glyph_at(0.85, 0.14, true).unwrap();
+        assert_eq!(Some(index), linear_glyph_at(&page, 0.85, 0.14, true));
+        assert_eq!(glyph.bounds.top, 0.30);
+    }
+
+    #[test]
+    fn tiny_gap_that_squares_to_zero_still_hits_the_earlier_glyph() {
+        let mut page = TextPage::default();
+        page.push_glyph(glyph('a', 0.10, 1e-23, None));
+        page.push_glyph(glyph('b', 0.10, 0., Some('\n')));
+        assert_matches_linear_scan_at(&page, 0.12, 0.);
+        for allow_outside in [false, true] {
+            assert_eq!(
+                page.glyph_at(0.12, 0., allow_outside)
+                    .map(|(index, _)| index),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
+    fn allow_outside_tie_keeps_earliest_glyph_when_seed_band_is_later() {
+        // Both glyphs are exactly 5/32 from (0.5, 0.25): the first in glyph
+        // order is 5/32 away vertically, the second (in the band with the
+        // smaller vertical gap, so seeded first) is 3/32 vertically and
+        // 4/32 horizontally. The tie must keep the earlier glyph.
+        let mut page = TextPage::default();
+        page.push_glyph(GlyphText {
+            bounds: TextBounds {
+                left: 0.48,
+                top: 0.03125,
+                right: 0.52,
+                bottom: 0.09375,
+            },
+            text: "a".into(),
+            separator: None,
+            vertical: false,
+            forward: true,
+        });
+        page.push_glyph(GlyphText {
+            bounds: TextBounds {
+                left: 0.335,
+                top: 0.34375,
+                right: 0.375,
+                bottom: 0.40625,
+            },
+            text: "b".into(),
+            separator: Some('\n'),
+            vertical: false,
+            forward: true,
+        });
+        assert_matches_linear_scan_at(&page, 0.5, 0.25);
+        let (index, glyph) = page.glyph_at(0.5, 0.25, true).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(glyph.text, "a");
+    }
+
     #[test]
     fn extracts_text_and_geometry_from_a_compiled_page() {
         let resources = "<< /Font << /F1 5 0 R >> >>";
@@ -347,6 +761,10 @@ mod tests {
         let disk_page = retained_page_text(&snapshot, 0).unwrap();
         for page in [memory_page, disk_page] {
             assert_eq!(page.text(0..page.len()), "Text selection\nSecond line");
+            assert_eq!(page.line_bands.len(), 2);
+            assert_eq!(page.line_bands[0].range.start, 0);
+            assert_eq!(page.line_bands[0].range.end, page.line_bands[1].range.start);
+            assert_eq!(page.line_bands[1].range.end, page.len());
             let first = page.bounds(0..1).next().unwrap();
             assert!(first.left >= 0.09 && first.left <= 0.11);
             assert!(first.top >= 0.15 && first.bottom <= 0.30);
