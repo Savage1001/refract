@@ -1,15 +1,25 @@
-use crate::project_management::is_link;
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
-#[cfg(feature = "installer")]
 mod download;
-#[cfg(feature = "installer")]
 pub use download::setup;
+
+fn is_link(info: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(unix)]
+    {
+        info.is_symlink()
+    }
+}
 
 const REQUIRED_TOOLS: &[&str] = &[
     "pdflatex",
@@ -63,7 +73,6 @@ const WINDOWS: Distribution = Distribution {
     },
 };
 
-#[cfg(feature = "installer")]
 const MAC: Distribution = Distribution {
     platform: Platform::Mac,
     bin: "bin/universal-darwin",

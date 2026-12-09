@@ -1,4 +1,4 @@
-use refract_native::managed_tex::{setup, write_setup_error};
+use refract_installer::managed_tex::{setup, write_setup_error};
 
 fn main() -> std::process::ExitCode {
     match setup() {

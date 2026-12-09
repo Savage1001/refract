@@ -6421,6 +6421,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "refract-installer"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zed-reqwest",
+]
+
+[[package]]
 name = "refract-latex-syntax"
 version = "0.1.0"
 dependencies = [

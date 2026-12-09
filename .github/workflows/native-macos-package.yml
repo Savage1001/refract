@@ -16,9 +16,7 @@ on:
       - native/src/main.rs
       - native/src/lib.rs
       - native/src/http_client.rs
-      - native/src/managed_tex.rs
-      - native/src/managed_tex/**
-      - native/src/bin/install_dependencies.rs
+      - native/crates/refract-installer/**
       - native/src/tex.rs
       - native/src/tex/**
       - native/src/updates.rs
@@ -61,17 +59,14 @@ jobs:
           shared-key: macos-arm64-release
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The installer helper is built in its own invocation with
-      # --no-default-features: a single union-features build would compile
-      # refract-install-dependencies with the full desktop feature set
-      # (GPUI/hayro/resvg/...) linked in, defeating its purpose as a small
-      # standalone helper. The lib recompile under the second feature set
-      # is the accepted cost until it is its own workspace crate.
+      # The installer helper is its own workspace crate, so building it
+      # never compiles refract-native under a second feature set (and never
+      # links GPUI/hayro/resvg/...) into the small standalone helper.
       - name: Build the app and the dependency installer
         working-directory: native
         run: |
           cargo build --locked --release --bin refract-native
-          cargo build --locked --release --no-default-features --features installer --bin refract-install-dependencies
+          cargo build --locked --release -p refract-installer --bin refract-install-dependencies
       - name: Stage and package Refract
         run: bash scripts/native-macos/package.sh --release-assets
       - name: Verify installation and TeX setup without launching the app

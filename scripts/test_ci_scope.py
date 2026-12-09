@@ -53,6 +53,16 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(selected["macos-lifecycle"])
         self.assertTrue(selected["linux-lifecycle"])
 
+    def test_installer_crate_change_enables_installer_checks(self):
+        selected = scope(["native/crates/refract-installer/src/managed_tex.rs"])
+        self.assertTrue(selected["tex"])
+        self.assertTrue(selected["installer"])
+        self.assertTrue(selected["windows-lifecycle"])
+        self.assertTrue(selected["macos-lifecycle"])
+        self.assertTrue(selected["linux-lifecycle"])
+        self.assertFalse(selected["visual"])
+        self.assertFalse(selected["account"])
+
     def test_parser_and_supply_chain_checks_have_separate_inputs(self):
         selected = scope(["native/latex-syntax/generated/parser.c"])
         self.assertTrue(selected["parser"])

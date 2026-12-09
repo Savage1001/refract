@@ -6,7 +6,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = [".", "crates/refract-latex-syntax"]
+members = [".", "crates/refract-latex-syntax", "crates/refract-installer"]
 resolver = "2"
 
 [features]
@@ -18,7 +18,6 @@ portable-pdf = ["dep:hayro", "dep:hayro-syntax", "dep:memmap2"]
 pdf-links = ["dep:hayro-syntax", "dep:memmap2", "dep:url"]
 pdf-text = ["dep:hayro-interpret", "dep:hayro-syntax", "dep:memmap2"]
 ui-tests = ["desktop", "gpui/test-support", "gpui-component/test-support"]
-installer = ["dep:zed-reqwest", "zed-reqwest/rustls-tls-native-roots"]
 windows-updater = ["dep:zed-reqwest", "zed-reqwest/rustls-tls-native-roots"]
 codex-account = ["dep:base64", "dep:ring", "dep:url", "dep:zed-reqwest", "dep:objc2-core-foundation", "dep:objc2-security", "dep:secret-service", "windows-sys/Win32_Security_Cryptography", "zed-reqwest/rustls-tls-native-roots"]
 
@@ -26,11 +25,6 @@ codex-account = ["dep:base64", "dep:ring", "dep:url", "dep:zed-reqwest", "dep:ob
 name = "refract-native"
 path = "src/main.rs"
 required-features = ["desktop"]
-
-[[bin]]
-name = "refract-install-dependencies"
-path = "src/bin/install_dependencies.rs"
-required-features = ["installer"]
 
 # Local dev builds: keep file/line tables for backtraces and panic locations
 # but drop the full debuginfo (variable/type details), which is slow to emit

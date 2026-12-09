@@ -152,11 +152,14 @@ jobs:
           if-no-files-found: error
       - name: Test installer, updater, account, and PDF features
         if: ${{ !inputs.captures-only && github.event_name != 'push' && needs.scope.outputs.installer == 'true' }}
-        run: cargo test --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --lib
+        run: cargo test --locked --no-default-features --features windows-updater,codex-account,pdf-links,pdf-text --lib
+      - name: Test the dependency installer crate
+        if: ${{ !inputs.captures-only && github.event_name != 'push' && needs.scope.outputs.installer == 'true' }}
+        run: cargo test --locked -p refract-installer
       - name: Install managed TeX and verify automatic discovery
         if: ${{ !cancelled() && !inputs.captures-only && github.event_name != 'push' && !inputs.release-ref && needs.scope.outputs.tex == 'true' }}
         run: |
-          cargo build --locked --no-default-features --features installer --bin refract-install-dependencies
+          cargo build --locked -p refract-installer --bin refract-install-dependencies
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tools = Join-Path $env:LOCALAPPDATA 'Refract/dependencies/TinyTeX/bin/windows'
           if (Test-Path -LiteralPath $tools) { throw 'Expected a fresh dependency directory' }
@@ -202,7 +205,10 @@ jobs:
         run: cargo clippy --locked --no-default-features --features latex-syntax,legacy-profile --all-targets -- -D warnings -A dead_code
       - name: Lint installer features
         if: needs.scope.outputs.installer == 'true'
-        run: cargo clippy --locked --no-default-features --features installer,windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
+        run: cargo clippy --locked --no-default-features --features windows-updater,codex-account,pdf-links,pdf-text --all-targets -- -D warnings
+      - name: Lint the dependency installer crate
+        if: needs.scope.outputs.installer == 'true'
+        run: cargo clippy --locked -p refract-installer --all-targets -- -D warnings
       - name: Lint UI-test features
         if: needs.scope.outputs.visual == 'true'
         run: cargo clippy --locked --bin refract-native --features ui-tests --all-targets -- -D warnings
@@ -317,7 +323,7 @@ jobs:
       - name: Test the macOS dependency installer
         if: runner.os == 'macOS' && needs.scope.outputs.installer == 'true'
         run: |
-          cargo test --locked --no-default-features --features installer --lib managed_tex
+          cargo test --locked -p refract-installer
       - name: Check macOS native typography and layout offscreen
         if: runner.os == 'macOS' && needs.scope.outputs.visual == 'true'
         run: |

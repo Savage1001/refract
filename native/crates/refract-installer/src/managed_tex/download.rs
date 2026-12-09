@@ -1,5 +1,5 @@
 use super::{Archive, MAC, Platform, WINDOWS, current_platform, dependency_root, install};
-use crate::{http_client::https_builder, tex::process::configure_process};
+use crate::http_client::https_builder;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
@@ -101,6 +101,21 @@ fn copy_verified(mut input: impl Read, mut file: impl Write, expected: &str) -> 
         ));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn configure_process(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(unix)]
+fn configure_process(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    command.process_group(0);
 }
 
 fn extract(
