@@ -824,14 +824,14 @@ fn lock_version_writes() -> io::Result<std::sync::MutexGuard<'static, ()>> {
 /// unchanged.
 fn snapshot_file_options(path: &str) -> SimpleFileOptions {
     const ALREADY_COMPRESSED: [&str; 12] = [
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".zip", ".gz", ".bz2", ".xz", ".zst",
-        ".woff2",
+        "png", "jpg", "jpeg", "webp", "gif", "pdf", "zip", "gz", "bz2", "xz", "zst", "woff2",
     ];
-    let lower = path.to_ascii_lowercase();
-    if ALREADY_COMPRESSED
-        .iter()
-        .any(|extension| lower.ends_with(extension))
-    {
+    let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
+    if extension.is_some_and(|extension| {
+        ALREADY_COMPRESSED
+            .iter()
+            .any(|compressed| extension.eq_ignore_ascii_case(compressed))
+    }) {
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
     } else {
         SimpleFileOptions::default()
