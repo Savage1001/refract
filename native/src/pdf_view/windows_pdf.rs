@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -40,6 +40,11 @@ const SCALE_MILLI: u64 = 1000;
 /// 1500 means the renderer returned 1.5x the destination size. Zero means
 /// no oversized render has been observed yet.
 static WINRT_DPI_SCALE_MILLI: AtomicU32 = AtomicU32::new(0);
+
+/// Bumped every time the cached document is forgotten. Render jobs carry
+/// the generation from dispatch time; a queued job whose generation has
+/// been superseded is answered without invoking WinRT.
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PDF_WORKER: OnceLock<Mutex<Option<mpsc::Sender<PdfJob>>>> = OnceLock::new();
 
 /// Identity of a retained PDF, by allocation rather than content: cloning
@@ -92,10 +97,20 @@ enum PdfJob {
     },
     Render {
         key: RetainedKey,
+        generation: u64,
         request: PageRequest,
         reply: mpsc::Sender<io::Result<RasterizedPage>>,
     },
     Forget {
+        generation: u64,
+    },
+    /// Test-only gate: signals `started`, then blocks the worker until
+    /// `release` yields, so a test can queue jobs behind a known-busy
+    /// worker instead of relying on how long a render takes.
+    #[cfg(test)]
+    Gate {
+        started: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
         reply: mpsc::Sender<()>,
     },
 }
@@ -118,6 +133,7 @@ pub(super) fn raster_retained_pdf(
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::Render {
         key: RetainedKey::from_retained(document),
+        generation: CACHE_GENERATION.load(Ordering::Acquire),
         request,
         reply,
     })?;
@@ -126,19 +142,25 @@ pub(super) fn raster_retained_pdf(
         .map_err(|_| io::Error::other("The Windows PDF worker stopped unexpectedly."))?
 }
 
-/// Drops the worker's cached open document (and the retained-PDF/stream
-/// references it holds) on the worker thread, so its file handles are
-/// released before this returns. A no-op when no worker has started yet:
-/// forgetting must not start the worker just to clear an empty cache.
-/// Callers on project close/hide/replace use this before releasing the
-/// retained PDF itself.
+/// Supersedes the worker's cached open document without blocking the
+/// caller: bump the cache generation so queued renders are skipped, and
+/// queue a fire-and-forget forget for the worker to drop the cached
+/// document (and the retained-PDF/stream references it holds) on its own
+/// thread. The cached document's `RetainedKey` keeps the retained PDF
+/// (for a file-backed document, its `PreviewFile` and temp file) alive
+/// until that drop runs, so callers may release their own reference
+/// immediately. A no-op send when no worker has started yet: forgetting
+/// must not start the worker just to clear an empty cache. Callers on
+/// project close/hide/replace use this before releasing the retained PDF
+/// itself.
 pub(super) fn forget_cached_documents() {
+    let generation = CACHE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(worker) = PDF_WORKER.get() {
-        forget_worker(worker);
+        forget_worker(worker, generation);
     }
 }
 
-fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>) {
+fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>, generation: u64) {
     let sender = {
         let Ok(guard) = worker.lock() else {
             return;
@@ -148,12 +170,10 @@ fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>) {
         };
         sender.clone()
     };
-    let (reply, result) = mpsc::channel();
-    // A dead worker dropped its cache while unwinding; the reply is moot.
-    if sender.send(PdfJob::Forget { reply }).is_err() {
-        return;
-    }
-    let _ = result.recv();
+    // Fire-and-forget: the caller (often the UI thread) must not wait
+    // behind renders queued ahead of this forget. A dead worker dropped
+    // its cache while unwinding, so a failed send is moot.
+    let _ = sender.send(PdfJob::Forget { generation });
 }
 
 fn ensure_pdf_worker_started() -> io::Result<mpsc::Sender<PdfJob>> {
@@ -217,7 +237,10 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
                     PdfJob::Render { reply, .. } => {
                         let _ = reply.send(Err(io::Error::other(message)));
                     }
-                    PdfJob::Forget { reply } => {
+                    PdfJob::Forget { .. } => {}
+                    #[cfg(test)]
+                    PdfJob::Gate { started, reply, .. } => {
+                        let _ = started.send(());
                         let _ = reply.send(());
                     }
                 }
@@ -227,6 +250,7 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
     };
     let _apartment = apartment;
     let mut cache: Option<CachedDocument> = None;
+    let mut forgotten_generation = 0u64;
     while let Ok(job) = receiver.recv() {
         match job {
             PdfJob::PageSizes { key, reply } => {
@@ -234,9 +258,20 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
             }
             PdfJob::Render {
                 key,
+                generation,
                 request,
                 reply,
             } => {
+                if generation < CACHE_GENERATION.load(Ordering::Acquire) {
+                    // Superseded while queued (a forget bumped the
+                    // generation after this job was dispatched): answer
+                    // without invoking WinRT or touching the cache.
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "superseded",
+                    )));
+                    continue;
+                }
                 let result = with_cached_document(&mut cache, key, |document| {
                     render_document(document, request).map_err(|error| {
                         io::Error::other(format!("Couldn’t render PDF page. {error}"))
@@ -244,12 +279,27 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
                 });
                 let _ = reply.send(result);
             }
-            PdfJob::Forget { reply } => {
-                // Dropping `cache` here releases the PdfDocument, its
-                // source stream, and the retained-PDF reference on the
-                // apartment thread that opened them.
-                cache = None;
+            #[cfg(test)]
+            PdfJob::Gate {
+                started,
+                release,
+                reply,
+            } => {
+                let _ = started.send(());
+                let _ = release.recv();
                 let _ = reply.send(());
+            }
+            PdfJob::Forget { generation } => {
+                // Only the newest forget clears: an older forget queued
+                // behind a newer one must not wipe a document a fresh
+                // render reopened in between. Dropping `cache` here
+                // releases the PdfDocument, its source stream, and the
+                // retained-PDF reference on the apartment thread that
+                // opened them.
+                if generation > forgotten_generation {
+                    forgotten_generation = generation;
+                    cache = None;
+                }
             }
         }
     }
@@ -540,13 +590,17 @@ struct Apartment;
 
 #[cfg(test)]
 fn with_mta<T: Send>(operation: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
-    // Anchor the worker's MTA apartment for the process lifetime first
-    // (the Forget handshake proves it initialised). Without an anchor, a
-    // short-lived test thread that initialises and tears down its own
-    // apartment can be the last MTA thread out, and a later WinRT
-    // activation on the worker thread crashes in the runtime.
+    // Anchor the worker's MTA apartment for the process lifetime first.
+    // The forget is fire-and-forget, so acknowledge it with a blocking
+    // read queued behind it: its reply proves the worker initialized its
+    // apartment and processed the forget before this thread enters WinRT.
+    // The empty document simply fails to open; the reply is irrelevant.
+    // Without an anchor, a short-lived test thread that initialises and
+    // tears down its own apartment can be the last MTA thread out, and a
+    // later WinRT activation on the worker thread crashes in the runtime.
     if ensure_pdf_worker_started().is_ok() {
         forget_cached_documents();
+        let _ = read_page_sizes(&RetainedPdf::Bytes(Arc::new(Vec::new())));
     }
     match Apartment::initialize() {
         Ok(apartment) => {
@@ -596,6 +650,18 @@ mod tests {
     use super::super::{raster_pdf_bytes, render_asset_page};
     use super::*;
     use std::sync::Arc;
+
+    /// Serializes the tests sharing the worker and its cache generation:
+    /// a forget in one test supersedes renders queued by another, which
+    /// in-process parallel test runs (unlike nextest's process-per-test)
+    /// would otherwise surface as spurious `Interrupted` failures.
+    static FORGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn forget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        FORGET_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// A BMP stream whose actual dimensions are `numerator/denominator`
     /// times the requested ones, as a WinRT render on a scaled display
@@ -653,6 +719,7 @@ mod tests {
 
     #[test]
     fn retries_an_oversized_winrt_bitmap_without_opening_a_window() {
+        let _guard = forget_test_lock();
         let width = 1388;
         let height = 1797;
         // Isolated scale cache: the retry under test must start uncached.
@@ -676,6 +743,7 @@ mod tests {
 
     #[test]
     fn caches_the_observed_winrt_dpi_scale_for_the_next_page() {
+        let _guard = forget_test_lock();
         let width = 1388;
         let height = 1797;
         let scale = AtomicU32::new(0);
@@ -708,6 +776,7 @@ mod tests {
 
     #[test]
     fn retries_with_target_times_requested_over_actual_after_prescaling() {
+        let _guard = forget_test_lock();
         // Cached 1.5x pre-scales the first attempt to 800x600, but the
         // display now renders at 2x, so that attempt still overshoots its
         // 1200x900 target. The retry must scale by target*requested/actual
@@ -724,6 +793,7 @@ mod tests {
 
     #[test]
     fn tracks_winrt_dpi_scale_across_monitor_transitions_and_exact_target() {
+        let _guard = forget_test_lock();
         let scale = AtomicU32::new(0);
         let phases = with_mta(|| {
             let mut all = Vec::new();
@@ -777,9 +847,10 @@ mod tests {
 
     #[test]
     fn forget_cached_documents_clears_the_worker_cache() {
+        let _guard = forget_test_lock();
         // Idle state (no worker ever started for this state): forgetting
         // is a no-op and must not block, spawn, or panic.
-        forget_worker(&Mutex::new(None));
+        forget_worker(&Mutex::new(None), CACHE_GENERATION.load(Ordering::Acquire));
         forget_cached_documents();
 
         let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
@@ -813,7 +884,92 @@ mod tests {
     }
 
     #[test]
+    fn forget_does_not_block_and_supersedes_queued_renders() {
+        let _guard = forget_test_lock();
+        use std::time::Duration;
+
+        let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
+        let objects: [String; _] = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << >> /Contents 5 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let pdf = Arc::new(crate::pdf_test_fixture::document(&objects));
+        let retained = RetainedPdf::Bytes(pdf);
+        // Sync with the worker: this blocking read sits behind any earlier
+        // forget, so its reply proves the cache clear has been processed
+        // and the worker is idle.
+        read_page_sizes(&retained).unwrap();
+        forget_cached_documents();
+        read_page_sizes(&retained).unwrap();
+
+        // Gate the worker: it signals `started`, then blocks until
+        // released, so a job queued behind it cannot start and this test
+        // controls the ordering without relying on render durations.
+        let (gate_started_out, gate_started) = mpsc::channel();
+        let (gate_release_out, gate_release) = mpsc::channel();
+        let (gate_reply_out, gate_reply) = mpsc::channel();
+        dispatch(PdfJob::Gate {
+            started: gate_started_out,
+            release: gate_release,
+            reply: gate_reply_out,
+        })
+        .unwrap();
+        gate_started.recv().unwrap();
+
+        // Queue a render dispatched at the current generation behind the
+        // gate; it cannot be dequeued until the gate opens.
+        let (stale_reply, stale_result) = mpsc::channel();
+        dispatch(PdfJob::Render {
+            key: RetainedKey::from_retained(&retained),
+            generation: CACHE_GENERATION.load(Ordering::Acquire),
+            request: PageRequest::project_file(1),
+            reply: stale_reply,
+        })
+        .unwrap();
+
+        // Forgetting must complete while the worker is still gated; run
+        // it on its own thread and use a timeout only to detect a
+        // blocking forget (the gated worker would hold one forever).
+        let (forgot_out, forgot) = mpsc::channel();
+        thread::spawn(move || {
+            forget_cached_documents();
+            let _ = forgot_out.send(());
+        });
+        forgot
+            .recv_timeout(Duration::from_secs(10))
+            .expect("forget_cached_documents blocked behind the gated PDF worker");
+        // The worker is still gated, so the queued render is still
+        // unanswered; a blocking forget could not have returned yet.
+        assert!(
+            matches!(stale_result.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "forget_cached_documents waited for the queued render"
+        );
+
+        // Open the gate: the gated job completes normally, then the
+        // queued render is seen as superseded.
+        gate_release_out.send(()).unwrap();
+        gate_reply.recv().unwrap();
+        // The queued render was superseded by the forget and skipped
+        // without invoking WinRT.
+        let stale = match stale_result.recv().unwrap() {
+            Ok(_) => panic!("superseded render unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert_eq!(stale.kind(), io::ErrorKind::Interrupted);
+        assert!(stale.to_string().contains("superseded"), "{stale}");
+
+        // A fresh render after the forget reopens the cleared cache.
+        let frame = raster_retained_pdf(&retained, PageRequest::project_file(1)).unwrap();
+        assert_eq!(frame.current, 1);
+        forget_cached_documents();
+    }
+
+    #[test]
     fn renders_and_fits_a_page_without_opening_a_window() {
+        let _guard = forget_test_lock();
         let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
         let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
