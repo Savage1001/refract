@@ -62,6 +62,14 @@ jobs:
     # version does not drift underneath it.
     container: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
     timeout-minutes: 45
+    env:
+      # Faster linking in this container only. lld changes only the linker
+      # driver, not the linked libraries: the binary is still built against
+      # the Debian 12 baseline above, so the ldd and packaging checks in
+      # the verify job are unaffected. Scoped to CI here rather than
+      # .cargo/config.toml so checkouts without lld keep working. Symbol
+      # stripping comes from [profile.release] in native/Cargo.toml.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +88,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends dpkg-dev imagemagick libarchive-tools pkg-config \
-            libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev lld
       - name: Build on the Debian 12 library baseline
         if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
         run: cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
