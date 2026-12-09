@@ -16,9 +16,7 @@ on:
       - native/src/main.rs
       - native/src/lib.rs
       - native/src/http_client.rs
-      - native/src/managed_tex.rs
-      - native/src/managed_tex/**
-      - native/src/bin/install_dependencies.rs
+      - native/crates/refract-installer/**
       - native/src/tex.rs
       - native/src/tex/**
       - native/src/updates.rs
@@ -77,17 +75,14 @@ jobs:
           }
           if (!(Test-Path -LiteralPath "$nsis/makensis.exe")) { throw 'NSIS is not installed.' }
           $nsis >> $env:GITHUB_PATH
-      # The installer helper is built in its own invocation with
-      # --no-default-features: a single union-features build would compile
-      # refract-install-dependencies with the full desktop feature set
-      # (GPUI/hayro/resvg/...) linked in, defeating its purpose as a small
-      # standalone helper. The lib recompile under the second feature set
-      # is the accepted cost until it is its own workspace crate.
+      # The installer helper is its own workspace crate, so building it
+      # never compiles refract-native under a second feature set (and never
+      # links GPUI/hayro/resvg/...) into the small standalone helper.
       - name: Build native application and dependency installer
         run: |
           cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked --release --manifest-path native/Cargo.toml --no-default-features --features installer --bin refract-install-dependencies
+          cargo build --locked --release --manifest-path native/Cargo.toml -p refract-installer --bin refract-install-dependencies
       - name: Package Windows update assets
         run: |
           ./scripts/native-windows/package.ps1 -Application native/target/release/refract-native.exe -DependencyHelper native/target/release/refract-install-dependencies.exe -OutputDirectory native/target/installer/windows-release-assets -ReleaseAssets

@@ -15,8 +15,8 @@ LATEX = (
     "native/src/latex_syntax.rs",
 )
 TEX = (
-    "native/src/http_client.rs", "native/src/tex.rs", "native/src/tex/*", "native/src/managed_tex.rs",
-    "native/src/managed_tex/*", "native/src/bin/install_dependencies.rs",
+    "native/src/http_client.rs", "native/src/tex.rs", "native/src/tex/*",
+    "native/crates/refract-installer/*",
     "test/fixtures/parity-document.tex",
 )
 UPDATER = ("native/src/updates.rs", "native/src/updates/*", "native/src/instance.rs")

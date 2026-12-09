@@ -16,9 +16,7 @@ on:
       - native/src/main.rs
       - native/src/lib.rs
       - native/src/http_client.rs
-      - native/src/managed_tex.rs
-      - native/src/managed_tex/**
-      - native/src/bin/install_dependencies.rs
+      - native/crates/refract-installer/**
       - native/src/tex.rs
       - native/src/tex/**
       - native/src/updates.rs

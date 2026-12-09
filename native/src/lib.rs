@@ -22,7 +22,6 @@ pub mod editor_find;
 pub mod file_preview;
 #[cfg(any(
     feature = "desktop",
-    feature = "installer",
     feature = "codex-account",
     feature = "windows-updater"
 ))]
@@ -34,8 +33,6 @@ pub use refract_latex_syntax as latex_syntax;
 pub mod legacy_profile;
 #[cfg(any(feature = "desktop", feature = "codex-account", test))]
 pub mod managed_codex;
-#[cfg(any(feature = "installer", test))]
-pub mod managed_tex;
 pub mod outline;
 pub mod pdf_raster;
 #[cfg(all(
