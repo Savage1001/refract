@@ -16,7 +16,7 @@ use refract_native::{
     tex::{RetainedPdf, synctex::PdfPosition},
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     io,
     ops::Range,
@@ -81,6 +81,12 @@ pub(super) struct PdfViewport {
     /// A reverse SyncTeX double-click still waiting for its page's text.
     pending_sync: Option<PendingSync>,
     text_selection: Option<TextSelection>,
+    /// Merged selection-highlight rectangles per page, keyed by
+    /// (page, anchor, end); cleared whenever the selection or a page's
+    /// text changes so frames never re-merge glyph bounds (see
+    /// selection.rs). A `RefCell` because highlights are built during
+    /// render, which only borrows the viewport.
+    highlight_cache: RefCell<selection::HighlightCache>,
     layout: PageStack,
     frames: BTreeMap<u32, CachedPage>,
     failed_pages: BTreeMap<u32, String>,
@@ -481,6 +487,7 @@ impl PdfViewport {
                                         .is_some_and(|pending| pending.index == index)) =>
                         {
                             preview.text_pages.insert(index, text);
+                            preview.invalidate_highlight_cache();
                             inserted_text = Some(index);
                         }
                         _ => {}
@@ -625,6 +632,7 @@ impl PdfViewport {
         self.pending_drag = None;
         self.pending_sync = None;
         self.text_selection = None;
+        self.invalidate_highlight_cache();
     }
 
     pub(super) fn release(&mut self, window: &mut Window) {
@@ -886,6 +894,7 @@ impl PdfViewport {
                 self.pending_drag = None;
                 self.pending_sync = None;
                 self.text_selection = None;
+                self.invalidate_highlight_cache();
                 self.release(window);
                 self.failed_pages.clear();
                 self.error = None;
@@ -1002,10 +1011,14 @@ impl PdfViewport {
         self.failed_pages
             .retain(|&index, _| cached_range.contains(&(index as usize)));
         let selection = self.text_selection;
+        let text_pages_before = self.text_pages.len();
         self.text_pages.retain(|&index, _| {
             cached_range.contains(&(index as usize))
                 || selection.is_some_and(|selection| selection.contains_page(index))
         });
+        if self.text_pages.len() != text_pages_before {
+            self.invalidate_highlight_cache();
+        }
         self.text_requests
             .retain(|&index| cached_range.contains(&(index as usize)));
     }
