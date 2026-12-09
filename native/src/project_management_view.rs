@@ -120,6 +120,7 @@ impl Library {
                 .collect();
         }
         self.projects = Some(projects);
+        self.catalog.projects_revision += 1;
         self.refresh_project_edits(cx);
         self.refresh_project_thumbnails(window, cx);
     }
@@ -796,7 +797,8 @@ mod tests {
         cx.update(|_, app| {
             library.update(app, |view, cx| {
                 let records = view.projects.as_ref().unwrap().as_ref().unwrap();
-                let id = view.catalog.visible_projects(records, "")[0].id.clone();
+                let indices = view.catalog.visible_project_indices(records, "");
+                let id = records[indices[0]].id.clone();
                 view.toggle_project_menu(&id, cx);
             });
         });

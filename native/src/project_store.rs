@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::{
     fs::{self, File},
@@ -21,9 +22,30 @@ pub struct Project {
     pub(crate) engine: serde_json::Value,
     #[serde(default)]
     pub(crate) draft_mode: serde_json::Value,
+    /// `created` parsed once when the project is loaded or created, so the
+    /// home screen never re-parses RFC 3339 strings per frame. Kept in sync
+    /// by [`Project::refresh_derived`]; never serialized.
+    #[serde(skip)]
+    pub created_utc: Option<DateTime<Utc>>,
+    /// `name` lowercased once when the project is loaded or created, for
+    /// search filtering and sorting without per-frame allocations. Kept in
+    /// sync by [`Project::refresh_derived`]; never serialized.
+    #[serde(skip)]
+    pub name_lower: String,
 }
 
 impl Project {
+    /// Recompute the derived cache fields from `name` and `created`. Call
+    /// after deserializing a project or mutating either source field.
+    pub fn refresh_derived(&mut self) {
+        self.name_lower = self.name.to_lowercase();
+        self.created_utc = self
+            .created
+            .as_deref()
+            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+            .map(|date| date.with_timezone(&Utc));
+    }
+
     pub fn root_file(&self) -> &str {
         self.root_file
             .as_deref()
@@ -65,9 +87,10 @@ pub fn list_projects(projects_dir: &Path) -> io::Result<Vec<Project>> {
         let Ok(metadata) = read_local_file(&entry.path(), &metadata_path, METADATA_LIMIT) else {
             continue;
         };
-        if let Ok(project) = serde_json::from_slice::<Project>(&metadata)
+        if let Ok(mut project) = serde_json::from_slice::<Project>(&metadata)
             && project.id == id
         {
+            project.refresh_derived();
             projects.push(project);
         }
     }
@@ -75,7 +98,7 @@ pub fn list_projects(projects_dir: &Path) -> io::Result<Vec<Project>> {
         right
             .created
             .cmp(&left.created)
-            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name_lower.cmp(&right.name_lower))
             .then(left.id.cmp(&right.id))
     });
     Ok(projects)

@@ -55,7 +55,44 @@ pub fn save_catalog(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 
 pub fn matches_query(project: &Project, query: &str) -> bool {
-    query.is_empty() || project.name.to_lowercase().contains(query)
+    query.is_empty() || project.name_lower.contains(query)
+}
+
+/// Indices of the projects matching `query`, in display order. Uses the
+/// precomputed derived fields on [`Project`], so filtering and date sorting
+/// do no string parsing or allocation; only the name comparison (ICU
+/// collation in the view) runs here, and callers cache the result.
+pub fn visible_indices(
+    projects: &[Project],
+    query: &str,
+    sort: ProjectSort,
+    edited: &HashMap<String, SystemTime>,
+    compare_names: impl Fn(&str, &str) -> Ordering,
+) -> Vec<usize> {
+    let mut matching: Vec<_> = projects
+        .iter()
+        .enumerate()
+        .filter(|(_, project)| matches_query(project, query))
+        .map(|(index, project)| {
+            let created = project.created_utc;
+            let edited = edited.get(&project.id).copied().map(DateTime::<Utc>::from);
+            (index, created, edited.or(created))
+        })
+        .collect();
+    matching.sort_by(
+        |(a_index, a_created, a_edited), (b_index, b_created, b_edited)| {
+            let (a, b) = (&projects[*a_index], &projects[*b_index]);
+            let names = || compare_names(&a.name, &b.name);
+            match sort {
+                ProjectSort::Newest => b_created.cmp(a_created).then_with(names),
+                ProjectSort::Oldest => a_created.cmp(b_created).then_with(names),
+                ProjectSort::Name => names().then_with(|| b_created.cmp(a_created)),
+                ProjectSort::Edited => b_edited.cmp(a_edited).then_with(names),
+            }
+            .then_with(|| a.id.cmp(&b.id))
+        },
+    );
+    matching.into_iter().map(|(index, _, _)| index).collect()
 }
 
 pub fn visible_projects<'a>(
@@ -65,32 +102,9 @@ pub fn visible_projects<'a>(
     edited: &HashMap<String, SystemTime>,
     compare_names: impl Fn(&str, &str) -> Ordering,
 ) -> Vec<&'a Project> {
-    let mut matching: Vec<_> = projects
-        .iter()
-        .filter(|project| matches_query(project, query))
-        .map(|project| {
-            let created = project
-                .created
-                .as_deref()
-                .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
-                .map(|date| date.with_timezone(&Utc));
-            let edited = edited.get(&project.id).copied().map(DateTime::<Utc>::from);
-            (project, created, edited.or(created))
-        })
-        .collect();
-    matching.sort_by(|(a, a_created, a_edited), (b, b_created, b_edited)| {
-        let names = || compare_names(&a.name, &b.name);
-        match sort {
-            ProjectSort::Newest => b_created.cmp(a_created).then_with(names),
-            ProjectSort::Oldest => a_created.cmp(b_created).then_with(names),
-            ProjectSort::Name => names().then_with(|| b_created.cmp(a_created)),
-            ProjectSort::Edited => b_edited.cmp(a_edited).then_with(names),
-        }
-        .then_with(|| a.id.cmp(&b.id))
-    });
-    matching
+    visible_indices(projects, query, sort, edited, compare_names)
         .into_iter()
-        .map(|(project, _, _)| project)
+        .map(|index| &projects[index])
         .collect()
 }
 
@@ -160,6 +174,7 @@ mod tests {
         for (index, project) in projects.iter_mut().enumerate() {
             project.created =
                 Some(DateTime::<Utc>::from(epoch + Duration::from_secs(index as u64)).to_rfc3339());
+            project.refresh_derived();
             let modified = epoch + Duration::from_secs(u64::from(index == 1));
             File::options()
                 .write(true)

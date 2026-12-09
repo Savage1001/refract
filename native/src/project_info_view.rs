@@ -1,5 +1,5 @@
 use super::{DESKTOP_SCROLLBAR_WIDTH, Library, Palette, Selection, WriteLane, desktop_scrollbar};
-use chrono::{DateTime, Local};
+use chrono::Local;
 use gpui::{
     BoxShadow, Context, Entity, KeyDownEvent, ScrollHandle, SharedString, Subscription, Window,
     base::{Checkbox, CheckboxState},
@@ -235,9 +235,7 @@ impl Library {
     ) -> impl IntoElement {
         let created = selection
             .project
-            .created
-            .as_deref()
-            .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+            .created_utc
             .map(|date| date.with_timezone(&Local).format("%-m/%-d/%Y").to_string())
             .unwrap_or_else(|| "Invalid Date".into());
         let project = &selection.project;

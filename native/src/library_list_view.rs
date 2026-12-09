@@ -15,6 +15,10 @@ impl Library {
     ) -> impl IntoElement {
         let query = self.project_query.read(cx).value().to_lowercase();
         let preview = self.project_drop_preview(&query, window, cx);
+        // Record what this render paints so the drag-move handlers throttle
+        // against the on-screen preview/state, not their own last notify.
+        *self.catalog.project_drag_preview.borrow_mut() = preview.clone();
+        *self.catalog.folder_drag_state.borrow_mut() = self.folder_drag_state(window, cx);
         let width = f32::from(window.viewport_size().width);
         let narrow = width <= 800.;
         let (padding, vertical_padding) = if narrow {
@@ -51,7 +55,9 @@ impl Library {
             .overflow_y_scroll()
             .track_scroll(scroll)
             .on_drag_move(cx.listener(
-                |_, _: &gpui::DragMoveEvent<project_drag::ProjectDrag>, _, cx| cx.notify(),
+                |library, _: &gpui::DragMoveEvent<project_drag::ProjectDrag>, window, cx| {
+                    library.on_project_drag_move(window, cx);
+                },
             ))
             .on_drop(
                 cx.listener(|library, drag: &project_drag::ProjectDrag, window, cx| {
@@ -59,7 +65,9 @@ impl Library {
                 }),
             )
             .on_drag_move(cx.listener(
-                |_, _: &gpui::DragMoveEvent<project_folders_view::FolderDrag>, _, cx| cx.notify(),
+                |library, _: &gpui::DragMoveEvent<project_folders_view::FolderDrag>, window, cx| {
+                    library.on_folder_drag_move(window, cx);
+                },
             ))
             .on_drop(cx.listener(
                 |library, drag: &project_folders_view::FolderDrag, window, cx| {
@@ -147,7 +155,9 @@ impl Library {
                 Some(Ok(projects))
                     if !projects.is_empty() || !self.catalog.folders.names.is_empty() =>
                 {
-                    let projects = self.catalog.visible_projects(projects, &query);
+                    let indices = self.catalog.visible_project_indices(projects, &query);
+                    let projects: Vec<&Project> =
+                        indices.iter().map(|&index| &projects[index]).collect();
                     let folders =
                         self.project_folder_rows(&projects, &query, !narrow, columns, palette, window, preview.as_ref(), cx);
                     let empty = projects.is_empty() && folders.is_empty();
@@ -428,6 +438,31 @@ impl Library {
             )
     }
 
+    /// Re-render only when the project drop preview actually changes; the
+    /// drag view itself follows the cursor without a library re-render.
+    /// Compared against the preview recorded during the last render, so a
+    /// redraw that repainted mid-drag is accounted for.
+    fn on_project_drag_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.project_query.read(cx).value().to_lowercase();
+        let preview = self.project_drop_preview(&query, window, cx);
+        let mut recorded = self.catalog.project_drag_preview.borrow_mut();
+        if preview != *recorded {
+            *recorded = preview;
+            cx.notify();
+        }
+    }
+
+    /// Re-render only when the lifted folder card moves or a drop target
+    /// (reorder gap, nesting highlight, root slot) changes.
+    fn on_folder_drag_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.folder_drag_state(window, cx);
+        let mut recorded = self.catalog.folder_drag_state.borrow_mut();
+        if state != *recorded {
+            *recorded = state;
+            cx.notify();
+        }
+    }
+
     pub(super) fn resume_project_folder_slide(&mut self, cx: &mut Context<Self>) {
         let mut resumed = false;
         for slide in self.catalog.folder_slides.get_mut().values_mut() {
@@ -551,16 +586,12 @@ impl Library {
     ) -> AnyElement {
         let grid = self.catalog.is_grid();
         let interactive = folder_expanded.unwrap_or(true);
-        let date = project
-            .created
-            .as_deref()
-            .and_then(|created| chrono::DateTime::parse_from_rfc3339(created).ok())
-            .map(|created| {
-                created
-                    .with_timezone(&chrono::Local)
-                    .format("%-m/%-d/%Y")
-                    .to_string()
-            });
+        let date = project.created_utc.map(|created| {
+            created
+                .with_timezone(&chrono::Local)
+                .format("%-m/%-d/%Y")
+                .to_string()
+        });
 
         let resting_list = transition.is_none() && !grid;
         let resting_grid = transition.is_none() && grid;
@@ -770,6 +801,7 @@ impl Library {
                     library.catalog.project_lift = lift;
                     library.catalog.project_drop_slot.set(None);
                     library.catalog.project_landing = None;
+                    *library.catalog.project_drag_preview.borrow_mut() = None;
                     cx.notify();
                 });
                 preview

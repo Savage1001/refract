@@ -472,7 +472,8 @@ impl ArchivedProject {
         }
         let next_metadata = restored_metadata(&metadata, &current, &self.version)?;
         let metadata_path = folder.join(".refract.json");
-        let next = serde_json::from_slice::<Project>(&next_metadata)?;
+        let mut next = serde_json::from_slice::<Project>(&next_metadata)?;
+        next.refresh_derived();
         let staged_metadata = stage_file(&metadata_path, &next_metadata)?;
         let tree = VersionTree::from_project(folder)?;
         let blockers = self.blockers(folder)?;
@@ -730,7 +731,8 @@ fn read_metadata(folder: &Path) -> io::Result<(Vec<u8>, Project)> {
         return Err(invalid_layout());
     }
     let bytes = read_local_file(folder, &path, METADATA_LIMIT)?;
-    let project: Project = serde_json::from_slice(&bytes)?;
+    let mut project: Project = serde_json::from_slice(&bytes)?;
+    project.refresh_derived();
     if folder.file_name().and_then(|name| name.to_str()) != Some(project.id.as_str()) {
         return Err(invalid_layout());
     }

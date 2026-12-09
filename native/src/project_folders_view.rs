@@ -344,6 +344,19 @@ impl FolderLift {
     }
 }
 
+/// The visual state of an active folder drag that a re-render can change:
+/// the lifted card's vertical position, the reorder gap target, the nesting
+/// highlight, and the root drop slot. `on_drag_move` only notifies when this
+/// actually changes, instead of rebuilding the home screen on every move.
+#[derive(Clone, PartialEq)]
+pub(super) struct FolderDragState {
+    lift_top: Pixels,
+    scroll_y: Pixels,
+    reorder_target: Option<String>,
+    nesting_target: Option<String>,
+    root_drop: bool,
+}
+
 #[derive(Clone)]
 struct FolderChoice(String, Option<String>);
 
@@ -851,6 +864,54 @@ impl Library {
                 id: lift.id.clone(),
                 target,
             })
+    }
+
+    /// The folder-drag visual state a re-render would paint right now,
+    /// computed from the same lift inputs as `project_folder_rows` so the
+    /// drag-move handler can skip notifications that change nothing.
+    pub(super) fn folder_drag_state(&self, window: &Window, cx: &App) -> Option<FolderDragState> {
+        let lift = self
+            .catalog
+            .folder_lift
+            .upgrade()
+            .filter(|_| cx.has_active_drag())?;
+        let unfiltered = self.project_query.read(cx).value().is_empty();
+        let root_drop = unfiltered
+            && lift.can_land_at_root(window, &self.project_scroll, &self.catalog.folders);
+        let nesting_target = (unfiltered && !root_drop)
+            .then(|| {
+                lift.nesting_target(
+                    window,
+                    &self.project_scroll,
+                    &self.catalog.folders,
+                    &self.catalog.expanded_folders,
+                    &self.catalog.folder_headers.borrow(),
+                    &self.catalog.folder_bounds.borrow(),
+                )
+                .map(str::to_owned)
+            })
+            .flatten()
+            .filter(|target| {
+                self.catalog
+                    .folders
+                    .parents
+                    .get(&lift.id)
+                    .is_none_or(|parent| parent != target)
+            });
+        let reorder_target = if root_drop {
+            None
+        } else if nesting_target.is_some() {
+            lift.target.borrow().clone()
+        } else {
+            lift.landing(window, &self.project_scroll, &self.catalog.folders.parents)
+        };
+        Some(FolderDragState {
+            lift_top: window.mouse_position().y - lift.grab_y,
+            scroll_y: self.project_scroll.offset().y,
+            reorder_target,
+            nesting_target,
+            root_drop,
+        })
     }
 
     pub(super) fn finish_project_drag(
@@ -1469,6 +1530,10 @@ impl Library {
                                                         root_slot_bounds: Cell::default(),
                                                     });
                                                     library.catalog.folder_landing = None;
+                                                    *library
+                                                        .catalog
+                                                        .folder_drag_state
+                                                        .borrow_mut() = None;
                                                     library.catalog.folder_motion_scope = Some(
                                                         library
                                                             .catalog
