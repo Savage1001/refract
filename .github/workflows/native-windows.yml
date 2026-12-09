@@ -70,6 +70,9 @@ jobs:
           ref: ${{ inputs.release-ref || github.sha }}
           fetch-depth: ${{ inputs.compare-ref && '0' || '2' }}
           persist-credentials: false
+      - name: Check formatting
+        if: ${{ !inputs.captures-only && github.event_name != 'push' }}
+        run: cargo fmt --manifest-path native/Cargo.toml --all -- --check
       - name: Select checks for the changed paths
         id: scope
         env:
@@ -114,9 +117,6 @@ jobs:
           shared-key: windows-desktop
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
-      - name: Check formatting
-        if: ${{ !inputs.captures-only && github.event_name != 'push' }}
-        run: cargo fmt --all -- --check
       - name: Test project library
         if: ${{ !inputs.captures-only && github.event_name != 'push' }}
         run: cargo test --locked --no-default-features --features latex-syntax,legacy-profile
