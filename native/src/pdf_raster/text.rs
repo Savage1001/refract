@@ -191,6 +191,24 @@ impl TextPage {
         })
     }
 
+    /// Whether a glyph beats the current best: strictly closer, or equally
+    /// close with an earlier glyph index (the linear scan's `min_by` tie rule).
+    fn is_better(
+        best: Option<(usize, &GlyphText)>,
+        best_distance: f32,
+        index: usize,
+        distance: f32,
+    ) -> bool {
+        match best {
+            None => true,
+            Some((best_index, _)) => {
+                distance.total_cmp(&best_distance) == std::cmp::Ordering::Less
+                    || (distance.total_cmp(&best_distance) == std::cmp::Ordering::Equal
+                        && index < best_index)
+            }
+        }
+    }
+
     fn glyph_at(&self, x: f32, y: f32, allow_outside: bool) -> Option<(usize, &GlyphText)> {
         let point = |glyph: &GlyphText| {
             let bounds = glyph.bounds;
@@ -219,19 +237,9 @@ impl TextPage {
                 if distance == 0. {
                     return Some((index, glyph));
                 }
-                if allow_outside {
-                    let better = match best {
-                        None => true,
-                        Some((best_index, _)) => {
-                            distance.total_cmp(&best_distance) == std::cmp::Ordering::Less
-                                || (distance.total_cmp(&best_distance) == std::cmp::Ordering::Equal
-                                    && index < best_index)
-                        }
-                    };
-                    if better {
-                        best = Some((index, glyph));
-                        best_distance = distance;
-                    }
+                if allow_outside && Self::is_better(best, best_distance, index, distance) {
+                    best = Some((index, glyph));
+                    best_distance = distance;
                 }
             }
         }
@@ -267,15 +275,7 @@ impl TextPage {
             for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
                 let index = band.range.start + offset;
                 let distance = point(glyph);
-                let better = match best {
-                    None => true,
-                    Some((best_index, _)) => {
-                        distance.total_cmp(&best_distance) == std::cmp::Ordering::Less
-                            || (distance.total_cmp(&best_distance) == std::cmp::Ordering::Equal
-                                && index < best_index)
-                    }
-                };
-                if better {
+                if Self::is_better(best, best_distance, index, distance) {
                     best = Some((index, glyph));
                     best_distance = distance;
                 }
@@ -289,15 +289,7 @@ impl TextPage {
             for (offset, glyph) in self.glyphs[band.range.clone()].iter().enumerate() {
                 let index = band.range.start + offset;
                 let distance = point(glyph);
-                let better = match best {
-                    None => true,
-                    Some((best_index, _)) => {
-                        distance.total_cmp(&best_distance) == std::cmp::Ordering::Less
-                            || (distance.total_cmp(&best_distance) == std::cmp::Ordering::Equal
-                                && index < best_index)
-                    }
-                };
-                if better {
+                if Self::is_better(best, best_distance, index, distance) {
                     best = Some((index, glyph));
                     best_distance = distance;
                 }
