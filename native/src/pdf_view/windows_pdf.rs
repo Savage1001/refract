@@ -91,6 +91,9 @@ enum PdfJob {
         request: PageRequest,
         reply: mpsc::Sender<io::Result<RasterizedPage>>,
     },
+    Forget {
+        reply: mpsc::Sender<()>,
+    },
 }
 
 pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
@@ -119,21 +122,55 @@ pub(super) fn raster_retained_pdf(
         .map_err(|_| io::Error::other("The Windows PDF worker stopped unexpectedly."))?
 }
 
+/// Drops the worker's cached open document (and the retained-PDF/stream
+/// references it holds) on the worker thread, so its file handles are
+/// released before this returns. A no-op when no worker has started yet:
+/// forgetting must not start the worker just to clear an empty cache.
+/// Callers on project close/hide/replace use this before releasing the
+/// retained PDF itself.
+#[allow(dead_code)] // called by the pdf_view lifecycle integration (#310)
+pub(super) fn forget_cached_documents() {
+    if let Some(worker) = PDF_WORKER.get() {
+        forget_worker(worker);
+    }
+}
+
+fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>) {
+    let sender = {
+        let Ok(guard) = worker.lock() else {
+            return;
+        };
+        let Some(sender) = guard.as_ref() else {
+            return;
+        };
+        sender.clone()
+    };
+    let (reply, result) = mpsc::channel();
+    // A dead worker dropped its cache while unwinding; the reply is moot.
+    if sender.send(PdfJob::Forget { reply }).is_err() {
+        return;
+    }
+    let _ = result.recv();
+}
+
+fn ensure_pdf_worker_started() -> io::Result<mpsc::Sender<PdfJob>> {
+    let worker = PDF_WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = worker
+        .lock()
+        .map_err(|_| io::Error::other("The Windows PDF worker is unavailable."))?;
+    match guard.as_ref() {
+        Some(sender) => Ok(sender.clone()),
+        None => {
+            let sender = spawn_pdf_worker()?;
+            *guard = Some(sender.clone());
+            Ok(sender)
+        }
+    }
+}
+
 fn dispatch(job: PdfJob) -> io::Result<()> {
     let worker = PDF_WORKER.get_or_init(|| Mutex::new(None));
-    let sender = {
-        let mut guard = worker
-            .lock()
-            .map_err(|_| io::Error::other("The Windows PDF worker is unavailable."))?;
-        match guard.as_ref() {
-            Some(sender) => sender.clone(),
-            None => {
-                let sender = spawn_pdf_worker()?;
-                *guard = Some(sender.clone());
-                sender
-            }
-        }
-    };
+    let sender = ensure_pdf_worker_started()?;
     match sender.send(job) {
         Ok(()) => Ok(()),
         // The worker died before taking the job. Drop that sender so the
@@ -177,6 +214,9 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
                     PdfJob::Render { reply, .. } => {
                         let _ = reply.send(Err(io::Error::other(message)));
                     }
+                    PdfJob::Forget { reply } => {
+                        let _ = reply.send(());
+                    }
                 }
             }
             return;
@@ -200,6 +240,13 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
                     })
                 });
                 let _ = reply.send(result);
+            }
+            PdfJob::Forget { reply } => {
+                // Dropping `cache` here releases the PdfDocument, its
+                // source stream, and the retained-PDF reference on the
+                // apartment thread that opened them.
+                cache = None;
+                let _ = reply.send(());
             }
         }
     }
@@ -359,20 +406,29 @@ fn render_bounded_bmp_with_scale(
         let Some(actual_height) = Some(raw_height.unsigned_abs()).filter(|h| *h > 0) else {
             return Err("The rendered PDF page has invalid dimensions.".into());
         };
+        // Learn from every render, not only overshoots: moving a window
+        // to a lower-DPI monitor shows up here as a smaller ratio (the
+        // pre-scaled request comes back at or under target), and storing
+        // it outright — increase or decrease — tracks the transition and
+        // stops later pages rendering undersized under a stale ratio.
+        observe_winrt_scale(
+            scale_cache,
+            requested_width,
+            requested_height,
+            actual_width,
+            actual_height,
+        );
         if !retry && (actual_width > width || actual_height > height) {
             // Use the observed scaling, since WinRT can return a larger
             // bitmap on high-DPI systems, and remember it for later pages.
-            observe_winrt_scale(
-                scale_cache,
+            (requested_width, requested_height) = retry_dimensions(
+                width,
+                height,
                 requested_width,
                 requested_height,
                 actual_width,
                 actual_height,
             );
-            requested_width = ((u64::from(width) * u64::from(width)) / u64::from(actual_width))
-                .clamp(1, u64::from(width)) as u32;
-            requested_height = ((u64::from(height) * u64::from(height)) / u64::from(actual_height))
-                .clamp(1, u64::from(height)) as u32;
             continue;
         }
         if total > u64::from(width) * u64::from(height) * 4 + 1024 * 1024 {
@@ -403,8 +459,33 @@ fn pre_scaled_dimensions(width: u32, height: u32, scale_milli: u32) -> (u32, u32
     (pre_scale(width), pre_scale(height))
 }
 
+/// The next destination size after an oversized render: the target scaled
+/// by observed/requested, i.e. `target * requested / actual` per axis (the
+/// same value as `target * target / actual` only when the oversized attempt
+/// was itself unscaled). Clamped to the target on both ends.
+fn retry_dimensions(
+    width: u32,
+    height: u32,
+    requested_width: u32,
+    requested_height: u32,
+    actual_width: u32,
+    actual_height: u32,
+) -> (u32, u32) {
+    let scale_back = |target: u32, requested: u32, actual: u32| {
+        let target = u64::from(target.max(1));
+        ((target * u64::from(requested)) / u64::from(actual.max(1))).clamp(1, target) as u32
+    };
+    (
+        scale_back(width, requested_width, actual_width),
+        scale_back(height, requested_height, actual_height),
+    )
+}
+
 /// Records the ratio a render actually came back at (per axis, keeping the
-/// larger so both axes land at or under target on the next page).
+/// larger so both axes land at or under target on the next page), stored
+/// outright so a move to a lower-DPI monitor lowers the cached ratio too
+/// instead of leaving later pages pre-scaled undersized. A ratio at or
+/// under 1:1 is stored as 1000 (no scaling).
 fn observe_winrt_scale(
     scale_cache: &AtomicU32,
     requested_width: u32,
@@ -416,9 +497,7 @@ fn observe_winrt_scale(
         (u64::from(actual) * SCALE_MILLI / u64::from(requested.max(1))) as u32
     };
     let observed = ratio(requested_width, actual_width).max(ratio(requested_height, actual_height));
-    if observed as u64 > SCALE_MILLI {
-        scale_cache.fetch_max(observed, Ordering::Relaxed);
-    }
+    scale_cache.store(observed.max(SCALE_MILLI as u32), Ordering::Relaxed);
 }
 
 fn render_bmp_stream(
@@ -442,15 +521,34 @@ struct Apartment;
 
 #[cfg(test)]
 fn with_mta<T: Send>(operation: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
+    // Anchor the worker's MTA apartment for the process lifetime first
+    // (the Forget handshake proves it initialised). Without an anchor, a
+    // short-lived test thread that initialises and tears down its own
+    // apartment can be the last MTA thread out, and a later WinRT
+    // activation on the worker thread crashes in the runtime.
+    if ensure_pdf_worker_started().is_ok() {
+        forget_cached_documents();
+    }
     match Apartment::initialize() {
-        Ok(_apartment) => operation(),
+        Ok(apartment) => {
+            let result = operation();
+            // Do not drop the guard: RoUninitialize on a short-lived test
+            // thread followed by WinRT activation on the PDF worker thread
+            // in the same process crashes in the WinRT runtime. Test
+            // threads are ephemeral; leak the (already balanced-on-exit)
+            // initialisation instead.
+            std::mem::forget(apartment);
+            result
+        }
         // WinRT's synchronous waits require an MTA. Leave an existing apartment intact.
         Err(error) if error.code() == RPC_E_CHANGED_MODE => thread::scope(|scope| {
             thread::Builder::new()
                 .name("refract-pdf".into())
                 .spawn_scoped(scope, move || {
-                    let _apartment = Apartment::initialize().map_err(io::Error::other)?;
-                    operation()
+                    let apartment = Apartment::initialize().map_err(io::Error::other)?;
+                    let result = operation();
+                    std::mem::forget(apartment);
+                    result
                 })?
                 .join()
                 .map_err(|_| io::Error::other("The Windows PDF worker stopped unexpectedly."))?
@@ -480,11 +578,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// A BMP stream sized at twice the requested dimensions, as a HiDPI
-    /// WinRT render comes back, with one sentinel byte after the header.
-    fn oversized_bmp_stream(
+    /// A BMP stream whose actual dimensions are `numerator/denominator`
+    /// times the requested ones, as a WinRT render on a scaled display
+    /// comes back, with one sentinel byte after the header.
+    fn scaled_bmp_stream(
         width: u32,
         height: u32,
+        numerator: u32,
+        denominator: u32,
     ) -> windows::core::Result<InMemoryRandomAccessStream> {
         let stream = InMemoryRandomAccessStream::new()?;
         let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
@@ -494,8 +595,8 @@ mod tests {
         header[2..6].copy_from_slice(&((BMP_HEADER_LEN + 1) as u32).to_le_bytes());
         header[10..14].copy_from_slice(&(BMP_HEADER_LEN as u32).to_le_bytes());
         header[14..18].copy_from_slice(&40u32.to_le_bytes());
-        header[18..22].copy_from_slice(&(2 * width).to_le_bytes());
-        header[22..26].copy_from_slice(&(2 * height).to_le_bytes());
+        header[18..22].copy_from_slice(&(width * numerator / denominator).to_le_bytes());
+        header[22..26].copy_from_slice(&(height * numerator / denominator).to_le_bytes());
         header[26..28].copy_from_slice(&1u16.to_le_bytes());
         header[28..30].copy_from_slice(&32u16.to_le_bytes());
         // The size probe reads only the header. A sentinel checks that the
@@ -505,6 +606,30 @@ mod tests {
         writer.StoreAsync()?.get()?;
         writer.DetachStream()?;
         Ok(stream)
+    }
+
+    /// A BMP stream sized at twice the requested dimensions, as a HiDPI
+    /// WinRT render comes back, with one sentinel byte after the header.
+    fn oversized_bmp_stream(
+        width: u32,
+        height: u32,
+    ) -> windows::core::Result<InMemoryRandomAccessStream> {
+        scaled_bmp_stream(width, height, 2, 1)
+    }
+
+    fn render_scaled_by(
+        scale: &AtomicU32,
+        width: u32,
+        height: u32,
+        numerator: u32,
+        denominator: u32,
+        requests: &mut Vec<(u32, u32)>,
+    ) -> io::Result<Vec<u8>> {
+        render_bounded_bmp_with_scale(width, height, scale, |width, height| {
+            requests.push((width, height));
+            scaled_bmp_stream(width, height, numerator, denominator)
+        })
+        .map_err(|error| io::Error::other(error.to_string()))
     }
 
     #[test]
@@ -560,6 +685,112 @@ mod tests {
         assert_eq!(&bmp[22..26], &(height - 1).to_le_bytes());
         assert_eq!(bmp[BMP_HEADER_LEN], 42);
         assert_eq!(scale.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn retries_with_target_times_requested_over_actual_after_prescaling() {
+        // Cached 1.5x pre-scales the first attempt to 800x600, but the
+        // display now renders at 2x, so that attempt still overshoots its
+        // 1200x900 target. The retry must scale by target*requested/actual
+        // (1200*800/1600 = 600), not target*target/actual (900, which with
+        // the true 2x ratio would still overshoot the target).
+        let scale = AtomicU32::new(1500);
+        let mut requests = Vec::new();
+        let bmp = with_mta(|| render_scaled_by(&scale, 1200, 900, 2, 1, &mut requests)).unwrap();
+        assert_eq!(requests, [(800, 600), (600, 450)]);
+        assert_eq!(&bmp[18..22], &1200u32.to_le_bytes());
+        assert_eq!(&bmp[22..26], &900u32.to_le_bytes());
+        assert_eq!(scale.load(Ordering::Relaxed), 2000);
+    }
+
+    #[test]
+    fn tracks_winrt_dpi_scale_across_monitor_transitions_and_exact_target() {
+        let scale = AtomicU32::new(0);
+        let phases = with_mta(|| {
+            let mut all = Vec::new();
+            // Transition up (no cache -> 2x): full-size probe overshoots,
+            // retry lands exactly on target; cache learns 2000.
+            let (mut requests, mut scales) = (Vec::new(), Vec::new());
+            render_scaled_by(&scale, 1200, 900, 2, 1, &mut requests)?;
+            scales.push(scale.load(Ordering::Relaxed));
+            all.push((requests, scales));
+            // Transition down (2x cached -> 1.5x display): the pre-scaled
+            // 600x450 request comes back at 900x675, accepted in one
+            // render, and the cache drops to 1500.
+            let (mut requests, mut scales) = (Vec::new(), Vec::new());
+            render_scaled_by(&scale, 1200, 900, 3, 2, &mut requests)?;
+            scales.push(scale.load(Ordering::Relaxed));
+            all.push((requests, scales));
+            // Exact target at 1.5x: pre-scaled request returns exactly the
+            // target size and is accepted without a second render.
+            let (mut requests, mut scales) = (Vec::new(), Vec::new());
+            render_scaled_by(&scale, 1200, 900, 3, 2, &mut requests)?;
+            scales.push(scale.load(Ordering::Relaxed));
+            all.push((requests, scales));
+            // Transition down to 1x: pre-scaled request returns itself,
+            // accepted once, cache drops to 1000 (no scaling).
+            let (mut requests, mut scales) = (Vec::new(), Vec::new());
+            render_scaled_by(&scale, 1200, 900, 1, 1, &mut requests)?;
+            scales.push(scale.load(Ordering::Relaxed));
+            all.push((requests, scales));
+            // Exact target at 1x: unscaled request, one render, cache 1000.
+            let (mut requests, mut scales) = (Vec::new(), Vec::new());
+            let bmp = render_scaled_by(&scale, 1200, 900, 1, 1, &mut requests)?;
+            scales.push(scale.load(Ordering::Relaxed));
+            all.push((requests, scales));
+            Ok((all, bmp))
+        })
+        .unwrap();
+        let (phases, bmp) = phases;
+        assert_eq!(
+            phases,
+            [
+                (vec![(1200, 900), (600, 450)], vec![2000]),
+                (vec![(600, 450)], vec![1500]),
+                (vec![(800, 600)], vec![1500]),
+                (vec![(800, 600)], vec![1000]),
+                (vec![(1200, 900)], vec![1000]),
+            ]
+        );
+        assert_eq!(&bmp[18..22], &1200u32.to_le_bytes());
+        assert_eq!(&bmp[22..26], &900u32.to_le_bytes());
+    }
+
+    #[test]
+    fn forget_cached_documents_clears_the_worker_cache() {
+        // Idle state (no worker ever started for this state): forgetting
+        // is a no-op and must not block, spawn, or panic.
+        forget_worker(&Mutex::new(None));
+        forget_cached_documents();
+
+        let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
+        let objects: [String; _] = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << >> /Contents 5 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let pdf = Arc::new(crate::pdf_test_fixture::document(&objects));
+        let retained = RetainedPdf::Bytes(pdf.clone());
+        let dims = |sizes: &[PageSize]| {
+            sizes
+                .iter()
+                .map(|size| (size.width, size.height))
+                .collect::<Vec<_>>()
+        };
+        let sizes = read_page_sizes(&RetainedPdf::Bytes(pdf.clone())).unwrap();
+        assert_eq!(sizes.len(), 2);
+        let expected = dims(&sizes);
+
+        // Dropping the cached stream-backed document must not poison the
+        // worker: the same retained PDF reopens and renders identically.
+        forget_cached_documents();
+        forget_cached_documents();
+        assert_eq!(dims(&read_page_sizes(&retained).unwrap()), expected);
+        let frame = raster_pdf_bytes(pdf.clone(), PageRequest::project_file(1)).unwrap();
+        assert_eq!(frame.image.as_bytes(0).unwrap().len(), 300 * 450 * 4);
+        forget_cached_documents();
     }
 
     #[test]

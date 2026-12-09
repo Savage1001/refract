@@ -273,7 +273,7 @@ pub(super) fn frame_image(mut buffer: RgbaImage) -> Arc<RenderImage> {
 /// Like `frame_image`, for a buffer whose bytes are already in GPUI's
 /// BGRA render order (the direct PDF BMP path) and must not be swapped.
 #[cfg(windows)]
-pub(super) fn frame_image_bgra(buffer: RgbaImage) -> Arc<RenderImage> {
+pub(crate) fn frame_image_bgra(buffer: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(buffer)]))
 }
 
