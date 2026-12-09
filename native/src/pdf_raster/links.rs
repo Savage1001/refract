@@ -46,6 +46,17 @@ fn invalid_pdf() -> io::Error {
 
 fn parse_document_links(data: PdfData) -> io::Result<Vec<Vec<PdfLink>>> {
     let pdf = Pdf::new(data).map_err(|_| invalid_pdf())?;
+    Ok(document_links_from_pdf(&pdf))
+}
+
+/// Links for every page, read from an already-parsed PDF so callers that
+/// also need page sizes parse the document only once. A parser panic
+/// yields no links instead of failing the caller.
+pub(crate) fn document_links_from_pdf(pdf: &Pdf) -> Vec<Vec<PdfLink>> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| links_from_pdf(pdf))).unwrap_or_default()
+}
+
+fn links_from_pdf(pdf: &Pdf) -> Vec<Vec<PdfLink>> {
     let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id());
     let base = catalog.as_ref().and_then(|dict| {
         let uri: Dict<'_> = dict.get("URI")?;
@@ -53,8 +64,7 @@ fn parse_document_links(data: PdfData) -> io::Result<Vec<Vec<PdfLink>>> {
         external_url(base.as_bytes(), None)
     });
     let mut remaining = MAX_DOCUMENT_LINKS;
-    Ok(pdf
-        .pages()
+    pdf.pages()
         .iter()
         .map(|page| {
             let count = remaining.min(MAX_PAGE_LINKS);
@@ -68,14 +78,14 @@ fn parse_document_links(data: PdfData) -> io::Result<Vec<Vec<PdfLink>>> {
                 .iter::<Dict<'_>>()
                 .take(MAX_PAGE_LINKS)
                 .filter_map(|annotation| {
-                    read_link(&pdf, catalog.as_ref(), base.as_ref(), page, annotation)
+                    read_link(pdf, catalog.as_ref(), base.as_ref(), page, annotation)
                 })
                 .take(count)
                 .collect();
             remaining -= links.len();
             links
         })
-        .collect())
+        .collect()
 }
 
 fn read_link(

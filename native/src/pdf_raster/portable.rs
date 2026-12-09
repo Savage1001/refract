@@ -170,6 +170,27 @@ pub fn render_retained(document: &RetainedPdf, request: PageRequest) -> io::Resu
     dispatch_render(document, request)
 }
 
+/// Page sizes and links from the one cached parse of the document.
+/// Reading the sizes and the links used to parse the PDF twice per load.
+#[cfg(feature = "pdf-links")]
+pub fn read_retained_document(
+    document: &RetainedPdf,
+) -> io::Result<(Vec<PageSize>, Vec<Vec<super::links::PdfLink>>)> {
+    let sizes = read_retained_page_sizes(document)?;
+    let links = with_parsed_document(document, |pdf| {
+        Ok(super::links::document_links_from_pdf(pdf))
+    })?;
+    Ok((sizes, links))
+}
+
+/// Text of one page from the one cached parse of the document.
+#[cfg(feature = "pdf-text")]
+pub fn read_retained_text(document: &RetainedPdf, index: u32) -> io::Result<super::text::TextPage> {
+    with_parsed_document(document, move |pdf| {
+        super::text::page_text_from_pdf(pdf, index)
+    })
+}
+
 /// Run `use_pdf` against the cached parsed document on a worker thread.
 /// The closure runs on the worker that owns the parse, so capture only
 /// `Send` state (typically `Arc` clones) into it.
@@ -832,5 +853,27 @@ mod tests {
         let document = PortablePdfDocument::open(&retained).unwrap();
         assert!(document.page_sizes().unwrap().is_empty());
         assert!(document.render(PageRequest::project_file(0)).is_err());
+    }
+
+    #[cfg(all(feature = "pdf-links", feature = "pdf-text"))]
+    #[test]
+    fn cached_document_is_shared_across_metadata_text_and_render() {
+        let retained = RetainedPdf::Bytes(fixture());
+
+        // Metadata, text, and rendering all resolve through the cached
+        // worker parse instead of reopening the document per operation.
+        let (sizes, links) = read_retained_document(&retained).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(links.len(), 2);
+        let text = read_retained_text(&retained, 0).unwrap();
+        assert_eq!(text.len(), 0);
+        let rendered = render_retained(&retained, PageRequest::project_file(0)).unwrap();
+        assert_eq!((rendered.current, rendered.count), (0, 2));
+
+        // Forgetting the cached parse reopens the same document.
+        forget_cached_documents();
+        let (sizes, links) = read_retained_document(&retained).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(links.len(), 2);
     }
 }
