@@ -9,7 +9,10 @@ impl Library {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        selection.file_drag_rows.borrow_mut().clear();
+        let drag_active = selection.file_drag.is_some();
+        if drag_active {
+            selection.file_drag_rows.borrow_mut().clear();
+        }
         let tree = div()
             .id("file-tree")
             .track_scroll(&self.outline.file_scroll)
@@ -31,30 +34,28 @@ impl Library {
                 if view.settle_sidebar_disclosure() {
                     cx.notify();
                 }
-                view.refresh_file_drop(window, cx);
+                view.handle_file_tree_scrolled(window, cx);
             }));
-        let root_names: Rc<[String]> = selection
-            .tree
-            .as_ref()
-            .and_then(|tree| tree.as_ref().ok())
-            .into_iter()
-            .flatten()
-            .map(|entry| entry.name.clone())
-            .collect();
-        let background = Self::measure_file_drop_row(
-            div()
-                .id("file-tree-background")
-                .debug_selector(|| "file-tree-background".into())
-                .role(gpui::Role::Group)
-                .aria_label("File list background")
-                .flex_grow(1.)
-                .flex_shrink_0()
-                .min_h(px(48.)),
-            selection,
-            ProjectFilePath::ROOT,
-            Some(true),
-            root_names,
-        );
+        let background = div()
+            .id("file-tree-background")
+            .debug_selector(|| "file-tree-background".into())
+            .role(gpui::Role::Group)
+            .aria_label("File list background")
+            .flex_grow(1.)
+            .flex_shrink_0()
+            .min_h(px(48.));
+        let background = if drag_active {
+            Self::measure_file_drop_row(
+                background,
+                selection,
+                ProjectFilePath::ROOT,
+                Some(true),
+                selection.tree_root_names.clone(),
+                cx.weak_entity(),
+            )
+        } else {
+            background
+        };
         let gap = selection
             .file_drag
             .as_ref()
@@ -116,11 +117,17 @@ impl Library {
         target: ProjectFilePath,
         folder_expanded: Option<bool>,
         child_names: Rc<[String]>,
+        owner: gpui::WeakEntity<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let rows = selection.file_drag_rows.clone();
+        let scheduled = selection.file_drag_measure_scheduled.clone();
+        let snapshot_pending = selection
+            .file_drag
+            .as_ref()
+            .is_some_and(|motion| motion.snapshot_pending());
         row.relative().child(
             canvas(
-                move |bounds, _, _| {
+                move |bounds, window, cx| {
                     rows.borrow_mut().insert(
                         target.clone(),
                         file_move_view::EntryDropRow {
@@ -129,6 +136,19 @@ impl Library {
                             child_names: child_names.clone(),
                         },
                     );
+                    // The first drag frame has no drop preview yet: its rows
+                    // exist only after this paint. Re-preview once they are
+                    // measured so the gap appears without another pointer move.
+                    if snapshot_pending && !scheduled.replace(true) {
+                        let owner = owner.clone();
+                        let scheduled = scheduled.clone();
+                        window.defer(cx, move |window, cx| {
+                            scheduled.set(false);
+                            let _ = owner.update(cx, |library, cx| {
+                                library.refresh_file_drop_after_measure(window, cx);
+                            });
+                        });
+                    }
                 },
                 |_, (), _, _| {},
             )
@@ -289,55 +309,61 @@ impl Library {
                 is_folder,
             };
             let owner = cx.weak_entity();
-            let row = Self::measure_file_drop_row(
-                row,
-                selection,
-                entry.path.clone(),
-                is_folder.then_some(expanded),
-                entry
-                    .children
-                    .iter()
-                    .flatten()
-                    .map(|child| child.name.clone())
-                    .collect(),
-            )
-            .cursor(grab_cursor())
-            .on_drag(drag, move |drag, offset, window, cx| {
-                let now = cx.background_executor().now();
-                let animate = !cx.reduce_motion();
-                let preview = cx.new(|_| drag.preview.lift(offset, now, animate));
-                let _ = owner.update(cx, |library, cx| library.begin_file_drag(drag, window, cx));
-                preview
-            })
-            .tab_index(1)
-            .role(gpui::Role::Button)
-            .hover(move |style| style.bg(rgb(palette.hover)))
-            .focus(move |style| style.text_color(rgb(palette.focus)))
-            .when_some(folder_focus.as_ref(), |row, focus| {
-                row.track_focus(&focus.trigger)
-                    .aria_label(entry.name.clone())
-                    .aria_expanded(expanded)
-                    .child(
-                        canvas(
-                            move |bounds, _, _| row_bottom.set(bounds.bottom()),
-                            |_, (), _, _| {},
+            let mut row = row;
+            if selection.file_drag.is_some() {
+                let child_names = selection
+                    .tree_child_names
+                    .get(&entry.path)
+                    .cloned()
+                    .unwrap_or_default();
+                row = Self::measure_file_drop_row(
+                    row,
+                    selection,
+                    entry.path.clone(),
+                    is_folder.then_some(expanded),
+                    child_names,
+                    owner.clone(),
+                );
+            }
+            let row = row
+                .cursor(grab_cursor())
+                .on_drag(drag, move |drag, offset, window, cx| {
+                    let now = cx.background_executor().now();
+                    let animate = !cx.reduce_motion();
+                    let preview = cx.new(|_| drag.preview.lift(offset, now, animate));
+                    let _ =
+                        owner.update(cx, |library, cx| library.begin_file_drag(drag, window, cx));
+                    preview
+                })
+                .tab_index(1)
+                .role(gpui::Role::Button)
+                .hover(move |style| style.bg(rgb(palette.hover)))
+                .focus(move |style| style.text_color(rgb(palette.focus)))
+                .when_some(folder_focus.as_ref(), |row, focus| {
+                    row.track_focus(&focus.trigger)
+                        .aria_label(entry.name.clone())
+                        .aria_expanded(expanded)
+                        .child(
+                            canvas(
+                                move |bounds, _, _| row_bottom.set(bounds.bottom()),
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
                         )
-                        .absolute()
-                        .inset_0(),
-                    )
-            })
-            .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
-            .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
-            .on_key_down(cx.listener(
-                move |library, event: &gpui::KeyDownEvent, window, cx| {
-                    if !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        window.prevent_default();
-                        activate(library, window, cx);
-                    }
-                },
-            ));
+                })
+                .when(!is_folder, |row| row.aria_label(format!("Open {path}")))
+                .on_click(cx.listener(move |library, _, window, cx| click(library, window, cx)))
+                .on_key_down(cx.listener(
+                    move |library, event: &gpui::KeyDownEvent, window, cx| {
+                        if !event.keystroke.modifiers.modified()
+                            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        {
+                            window.prevent_default();
+                            activate(library, window, cx);
+                        }
+                    },
+                ));
             let actions_focus = selection
                 .entry_action_focus
                 .as_ref()
