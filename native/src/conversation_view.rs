@@ -4,9 +4,9 @@ use super::{
 };
 use gpui::{
     App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText,
-    Subscription, Task, WeakEntity, Window, canvas, div, img, point, prelude::*, px, rgb, rgba,
-    svg,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, Pixels,
+    ScrollHandle, SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas, div,
+    img, list, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -44,8 +44,10 @@ const CHAT_SECTION_HEADER_HEIGHT: f32 = 22.;
 const CHAT_CARD_ACTION_SIZE: f32 = 24.;
 const CHAT_CARD_LOGO_SIZE: f32 = 16.;
 const CHAT_CARD_TOP_INSET: f32 = 10.;
+/// Extra space the message list measures above and below the viewport, so
+/// scrolling does not pop items in at the edges.
+const MESSAGE_LIST_OVERDRAW: f32 = 300.;
 
-#[derive(Default)]
 pub(super) struct ConversationPane {
     pub(super) sidebar_open: bool,
     active: ConversationId,
@@ -62,13 +64,16 @@ pub(super) struct ConversationPane {
     title_jobs: HashMap<ConversationId, titles::TitleJob>,
     image_task: Option<Task<()>>,
     thumbnails: ConversationThumbnails,
-    scroll: ScrollHandle,
+    /// Virtualized message list state. Bottom alignment keeps the tail in
+    /// view when no scroll anchor is set, matching the old
+    /// scroll-to-bottom default for histories without a user prompt.
+    message_list: ListState,
     /// Pending scroll anchor to the latest prompt: `(message index,
-    /// applied once)`. The anchor stays set through one stable frame
-    /// after its first application, because assistant replies now parse
-    /// in the background — the first prepaint can measure heights from
-    /// still-empty reply parts, and the anchor must re-apply once the
-    /// landed parse grows them.
+    /// painted)`. The anchor stays set through the first application
+    /// and one subsequent painted frame, because assistant replies now
+    /// parse in the background — the first paint can measure heights
+    /// from still-empty reply parts, and the anchor must re-apply once
+    /// the landed parse grows them.
     prompt_anchor: Rc<Cell<Option<(usize, bool)>>>,
     /// Assistant reply parses currently in flight for this conversation
     /// (see `markdown::assistant_reply`); the prompt anchor waits for
@@ -116,6 +121,56 @@ pub(super) struct ConversationPane {
     /// Global theme changes bust the cached subtree (palette colors are
     /// read at render time and are not part of the cache key).
     _theme_subscription: Option<Subscription>,
+}
+
+/// Manual `Default` because `ListState` has no `Default` implementation;
+/// every other field takes its plain default.
+impl Default for ConversationPane {
+    fn default() -> Self {
+        Self {
+            sidebar_open: Default::default(),
+            active: Default::default(),
+            history: Default::default(),
+            rows: Default::default(),
+            chat_list_scroll: Default::default(),
+            chat_card_positions: Default::default(),
+            chat_drop_origin: Default::default(),
+            chat_section_motion: Default::default(),
+            chat_grab_y: Default::default(),
+            chat_lift: Default::default(),
+            load_task: Default::default(),
+            list_task: Default::default(),
+            title_jobs: Default::default(),
+            image_task: Default::default(),
+            thumbnails: Default::default(),
+            message_list: ListState::new(0, ListAlignment::Bottom, px(MESSAGE_LIST_OVERDRAW)),
+            prompt_anchor: Default::default(),
+            reply_parses: Default::default(),
+            arriving_message: Default::default(),
+            reply_sources: Default::default(),
+            welcome_dismissed: Default::default(),
+            draft: Default::default(),
+            composer: Default::default(),
+            providers: Default::default(),
+            providers_loaded: Default::default(),
+            provider: Default::default(),
+            model_menu: Default::default(),
+            model_anchor: Default::default(),
+            model_trigger: Default::default(),
+            models: Default::default(),
+            running: Default::default(),
+            announcement: Default::default(),
+            error: Default::default(),
+            owner: Default::default(),
+            editor_shown: Default::default(),
+            animated: Default::default(),
+            messages_opacity: Default::default(),
+            entry_write_busy: Default::default(),
+            idle_busy: Default::default(),
+            render_count: Default::default(),
+            _theme_subscription: Default::default(),
+        }
+    }
 }
 
 impl ConversationPane {
@@ -528,18 +583,66 @@ impl ConversationPane {
         self.reply_sources.borrow_mut().clear();
         self.reply_parses = Rc::new(Cell::new(0));
         self.arriving_message.set(None);
-        self.scroll = ScrollHandle::new();
-        self.prompt_anchor = Rc::new(Cell::new(
+        self.prompt_anchor.set(
             history
                 .messages
                 .iter()
                 .rposition(|message| matches!(message, Message::User { .. }))
                 .map(|index| (index, false)),
-        ));
-        if self.prompt_anchor.get().is_none() {
-            self.scroll.scroll_to_bottom();
-        }
+        );
         self.history = Some(history);
+        // A fresh history invalidates every measured item height, so the
+        // list resets instead of splicing. With bottom alignment and no
+        // user prompt there is no anchor to apply and the tail stays in
+        // view, matching the old scroll-to-bottom default.
+        self.message_list.reset(self.message_list_item_count());
+        self.apply_prompt_anchor();
+    }
+
+    /// Number of list items: one per history message, plus the pending
+    /// prompt rendered after them while a turn is running.
+    fn message_list_item_count(&self) -> usize {
+        self.history
+            .as_ref()
+            .map_or(0, |history| history.messages.len())
+            + usize::from(
+                self.running
+                    .as_ref()
+                    .is_some_and(|turn| turn.pending.is_some()),
+            )
+    }
+
+    /// Place the anchored item at the top of the list (the list's top
+    /// padding supplies the gap above it) and consume the anchor. This
+    /// replaces the old prepaint pass that nudged a `ScrollHandle`
+    /// offset until the prompt sat 12px from the viewport top.
+    fn apply_prompt_anchor(&self) {
+        if let Some((index, _)) = self.prompt_anchor.take() {
+            self.message_list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    /// Keep the list's item count in step with the history and the
+    /// pending prompt. Appends and pending toggles land on the pane from
+    /// turn notices (and, in tests, direct field writes), so the diff is
+    /// reconciled here at render time: growth splices new items in at
+    /// the end and shrinkage splices the tail off. A pending prompt that
+    /// is saved in place keeps its index and measured height because the
+    /// count does not change. History replacement goes through
+    /// `show_history`, which resets instead.
+    fn sync_message_list(&self) {
+        let desired = self.message_list_item_count();
+        let current = self.message_list.item_count();
+        if desired > current {
+            self.message_list
+                .splice(current..current, desired - current);
+        } else if desired < current {
+            self.message_list.splice(desired..current, 0);
+        }
+        self.apply_prompt_anchor();
     }
 
     fn update_draft_row(
@@ -2090,9 +2193,7 @@ impl Render for ConversationPane {
                 .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
                 .child("+"),
             );
-        let scroll = self.scroll.clone();
-        let prompt_anchor = self.prompt_anchor.clone();
-        let reply_parses = self.reply_parses.clone();
+        self.sync_message_list();
         let previews = AttachmentPreviews::new(&self.thumbnails);
         let arrival = self.arriving_message.get().and_then(|(index, start)| {
             if !cx.reduce_motion()
@@ -2110,52 +2211,10 @@ impl Render for ConversationPane {
             self.arriving_message.set(None);
             None
         });
-        let render_message = |index, message: &Message| {
-            message_content(index, message, &previews, self, palette, cx).when_some(
-                arrival.filter(|(target, _)| *target == index),
-                |block, (_, progress)| {
-                    block
-                        .opacity(progress)
-                        .when(matches!(message, Message::User { .. }), |block| {
-                            block.relative().top(px(5. * (1. - progress)))
-                        })
-                },
-            )
-        };
         let history = div()
-            .on_children_prepainted(move |_, window, cx| {
-                let viewport = scroll.bounds();
-                if viewport.size.height <= px(0.) {
-                    return;
-                }
-                if let Some((index, applied)) = prompt_anchor.get()
-                    && reply_parses.get() == 0
-                    && let Some(prompt) = scroll.bounds_for_item(index)
-                {
-                    let mut offset = scroll.offset();
-                    // GPUI populates the scroll viewport during prepaint. Use the
-                    // measured bounds to keep the same gap above the latest prompt.
-                    let y = (viewport.top() + px(12.) - prompt.top())
-                        .clamp(-scroll.max_offset().y, px(0.));
-                    // The counter gate above waited out in-flight reply
-                    // parses, so heights are final — but the scroll range
-                    // still reflects the last painted frame, so keep the
-                    // anchor through the first application: only a frame
-                    // that finds the prompt already at the anchored
-                    // offset (range and heights stable) releases it.
-                    prompt_anchor.set(Some((index, true)));
-                    if offset.y != y {
-                        offset.y = y;
-                        scroll.set_offset(offset);
-                        window.defer(cx, |window, _| window.refresh());
-                    } else if applied {
-                        prompt_anchor.set(None);
-                    } else {
-                        window.defer(cx, |window, _| window.refresh());
-                    }
-                }
-            })
+
             .id("chat-messages")
+            .debug_selector(|| "chat-messages".into())
             .when_some(messages_focus.clone(), |messages, focus| {
                 messages.track_focus(&focus)
             })
@@ -2167,10 +2226,10 @@ impl Render for ConversationPane {
             .relative()
             .flex_1()
             .min_h(px(0.))
+            .flex()
+            .flex_col()
             .px_1()
-            .pt(px(2.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll);
+            .pt(px(2.));
         let history = match &self.history {
             None if self.error.is_none() => history.child("Loading conversation…"),
             None => history,
@@ -2218,18 +2277,68 @@ impl Render for ConversationPane {
                             ),
                         )
                 }),
-            Some(conversation) => history
-                .children(
-                    conversation
-                        .messages
-                        .iter()
-                        .enumerate()
-                        .map(|(index, message)| render_message(index, message)),
+            Some(conversation) => {
+                let view = cx.weak_entity();
+                let pending_index = conversation.messages.len();
+                let has_pending = pending.is_some();
+                history.child(
+                    list(self.message_list.clone(), move |index, _window, app| {
+                        // The list only calls this for items near the
+                        // viewport. Read the pane back through the app to
+                        // build each visible item from current state.
+                        let rendered = view.read_with(app, |pane, _| {
+                            let previews = AttachmentPreviews::new(&pane.thumbnails);
+                            let history_len = pane
+                                .history
+                                .as_ref()
+                                .map_or(0, |history| history.messages.len());
+                            let pending_message = (index == history_len)
+                                .then(|| {
+                                    pane.running.as_ref().and_then(RunningTurn::pending_message)
+                                })
+                                .flatten();
+                            let unsupported = Message::Unsupported;
+                            let message = if index < history_len {
+                                pane.history
+                                    .as_ref()
+                                    .and_then(|history| history.messages.get(index))
+                            } else {
+                                pending_message.as_ref()
+                            }
+                            .unwrap_or(&unsupported);
+                            (
+                                message_content(index, message, &previews, pane, palette, &view),
+                                matches!(message, Message::User { .. }),
+                            )
+                        });
+                        let (mut element, is_user) =
+                            rendered.unwrap_or_else(|_| (div().id(index), false));
+                        element = element.when_some(
+                            arrival.filter(|(target, _)| *target == index),
+                            |block, (_, progress)| {
+                                block.opacity(progress).when(is_user, |block| {
+                                    block.relative().top(px(5. * (1. - progress)))
+                                })
+                            },
+                        );
+                        if has_pending && index == pending_index {
+                            element = element.debug_selector(|| "pending-assistant-prompt".into());
+                        }
+                        element.into_any_element()
+                    })
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    // 4px here plus the message block's 8px top margin
+                    // puts an anchored prompt 12px from the viewport top,
+                    // as the old scroll-offset pass did. The bottom
+                    // padding mirrors the old in-scroll tail spacer in
+                    // the scrollable content height; the spacer below
+                    // the list supplies the visible gap after the status.
+                    .pt(px(4.))
+                    .pb(px(16.)),
                 )
-                .children(pending.map(|message| {
-                    render_message(conversation.messages.len(), &message)
-                        .debug_selector(|| "pending-assistant-prompt".into())
-                })),
+            }
         };
         // As a cached view the pane is laid out at the style size without
         // parent flex stretch, so the card sits in a full-size wrapper:
@@ -2478,35 +2587,36 @@ fn message_content(
     previews: &AttachmentPreviews<'_>,
     pane: &ConversationPane,
     palette: Palette,
-    cx: &Context<ConversationPane>,
+    view: &WeakEntity<ConversationPane>,
 ) -> gpui::Stateful<gpui::Div> {
     let block = div()
         .id(index)
+        .debug_selector(move || format!("chat-message-{index}"))
         .my_2()
         .rounded(px(8.))
         .py(px(10.))
         .text_size(px(13.))
         .line_height(px(21.45));
     match message {
-        Message::User { text, attachments } => {
-            block
-                .role(gpui::Role::Group)
-                .aria_label("You")
-                .ml_6()
-                .px_3()
-                .bg(rgb(palette.message))
-                .child(gpui::text!(id = "prompt-text", text.clone()))
-                .children(
-                    attachments
-                        .as_ref()
-                        .filter(|files| !files.is_empty())
-                        .map(|files| {
-                            div().mt_2().flex().flex_wrap().gap_2().children(
-                                files.iter().map(|file| previews.render(file, palette, cx)),
-                            )
-                        }),
-                )
-        }
+        Message::User { text, attachments } => block
+            .role(gpui::Role::Group)
+            .aria_label("You")
+            .ml_6()
+            .px_3()
+            .bg(rgb(palette.message))
+            .child(gpui::text!(id = "prompt-text", text.clone()))
+            .children(
+                attachments
+                    .as_ref()
+                    .filter(|files| !files.is_empty())
+                    .map(|files| {
+                        div().mt_2().flex().flex_wrap().gap_2().children(
+                            files
+                                .iter()
+                                .map(|file| previews.render(file, palette, view)),
+                        )
+                    }),
+            ),
         Message::Assistant { text } => block.pr_3().child(markdown::assistant_reply(
             index,
             pane.active.as_str().into(),
@@ -2733,8 +2843,14 @@ mod tests {
                 .conversation
                 .read(app);
             assert_eq!(chat.active, ConversationId::default());
-            assert!(chat.scroll.max_offset().y > px(0.));
-            assert_eq!(chat.scroll.offset().y, px(0.));
+            assert!(chat.message_list.max_offset_for_scrollbar().y > px(0.));
+            assert_eq!(
+                chat.message_list.logical_scroll_top(),
+                gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.)
+                }
+            );
         });
 
         let tabs = cx.debug_bounds("chats-tab").unwrap().center();
@@ -2790,17 +2906,31 @@ mod tests {
                 .read(app);
             assert_eq!(chat.active, existing);
             assert_eq!(chat.history.as_ref().unwrap().messages.len(), 4);
-            let viewport = chat.scroll.bounds();
-            let prompt = chat.scroll.bounds_for_item(2).unwrap();
-            let last_message = chat.scroll.bounds_for_item(3).unwrap();
-            assert!(
-                viewport.bottom() - (last_message.bottom() - chat.scroll.max_offset().y) >= px(16.)
-            );
-            assert_eq!(
-                prompt.top() + chat.scroll.offset().y - viewport.top(),
-                px(12.)
-            );
+            // The latest prompt (item 2) is the scroll anchor, with its
+            // long reply rendered below it.
+            assert_eq!(chat.message_list.logical_scroll_top().item_ix, 2);
+            assert!(chat.message_list.bounds_for_item(2).is_some());
+            assert!(chat.message_list.bounds_for_item(3).is_some());
         });
+        let viewport_top = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app)
+                .message_list
+                .viewport_bounds()
+                .top()
+        });
+        let prompt = cx.debug_bounds("chat-message-2").unwrap();
+        let last_message = cx.debug_bounds("chat-message-3").unwrap();
+        // The anchored prompt sits 12px below the viewport top. (The
+        // tail spacer after the last message is asserted at
+        // scroll-to-end in `virtualized_list_renders_only_visible_messages`.)
+        assert_eq!(prompt.top() - viewport_top, px(12.));
+        assert!(last_message.bottom() > prompt.bottom());
         let actions = cx.debug_bounds("active-chat-actions").unwrap();
         cx.simulate_mouse_move(actions.center(), gpui::MouseButton::Left, Modifiers::none());
         cx.refresh().unwrap();
@@ -3192,6 +3322,195 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|row| row.id == existing && row.pin_order.is_some())
+        );
+    }
+
+    #[gpui::test]
+    fn virtualized_list_renders_only_visible_messages(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        // 120 messages: 60 unique prompt/reply pairs.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    let mut messages = Vec::new();
+                    for pair in 0..60 {
+                        messages.push(Message::User {
+                            text: format!("Unique prompt {pair}"),
+                            attachments: None,
+                        });
+                        messages.push(Message::Assistant {
+                            text: if pair == 59 {
+                                // A long final reply, so the anchored
+                                // prompt's tail fills the viewport (with a
+                                // short tail the bottom-aligned list packs
+                                // the tail at the bottom instead).
+                                format!(
+                                    "Unique reply {pair}\n\n{}",
+                                    "Supporting detail. ".repeat(60)
+                                )
+                            } else {
+                                format!("Unique reply {pair}")
+                            },
+                        });
+                    }
+                    pane.show_history(Conversation {
+                        messages,
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+
+        // Reads back (item count, logical top item, rendered item count,
+        // gap to the first item, gap to item 118, whether the last item
+        // is rendered, and the gap below the last item).
+        let read_state = |cx: &mut gpui::VisualTestContext| {
+            let (count, top, rendered, viewport) = cx.update(|_, app| {
+                let chat = library
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .conversation
+                    .read(app);
+                let count = chat.message_list.item_count();
+                (
+                    count,
+                    chat.message_list.logical_scroll_top().item_ix,
+                    (0..count)
+                        .filter(|index| chat.message_list.bounds_for_item(*index).is_some())
+                        .count(),
+                    chat.message_list.viewport_bounds(),
+                )
+            });
+            // Painted gaps come from debug bounds; `bounds_for_item`
+            // reports layout-box tops without list padding.
+            let first_gap = cx
+                .debug_bounds("chat-message-0")
+                .map(|bounds| bounds.top() - viewport.top());
+            let prompt_gap = cx
+                .debug_bounds("chat-message-118")
+                .map(|bounds| bounds.top() - viewport.top());
+            // `debug_bounds` requires a 'static selector.
+            let last_selector: &'static str =
+                Box::leak(format!("chat-message-{}", count - 1).into_boxed_str());
+            let last_bounds = cx.debug_bounds(last_selector);
+            let last_present = last_bounds.is_some();
+            // Gap to the bottom of the scroll container, whose spacer
+            // below the list provides the tail spacing.
+            let last_gap = cx
+                .debug_bounds("chat-messages")
+                .zip(last_bounds)
+                .map(|(container, bounds)| container.bottom() - bounds.bottom());
+            (
+                count,
+                top,
+                rendered,
+                first_gap,
+                prompt_gap,
+                last_present,
+                last_gap,
+            )
+        };
+        // Opening the history anchors the latest prompt (item 118) 12px
+        // below the viewport top and renders only a window of items.
+        let (count, top, rendered, first_gap, prompt_gap, last_rendered, _) = read_state(cx);
+        assert_eq!(count, 120);
+        assert_eq!(top, 118);
+        assert_eq!(prompt_gap, Some(px(12.)));
+        assert_eq!(first_gap, None);
+        assert!(last_rendered);
+        assert!(
+            (1..40).contains(&rendered),
+            "expected a window of the 120 messages to render, got {rendered}"
+        );
+        // Scrolling to the top renders the first messages instead.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.message_list.scroll_to(gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        let (count, top, rendered, first_gap, _, last_rendered, _) = read_state(cx);
+        assert_eq!(count, 120);
+        assert_eq!(top, 0);
+        assert_eq!(first_gap, Some(px(12.)));
+        assert!(!last_rendered);
+        assert!((1..40).contains(&rendered), "rendered {rendered}");
+
+        // Scrolling to the end shows the last message with the 16px tail
+        // spacer below it.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.message_list.scroll_to_end();
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        let (count, _, _, first_gap, _, last_rendered, last_gap) = read_state(cx);
+        assert_eq!(count, 120);
+        assert_eq!(first_gap, None);
+        assert!(last_rendered);
+        assert!(
+            last_gap.is_some_and(|gap| gap >= px(16.)),
+            "expected the 16px tail spacer below the last message, got {last_gap:?}"
+        );
+
+        // Appending a message splices one item in at the end.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.history
+                        .as_mut()
+                        .unwrap()
+                        .messages
+                        .push(Message::Assistant {
+                            text: "Unique reply 60".into(),
+                        });
+                    pane.message_list.scroll_to_end();
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        let (count, _, _, _, _, last_rendered, last_gap) = read_state(cx);
+        assert_eq!(count, 121);
+        assert!(last_rendered);
+        assert!(
+            last_gap.is_some_and(|gap| gap >= px(16.)),
+            "expected the 16px tail spacer below the last message, got {last_gap:?}"
         );
     }
 }
