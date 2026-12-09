@@ -291,6 +291,9 @@ impl Library {
 
 impl PdfViewport {
     pub(super) fn hide(&mut self, window: &mut Window) {
+        // Release the backend's cached parse with the bitmaps; showing the
+        // preview again reopens the document.
+        forget_cached_documents();
         self.release(window);
         self.measurement.set(None);
         self.page_edit = None;
@@ -915,6 +918,13 @@ mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use portable_pdf::{forget_cached_documents, raster_retained_pdf, read_page_sizes};
 
+/// Drop the active backend's cached PDF parse (project-close lifecycle;
+/// hide/replace call the backend function directly).
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) fn forget_cached_pdf() {
+    forget_cached_documents();
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn render_asset_page(bytes: Arc<Vec<u8>>, index: u32) -> io::Result<RasterizedPage> {
     raster_pdf_bytes(bytes, PageRequest::project_file(index))
@@ -954,6 +964,11 @@ fn read_page_sizes(_: &RetainedPdf) -> io::Result<Vec<PageSize>> {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn forget_cached_documents() {}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub(super) fn forget_cached_pdf() {
+    forget_cached_documents();
+}
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn raster_retained_pdf(_: &RetainedPdf, _: PageRequest) -> io::Result<RasterizedPage> {

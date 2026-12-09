@@ -96,8 +96,6 @@ enum PdfJob {
     },
 }
 
-pub(super) fn forget_cached_documents() {}
-
 pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::PageSizes {
@@ -130,7 +128,6 @@ pub(super) fn raster_retained_pdf(
 /// forgetting must not start the worker just to clear an empty cache.
 /// Callers on project close/hide/replace use this before releasing the
 /// retained PDF itself.
-#[allow(dead_code)] // called by the pdf_view lifecycle integration (#310)
 pub(super) fn forget_cached_documents() {
     if let Some(worker) = PDF_WORKER.get() {
         forget_worker(worker);
