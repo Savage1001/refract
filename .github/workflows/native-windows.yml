@@ -218,7 +218,7 @@ jobs:
   linux-account:
     name: Linux account sandbox
     needs: scope
-    if: ${{ !inputs.captures-only && needs.scope.outputs.account == 'true' }}
+    if: ${{ !inputs.captures-only && (needs.scope.outputs.account == 'true' || github.event_name == 'push') }}
     # Retain the runner where the managed Codex sandbox can start securely.
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -240,7 +240,11 @@ jobs:
           shared-key: ubuntu-22-account
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
+      - name: Build account tests for the main cache
+        if: github.event_name == 'push' && steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo test --locked --no-default-features --features codex-account --lib --no-run
       - name: Verify managed ChatGPT accounts and credential isolation
+        if: github.event_name != 'push'
         run: |
           cargo test --locked --no-default-features --features codex-account --lib -- codex_account:: managed_codex::
           cargo test --locked --no-default-features --features codex-account --lib managed_codex_sandbox_denies_account_credentials -- --ignored
