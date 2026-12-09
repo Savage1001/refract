@@ -34,7 +34,7 @@ impl Library {
                 if view.settle_sidebar_disclosure() {
                     cx.notify();
                 }
-                view.refresh_file_drop(window, cx);
+                view.handle_file_tree_scrolled(window, cx);
             }));
         let background = div()
             .id("file-tree-background")
@@ -121,6 +121,10 @@ impl Library {
     ) -> gpui::Stateful<gpui::Div> {
         let rows = selection.file_drag_rows.clone();
         let scheduled = selection.file_drag_measure_scheduled.clone();
+        let snapshot_pending = selection
+            .file_drag
+            .as_ref()
+            .is_some_and(|motion| motion.snapshot_pending());
         row.relative().child(
             canvas(
                 move |bounds, window, cx| {
@@ -135,7 +139,7 @@ impl Library {
                     // The first drag frame has no drop preview yet: its rows
                     // exist only after this paint. Re-preview once they are
                     // measured so the gap appears without another pointer move.
-                    if !scheduled.replace(true) {
+                    if snapshot_pending && !scheduled.replace(true) {
                         let owner = owner.clone();
                         let scheduled = scheduled.clone();
                         window.defer(cx, move |window, cx| {
