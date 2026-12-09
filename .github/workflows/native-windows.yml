@@ -10,7 +10,6 @@ on:
       - .cargo/**
       - native/Cargo.lock
       - rust-toolchain.toml
-      - .github/workflows/native-windows.yml
   pull_request:
     paths:
       - native/**
