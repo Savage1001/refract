@@ -20,9 +20,11 @@ pub struct TextBounds {
     pub bottom: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
 struct GlyphText {
     bounds: TextBounds,
-    text: String,
+    text_start: u32,
+    text_len: u16,
     separator: Option<char>,
     vertical: bool,
     forward: bool,
@@ -84,6 +86,7 @@ struct LineBand {
 pub struct TextPage {
     glyphs: Vec<GlyphText>,
     line_bands: Vec<LineBand>,
+    text_buf: String,
 }
 
 impl TextPage {
@@ -93,6 +96,11 @@ impl TextPage {
 
     pub fn is_empty(&self) -> bool {
         self.glyphs.is_empty()
+    }
+
+    fn glyph_text(&self, glyph: &GlyphText) -> &str {
+        let start = glyph.text_start as usize;
+        &self.text_buf[start..start + glyph.text_len as usize]
     }
 
     /// Append a glyph, extending the current line band or starting a new
@@ -174,7 +182,7 @@ impl TextPage {
                 glyph.separator == Some(' ')
                     && !prefix.is_empty()
                     && !prefix.ends_with(char::is_whitespace)
-                    && !glyph.text.starts_with(char::is_whitespace),
+                    && !self.glyph_text(glyph).starts_with(char::is_whitespace),
             );
         let words: Vec<_> = WORD.find_iter(&row).collect();
         let clicked = words
@@ -310,11 +318,11 @@ impl TextPage {
             if let Some(separator) = glyph.separator
                 && !text.is_empty()
                 && (separator == '\n' || !text.ends_with(char::is_whitespace))
-                && !glyph.text.starts_with(char::is_whitespace)
+                && !self.glyph_text(glyph).starts_with(char::is_whitespace)
             {
                 text.push(separator);
             }
-            text.push_str(&glyph.text);
+            text.push_str(self.glyph_text(glyph));
         }
         text
     }
@@ -405,15 +413,16 @@ impl Device<'_> for Extractor {
             if self.result.len() >= GLYPH_LIMIT {
                 break;
             }
-            let mut text = match glyph.as_unicode() {
-                Some(BfString::Char(character)) => character.to_string(),
-                Some(BfString::String(text)) => text,
-                None => "�".into(),
+            let unicode = glyph.as_unicode();
+            let text_len = match &unicode {
+                Some(BfString::Char(character)) => character.len_utf8(),
+                Some(BfString::String(text)) => text
+                    .char_indices()
+                    .nth(32)
+                    .map_or(text.len(), |(end, _)| end),
+                None => '�'.len_utf8(),
             };
-            if let Some((end, _)) = text.char_indices().nth(32) {
-                text.truncate(end);
-            }
-            if text.is_empty() {
+            if text_len == 0 {
                 continue;
             }
             let advance = match &**glyph {
@@ -462,9 +471,16 @@ impl Device<'_> for Extractor {
             } else {
                 direction.x >= 0.
             };
+            let text_start = self.result.text_buf.len();
+            match &unicode {
+                Some(BfString::Char(character)) => self.result.text_buf.push(*character),
+                Some(BfString::String(text)) => self.result.text_buf.push_str(&text[..text_len]),
+                None => self.result.text_buf.push('�'),
+            }
             self.result.push_glyph(GlyphText {
                 bounds,
-                text,
+                text_start: text_start as u32,
+                text_len: text_len as u16,
                 separator,
                 vertical,
                 forward,
@@ -488,7 +504,15 @@ mod tests {
     use crate::tex::disk_pdf_fixture;
     use std::sync::Arc;
 
-    fn glyph(character: char, left: f32, top: f32, separator: Option<char>) -> GlyphText {
+    fn glyph(
+        page: &mut TextPage,
+        character: char,
+        left: f32,
+        top: f32,
+        separator: Option<char>,
+    ) -> GlyphText {
+        let text_start = page.text_buf.len() as u32;
+        page.text_buf.push(character);
         GlyphText {
             bounds: TextBounds {
                 left,
@@ -496,7 +520,8 @@ mod tests {
                 right: left + 0.04,
                 bottom: top + 0.08,
             },
-            text: character.to_string(),
+            text_start,
+            text_len: character.len_utf8() as u16,
             separator,
             vertical: false,
             forward: true,
@@ -519,7 +544,8 @@ mod tests {
                 } else {
                     Some('\n')
                 };
-                page.push_glyph(glyph(character, left, top, separator));
+                let new_glyph = glyph(page, character, left, top, separator);
+                page.push_glyph(new_glyph);
                 left += 0.04;
             }
         }
@@ -627,10 +653,14 @@ mod tests {
     #[test]
     fn line_bands_split_when_vertical_position_shifts_without_newline() {
         let mut page = TextPage::default();
-        page.push_glyph(glyph('a', 0.10, 0.10, None));
-        page.push_glyph(glyph('b', 0.14, 0.10, None));
-        page.push_glyph(glyph('c', 0.10, 0.30, None));
-        page.push_glyph(glyph('d', 0.14, 0.30, None));
+        let new_glyph = glyph(&mut page, 'a', 0.10, 0.10, None);
+        page.push_glyph(new_glyph);
+        let new_glyph = glyph(&mut page, 'b', 0.14, 0.10, None);
+        page.push_glyph(new_glyph);
+        let new_glyph = glyph(&mut page, 'c', 0.10, 0.30, None);
+        page.push_glyph(new_glyph);
+        let new_glyph = glyph(&mut page, 'd', 0.14, 0.30, None);
+        page.push_glyph(new_glyph);
         let ranges: Vec<_> = page
             .line_bands
             .iter()
@@ -643,15 +673,16 @@ mod tests {
     #[test]
     fn line_bands_keep_vertical_columns_together() {
         let mut page = TextPage::default();
-        let vertical = |character, left, top| {
-            let mut glyph = glyph(character, left, top, None);
-            glyph.vertical = true;
-            glyph
-        };
-        page.push_glyph(vertical('a', 0.30, 0.10));
-        page.push_glyph(vertical('b', 0.30, 0.18));
-        page.push_glyph(vertical('c', 0.30, 0.26));
-        page.push_glyph(vertical('d', 0.10, 0.10));
+        for (character, left, top) in [
+            ('a', 0.30, 0.10),
+            ('b', 0.30, 0.18),
+            ('c', 0.30, 0.26),
+            ('d', 0.10, 0.10),
+        ] {
+            let mut new_glyph = glyph(&mut page, character, left, top, None);
+            new_glyph.vertical = true;
+            page.push_glyph(new_glyph);
+        }
         let ranges: Vec<_> = page
             .line_bands
             .iter()
@@ -700,8 +731,10 @@ mod tests {
     #[test]
     fn tiny_gap_that_squares_to_zero_still_hits_the_earlier_glyph() {
         let mut page = TextPage::default();
-        page.push_glyph(glyph('a', 0.10, 1e-23, None));
-        page.push_glyph(glyph('b', 0.10, 0., Some('\n')));
+        let new_glyph = glyph(&mut page, 'a', 0.10, 1e-23, None);
+        page.push_glyph(new_glyph);
+        let new_glyph = glyph(&mut page, 'b', 0.10, 0., Some('\n'));
+        page.push_glyph(new_glyph);
         assert_matches_linear_scan_at(&page, 0.12, 0.);
         for allow_outside in [false, true] {
             assert_eq!(
@@ -719,6 +752,7 @@ mod tests {
         // smaller vertical gap, so seeded first) is 3/32 vertically and
         // 4/32 horizontally. The tie must keep the earlier glyph.
         let mut page = TextPage::default();
+        page.text_buf.push_str("ab");
         page.push_glyph(GlyphText {
             bounds: TextBounds {
                 left: 0.48,
@@ -726,7 +760,8 @@ mod tests {
                 right: 0.52,
                 bottom: 0.09375,
             },
-            text: "a".into(),
+            text_start: 0,
+            text_len: 1,
             separator: None,
             vertical: false,
             forward: true,
@@ -738,7 +773,8 @@ mod tests {
                 right: 0.375,
                 bottom: 0.40625,
             },
-            text: "b".into(),
+            text_start: 1,
+            text_len: 1,
             separator: Some('\n'),
             vertical: false,
             forward: true,
@@ -746,7 +782,7 @@ mod tests {
         assert_matches_linear_scan_at(&page, 0.5, 0.25);
         let (index, glyph) = page.glyph_at(0.5, 0.25, true).unwrap();
         assert_eq!(index, 0);
-        assert_eq!(glyph.text, "a");
+        assert_eq!(page.glyph_text(glyph), "a");
     }
 
     #[test]
