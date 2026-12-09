@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(all(windows, feature = "desktop"))]
     {
         println!("cargo:rerun-if-changed=Refract.rc");
