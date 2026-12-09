@@ -7,11 +7,12 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
+    sync::{LazyLock, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
@@ -860,6 +861,333 @@ fn snapshot_restore_backup(projects_dir: &Path, project: &Project) -> io::Result
     snapshot_project_inner(projects_dir, project, true).map(|(version, _)| version)
 }
 
+const MAX_SNAPSHOT_HASH_MEMO_ENTRIES: usize = 1024;
+
+/// How long after a stamp's latest time a hash must have been recorded
+/// before a memo hit is trusted. Some filesystems report coarse
+/// timestamps (Linux multigrain ticks, FAT's two-second resolution), so
+/// a same-size edit made inside the same tick can reproduce the whole
+/// stamp. An edit after a hash recorded at least this long after the
+/// stamp cannot land in the stamp's tick, so only then does a stamp
+/// match prove the bytes are unchanged. Fresher files simply rehash and
+/// re-record on each snapshot until a recording is settled. This mirrors
+/// the settled-stamp memo in `tex::build_cache`.
+const STABLE_STAMP_AGE: Duration = Duration::from_secs(2);
+
+/// Identity and timestamps of one regular file, captured from an open
+/// handle. A stamp match against a settled recording proves the bytes
+/// are unchanged (see [`STABLE_STAMP_AGE`]). On Windows the stamp carries
+/// the file identity plus creation, last-write, and *change* times: the
+/// change time is updated by the OS on any ordinary (write-API) content
+/// or metadata change and cannot be restored with the write time, so a
+/// same-size edit that preserves the last-write time still changes the
+/// stamp. Known limitation, shared with `tex::build_cache`: a same-size
+/// edit made through a memory mapping can leave every field unchanged
+/// even after flush and close, and no unprivileged Windows API exposes
+/// past mapped writes (only the USN journal, which needs elevation).
+/// Snapshots are integrity checks against corruption and accidental
+/// concurrent edits, not tamper evidence: a local writer able to forge
+/// stamps could equally recompute a manifest digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotFileStamp {
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, u32),
+    #[cfg(unix)]
+    times: [(i64, i64); 2],
+    #[cfg(windows)]
+    identity: (u64, [u8; 16], u32),
+    #[cfg(windows)]
+    times: [i64; 3],
+    #[cfg(not(any(unix, windows)))]
+    modified: Option<SystemTime>,
+    #[cfg(not(any(unix, windows)))]
+    created: Option<SystemTime>,
+}
+
+impl SnapshotFileStamp {
+    #[cfg(not(windows))]
+    fn from_metadata(info: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                size: info.len(),
+                identity: (info.dev(), info.ino(), info.mode()),
+                times: [
+                    (info.mtime(), info.mtime_nsec()),
+                    (info.ctime(), info.ctime_nsec()),
+                ],
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {
+                size: info.len(),
+                modified: info.modified().ok(),
+                created: info.created().ok(),
+            }
+        }
+    }
+
+    /// The newest timestamp in the stamp, for settling-age checks.
+    fn latest(&self) -> SystemTime {
+        #[cfg(unix)]
+        {
+            let (seconds, nanos) = self.times.iter().max().copied().unwrap_or((0, 0));
+            if seconds <= 0 {
+                UNIX_EPOCH
+            } else {
+                UNIX_EPOCH + Duration::new(seconds as u64, nanos.clamp(0, 999_999_999) as u32)
+            }
+        }
+        #[cfg(windows)]
+        {
+            // FILETIME counts 100ns intervals since 1601-01-01.
+            const FILETIME_EPOCH_OFFSET_SECONDS: i64 = 11_644_473_600;
+            let filetime = self.times.iter().max().copied().unwrap_or(0);
+            let seconds = filetime / 10_000_000 - FILETIME_EPOCH_OFFSET_SECONDS;
+            if seconds <= 0 {
+                UNIX_EPOCH
+            } else {
+                UNIX_EPOCH + Duration::new(seconds as u64, ((filetime % 10_000_000) * 100) as u32)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            [self.modified, self.created]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(UNIX_EPOCH)
+        }
+    }
+}
+
+/// Stamp an already-open file, or `None` when the platform identity and
+/// times are unavailable; callers then fall back to hashing. Mirrors
+/// `tex::build_cache::file_stamp`: on Unix the metadata carries device,
+/// inode, mode, and modification/change times; on Windows the handle
+/// queries carry the volume/file identity and creation, last-write, and
+/// change times that `MetadataExt` does not expose.
+fn snapshot_file_stamp(file: &File) -> Option<SnapshotFileStamp> {
+    #[cfg(not(windows))]
+    {
+        let info = file.metadata().ok()?;
+        Some(SnapshotFileStamp::from_metadata(&info))
+    }
+    #[cfg(windows)]
+    {
+        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+        };
+        let mut basic = MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        let mut id = MaybeUninit::<FILE_ID_INFO>::uninit();
+        let handle = file.as_raw_handle();
+        // Windows initializes each buffer only when the corresponding call succeeds.
+        let (basic, id) = unsafe {
+            if GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                basic.as_mut_ptr().cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) == 0
+                || GetFileInformationByHandleEx(
+                    handle,
+                    FileIdInfo,
+                    id.as_mut_ptr().cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                ) == 0
+            {
+                return None;
+            }
+            (basic.assume_init(), id.assume_init())
+        };
+        Some(SnapshotFileStamp {
+            size: file.metadata().ok()?.len(),
+            identity: (
+                id.VolumeSerialNumber,
+                id.FileId.Identifier,
+                basic.FileAttributes,
+            ),
+            times: [basic.CreationTime, basic.LastWriteTime, basic.ChangeTime],
+        })
+    }
+}
+
+struct SnapshotMemoEntry {
+    fingerprint: (u64, [u8; 32]),
+    recorded_at: SystemTime,
+}
+
+/// Bounded memo of snapshot SHA-256 fingerprints, one stamp and entry per
+/// path. Recording a path again overwrites its previous stamp, so stale
+/// stamps for edited files never accumulate against the bound.
+///
+/// Recomputing a snapshot digest used to re-read and re-hash every project
+/// file on every snapshot, which is dominated by large binary figures. A
+/// settled stamp match (see [`STABLE_STAMP_AGE`]) means the bytes are
+/// unchanged, so the remembered fingerprint can be reused without
+/// reading or hashing the file.
+struct SnapshotHashMemo {
+    entries: HashMap<PathBuf, (SnapshotFileStamp, SnapshotMemoEntry)>,
+    /// Insertion order of the paths in `entries`, oldest first, so
+    /// eviction drops the least recently inserted path. Hits and
+    /// overwrites do not reorder, mirroring `tex::build_cache`: snapshots
+    /// scan the same project files cyclically, so promotion would only
+    /// tax the fast path it exists to serve.
+    order: VecDeque<PathBuf>,
+    capacity: usize,
+}
+
+impl SnapshotHashMemo {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get(&self, path: &Path, stamp: &SnapshotFileStamp) -> Option<(u64, [u8; 32])> {
+        let (recorded_stamp, entry) = self.entries.get(path)?;
+        if recorded_stamp != stamp {
+            return None;
+        }
+        let fingerprint_size = entry.fingerprint.0;
+        if fingerprint_size != stamp.size {
+            return None;
+        }
+        let settled = entry
+            .recorded_at
+            .duration_since(stamp.latest())
+            .is_ok_and(|age| age >= STABLE_STAMP_AGE);
+        settled.then_some(entry.fingerprint)
+    }
+
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        stamp: SnapshotFileStamp,
+        fingerprint: (u64, [u8; 32]),
+        recorded_at: SystemTime,
+    ) {
+        if !self.entries.contains_key(&path) {
+            self.order.push_back(path.clone());
+        }
+        self.entries.insert(
+            path,
+            (
+                stamp,
+                SnapshotMemoEntry {
+                    fingerprint,
+                    recorded_at,
+                },
+            ),
+        );
+        while self.entries.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+static SNAPSHOT_HASH_MEMO: LazyLock<Mutex<SnapshotHashMemo>> = LazyLock::new(|| {
+    Mutex::new(SnapshotHashMemo::with_capacity(
+        MAX_SNAPSHOT_HASH_MEMO_ENTRIES,
+    ))
+});
+
+fn snapshot_hash_memo_get(path: &Path, stamp: &SnapshotFileStamp) -> Option<(u64, [u8; 32])> {
+    SNAPSHOT_HASH_MEMO.lock().ok()?.get(path, stamp)
+}
+
+fn snapshot_hash_memo_insert(
+    path: PathBuf,
+    stamp: SnapshotFileStamp,
+    fingerprint: (u64, [u8; 32]),
+    recorded_at: SystemTime,
+) {
+    if let Ok(mut memo) = SNAPSHOT_HASH_MEMO.lock() {
+        memo.insert(path, stamp, fingerprint, recorded_at);
+    }
+}
+
+/// Whether `path` may use the hash memo: a regular, non-linked file
+/// whose canonical path is itself. Anything else falls back to opening
+/// and hashing exactly as before.
+fn snapshot_memo_eligible(path: &Path) -> bool {
+    let Ok(info) = path.symlink_metadata() else {
+        return false;
+    };
+    if !info.is_file() || info.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    path.canonicalize().is_ok_and(|canonical| canonical == path)
+}
+
+/// SHA-256 fingerprint of one project file for snapshot Pass 1. When
+/// memoization is enabled and the file is eligible, it is opened and
+/// stamped from the handle (mirroring `tex::build_cache`): on a settled
+/// memo hit the cached fingerprint is reused without reading it. On a
+/// miss (or an unsettled or unavailable stamp) the file is hashed as
+/// before, and the result is recorded under the pre-read stamp only
+/// when the stamp still matches on the same handle and on a reopened
+/// path after the read, so a file changed during hashing is never
+/// memoized under a stamp its bytes may not reproduce. Restore backups
+/// pass `use_memo = false` and always take the plain hashing path.
+fn snapshot_fingerprint(folder: &Path, name: &str, use_memo: bool) -> io::Result<(u64, String)> {
+    let path = source_path(folder, name)?;
+    if !use_memo || !snapshot_memo_eligible(&path) {
+        let file = open_local_file(folder, &path)?;
+        let (size, fingerprint) = copy_and_hash_bytes(file, &mut io::sink())?;
+        return Ok((size, sha256_hex(&fingerprint)));
+    }
+    let file = open_local_file(folder, &path)?;
+    let stamp = snapshot_file_stamp(&file);
+    if let Some(stamp) = &stamp
+        && let Some((size, fingerprint)) = snapshot_hash_memo_get(&path, stamp)
+    {
+        return Ok((size, sha256_hex(&fingerprint)));
+    }
+    // Timestamp the recording before the first read: a hash recorded
+    // after a long read could cross the settling threshold even though
+    // the read began inside the stamp's tick, when a same-tick edit to
+    // bytes already read could still reproduce the stamp.
+    let read_started_at = SystemTime::now();
+    let (size, fingerprint) = copy_and_hash_bytes(&file, &mut io::sink())?;
+    if let Some(stamp) = &stamp
+        && snapshot_file_stamp(&file).as_ref() == Some(stamp)
+        && open_local_file(folder, &path)
+            .ok()
+            .and_then(|reopened| snapshot_file_stamp(&reopened))
+            .as_ref()
+            == Some(stamp)
+    {
+        snapshot_hash_memo_insert(path, stamp.clone(), (size, fingerprint), read_started_at);
+    }
+    Ok((size, sha256_hex(&fingerprint)))
+}
+
+fn sha256_hex(fingerprint: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in fingerprint {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
 fn snapshot_project_inner(
     projects_dir: &Path,
     project: &Project,
@@ -876,8 +1204,9 @@ fn snapshot_project_inner(
 
     let mut fingerprints = Vec::with_capacity(tree.files.len());
     for name in &tree.files {
-        let file = open_local_file(&folder, &source_path(&folder, name)?)?;
-        let fingerprint = copy_and_hash(file, &mut io::sink())?;
+        // Restore backups (verify_existing) keep the plain hashing path;
+        // only ordinary pre-turn/autosave snapshots use the hash memo.
+        let fingerprint = snapshot_fingerprint(&folder, name, !verify_existing)?;
         digest.update(serde_json::to_vec(&(name, fingerprint.0, &fingerprint.1))?);
         fingerprints.push(fingerprint);
     }
@@ -908,21 +1237,7 @@ fn snapshot_project_inner(
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid version sequence"))?;
     let versions_dir = version_folder(&folder, true)?;
-    let mut archive = tempfile::Builder::new()
-        .prefix(".refract-version-")
-        .tempfile_in(&versions_dir)?;
-    let mut zip = ZipWriter::new(archive.as_file_mut());
-    for (name, expected) in tree.files.iter().zip(fingerprints) {
-        let options =
-            snapshot_file_options(name.as_str()).large_file(expected.0 >= u64::from(u32::MAX));
-        zip.start_file(name.as_str(), options)
-            .map_err(io::Error::other)?;
-        let file = open_local_file(&folder, &source_path(&folder, name)?)?;
-        if copy_and_hash(file, &mut zip)? != expected {
-            return Err(project_changed());
-        }
-    }
-    zip.finish().map_err(io::Error::other)?;
+    let archive = write_snapshot_archive(&folder, &versions_dir, &tree, &fingerprints)?;
     if VersionTree::from_project(&folder)? != tree {
         return Err(project_changed());
     }
@@ -969,6 +1284,33 @@ fn snapshot_project_inner(
         retention_pass(&folder, crate::retention::VERSION_HISTORY_LIMIT)
     };
     Ok((version, outcome))
+}
+
+/// Snapshot Pass 2: copy every file into a new ZIP archive, verifying
+/// each file's fingerprint against the Pass 1 result so any concurrent
+/// edit during snapshot creation still fails safely.
+fn write_snapshot_archive(
+    folder: &Path,
+    versions_dir: &Path,
+    tree: &VersionTree,
+    fingerprints: &[(u64, String)],
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut archive = tempfile::Builder::new()
+        .prefix(".refract-version-")
+        .tempfile_in(versions_dir)?;
+    let mut zip = ZipWriter::new(archive.as_file_mut());
+    for (name, expected) in tree.files.iter().zip(fingerprints) {
+        let options =
+            snapshot_file_options(name.as_str()).large_file(expected.0 >= u64::from(u32::MAX));
+        zip.start_file(name.as_str(), options)
+            .map_err(io::Error::other)?;
+        let file = open_local_file(folder, &source_path(folder, name)?)?;
+        if copy_and_hash(file, &mut zip)? != *expected {
+            return Err(project_changed());
+        }
+    }
+    zip.finish().map_err(io::Error::other)?;
+    Ok(archive)
 }
 
 fn project_changed() -> io::Error {
@@ -1164,7 +1506,15 @@ fn collect_orphan_archives(folder: &Path, referenced: &BTreeSet<String>) -> usiz
     removed
 }
 
-fn copy_and_hash(mut input: impl Read, output: &mut impl Write) -> io::Result<(u64, String)> {
+fn copy_and_hash(input: impl Read, output: &mut impl Write) -> io::Result<(u64, String)> {
+    let (size, fingerprint) = copy_and_hash_bytes(input, output)?;
+    Ok((size, sha256_hex(&fingerprint)))
+}
+
+fn copy_and_hash_bytes(
+    mut input: impl Read,
+    output: &mut impl Write,
+) -> io::Result<(u64, [u8; 32])> {
     let mut digest = Sha256::new();
     let mut size = 0;
     let mut chunk = [0u8; 64 * 1024];
@@ -1178,7 +1528,9 @@ fn copy_and_hash(mut input: impl Read, output: &mut impl Write) -> io::Result<(u
         digest.update(bytes);
         size += read as u64;
     }
-    Ok((size, format!("{:x}", digest.finalize())))
+    let mut fingerprint = [0u8; 32];
+    fingerprint.copy_from_slice(&digest.finalize());
+    Ok((size, fingerprint))
 }
 
 #[cfg(test)]
@@ -1496,6 +1848,276 @@ mod tests {
                 .map(|version| &version.id)
                 .collect::<Vec<_>>(),
             [&second.id, &first.id]
+        );
+    }
+
+    #[test]
+    fn snapshot_hash_memo_requires_a_settled_recording_and_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let path = dir.join("figure.bin");
+        fs::write(&path, b"x").unwrap();
+        let stamp = snapshot_file_stamp(&File::open(&path).unwrap()).unwrap();
+        let mut memo = SnapshotHashMemo::with_capacity(4);
+        // Recorded at (and just before) the settling threshold, a
+        // same-tick edit could still reproduce this stamp, so the entry
+        // must not be trusted yet: recently written files always rehash.
+        memo.insert(
+            PathBuf::from("a.bin"),
+            stamp.clone(),
+            (stamp.size, [1; 32]),
+            stamp.latest(),
+        );
+        assert_eq!(memo.get(Path::new("a.bin"), &stamp), None);
+        memo.insert(
+            PathBuf::from("a.bin"),
+            stamp.clone(),
+            (stamp.size, [1; 32]),
+            stamp.latest() + STABLE_STAMP_AGE - Duration::from_millis(1),
+        );
+        assert_eq!(memo.get(Path::new("a.bin"), &stamp), None);
+        // Recorded once settled, the same stamp is a dependable hit.
+        memo.insert(
+            PathBuf::from("a.bin"),
+            stamp.clone(),
+            (stamp.size, [1; 32]),
+            stamp.latest() + STABLE_STAMP_AGE,
+        );
+        assert_eq!(
+            memo.get(Path::new("a.bin"), &stamp),
+            Some((stamp.size, [1; 32]))
+        );
+
+        let stamp_for_size = |size: u64| SnapshotFileStamp {
+            size,
+            ..stamp.clone()
+        };
+        let settled = stamp.latest() + STABLE_STAMP_AGE;
+        let mut bounded = SnapshotHashMemo::with_capacity(2);
+        bounded.insert(
+            PathBuf::from("a.bin"),
+            stamp_for_size(1),
+            (1, [1; 32]),
+            settled,
+        );
+        bounded.insert(
+            PathBuf::from("b.bin"),
+            stamp_for_size(2),
+            (2, [2; 32]),
+            settled,
+        );
+        // A hit does not protect an entry from eviction.
+        assert_eq!(
+            bounded.get(Path::new("a.bin"), &stamp_for_size(1)),
+            Some((1, [1; 32]))
+        );
+        bounded.insert(
+            PathBuf::from("c.bin"),
+            stamp_for_size(3),
+            (3, [3; 32]),
+            settled,
+        );
+        assert_eq!(bounded.get(Path::new("a.bin"), &stamp_for_size(1)), None);
+        assert_eq!(
+            bounded.get(Path::new("b.bin"), &stamp_for_size(2)),
+            Some((2, [2; 32]))
+        );
+        assert_eq!(bounded.entries.len(), 2);
+    }
+
+    #[test]
+    fn settled_snapshot_hash_memo_hit_returns_cached_fingerprint_without_reading() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().canonicalize().unwrap().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("main.tex"), "aaaa").unwrap();
+        let before = snapshot_fingerprint(&folder, "main.tex", true).unwrap();
+
+        // Replace the contents with a same-size edit, then record the
+        // old fingerprint as settled under the new stamp (as a settled
+        // recording of the old bytes would have produced for them). A
+        // hit must return the cached fingerprint even though the bytes
+        // on disk now hash differently, proving the file was not read.
+        fs::write(folder.join("main.tex"), "bbbb").unwrap();
+        let path = source_path(&folder, "main.tex").unwrap();
+        let stamp = snapshot_file_stamp(&File::open(&path).unwrap()).unwrap();
+        let (_, before_hash) =
+            copy_and_hash_bytes(io::Cursor::new(b"aaaa"), &mut io::sink()).unwrap();
+        snapshot_hash_memo_insert(
+            path,
+            stamp.clone(),
+            (stamp.size, before_hash),
+            stamp.latest() + STABLE_STAMP_AGE,
+        );
+        assert_eq!(
+            snapshot_fingerprint(&folder, "main.tex", true).unwrap(),
+            before
+        );
+
+        // A modified file misses the settled entry (its stamp differs)
+        // and is rehashed from its current bytes.
+        fs::write(folder.join("main.tex"), "cccccc").unwrap();
+        let (expected_size, expected_hash) =
+            copy_and_hash_bytes(io::Cursor::new(b"cccccc"), &mut io::sink()).unwrap();
+        assert_eq!(
+            snapshot_fingerprint(&folder, "main.tex", true).unwrap(),
+            (expected_size, sha256_hex(&expected_hash))
+        );
+    }
+
+    #[test]
+    fn recently_written_snapshot_files_rehash_instead_of_using_unsettled_memo() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().canonicalize().unwrap().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("main.tex"), "version-one").unwrap();
+        let first = snapshot_fingerprint(&folder, "main.tex", true).unwrap();
+
+        // Edited immediately, within STABLE_STAMP_AGE of its stamp: the
+        // recording above is unsettled, so this must rehash the new
+        // bytes (even on a filesystem whose coarse tick leaves the
+        // stamp unchanged).
+        fs::write(folder.join("main.tex"), "version-two").unwrap();
+        let second = snapshot_fingerprint(&folder, "main.tex", true).unwrap();
+        assert_ne!(second, first);
+        let (expected_size, expected_hash) =
+            copy_and_hash_bytes(io::Cursor::new(b"version-two"), &mut io::sink()).unwrap();
+        assert_eq!(second, (expected_size, sha256_hex(&expected_hash)));
+    }
+
+    #[test]
+    fn timestamp_preserving_edit_misses_settled_snapshot_memo() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().canonicalize().unwrap().join(id);
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("main.tex");
+        fs::write(&path, "aaaa").unwrap();
+        let before = snapshot_fingerprint(&folder, "main.tex", true).unwrap();
+        // Record the "aaaa" fingerprint as settled under its stamp.
+        let stamp = snapshot_file_stamp(&File::open(&path).unwrap()).unwrap();
+        let (_, before_hash) =
+            copy_and_hash_bytes(io::Cursor::new(b"aaaa"), &mut io::sink()).unwrap();
+        snapshot_hash_memo_insert(
+            path.clone(),
+            stamp.clone(),
+            (stamp.size, before_hash),
+            stamp.latest() + STABLE_STAMP_AGE,
+        );
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Same-size in-place edit (same file identity) with the
+        // last-write/modification time restored: only the change time
+        // (Windows FILE_BASIC_INFO ChangeTime, Unix ctime) differs, so
+        // the settled entry must not be trusted for the new bytes.
+        fs::write(&path, "bbbb").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let (expected_size, expected_hash) =
+            copy_and_hash_bytes(io::Cursor::new(b"bbbb"), &mut io::sink()).unwrap();
+        let after = snapshot_fingerprint(&folder, "main.tex", true).unwrap();
+        assert_ne!(after, before);
+        assert_eq!(after, (expected_size, sha256_hex(&expected_hash)));
+    }
+
+    #[test]
+    fn settled_snapshot_memo_produces_identical_v2_digest_after_first_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().join(id);
+        fs::create_dir_all(folder.join("sections/empty")).unwrap();
+        fs::write(
+            folder.join(".refract.json"),
+            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+        )
+        .unwrap();
+        fs::write(folder.join("main.tex"), "Main LaTeX\r\n").unwrap();
+        fs::write(folder.join("sections/abstract.tex"), "Nested 😀 text\n").unwrap();
+        fs::write(folder.join("sections/picture.bin"), [0, 255, 13, 10]).unwrap();
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+        let first = snapshot_project(root.path(), &project).unwrap();
+        assert_eq!(
+            first.digest,
+            "8d3519008ef42836fdac6b1ed720a87ace69a2423370292f38a556962db6846e"
+        );
+
+        // Record every file's fingerprint as settled, as a later
+        // snapshot of these unchanged files would. The next snapshot
+        // must reuse the memo in Pass 1 and still produce the identical
+        // v2 digest (hence deduplicate to the same version).
+        let canonical_folder = project_directory(root.path(), &project).unwrap();
+        for name in &first.files {
+            let path = source_path(&canonical_folder, name).unwrap();
+            let file = open_local_file(&canonical_folder, &path).unwrap();
+            let stamp = snapshot_file_stamp(&file).expect("project file should be stampable");
+            let (_, hash) = copy_and_hash_bytes(&file, &mut io::sink()).unwrap();
+            snapshot_hash_memo_insert(
+                path,
+                stamp.clone(),
+                (stamp.size, hash),
+                stamp.latest() + STABLE_STAMP_AGE,
+            );
+        }
+        let second = snapshot_project(root.path(), &project).unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(
+            second.digest,
+            "8d3519008ef42836fdac6b1ed720a87ace69a2423370292f38a556962db6846e"
+        );
+    }
+
+    #[test]
+    fn snapshot_archive_creation_rejects_files_changed_after_fingerprints() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = root.path().canonicalize().unwrap().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join(".refract.json"),
+            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+        )
+        .unwrap();
+        fs::write(folder.join("main.tex"), "Draft\n").unwrap();
+        let tree = VersionTree::from_project(&folder).unwrap();
+        // Seed settled memo entries first, so Pass 1 below takes memo
+        // hits rather than hashing: Pass 2 must still catch the edit
+        // that follows.
+        for name in &tree.files {
+            let path = source_path(&folder, name).unwrap();
+            let file = open_local_file(&folder, &path).unwrap();
+            let stamp = snapshot_file_stamp(&file).unwrap();
+            let (_, hash) = copy_and_hash_bytes(&file, &mut io::sink()).unwrap();
+            snapshot_hash_memo_insert(
+                path,
+                stamp.clone(),
+                (stamp.size, hash),
+                stamp.latest() + STABLE_STAMP_AGE,
+            );
+        }
+        // Pass 1 fingerprints, taken before the concurrent edit below.
+        let mut fingerprints = Vec::new();
+        for name in &tree.files {
+            fingerprints.push(snapshot_fingerprint(&folder, name, true).unwrap());
+        }
+        let versions_dir = folder.join(".refract-versions");
+        fs::create_dir(&versions_dir).unwrap();
+
+        fs::write(folder.join("main.tex"), "Changed\n").unwrap();
+        let error = write_snapshot_archive(&folder, &versions_dir, &tree, &fingerprints)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            error
+                .to_string()
+                .contains("changed while a version was being captured"),
+            "{error}"
         );
     }
 
