@@ -10,6 +10,7 @@ on:
       - .cargo/**
       - native/Cargo.lock
       - rust-toolchain.toml
+      - .github/workflows/native-windows.yml
   pull_request:
     paths:
       - native/**
@@ -176,7 +177,7 @@ jobs:
         run: cargo test --locked --bin refract-native --features ui-tests
   windows-clippy:
     needs: scope
-    if: ${{ !inputs.captures-only && (github.event_name != 'push' || inputs.release-ref) }}
+    if: ${{ !inputs.captures-only }}
     name: Windows Clippy
     runs-on: windows-2025
     timeout-minutes: 30
@@ -195,10 +196,14 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: native
-          shared-key: windows-desktop
+          shared-key: windows-clippy
           cache-bin: false
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.captures-only }}
+      # On push this job only seeds the clippy cache (like the windows build):
+      # scope outputs are false on push, so only the default pass can run,
+      # and only on a cache miss.
       - name: Lint default features
+        if: ${{ github.event_name != 'push' || steps.rust-cache.outputs.cache-hit != 'true' }}
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Lint library test features
         if: needs.scope.outputs.library == 'true'
@@ -211,7 +216,7 @@ jobs:
         run: cargo clippy --locked -p refract-installer --all-targets -- -D warnings
       - name: Lint UI-test features
         if: needs.scope.outputs.visual == 'true'
-        run: cargo clippy --locked --bin refract-native --features ui-tests --all-targets -- -D warnings
+        run: cargo clippy --locked --tests --bins --features ui-tests -- -D warnings
       - name: Lint the LaTeX syntax crate
         if: needs.scope.outputs.latex == 'true'
         run: cargo clippy --locked -p refract-latex-syntax --all-targets -- -D warnings
