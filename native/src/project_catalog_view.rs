@@ -139,7 +139,7 @@ impl ProjectCatalogView {
                 && library.catalog.preferences.sort != *choice
             {
                 library.catalog.preferences.sort = *choice;
-                library.catalog.save_preferences();
+                library.save_library_preferences(cx);
                 library.refresh_project_edits(cx);
                 cx.notify();
             }
@@ -184,7 +184,17 @@ impl ProjectCatalogView {
         self.preferences.grid
     }
 
-    pub(super) fn reload_preferences(&mut self, window: &mut Window, cx: &mut Context<Library>) {
+    pub(super) fn reload_preferences(
+        &mut self,
+        persistence: &super::async_persistence::AsyncPersistence,
+        window: &mut Window,
+        cx: &mut Context<Library>,
+    ) {
+        // A queued background write is newer than the file on disk;
+        // reloading now would regress the preference it is about to save.
+        if persistence.is_pending(&self.path) {
+            return;
+        }
         self.preferences = LibraryPreferences::read(&self.path);
         self.sort.update(cx, |state, cx| {
             state.set_selected_value(&self.preferences.sort, window, cx)
@@ -249,12 +259,6 @@ impl ProjectCatalogView {
         self.edit_scan = None;
     }
 
-    fn save_preferences(&self) {
-        if let Err(error) = self.preferences.save(&self.path) {
-            eprintln!("Couldn’t save the project library preferences. {error}");
-        }
-    }
-
     pub(super) fn sort_control(&self, palette: Palette) -> impl IntoElement {
         div()
             .flex()
@@ -303,10 +307,25 @@ impl ProjectCatalogView {
 }
 
 impl Library {
+    /// Persist library sort/grid preferences off the UI thread. The
+    /// in-memory preference is already updated by the caller; failures
+    /// surface as a toast via `note_persistence_error`.
+    pub(super) fn save_library_preferences(&mut self, cx: &mut Context<Self>) {
+        let preferences = self.catalog.preferences;
+        let path = self.catalog.path.clone();
+        self.persistence.enqueue(
+            cx,
+            path.clone(),
+            "Couldn’t save the project library preferences.",
+            move || preferences.save(&path),
+            |library, cx, message| library.note_persistence_error(message, cx),
+        );
+    }
+
     pub(super) fn set_library_grid(&mut self, grid: bool, cx: &mut Context<Self>) {
         if self.catalog.preferences.grid != grid {
             self.catalog.preferences.grid = grid;
-            self.catalog.save_preferences();
+            self.save_library_preferences(cx);
             cx.notify();
         }
     }

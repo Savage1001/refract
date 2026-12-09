@@ -40,12 +40,17 @@ impl Library {
         })
     }
 
-    fn save_panes(&self, previous: PaneVisibility) {
+    fn save_panes(&mut self, previous: PaneVisibility, cx: &mut Context<Self>) {
         let current = self.workspace_layout.panes;
-        if current != previous
-            && let Err(error) = current.save(&self.profile.workspace_layout_file())
-        {
-            eprintln!("Couldn’t save the visible workspace panes. {error}");
+        if current != previous {
+            let path = self.profile.workspace_layout_file();
+            self.persistence.enqueue(
+                cx,
+                path.clone(),
+                "Couldn’t save the visible workspace panes.",
+                move || current.save(&path),
+                |library, cx, message| library.note_persistence_error(message, cx),
+            );
         }
     }
 
@@ -58,7 +63,7 @@ impl Library {
         let previous = self.workspace_layout.panes;
         self.close_workspace_tools(cx);
         self.workspace_layout.toggle(pane, width, displayed);
-        self.save_panes(previous);
+        self.save_panes(previous, cx);
         self.sync_pdf_visibility(window, cx);
         cx.notify();
     }
@@ -78,7 +83,7 @@ impl Library {
             let previous = self.workspace_layout.panes;
             self.close_workspace_tools(cx);
             self.workspace_layout.reveal(pane, width);
-            self.save_panes(previous);
+            self.save_panes(previous, cx);
             self.sync_pdf_visibility(window, cx);
             if pane == Pane::Preview && WorkspaceLayout::compact(width) {
                 window.focus(&self.preview_pane_focus, cx);
@@ -101,7 +106,7 @@ impl Library {
         let previous = self.workspace_layout.panes;
         self.close_workspace_tools(cx);
         self.workspace_layout.expand_chat(expanded);
-        self.save_panes(previous);
+        self.save_panes(previous, cx);
         self.sync_pdf_visibility(window, cx);
         cx.notify();
     }

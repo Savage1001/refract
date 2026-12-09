@@ -1,5 +1,7 @@
 use super::{
-    Library, Palette, desktop_scrollbar,
+    Library, Palette,
+    async_persistence::AsyncPersistence,
+    desktop_scrollbar,
     sidebar_disclosure::{DisclosureFrame, DisclosureTarget, SidebarGeometry, disclosure_chevron},
 };
 use crate::math_image::{self, MathImage};
@@ -37,6 +39,8 @@ pub(super) struct OutlinePane {
     expanded: bool,
     height: Option<Pixels>,
     preferences: PathBuf,
+    /// Serialized background writer for the outline height preference.
+    persistence: AsyncPersistence,
     editor: Option<EntityId>,
     rows: Vec<OutlineRow>,
     rows_current: bool,
@@ -239,6 +243,7 @@ impl OutlinePane {
             expanded: true,
             height: read_height(&preferences),
             preferences,
+            persistence: AsyncPersistence::default(),
             editor: None,
             rows: Vec::new(),
             rows_current: false,
@@ -320,6 +325,10 @@ impl OutlinePane {
     }
 
     pub(super) fn reload_height(&mut self) {
+        // A queued background write is newer than the file on disk.
+        if self.persistence.is_pending(&self.preferences) {
+            return;
+        }
         self.height = read_height(&self.preferences);
     }
 
@@ -411,11 +420,27 @@ impl OutlinePane {
         cx.notify();
     }
 
-    fn finish_outline_resize(&mut self) {
-        if let Some(height) = self.height
-            && let Err(error) = write_height(&self.preferences, height)
-        {
-            eprintln!("Couldn’t save the outline height: {error}");
+    fn finish_outline_resize(&mut self, cx: &mut Context<Self>) {
+        if let Some(height) = self.height {
+            // Non-critical preference: persist off the UI thread through
+            // the serialized writer (latest-write-wins per path), and
+            // surface failures on the owning Library as a toast.
+            let path = self.preferences.clone();
+            self.persistence.enqueue(
+                cx,
+                path.clone(),
+                "Couldn’t save the outline height.",
+                move || write_height(&path, height),
+                |outline, cx, message| {
+                    if let Some(owner) = outline.owner.clone() {
+                        let _ = owner.update(cx, |library, cx| {
+                            library.note_persistence_error(message, cx);
+                        });
+                    } else {
+                        eprintln!("{message}");
+                    }
+                },
+            );
         }
     }
 
@@ -800,17 +825,17 @@ impl OutlinePane {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|pane, _, _, _| {
+                cx.listener(|pane, _, _, cx| {
                     if pane.resize.take().is_some() {
-                        pane.finish_outline_resize();
+                        pane.finish_outline_resize(cx);
                     }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|pane, _, _, _| {
+                cx.listener(|pane, _, _, cx| {
                     if pane.resize.take().is_some() {
-                        pane.finish_outline_resize();
+                        pane.finish_outline_resize(cx);
                     }
                 }),
             )
@@ -822,7 +847,7 @@ impl OutlinePane {
                 };
                 let height = pane.scroll.bounds().size.height;
                 pane.resize_outline(height + delta, cx);
-                pane.finish_outline_resize();
+                pane.finish_outline_resize(cx);
                 cx.stop_propagation();
             }))
     }
@@ -1017,6 +1042,8 @@ fn read_height(path: &Path) -> Option<Pixels> {
 }
 
 fn write_height(path: &Path, height: Pixels) -> std::io::Result<()> {
+    // Outline height is a non-critical UI preference: atomic temp-file +
+    // persist rename, without `fsync`.
     let directory = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1025,7 +1052,6 @@ fn write_height(path: &Path, height: Pixels) -> std::io::Result<()> {
     let mut stage = tempfile::NamedTempFile::new_in(directory)?;
     writeln!(stage, "{}", f32::from(height))?;
     stage.flush()?;
-    stage.as_file().sync_all()?;
     stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 

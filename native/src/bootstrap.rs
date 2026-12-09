@@ -40,11 +40,12 @@ pub(crate) fn quit_when_last_window_closes(cx: &mut App, instance: instance::Ins
 }
 
 pub(crate) fn save_window_maximized(profile: &Profile, maximized: bool) -> io::Result<()> {
+    // Window maximized state is a non-critical UI preference: atomic
+    // temp-file + persist rename, without `fsync`.
     let path = profile.window_maximized_file();
     if maximized {
         fs::create_dir_all(profile.dir())?;
         let stage = tempfile::NamedTempFile::new_in(profile.dir())?;
-        stage.as_file().sync_all()?;
         stage
             .persist(&path)
             .map(|_| ())

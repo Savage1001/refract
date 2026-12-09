@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -75,6 +75,8 @@ impl PaneVisibility {
     }
 
     pub fn save(self, path: &Path) -> io::Result<()> {
+        // Pane visibility is a non-critical UI preference: atomic
+        // temp-file + persist rename, without `fsync`.
         let root = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -82,7 +84,7 @@ impl PaneVisibility {
         fs::create_dir_all(root)?;
         let mut stage = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(stage.as_file_mut(), &self)?;
-        stage.as_file().sync_all()?;
+        stage.as_file_mut().flush()?;
         stage.persist(path).map(|_| ()).map_err(|error| error.error)
     }
 }

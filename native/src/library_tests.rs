@@ -23,6 +23,52 @@ fn restores_the_window_state_saved_at_exit() {
 }
 
 #[gpui::test]
+fn rapid_preference_writes_serialize_and_persist_the_latest(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    // Back-to-back preference writes must not race or land out of order:
+    // the serialized background writer persists only the latest value.
+    cx.update(|_, app| {
+        library.update(app, |view, cx| {
+            view.set_library_grid(true, cx);
+            view.set_library_grid(false, cx);
+            view.set_library_grid(true, cx);
+        });
+    });
+    cx.run_until_parked();
+    let path = Profile::new(profile.path()).library_preferences_file();
+    let preferences = refract_native::project_catalog::LibraryPreferences::read(&path);
+    assert!(preferences.grid, "latest queued grid choice must persist");
+    // Later writes serialize after earlier ones: each lands in order.
+    cx.update(|_, app| {
+        library.update(app, |view, cx| view.set_library_grid(false, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !refract_native::project_catalog::LibraryPreferences::read(&path).grid,
+        "second serialized write must overwrite the first"
+    );
+    cx.update(|_, app| {
+        library.update(app, |view, cx| view.set_library_grid(true, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        refract_native::project_catalog::LibraryPreferences::read(&path).grid,
+        "third serialized write must overwrite the second"
+    );
+    cx.update(|_, app| assert!(library.read(app).pending_persistence_errors.is_empty()));
+}
+
+#[gpui::test]
 fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
