@@ -260,6 +260,24 @@ impl ReplyState {
         RefreshAction::Start
     }
 
+    /// Points this state at the conversation's current pending-parse
+    /// counter. `show_history` allocates a fresh counter per shown
+    /// conversation, but keyed-state reuse can hand back this entity
+    /// (same conversation scope and index) with the old counter still
+    /// installed; an in-flight parse's count transfers to the new
+    /// counter so the pane's scroll anchor keeps waiting for it.
+    fn adopt_pending_parses(&mut self, pending_parses: Rc<Cell<usize>>) {
+        if Rc::ptr_eq(&self.pending_parses, &pending_parses) {
+            return;
+        }
+        if self.parse_generation != 0 {
+            self.pending_parses
+                .set(self.pending_parses.get().saturating_sub(1));
+            pending_parses.set(pending_parses.get() + 1);
+        }
+        self.pending_parses = pending_parses;
+    }
+
     /// Starts the one background parse of the desired text. Markdown and
     /// KaTeX work runs on `cx.background_executor()`; the displayed parts
     /// are untouched until it lands. The snapshot carries the committed
@@ -396,6 +414,7 @@ impl RenderOnce for AssistantReply {
             |_, _| ReplyState::empty(self.palette.text, self.pending_parses.clone()),
         );
         state.update(cx, |state, cx| {
+            state.adopt_pending_parses(self.pending_parses.clone());
             let now = cx.background_executor().now();
             // Never parse here: `refresh` only records the desired text
             // and starts (or throttles) a background parse. Until it lands
@@ -842,8 +861,8 @@ fn stable_block_boundary(text: &str) -> Option<usize> {
         prev_terminator = chunk.len() - line.len();
     }
     match pending {
-        Some((split, _, _)) => Some(split),
-        None => last,
+        Some((split, false, false)) => Some(split),
+        _ => last,
     }
 }
 
@@ -1658,6 +1677,80 @@ mod tests {
             base = step;
             committed = parsed.committed;
         }
+    }
+
+    #[test]
+    fn incremental_parse_does_not_commit_trailing_list_or_quote_at_eof() {
+        // A chunk ending on a blank line right after a list item or a
+        // blockquote paragraph must not commit that block: the next
+        // chunk may continue the same loose list / multi-paragraph
+        // blockquote, and committing would permanently split it.
+        let intro = "Intro $a_eof^2$.";
+        for steps in [
+            [
+                "Intro $a_eof^2$.\n\n- First $b_eof$\n\n",
+                "Intro $a_eof^2$.\n\n- First $b_eof$\n\n- Second $c_eof$",
+            ],
+            [
+                "Intro $a_eof^2$.\n\n> Quote $b_eof$.\n\n",
+                "Intro $a_eof^2$.\n\n> Quote $b_eof$.\n\n> More $c_eof$.",
+            ],
+        ] {
+            let mut base = "";
+            let mut committed = CommittedReply::empty(0x27272a);
+            for (index, step) in steps.iter().enumerate() {
+                let parsed = parse_reply(step, 0x27272a, base, &committed);
+                let expected = reply_parts(step, 0x27272a);
+                assert_eq!(
+                    part_shape_signatures(&parsed.parts),
+                    part_shape_signatures(&expected),
+                    "eof-block step diverged: {step:?}"
+                );
+                if index == 0 {
+                    assert!(
+                        parsed.committed.prefix_len <= intro.len(),
+                        "trailing list/quote block must not be committed at eof: {:?}",
+                        &step[..parsed.committed.prefix_len.min(step.len())]
+                    );
+                }
+                base = step;
+                committed = parsed.committed;
+            }
+        }
+    }
+
+    #[test]
+    fn adopting_a_new_pending_parse_counter_transfers_the_in_flight_count() {
+        let mut state = ReplyState::new("First $x_counter^2$.".into(), 0x27272a);
+        let old = Rc::new(Cell::new(1));
+        state.pending_parses = old.clone();
+        state.parse_generation = 7;
+
+        // A reused entity (same scope/index, fresh counter from
+        // `show_history`) adopts the new counter and transfers its
+        // in-flight parse, so the pane's anchor keeps waiting.
+        let new = Rc::new(Cell::new(0));
+        state.adopt_pending_parses(new.clone());
+        assert!(Rc::ptr_eq(&state.pending_parses, &new));
+        assert_eq!(old.get(), 0);
+        assert_eq!(new.get(), 1);
+
+        // With nothing in flight only the pointer moves.
+        state.parse_generation = 0;
+        let newer = Rc::new(Cell::new(0));
+        state.adopt_pending_parses(newer.clone());
+        assert!(Rc::ptr_eq(&state.pending_parses, &newer));
+        assert_eq!(
+            new.get(),
+            1,
+            "finished parse stays counted on its old counter"
+        );
+        assert_eq!(newer.get(), 0);
+
+        // Adopting the already-current counter is a no-op.
+        state.parse_generation = 3;
+        state.adopt_pending_parses(newer.clone());
+        assert_eq!(newer.get(), 0);
     }
 
     #[test]
