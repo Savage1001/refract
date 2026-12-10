@@ -2150,6 +2150,10 @@ impl Library {
                             );
                             return;
                         }
+                        // The deferred exit proceeds now (it bypasses the
+                        // immediate-path discard below): stop the warm
+                        // process tree before closing/restarting.
+                        library.discard_warm_assistant();
                         match exit {
                             Navigation::CloseWindow => window.remove_window(),
                             Navigation::RestartForUpdate => {
