@@ -362,12 +362,12 @@ impl Library {
             // whole scan.
             let existing = Arc::new(existing);
             let worker_count = thumbnail_worker_count(queue_projects.len());
-            let queue = Arc::new(Mutex::new(queue_projects.into_iter()));
+            let queue = Arc::new(Mutex::new(queue_projects.into_iter().enumerate()));
             let (send, receive) = async_channel::bounded(THUMBNAIL_CHANNEL_CAPACITY);
             // Produced-thumbnail cap (`MAX_ENTRIES`), distinct from the
-            // cancellation guard: hitting it stops the workers and the
-            // drain, but the scan still counts as completed, so the
-            // cache save and `finish_scan` below still run.
+            // cancellation guard, applied in queue order below: hitting
+            // it stops the workers, but the scan still counts as
+            // completed, so the cache save and `finish_scan` still run.
             let limit_reached = Arc::new(AtomicBool::new(false));
             let mut workers = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
@@ -382,35 +382,47 @@ impl Library {
             }
             drop(send);
             let mut scanned: HashMap<String, Thumbnail> = HashMap::new();
+            // Outcomes are admitted through a contiguous frontier from
+            // queue sequence 0, so the cap selects the first
+            // MAX_ENTRIES successful results in queue order — a fast
+            // cached thumbnail from deep in the queue cannot take the
+            // last slot from a slower rendered card ahead of it. Every
+            // popped sequence reports exactly once (workers send an
+            // outcome for failures too), so the frontier never stalls
+            // on a missing sequence; it releases in batches as the
+            // frontier advances, keeping the streaming merge.
+            let mut pending: HashMap<usize, Option<(String, Thumbnail)>> = HashMap::new();
+            let mut next_seq = 0usize;
             while let Ok(first) = receive.recv().await {
-                if guard.load(Ordering::Relaxed) || limit_reached.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut batch = vec![first];
-                batch.extend((0..THUMBNAIL_BATCH_SIZE - 1).map_while(|_| receive.try_recv().ok()));
-                // The cap bounds thumbnails produced, not the queue: a
-                // batch that reaches it is truncated, the flag stops the
-                // workers, and the scan still completes (save + finish).
-                batch.truncate(MAX_ENTRIES - scanned.len());
-                for (id, thumbnail) in &batch {
-                    scanned.insert(id.clone(), thumbnail.clone());
-                }
-                if scanned.len() >= MAX_ENTRIES {
-                    limit_reached.store(true, Ordering::Relaxed);
-                }
-                if library
-                    .update_in(cx, |library, window, cx| {
-                        if library.thumbnails.is_current_scan(&guard) {
-                            library.thumbnails.merge_entries(batch);
-                            library.thumbnails.release_replaced(window);
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
+                pending.insert(first.0, first.1);
+                for message in (0..THUMBNAIL_BATCH_SIZE - 1).map_while(|_| receive.try_recv().ok())
                 {
-                    break;
+                    pending.insert(message.0, message.1);
                 }
-                if guard.load(Ordering::Relaxed) || limit_reached.load(Ordering::Relaxed) {
+                let mut batch: Vec<(String, Thumbnail)> = Vec::new();
+                while let Some(outcome) = pending.remove(&next_seq) {
+                    next_seq += 1;
+                    if let Some((id, thumbnail)) = outcome
+                        && scanned.len() < MAX_ENTRIES
+                    {
+                        scanned.insert(id.clone(), thumbnail.clone());
+                        batch.push((id, thumbnail));
+                    }
+                    if scanned.len() >= MAX_ENTRIES {
+                        limit_reached.store(true, Ordering::Relaxed);
+                    }
+                }
+                if !batch.is_empty()
+                    && library
+                        .update_in(cx, |library, window, cx| {
+                            if library.thumbnails.is_current_scan(&guard) {
+                                library.thumbnails.merge_entries(batch);
+                                library.thumbnails.release_replaced(window);
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                {
                     break;
                 }
             }
@@ -422,24 +434,20 @@ impl Library {
                 worker.await;
             }
             // Persist the split cache only once the scan completed without
-            // cancellation. The decision compares against a snapshot of
-            // the persisted baseline (not the live entries, which may
-            // hold a cancelled scan's partial merges that never reached
-            // disk); the commit itself re-reads the baseline under the
-            // save lock, rechecks cancellation before writing, and
-            // advances the baseline in the same operation, so even a
-            // save that finishes after this task is dropped (cancellation
-            // mid-save) leaves disk and baseline in agreement. A scan
-            // cancelled before the save keeps its partial merges and the
+            // cancellation. The commit takes no pre-lock snapshot
+            // decision: inside the save lock it re-reads the persisted
+            // baseline (not the live entries, which may hold a cancelled
+            // scan's partial merges that never reached disk), decides
+            // save-or-skip against that current baseline, and advances
+            // it in the same operation, so even a save that finishes
+            // after this task is dropped (cancellation mid-save) leaves
+            // disk and baseline in agreement, and a newer scan queued
+            // behind an older cancelled scan's commit re-decides against
+            // the baseline that commit leaves. A scan cancelled before
+            // the save keeps its partial merges and the
             // pending-migration flag for the next refresh.
-            let baseline = persisted
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
             let mut saved = false;
-            if !guard.load(Ordering::Relaxed)
-                && should_save_cache(migrated_from_legacy, &baseline, &scanned)
-            {
+            if !guard.load(Ordering::Relaxed) {
                 let persisted = Arc::clone(&persisted);
                 let save_lock = Arc::clone(&save_lock);
                 let entries = scanned.clone();
@@ -528,11 +536,16 @@ fn thumbnail_worker_count(queue_len: usize) -> usize {
     }
 }
 
+/// One worker's outcome for a queued project: its queue sequence plus
+/// the thumbnail it produced, if any. Every popped sequence is reported
+/// exactly once so the collector can admit results in queue order.
+type ThumbnailOutcome = (usize, Option<(String, Thumbnail)>);
+
 async fn thumbnail_worker(
-    queue: Arc<Mutex<std::vec::IntoIter<Project>>>,
+    queue: Arc<Mutex<std::iter::Enumerate<std::vec::IntoIter<Project>>>>,
     root: PathBuf,
     existing: Arc<HashMap<String, Thumbnail>>,
-    send: async_channel::Sender<(String, Thumbnail)>,
+    send: async_channel::Sender<ThumbnailOutcome>,
     cancelled: Arc<AtomicBool>,
     limit_reached: Arc<AtomicBool>,
 ) {
@@ -543,62 +556,59 @@ async fn thumbnail_worker(
         {
             break;
         }
-        let Some(item) = next_thumbnail(
-            &queue,
-            &root,
-            &existing,
-            &cancelled,
-            &limit_reached,
-            &load_thumbnail,
-        ) else {
+        let Some((seq, project)) = next_project(&queue, &cancelled, &limit_reached) else {
             break;
         };
-        if send.send(item).await.is_err() {
+        let outcome =
+            load_queued_thumbnail(&root, &project, &existing, &cancelled, &load_thumbnail)
+                .map(|thumbnail| (project.id.clone(), thumbnail));
+        if send.send((seq, outcome)).await.is_err() {
             break;
         }
     }
 }
 
-/// Pull the next queued project that yields a thumbnail. Returns `None`
+/// Pop the next queued project with its queue sequence. Returns `None`
 /// when the queue is exhausted, the scan was cancelled, or the produced
-/// thumbnail cap was reached; projects without a usable thumbnail are
-/// skipped. Both stop flags are checked before every pop so all workers
-/// stop promptly (a rasterize already in flight still finishes, then
-/// its result is dropped when the closed result channel rejects it).
-fn next_thumbnail<F>(
-    queue: &Mutex<std::vec::IntoIter<Project>>,
-    root: &Path,
-    existing: &HashMap<String, Thumbnail>,
+/// thumbnail cap was reached. Both stop flags are checked before every
+/// pop so all workers stop promptly (a rasterize already in flight
+/// still finishes and reports its outcome, then the worker exits).
+fn next_project(
+    queue: &Mutex<std::iter::Enumerate<std::vec::IntoIter<Project>>>,
     cancelled: &AtomicBool,
     limit_reached: &AtomicBool,
+) -> Option<(usize, Project)> {
+    if cancelled.load(Ordering::Relaxed) || limit_reached.load(Ordering::Relaxed) {
+        return None;
+    }
+    queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .next()
+}
+
+/// Load one queued project's thumbnail, falling back to its cached entry
+/// when the load fails (matching the pre-pool sequential scan).
+fn load_queued_thumbnail<F>(
+    root: &Path,
+    project: &Project,
+    existing: &HashMap<String, Thumbnail>,
+    cancelled: &AtomicBool,
     load: &F,
-) -> Option<(String, Thumbnail)>
+) -> Option<Thumbnail>
 where
     F: Fn(&Path, &Project, Option<&Thumbnail>, &AtomicBool) -> io::Result<Option<Thumbnail>>,
 {
-    loop {
-        if cancelled.load(Ordering::Relaxed) || limit_reached.load(Ordering::Relaxed) {
-            return None;
-        }
-        let project = queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .next()?;
-        let cached = existing.get(&project.id);
-        if let Some(thumbnail) =
-            load(root, &project, cached, cancelled).unwrap_or_else(|_| cached.cloned())
-        {
-            return Some((project.id, thumbnail));
-        }
-    }
+    let cached = existing.get(&project.id);
+    load(root, project, cached, cancelled).unwrap_or_else(|_| cached.cloned())
 }
 
 /// Synchronous worker-pool scan for the tests (which have no GPUI
 /// executor to drive the async workers deterministically). Production
 /// refresh uses `thumbnail_worker` on the background executor and
 /// streams the same per-project results to the UI; both drivers share
-/// `next_thumbnail` and its cancellation checks, differing only in the
-/// result transport.
+/// `next_project`/`load_queued_thumbnail`, the stop flags, and
+/// queue-order cap admission, differing only in the result transport.
 #[cfg(all(test, feature = "ui-tests"))]
 fn load_project_thumbnails(
     root: &Path,
@@ -621,11 +631,13 @@ where
     F: Fn(&Path, &Project, Option<&Thumbnail>, &AtomicBool) -> io::Result<Option<Thumbnail>> + Sync,
 {
     let worker_count = thumbnail_worker_count(projects.len());
-    let queue = Mutex::new(projects.into_iter());
+    let queue = Mutex::new(projects.into_iter().enumerate());
     let (send, receive) = std::sync::mpsc::sync_channel(THUMBNAIL_CHANNEL_CAPACITY);
-    // Produced-thumbnail cap, distinct from cancellation: workers stop
-    // popping once the collector holds MAX_ENTRIES thumbnails, however
-    // many projects the (untruncated) queue still contains.
+    // Produced-thumbnail cap, distinct from cancellation, applied in
+    // queue order: outcomes are admitted only through a contiguous
+    // frontier from sequence 0, so a fast late arrival cannot take a
+    // slot from a slower earlier project. Workers stop popping once
+    // the frontier admits MAX_ENTRIES thumbnails.
     let limit_reached = Arc::new(AtomicBool::new(false));
     let mut entries = HashMap::new();
     std::thread::scope(|scope| {
@@ -635,24 +647,32 @@ where
             let load = &load;
             let limit_reached = Arc::clone(&limit_reached);
             scope.spawn(move || {
-                while let Some(item) =
-                    next_thumbnail(queue, root, existing, cancelled, &limit_reached, load)
-                {
-                    if send.send(item).is_err() {
+                while let Some((seq, project)) = next_project(queue, cancelled, &limit_reached) {
+                    let outcome = load_queued_thumbnail(root, &project, existing, cancelled, load)
+                        .map(|thumbnail| (project.id.clone(), thumbnail));
+                    if send.send((seq, outcome)).is_err() {
                         break;
                     }
                 }
             });
         }
         drop(send);
-        while let Ok((id, thumbnail)) = receive.recv() {
-            if entries.len() < MAX_ENTRIES {
-                entries.insert(id, thumbnail);
+        let mut pending: HashMap<usize, Option<(String, Thumbnail)>> = HashMap::new();
+        let mut next_seq = 0usize;
+        while let Ok((seq, outcome)) = receive.recv() {
+            pending.insert(seq, outcome);
+            while let Some(outcome) = pending.remove(&next_seq) {
+                next_seq += 1;
+                if let Some((id, thumbnail)) = outcome
+                    && entries.len() < MAX_ENTRIES
+                {
+                    entries.insert(id, thumbnail);
+                }
+                if entries.len() >= MAX_ENTRIES {
+                    limit_reached.store(true, Ordering::Relaxed);
+                }
             }
             if entries.len() >= MAX_ENTRIES {
-                limit_reached.store(true, Ordering::Relaxed);
-            }
-            if cancelled.load(Ordering::Relaxed) || entries.len() >= MAX_ENTRIES {
                 break;
             }
         }
@@ -974,7 +994,12 @@ fn should_save_cache(
 /// while queued on it) bails before writing; a scan cancelled mid-write
 /// still finishes the write and the baseline commit together, so the
 /// disk and the baseline can never diverge the way a dropped UI task
-/// recording success afterwards could leave them.
+/// recording success afterwards could leave them. The save-or-skip
+/// decision is made here, after acquiring the lock and re-reading the
+/// baseline: an older cancelled scan may still be committing newer
+/// thumbnails when this scan finishes, and a decision taken against a
+/// pre-lock snapshot could skip the save this scan needs, leaving the
+/// older scan's commit as the last write.
 #[allow(clippy::too_many_arguments)]
 fn commit_thumbnails_cache(
     persisted: &Arc<Mutex<HashMap<String, Arc<ThumbnailRecord>>>>,
@@ -996,6 +1021,9 @@ fn commit_thumbnails_cache(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    if !should_save_cache(rewrite_pngs, &previous, entries) {
+        return false;
+    }
     if save_cache(
         cache_dir,
         legacy_path,
@@ -1787,6 +1815,168 @@ mod tests {
         );
     }
 
+    /// The cap selects the first `MAX_ENTRIES` successful results in
+    /// queue order, not completion order: the first queued project's
+    /// loader blocks until the last queued project's loader has run, so
+    /// every later project finishes first. The delayed head must still
+    /// be admitted, and the fast tail must not take its slot.
+    #[test]
+    fn produced_cap_applies_in_queue_order_not_completion_order() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects_dir = profile.path().join("projects");
+        let projects: Vec<Project> = (0..MAX_ENTRIES + 10)
+            .map(|index| create_project(&projects_dir, &format!("Project {index}")).unwrap())
+            .collect();
+        let first_id = projects.first().unwrap().id.clone();
+        let last_id = projects.last().unwrap().id.clone();
+        let first_id_run = first_id.clone();
+        let last_id_run = last_id.clone();
+        let released = Arc::new(AtomicBool::new(false));
+        let releasing = Arc::clone(&released);
+        let scanned = load_project_thumbnails_with(
+            &projects_dir,
+            projects.clone(),
+            &HashMap::new(),
+            &AtomicBool::new(false),
+            move |_, project, _, _| {
+                if project.id == last_id_run {
+                    releasing.store(true, Ordering::Relaxed);
+                }
+                if project.id == first_id_run {
+                    // Bounded spin: a broken pool fails the asserts below
+                    // instead of hanging the suite.
+                    for _ in 0..100_000_000 {
+                        if released.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+                Ok(Some(fake_thumbnail(project)))
+            },
+        );
+        assert_eq!(scanned.len(), MAX_ENTRIES);
+        assert!(
+            scanned.contains_key(&first_id),
+            "delayed queue head was capped out"
+        );
+        assert!(scanned.contains_key(&projects[MAX_ENTRIES - 1].id));
+        assert!(!scanned.contains_key(&projects[MAX_ENTRIES].id));
+        assert!(!scanned.contains_key(&last_id));
+    }
+
+    /// The save-or-skip decision happens inside the save lock against
+    /// the then-current baseline: while an older scan's commit holds
+    /// the lock and lands newer thumbnails (B) on disk, a queued commit
+    /// whose scan reproduced the old baseline (A) must not skip — its
+    /// re-read sees baseline B, so it saves A last, leaving disk and
+    /// baseline describing A.
+    #[test]
+    fn commit_redecides_against_baseline_after_save_lock() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects_dir = profile.path().join("projects");
+        let project = create_project(&projects_dir, "Interleave").unwrap();
+        let legacy_path = profile.path().join(".refract-native-thumbnails.json");
+        let cache_dir = cache_dir_for(&legacy_path);
+        let make_entries = |pixel: [u8; 4], digest: u8| {
+            let png = encode_thumbnail_png(&pixel, 1, 1, false).unwrap();
+            let thumbnail = Thumbnail {
+                record: Arc::new(ThumbnailRecord {
+                    id: project.id.clone(),
+                    digest: [digest; 32],
+                    mtime_secs: 1,
+                    mtime_nanos: 0,
+                    byte_len: 1,
+                    png_digest: *blake3::hash(&png).as_bytes(),
+                }),
+                image: asset_image::frame_image(image::RgbaImage::new(1, 1)),
+                png: Arc::from(png),
+            };
+            HashMap::from([(project.id.clone(), thumbnail)])
+        };
+        let entries_a = make_entries([255, 0, 0, 255], 3);
+        let entries_b = make_entries([0, 0, 255, 255], 9);
+
+        let thumbnails = ProjectThumbnails::default();
+        assert!(commit_thumbnails_cache(
+            &thumbnails.persisted,
+            &thumbnails.save_lock,
+            &cache_dir,
+            &legacy_path,
+            std::slice::from_ref(&project),
+            false,
+            &entries_a,
+            &AtomicBool::new(false),
+        ));
+
+        // Hold the save lock as the older scan's in-progress commit
+        // would, then queue this scan's commit of A behind it.
+        let save_guard = thumbnails
+            .save_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let started = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&started);
+        let queued = std::thread::spawn({
+            let persisted = Arc::clone(&thumbnails.persisted);
+            let save_lock = Arc::clone(&thumbnails.save_lock);
+            let cache_dir = cache_dir.clone();
+            let legacy_path = legacy_path.clone();
+            let project = project.clone();
+            let entries_a = entries_a.clone();
+            move || {
+                started_flag.store(true, Ordering::Relaxed);
+                commit_thumbnails_cache(
+                    &persisted,
+                    &save_lock,
+                    &cache_dir,
+                    &legacy_path,
+                    std::slice::from_ref(&project),
+                    false,
+                    &entries_a,
+                    &AtomicBool::new(false),
+                )
+            }
+        });
+        for _ in 0..100_000_000 {
+            if started.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        // The older commit lands B while the queued commit waits.
+        save_cache(
+            &cache_dir,
+            &legacy_path,
+            std::slice::from_ref(&project),
+            false,
+            &persisted_records(&entries_a),
+            &entries_b,
+        )
+        .unwrap();
+        *thumbnails
+            .persisted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = persisted_records(&entries_b);
+        drop(save_guard);
+
+        assert!(
+            queued.join().unwrap(),
+            "queued commit skipped its needed save"
+        );
+        let (reloaded, _) = load_cache(&cache_dir, &legacy_path);
+        assert_eq!(
+            reloaded[&project.id].record.as_ref(),
+            entries_a[&project.id].record.as_ref(),
+            "the queued scan's commit must be the last write"
+        );
+        let baseline = thumbnails.persisted.lock().unwrap().clone();
+        assert_eq!(
+            baseline[&project.id].as_ref(),
+            entries_a[&project.id].record.as_ref()
+        );
+    }
+
     #[test]
     fn thumbnail_worker_count_stays_bounded() {
         assert_eq!(thumbnail_worker_count(0), 0);
@@ -1937,18 +2127,16 @@ mod tests {
             |_, project, _, _| Ok(Some(fake_thumbnail(project))),
         );
         assert_eq!(scanned.len(), all_projects.len());
-        let baseline = thumbnails.persisted.lock().unwrap().clone();
-        let saved = should_save_cache(thumbnails.migrated_from_legacy, &baseline, &scanned)
-            && commit_thumbnails_cache(
-                &thumbnails.persisted,
-                &thumbnails.save_lock,
-                &cache_dir,
-                &legacy_path,
-                &all_projects,
-                thumbnails.migrated_from_legacy,
-                &scanned,
-                &AtomicBool::new(false),
-            );
+        let saved = commit_thumbnails_cache(
+            &thumbnails.persisted,
+            &thumbnails.save_lock,
+            &cache_dir,
+            &legacy_path,
+            &all_projects,
+            thumbnails.migrated_from_legacy,
+            &scanned,
+            &AtomicBool::new(false),
+        );
         assert!(saved);
         // The commit advanced the baseline itself, before finish_scan
         // records success on the UI task: a save that finishes after
