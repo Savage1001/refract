@@ -71,11 +71,13 @@ pub(super) struct ConversationPane {
     /// histories without a prompt scroll to the end explicitly.
     message_list: ListState,
     /// Pending scroll anchor to the latest prompt: `(message index,
-    /// painted)`. The anchor stays set through the first application
-    /// and one subsequent painted frame, because assistant replies now
-    /// parse in the background — the first paint can measure heights
-    /// from still-empty reply parts, and the anchor must re-apply once
-    /// the landed parse grows them.
+    /// painted)` where `painted` marks that a post-`scroll_to` list
+    /// paint has completed (so `AssistantReply::render` has run and
+    /// incremented `reply_parses` for any async parse). The anchor
+    /// stays set through the initial `scroll_to`, flips to painted on
+    /// that first paint, and is only consumed on a subsequent frame
+    /// once `reply_parses` reaches zero — so it measures final reply
+    /// heights instead of 0px placeholders.
     prompt_anchor: Rc<Cell<Option<(usize, bool)>>>,
     /// Assistant reply parses currently in flight for this conversation
     /// (see `markdown::assistant_reply`); the prompt anchor waits for
@@ -621,25 +623,31 @@ impl ConversationPane {
     }
 
     /// Place the anchored item at the top of the list (the list's top
-    /// padding supplies the gap above it) and consume the anchor. This
-    /// replaces the old prepaint pass that nudged a `ScrollHandle`
-    /// offset until the prompt sat 12px from the viewport top.
+    /// padding supplies the gap above it). Two-phase, so the anchor is
+    /// never consumed before the first paint has had its chance to
+    /// start async reply parses:
+    ///
+    /// - Unpainted (`painted == false`): `scroll_to` the item so the
+    ///   first paint mounts it (starting any parses) and keep the
+    ///   anchor set; the history div's prepaint hook flips it to
+    ///   painted once that paint completes.
+    /// - Painted with parses still in flight: defer without consuming
+    ///   or re-scrolling; the anchor retries on later frames.
+    /// - Painted with no parses in flight: consume the anchor and
+    ///   re-apply `scroll_to` against final reply heights.
+    ///
+    /// Returning true for a pending anchor keeps callers from falling
+    /// back to scroll-to-end while it is merely deferred/unpainted.
     fn apply_prompt_anchor(&self) -> bool {
-        let Some((index, _)) = self.prompt_anchor.get() else {
+        let Some((index, painted)) = self.prompt_anchor.get() else {
             return false;
         };
-        // Async reply parses (PR #351's background markdown pipeline;
-        // always zero with synchronous parsing) must land first:
-        // consuming the anchor now would measure the trailing reply at
-        // its 0px placeholder height and never re-anchor once the real
-        // height arrives. Deferred anchors stay set and retry on the
-        // next render (Render requests another frame while deferred).
-        // Returning true keeps callers from falling back to
-        // scroll-to-end while the anchor is merely deferred.
-        if self.reply_parses.get() != 0 {
+        if painted && self.reply_parses.get() != 0 {
             return true;
         }
-        self.prompt_anchor.set(None);
+        if painted {
+            self.prompt_anchor.set(None);
+        }
         self.message_list.scroll_to(ListOffset {
             item_ix: index,
             offset_in_item: px(0.),
@@ -2217,8 +2225,9 @@ impl Render for ConversationPane {
             );
         self.sync_message_list();
         if self.prompt_anchor.get().is_some() {
-            // Anchor deferred on in-flight reply parses (see
-            // `apply_prompt_anchor`); keep rendering until they land.
+            // Prompt anchor still pending (unpainted, or deferred on
+            // in-flight reply parses — see `apply_prompt_anchor`);
+            // keep rendering frames coming until it resolves.
             window.request_animation_frame();
         }
         let previews = AttachmentPreviews::new(&self.thumbnails);
@@ -2238,8 +2247,30 @@ impl Render for ConversationPane {
             self.arriving_message.set(None);
             None
         });
+        let anchor_cell = self.prompt_anchor.clone();
+        let anchor_parses = self.reply_parses.clone();
+        let anchor_list = self.message_list.clone();
         let history = div()
-
+            .on_children_prepainted(move |_, window, cx| {
+                match anchor_cell.get() {
+                    // First list paint after the initial scroll_to:
+                    // item renders have run, so any async reply parse
+                    // has incremented `reply_parses` by now.
+                    Some((index, false)) => anchor_cell.set(Some((index, true))),
+                    // A subsequent painted frame with no parses in
+                    // flight: re-apply against final heights, then
+                    // release the anchor.
+                    Some((index, true)) if anchor_parses.get() == 0 => {
+                        anchor_cell.set(None);
+                        anchor_list.scroll_to(ListOffset {
+                            item_ix: index,
+                            offset_in_item: px(0.),
+                        });
+                        window.defer(cx, |window, _| window.refresh());
+                    }
+                    _ => {}
+                }
+            })
             .id("chat-messages")
             .debug_selector(|| "chat-messages".into())
             .when_some(messages_focus.clone(), |messages, focus| {
