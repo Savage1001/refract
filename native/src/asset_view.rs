@@ -322,6 +322,46 @@ mod tests {
             );
         });
 
+        // Closing the tab caches the clean editor; reopening restores the same state.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.close_file(&ProjectFilePath::new("main.tex").unwrap(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_file(ProjectFilePath::new("main.tex").unwrap(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert_eq!(
+                library.read(app).active_editor().unwrap().entity_id(),
+                initial.entity_id()
+            );
+        });
+
+        // A same-length external edit must not restore the cached editor.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.close_file(&ProjectFilePath::new("main.tex").unwrap(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        fs::write(folder.join("main.tex"), "Text sourse\n").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_file(ProjectFilePath::new("main.tex").unwrap(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = library.read(app).active_editor().unwrap();
+            assert_ne!(editor.entity_id(), initial.entity_id());
+            assert_eq!(editor.read(app).value().as_ref(), "Text sourse\n");
+        });
+
         fs::write(folder.join("diagram.svg"), br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="blue"/></svg>"#).unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {

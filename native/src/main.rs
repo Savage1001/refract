@@ -373,7 +373,11 @@ struct FileTab {
 struct EditorDocument {
     state: Entity<EditorState>,
     saved: String,
+    saved_hash: [u8; 32],
+    saved_len: usize,
     save_error: Option<String>,
+    revision: u64,
+    saved_revision: u64,
     _autosave: Subscription,
     _editor_selection: Subscription,
 }
@@ -770,9 +774,15 @@ impl Library {
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         let opened_file = file.clone();
-        let load = cx
-            .background_executor()
-            .spawn(async move { load_file(&path, &project, &opened_file) });
+        let load = cx.background_executor().spawn(async move {
+            load_file(&path, &project, &opened_file).map(|loaded| {
+                let digest = match &loaded {
+                    LoadedFile::Text(source) => Some(editor_views::source_digest(source)),
+                    LoadedFile::Asset(_) => None,
+                };
+                (loaded, digest)
+            })
+        });
         self.preview_task = Some(cx.spawn_in(window, async move |library, cx| {
             let source = load.await;
             let _ = library.update_in(cx, |library, window, cx| {
@@ -783,9 +793,9 @@ impl Library {
                     return;
                 };
                 let source = match source {
-                    Ok(LoadedFile::Text(source)) => Ok(source),
+                    Ok((LoadedFile::Text(source), digest)) => Ok((source, digest)),
                     Err(error) => Err(error),
-                    Ok(LoadedFile::Asset(asset)) => {
+                    Ok((LoadedFile::Asset(asset), _)) => {
                         selection.asset_preview = Some(asset);
                         selection.pending_comment = None;
                         selection.pending_source_jump = None;
@@ -797,10 +807,12 @@ impl Library {
                         return;
                     }
                 };
-                tab.editor = Some(source.map(|source| {
+                tab.editor = Some(source.map(|(source, digest)| {
+                    let (saved_hash, saved_len) =
+                        digest.unwrap_or_else(|| editor_views::source_digest(&source));
                     let state = library
                         .editor_views
-                        .restore(&selection.project.id, &file, &source, cx)
+                        .restore(&selection.project.id, &file, saved_hash, saved_len)
                         .unwrap_or_else(|| {
                             cx.new(|cx| {
                                 let mut state = EditorState::new(window, cx)
@@ -822,7 +834,11 @@ impl Library {
                     EditorDocument {
                         state,
                         saved: source,
+                        saved_hash,
+                        saved_len,
                         save_error: None,
+                        revision: 0,
+                        saved_revision: 0,
                         _autosave: autosave,
                         _editor_selection: editor_selection,
                     }
@@ -888,12 +904,24 @@ impl Library {
                     cx.notify();
                 }
                 if matches!(event, InputEvent::Change) {
+                    library.mark_editor_edited(&file);
                     library.queue_save(&file, false, window, cx);
                     library.sync_find_selection(editor, true, window, cx);
                     library.refresh_outline(editor, window, cx);
                 }
             },
         )
+    }
+
+    fn mark_editor_edited(&mut self, file: &ProjectFilePath) {
+        let document = self
+            .selection
+            .as_mut()
+            .and_then(|selection| selection.tabs.iter_mut().find(|tab| tab.path == *file))
+            .and_then(|tab| tab.editor.as_mut()?.as_mut().ok());
+        if let Some(document) = document {
+            document.revision = document.revision.wrapping_add(1);
+        }
     }
 
     fn close_file(&mut self, file: &ProjectFilePath, window: &mut Window, cx: &mut Context<Self>) {
@@ -1278,7 +1306,7 @@ impl Library {
         if self.busy(WriteLane::SAVE_SNAPSHOT) {
             return;
         }
-        let (project, file, explicit, expected, edited) = loop {
+        let (project, file, explicit, expected, edited, edited_revision) = loop {
             let Some(selection) = &mut self.selection else {
                 self.save_queue.clear();
                 return;
@@ -1296,6 +1324,7 @@ impl Library {
             };
             let edited = document.state.read(cx).value();
             if document.saved == edited.as_ref() {
+                document.saved_revision = document.revision;
                 if explicit && document.save_error.is_none() {
                     self.show_toast("File saved", false, window, cx);
                 }
@@ -1308,12 +1337,16 @@ impl Library {
                 explicit,
                 document.saved.clone(),
                 edited.to_string(),
+                document.revision,
             );
         };
         let path = self.projects_dir.clone();
         let saved_file = file.clone();
         let save = cx.background_executor().spawn(async move {
-            save_source(&path, &project, &saved_file, &expected, &edited).map(|()| edited)
+            save_source(&path, &project, &saved_file, &expected, &edited).map(move |()| {
+                let (hash, len) = editor_views::source_digest(&edited);
+                (edited, hash, len)
+            })
         });
         self.save_task = Some(cx.spawn_in(window, async move |library, cx| {
             let result = save.await;
@@ -1331,7 +1364,12 @@ impl Library {
                         .and_then(|tab| tab.editor.as_mut()?.as_mut().ok())
                     {
                         match result {
-                            Ok(saved) => document.saved = saved,
+                            Ok((saved, hash, len)) => {
+                                document.saved = saved;
+                                document.saved_hash = hash;
+                                document.saved_len = len;
+                                document.saved_revision = edited_revision;
+                            }
                             Err(error) => document.save_error = Some(error.to_string()),
                         }
                     }
