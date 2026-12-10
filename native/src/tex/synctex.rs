@@ -1047,8 +1047,20 @@ fn source_position(dir: &Path, fields: &HashMap<String, String>) -> io::Result<S
 /// resolve: lexically collapsing `..` first would misresolve
 /// `alias/../file` when `alias` is a symlink to a directory elsewhere.
 /// Only canonical-path equality with the validated file counts; any
-/// resolution failure defers to the CLI.
+/// resolution failure defers to the CLI. On Windows any `..` component
+/// defers immediately, because Win32 normalization collapses it before
+/// following the symlink.
 fn recorded_input_matches(dir: &Path, recorded: &str, file: &str) -> bool {
+    // Win32 path normalization collapses `..` lexically before following
+    // symlinks, so canonicalization there cannot be trusted to resolve
+    // `alias/../file` physically; defer those inputs to the CLI outright.
+    #[cfg(windows)]
+    if Path::new(recorded)
+        .components()
+        .any(|component| component == std::path::Component::ParentDir)
+    {
+        return false;
+    }
     let expected = recorder_path(dir, file);
     let resolved = if Path::new(recorded).is_absolute() {
         PathBuf::from(recorded)
@@ -1632,6 +1644,14 @@ Post scriptum:
         fs::create_dir_all(&external).unwrap();
         fs::create_dir_all(profile.path().join("sections")).unwrap();
         fs::write(profile.path().join("sections/example.tex"), "Outside").unwrap();
+        // Rejected even before the symlink exists: on Windows the `..`
+        // component defers outright, elsewhere resolution of the missing
+        // alias fails instead of comparing equal to the project file.
+        assert!(!recorded_input_matches(
+            &dir,
+            "alias/../sections/example.tex",
+            "sections/example.tex"
+        ));
         if symlink_dir(&external, &dir.join("alias")).is_err() {
             return;
         }
