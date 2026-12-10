@@ -455,7 +455,7 @@ enum RestoreKind {
 }
 
 impl Library {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ui-tests"))]
     fn new(projects_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new_view(
             projects_dir,
