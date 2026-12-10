@@ -987,6 +987,10 @@ impl Library {
                 });
             window.focus(focus, cx);
         }
+        // Closing can be the moment a no-write debounced save drains
+        // (edits undone back to the saved text): nothing else resumes
+        // the build that those edits invalidated, so kick it here.
+        self.start_queued_build(window, cx);
         cx.notify();
     }
 
@@ -1324,6 +1328,9 @@ impl Library {
             cx.spawn_in(window, async move |library, cx| {
                 let _ = library.update_in(cx, |library, window, cx| {
                     library.resume_navigation(window, cx);
+                    if library.save_task.is_none() && library.save_queue.is_empty() {
+                        cx.notify();
+                    }
                 });
             })
             .detach();

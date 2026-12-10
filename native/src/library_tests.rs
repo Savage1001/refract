@@ -1444,6 +1444,47 @@ fn debounced_autosave_coalesces_bursts_and_flushes_on_save_compile_and_close(
         assert!(selection.tabs.is_empty());
         assert!(selection.file.is_none());
     });
+
+    // Closing a tab whose debounced save drains without a write (edits
+    // undone back to the saved text) must still resume the queued build.
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.open_file(ProjectFilePath::new("main.tex").unwrap(), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let editor = library.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| {
+            editor.set_cursor_position(gpui_component::input::Position::new(0, 13), window, cx);
+            editor.focus(window, cx);
+        });
+    });
+    cx.simulate_input("Y");
+    cx.update(|window, app| {
+        let editor = library.read(app).active_editor().unwrap();
+        let cursor = crate::editor_find_view::selected_bytes(&editor, window, app).start;
+        crate::editor_find_view::replace_editor_bytes(&editor, cursor - 1..cursor, "", window, app);
+        library.update(app, |view, cx| {
+            assert!(view.selection.as_ref().unwrap().build.queued);
+            view.request_navigation(
+                Navigation::CloseFile(ProjectFilePath::new("main.tex").unwrap()),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(disk(), "OriginalABCDE\n");
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.save_debounce_timer.is_none());
+        assert!(library.save_queue.is_empty());
+        let selection = library.selection.as_ref().unwrap();
+        assert!(selection.tabs.is_empty());
+        assert!(!selection.build.queued);
+        assert!(selection.build.pdf().is_some());
+    });
 }
 
 #[cfg(all(test, feature = "ui-tests"))]
