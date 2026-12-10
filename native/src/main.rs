@@ -989,8 +989,12 @@ impl Library {
         }
         // Closing can be the moment a no-write debounced save drains
         // (edits undone back to the saved text): nothing else resumes
-        // the build that those edits invalidated, so kick it here.
-        self.start_queued_build(window, cx);
+        // the build that those edits invalidated, so kick it here — but
+        // only once navigation drains, lest a queued navigation have to
+        // wait for (or cancel) a build it outranks.
+        if !self.has_pending_navigation() {
+            self.start_queued_build(window, cx);
+        }
         cx.notify();
     }
 
