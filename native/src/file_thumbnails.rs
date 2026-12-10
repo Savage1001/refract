@@ -159,6 +159,7 @@ impl Library {
                             thumbnails.entries.extend(batch);
                             thumbnails.revision = thumbnails.revision.wrapping_add(1);
                             if ready {
+                                selection.notify_file_tree(cx);
                                 cx.notify();
                             }
                         }

@@ -719,7 +719,7 @@ impl Library {
             cx.notify();
             (title_id, refresh_chats)
         });
-        selection.set_tree(tree);
+        selection.set_tree(tree, cx);
         selection.versions = Some(versions);
         selection.project = project;
         selection.build.invalidate(cx);

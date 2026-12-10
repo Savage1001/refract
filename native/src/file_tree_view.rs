@@ -86,15 +86,7 @@ pub(super) struct VisibleTreeRow {
     /// renderer got that from the folder's tracked children handle,
     /// which cannot span flat list siblings.
     pub(super) actions_focus: Option<FocusHandle>,
-}
-
-impl VisibleTreeRow {
-    fn focus_handle(&self) -> Option<FocusHandle> {
-        self.focus
-            .as_ref()
-            .map(|focus| focus.trigger.clone())
-            .or_else(|| self.row_focus.clone())
-    }
+    focus_scope: Option<FocusHandle>,
 }
 
 /// What the flattened rows depend on. A disclosure frame's target is
@@ -151,7 +143,7 @@ pub(super) struct FileTreePane {
     row_focus: RefCell<HashMap<ProjectFilePath, FocusHandle>>,
     /// Stable focus handles for live rows' actions buttons, kept
     /// across reflattens for the same reason.
-    actions_focus: RefCell<HashMap<ProjectFilePath, FocusHandle>>,
+    actions_focus: RefCell<HashMap<ProjectFilePath, (FocusHandle, FocusHandle)>>,
     /// Disclosure motion frame, set by the parent Library render
     /// (which owns the sidebar disclosure timeline) each frame.
     pub(super) motion: RefCell<Option<Rc<DisclosureFrame>>>,
@@ -164,6 +156,13 @@ pub(super) struct FileTreePane {
     /// the next render instead of losing the update forever.
     synced_active_file: RefCell<Option<ProjectFilePath>>,
     synced_drag_active: Cell<bool>,
+    synced_landing_active: Cell<bool>,
+    synced_reorder_active: Cell<bool>,
+    synced_entry_action_focus: RefCell<Option<(ProjectFilePath, FocusHandle)>>,
+    /// Background drop-row height as of the last render, for
+    /// remeasuring it when the viewport (or row heights) change
+    /// the fill height.
+    last_background_height: Cell<Option<Pixels>>,
     /// Viewport size as of the parent's last render (background
     /// item height input; a resize also changes the cached
     /// element's bounds, which busts it on its own).
@@ -188,7 +187,7 @@ impl FileTreePane {
         let scroll_owner = owner.clone();
         list_state.set_scroll_handler(move |_, window, app| {
             let _ = scroll_owner.update(app, |library, cx| {
-                if library.settle_sidebar_disclosure() {
+                if library.settle_sidebar_disclosure(cx) {
                     cx.notify();
                 }
                 library.handle_file_tree_scrolled(window, cx);
@@ -206,6 +205,10 @@ impl FileTreePane {
             motion: RefCell::default(),
             synced_active_file: RefCell::default(),
             synced_drag_active: Cell::new(false),
+            synced_landing_active: Cell::new(false),
+            synced_reorder_active: Cell::new(false),
+            synced_entry_action_focus: RefCell::default(),
+            last_background_height: Cell::new(None),
             prop_viewport: Cell::new((0., 0.)),
             render_count: 0,
             _theme_subscription: Some(theme_subscription),
@@ -228,8 +231,17 @@ impl FileTreePane {
         disclosure_height: Option<Pixels>,
         active_file: Option<&ProjectFilePath>,
         drag_active: bool,
+        landing_active: bool,
+        reorder_active: bool,
+        entry_action_focus: Option<&(ProjectFilePath, FocusHandle)>,
     ) -> bool {
         self.synced_drag_active.get() != drag_active
+            || self.synced_landing_active.get() != landing_active
+            || self.synced_reorder_active.get() != reorder_active
+            || !same_entry_action_focus(
+                &self.synced_entry_action_focus.borrow(),
+                entry_action_focus,
+            )
             || self.synced_active_file.borrow().as_ref() != active_file
             || self.thumbnail_revision != thumbnail_revision
             || self.disclosure_height != disclosure_height
@@ -248,6 +260,14 @@ impl FileTreePane {
             bounds: self.list_state.viewport_bounds(),
             offset: self.list_state.scroll_px_offset_for_scrollbar(),
             max_offset: self.list_state.max_offset_for_scrollbar(),
+        }
+    }
+
+    pub(super) fn reveal_row(&mut self, path: &ProjectFilePath, cx: &mut Context<Self>) {
+        self.sync_rows(cx);
+        if let Some(index) = self.rows.iter().position(|row| row.path == *path) {
+            self.list_state.scroll_to_reveal_item(index);
+            cx.notify();
         }
     }
 
@@ -290,8 +310,11 @@ impl FileTreePane {
 
     fn splice_rows(&mut self, tree_ok: bool) {
         let old_count = self.list_state.item_count();
-        let mut focus_handles: Vec<Option<FocusHandle>> =
-            self.rows.iter().map(VisibleTreeRow::focus_handle).collect();
+        let mut focus_handles: Vec<Option<FocusHandle>> = self
+            .rows
+            .iter()
+            .map(|row| row.focus_scope.clone())
+            .collect();
         if tree_ok {
             focus_handles.push(None);
         }
@@ -420,7 +443,6 @@ impl FileTreePane {
             if thumbnails.len() != self.rows.len() {
                 return;
             }
-            let (old_rows, item_ix, offset) = self.capture_anchor();
             let rows = Rc::make_mut(&mut self.rows);
             let mut changed: Option<(usize, usize)> = None;
             for (index, thumbnail) in thumbnails.into_iter().enumerate() {
@@ -440,21 +462,39 @@ impl FileTreePane {
                 }
             }
             if let Some((start, end)) = changed {
-                let old_len = rows.len();
-                if let Some(target) = &disclosure_target
-                    && let Ok(target_path) = ProjectFilePath::new(target.as_ref())
-                {
-                    reset_disclosure_clips(rows, &target_path);
-                }
+                let clip_range = match &disclosure_target {
+                    Some(target) => match ProjectFilePath::new(target.as_ref()) {
+                        Ok(target_path) => reset_disclosure_clips(rows, &target_path),
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
                 apply_disclosure_clip(rows, frame.as_deref());
-                if rows.len() != old_len {
-                    self.splice_rows(tree_ok);
-                    self.restore_anchor(&old_rows, item_ix, offset);
-                } else {
-                    self.list_state.remeasure_items(start..end + 1);
-                }
+                // A thumbnail height change can move the disclosure
+                // clip boundary for rows outside the changed range;
+                // remeasure the union so their heights refresh too.
+                let (start, end) = match clip_range {
+                    Some((clip_start, clip_end)) => (start.min(clip_start), end.max(clip_end)),
+                    None => (start, end),
+                };
+                self.list_state.remeasure_items(start..end + 1);
             }
         }
+    }
+}
+
+/// FocusHandle has no identity equality outside GPUI, so compare
+/// the Debug form of its id alongside the path.
+fn same_entry_action_focus(
+    a: &Option<(ProjectFilePath, FocusHandle)>,
+    b: Option<&(ProjectFilePath, FocusHandle)>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((path_a, handle_a)), Some((path_b, handle_b))) => {
+            path_a == path_b && format!("{handle_a:?}") == format!("{handle_b:?}")
+        }
+        _ => false,
     }
 }
 
@@ -479,7 +519,7 @@ fn flatten_into(
     selection: &Selection,
     frame: Option<&DisclosureFrame>,
     row_focus: &mut HashMap<ProjectFilePath, FocusHandle>,
-    actions_focus: &mut HashMap<ProjectFilePath, FocusHandle>,
+    actions_focus: &mut HashMap<ProjectFilePath, (FocusHandle, FocusHandle)>,
     cx: &App,
     out: &mut Vec<VisibleTreeRow>,
 ) {
@@ -502,16 +542,19 @@ fn flatten_into(
                 .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(1))
                 .clone()
         });
-        let row_actions_focus = live.then(|| {
-            actions_focus
-                .entry(entry.path.clone())
-                .or_insert_with(|| {
+        let (row_actions_focus, focus_scope) = if live {
+            let (actions, scope) = actions_focus.entry(entry.path.clone()).or_insert_with(|| {
+                (
                     cx.focus_handle()
                         .tab_stop(true)
-                        .tab_index(if is_folder { 2 } else { 1 })
-                })
-                .clone()
-        });
+                        .tab_index(if is_folder { 2 } else { 1 }),
+                    cx.focus_handle(),
+                )
+            });
+            (Some(actions.clone()), Some(scope.clone()))
+        } else {
+            (None, None)
+        };
         out.push(VisibleTreeRow {
             path: entry.path.clone(),
             name: SharedString::from(entry.name.clone()),
@@ -528,6 +571,7 @@ fn flatten_into(
             focus,
             row_focus: file_focus,
             actions_focus: row_actions_focus,
+            focus_scope,
         });
         if let Some(children) = &entry.children
             && (expanded || disclosed(&entry.path))
@@ -628,28 +672,37 @@ pub(super) fn folder_contains_focused(
         return false;
     };
     selection
-        .file_tree
-        .read(cx)
-        .rows
-        .iter()
-        .filter(|row| {
-            row.path
+        .entry_action_focus
+        .as_ref()
+        .is_some_and(|(action_path, handle)| {
+            action_path
                 .strip_prefix(&folder)
                 .is_some_and(|rest| !rest.is_root())
+                && handle.is_focused(window)
         })
-        .any(|row| {
-            row.row_focus
-                .as_ref()
-                .is_some_and(|handle| handle.is_focused(window))
-                || row
-                    .focus
-                    .as_ref()
-                    .is_some_and(|focus| focus.trigger.is_focused(window))
-                || row
-                    .actions_focus
+        || selection
+            .file_tree
+            .read(cx)
+            .rows
+            .iter()
+            .filter(|row| {
+                row.path
+                    .strip_prefix(&folder)
+                    .is_some_and(|rest| !rest.is_root())
+            })
+            .any(|row| {
+                row.row_focus
                     .as_ref()
                     .is_some_and(|handle| handle.is_focused(window))
-        })
+                    || row
+                        .focus
+                        .as_ref()
+                        .is_some_and(|focus| focus.trigger.is_focused(window))
+                    || row
+                        .actions_focus
+                        .as_ref()
+                        .is_some_and(|handle| handle.is_focused(window))
+            })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -666,6 +719,9 @@ fn measure_file_drop_row(
     row.relative().child(
         canvas(
             move |bounds, window, cx| {
+                if !bounds.intersects(&window.content_mask().bounds) {
+                    return;
+                }
                 rows.borrow_mut().insert(
                     target.clone(),
                     file_move_view::EntryDropRow {
@@ -954,6 +1010,9 @@ fn visible_tree_row(row: &VisibleTreeRow, anim: &RowAnimation, env: &RowEnv) -> 
         .when(row.live, |this| {
             this.tab_index(1).tab_stop(false).tab_group()
         })
+        .when_some(row.focus_scope.as_ref(), |this, scope| {
+            this.track_focus(scope)
+        })
         .when_some(anim.source_opacity, |this, opacity| this.opacity(opacity))
         .when_some(anim.landing_opacity, |this, opacity| this.opacity(opacity))
         .when_some(anim.offset, |this, offset| this.relative().top(offset))
@@ -1005,6 +1064,8 @@ struct PaneSnapshot {
     env: RowEnv,
     animations: Vec<RowAnimation>,
     gap: Option<(Bounds<Pixels>, bool, f32)>,
+    landing_active: bool,
+    reorder_active: bool,
 }
 
 impl Render for FileTreePane {
@@ -1041,23 +1102,35 @@ impl Render for FileTreePane {
                         source_opacity: selection
                             .file_drag
                             .as_ref()
-                            .filter(|drag| drag.source == *path)
+                            .filter(|drag| path.strip_prefix(&drag.source).is_some())
                             .map(|drag| drag.source_opacity(now)),
                         landing_opacity: selection
                             .entry_landing
                             .as_ref()
-                            .filter(|(_, _, target)| target == path)
+                            .filter(|(_, _, target)| path.strip_prefix(target).is_some())
                             .map(|(motion, _, _)| motion.reveal(now)),
-                        offset: selection
-                            .file_drag
-                            .as_ref()
-                            .and_then(|drag| drag.offset(path, now))
-                            .or_else(|| {
-                                selection
-                                    .entry_reorder
+                        offset: (selection.file_drag.is_some()
+                            || selection.entry_reorder.is_some())
+                        .then(|| {
+                            let mut offset = px(0.);
+                            let mut ancestor = path.clone();
+                            while !ancestor.is_root() {
+                                offset += selection
+                                    .file_drag
                                     .as_ref()
-                                    .and_then(|reorder| reorder.offset(path, now))
-                            }),
+                                    .and_then(|drag| drag.offset(&ancestor, now))
+                                    .or_else(|| {
+                                        selection
+                                            .entry_reorder
+                                            .as_ref()
+                                            .and_then(|reorder| reorder.offset(&ancestor, now))
+                                    })
+                                    .unwrap_or_default();
+                                ancestor = ancestor.parent().unwrap_or(ProjectFilePath::ROOT);
+                            }
+                            offset
+                        })
+                        .filter(|offset| *offset != px(0.)),
                         child_names: selection
                             .tree_child_names
                             .get(path)
@@ -1095,6 +1168,8 @@ impl Render for FileTreePane {
                         .file_drag
                         .as_ref()
                         .and_then(|drag| drag.gap(&gap_scroll, now, window)),
+                    landing_active: selection.entry_landing.is_some(),
+                    reorder_active: selection.entry_reorder.is_some(),
                 })
             })
             .ok()
@@ -1105,6 +1180,10 @@ impl Render for FileTreePane {
         self.synced_active_file
             .replace(snapshot.env.active_file.clone());
         self.synced_drag_active.set(snapshot.env.drag_active);
+        self.synced_landing_active.set(snapshot.landing_active);
+        self.synced_reorder_active.set(snapshot.reorder_active);
+        self.synced_entry_action_focus
+            .replace(snapshot.env.entry_action_focus.clone());
         if snapshot.env.drag_active {
             snapshot.env.drag_rows.borrow_mut().clear();
         }
@@ -1134,6 +1213,12 @@ impl Render for FileTreePane {
                 } else {
                     px(48.)
                 };
+                if self.last_background_height.get() != Some(background_height) {
+                    self.last_background_height.set(Some(background_height));
+                    let background_index = rows.len();
+                    self.list_state
+                        .remeasure_items(background_index..background_index + 1);
+                }
                 list(self.list_state.clone(), move |index, _, _| {
                     if index < rows.len() {
                         visible_tree_row(&rows[index], &animations[index], &env)

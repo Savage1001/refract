@@ -327,7 +327,17 @@ struct Selection {
 }
 
 impl Selection {
-    fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>) {
+    /// Mark the file-tree pane dirty. Called at mutation sites
+    /// (outside Library render) so the pane is already dirty when
+    /// the next Library render draws its cached subtree, avoiding
+    /// the one-frame stale frame a mid-render notify can suffer.
+    /// `needs_sync` in the pane remains as a safety net for any
+    /// site missed here.
+    fn notify_file_tree(&self, cx: &mut App) {
+        gpui::App::notify(cx, self.file_tree.entity_id());
+    }
+
+    fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>, cx: &mut App) {
         if let Ok(entries) = &mut tree {
             self.file_order.apply(&ProjectFilePath::ROOT, entries);
         }
@@ -342,6 +352,7 @@ impl Selection {
             self.file_drag_rows.borrow_mut().clear();
         }
         self.file_thumbnails.tree_changed();
+        self.notify_file_tree(cx);
     }
 
     fn refresh_tree_name_cache(&mut self) {
@@ -525,7 +536,7 @@ impl Library {
                 let folder_slide = !slides.is_empty();
                 slides.clear();
                 view.queue_file_drag_return(window, cx);
-                if view.settle_sidebar_disclosure() || folder_slide {
+                if view.settle_sidebar_disclosure(cx) || folder_slide {
                     cx.notify();
                 }
             }
@@ -746,7 +757,7 @@ impl Library {
                     if let Ok(entries) = &tree {
                         collect_expanded_folders(entries, &mut selection.expanded_folders);
                     }
-                    selection.set_tree(tree);
+                    selection.set_tree(tree, cx);
                     selection.retained_restore_stages = retained;
                 }
                 library.refresh_file_thumbnails(window, cx);
@@ -774,6 +785,7 @@ impl Library {
         }
         self.editor_find.reset_selection(cx);
         selection.file = Some(file.clone());
+        selection.notify_file_tree(cx);
         if let Some(asset) = selection.asset_preview.take() {
             asset.release(window);
         }
@@ -1059,16 +1071,26 @@ impl Library {
         cx.notify();
     }
 
-    fn settle_sidebar_disclosure(&self) -> bool {
-        self.selection
+    fn settle_sidebar_disclosure(&self, cx: &mut App) -> bool {
+        let settled = self
+            .selection
             .as_ref()
-            .is_some_and(|selection| selection.sidebar_disclosure.settle())
+            .is_some_and(|selection| selection.sidebar_disclosure.settle());
+        if settled && let Some(selection) = &self.selection {
+            selection.notify_file_tree(cx);
+        }
+        settled
     }
 
-    fn resume_sidebar_disclosure(&self, cx: &App) -> bool {
-        self.selection
+    fn resume_sidebar_disclosure(&self, cx: &mut App) -> bool {
+        let resumed = self
+            .selection
             .as_ref()
-            .is_some_and(|selection| selection.sidebar_disclosure.resume(cx))
+            .is_some_and(|selection| selection.sidebar_disclosure.resume(cx));
+        if resumed && let Some(selection) = &self.selection {
+            selection.notify_file_tree(cx);
+        }
+        resumed
     }
 
     fn toggle_folder(
@@ -1120,6 +1142,7 @@ impl Library {
             window,
             cx,
         );
+        selection.notify_file_tree(cx);
         cx.notify();
     }
 
@@ -1213,7 +1236,7 @@ impl Library {
                 {
                     library.tree_task = None;
                     selection.clear_comparisons();
-                    selection.set_tree(tree);
+                    selection.set_tree(tree, cx);
                     selection.versions = Some(versions);
                     let mut reload_source = None;
                     match result {
@@ -1834,7 +1857,7 @@ impl Library {
         .detach();
     }
 
-    fn clear_finished_landings(&mut self, cx: &App) -> bool {
+    fn clear_finished_landings(&mut self, cx: &mut App) -> bool {
         let now = cx.background_executor().now();
         let mut cleared = false;
         if self.selection.is_some()
@@ -1870,6 +1893,9 @@ impl Library {
             {
                 selection.entry_landing = None;
                 cleared = true;
+            }
+            if cleared {
+                selection.notify_file_tree(cx);
             }
         }
         cleared

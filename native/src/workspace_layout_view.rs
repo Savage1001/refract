@@ -263,7 +263,7 @@ impl Library {
             self.refresh_file_thumbnails(window, cx);
         }
         if collapsed {
-            self.settle_sidebar_disclosure();
+            self.settle_sidebar_disclosure(cx);
             if self.sidebar_body_focus.contains_focused(window, cx)
                 || self.sidebar_resize_focus.is_focused(window)
                 || self.home_focus.is_focused(window)

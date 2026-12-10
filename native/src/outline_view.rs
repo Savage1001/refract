@@ -624,6 +624,9 @@ impl Library {
                 selection.sidebar_disclosure.settle();
             }
         }
+        if let Some(selection) = &self.selection {
+            selection.notify_file_tree(cx);
+        }
         cx.notify();
     }
 
@@ -744,7 +747,7 @@ impl Render for OutlinePane {
                     .on_scroll(cx.listener(|pane, _, _, cx| {
                         if let Some(owner) = pane.owner.clone() {
                             let _ = owner.update(cx, |library, cx| {
-                                if library.settle_sidebar_disclosure() {
+                                if library.settle_sidebar_disclosure(cx) {
                                     cx.notify();
                                 }
                             });

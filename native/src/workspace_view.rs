@@ -517,14 +517,8 @@ impl Library {
                                                         },
                                                         None => (None, None),
                                                     };
-                                                // Compare against the pane's own
-                                                // last-rendered state (needs_sync),
-                                                // not parent-side mirrors: a notify
-                                                // issued during this render can miss
-                                                // the pane's prepaint this frame, and
-                                                // comparing against consumed state
-                                                // retries on the next render instead
-                                                // of dropping the update.
+                                                // Render stale or animating panes in this draw.
+                                                // Tree mutations normally notify before rendering.
                                                 let changed = props.needs_sync(
                                                     selection.tree_revision,
                                                     expanded_fp,
@@ -533,6 +527,9 @@ impl Library {
                                                     disclosure_height,
                                                     selection.file.as_ref(),
                                                     selection.file_drag.is_some(),
+                                                    selection.entry_landing.is_some(),
+                                                    selection.entry_reorder.is_some(),
+                                                    selection.entry_action_focus.as_ref(),
                                                 ) || props.prop_viewport.get() != viewport_key
                                                     || selection.file_drag.is_some()
                                                     || selection.entry_landing.is_some()
@@ -555,16 +552,17 @@ impl Library {
                                                             })
                                                         }),
                                                 );
-                                                if changed {
-                                                    gpui::App::notify(cx, pane.entity_id());
-                                                }
+                                                let pane = if changed {
+                                                    pane.into_any_element()
+                                                } else {
+                                                    pane.cached(StyleRefinement::default().size_full())
+                                                        .into_any_element()
+                                                };
                                                 div()
                                                     .flex_1()
                                                     .min_h(px(0.))
                                                     .overflow_hidden()
-                                                    .child(pane.cached(
-                                                        StyleRefinement::default().size_full(),
-                                                    ))
+                                                    .child(pane)
                                             })
                                             .child({
                                                 self.outline.read(cx).motion.replace(
