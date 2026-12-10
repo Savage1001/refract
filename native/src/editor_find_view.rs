@@ -458,8 +458,11 @@ impl Library {
         }
         self.editor_find.previous_selection = Some(selection.clone());
         if changed_text {
-            // Text changed with Find open: recompute once typing settles,
-            // on the background executor, instead of scanning per keystroke.
+            // Text changed with Find open: drop the highlight pinned to
+            // pre-edit offsets, then recompute once typing settles, on
+            // the background executor, instead of scanning per keystroke.
+            // The completion re-sets the highlight for the new text.
+            self.editor_find.clear_highlight(cx);
             self.schedule_find_recompute(editor.clone(), window, cx);
             return;
         }
@@ -605,12 +608,11 @@ impl Library {
         let replacement = self.editor_find.replacement.read(cx).value();
         if all {
             if let Some(value) = query.replace_all(content.as_ref(), replacement.as_ref()) {
-                // Replace already materialized the new text; seed the
-                // cache from it so later navigation needs no scan.
-                let new_matches = query.collect_matches(&value);
                 replace_editor_bytes(&editor, 0..content.len(), &value, window, cx);
                 self.invalidate_find_cache_after_edit();
-                self.store_find_matches(&editor, new_matches, cx);
+                // No synchronous rescan here: the resulting editor
+                // `InputEvent::Change` invalidates the cache and drives
+                // the debounced background recomputation.
             }
         } else {
             let selection = selected_bytes(&editor, window, cx);
@@ -1166,6 +1168,9 @@ mod tests {
             let view = library.read(app);
             assert_eq!(view.editor_find.find_generation, generation);
             assert_eq!(view.editor_find.matches.len(), 3);
+            // The pre-edit highlight is cleared for the debounce window
+            // instead of pointing at stale offsets.
+            assert!(view.editor_find.highlight.is_none());
             assert_eq!(view.editor_find.pending_seeks.len(), 2);
             assert!(!view.cache_is_current(&other_editor, app));
         });
