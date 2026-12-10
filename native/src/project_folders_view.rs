@@ -122,6 +122,56 @@ impl ProjectFolders {
             .join(" / ")
     }
 
+    /// Ids of `visible` projects (in sort order) whose cards the home
+    /// screen renders, in rendered order: expanded folder sections
+    /// first (a folder's subfolder sections before its own cards,
+    /// matching `project_folder_level`), then root cards. While
+    /// searching, every visible project renders as a root card.
+    /// Members of collapsed folders are omitted: they are not on
+    /// screen, so callers that cap their work (the project thumbnail
+    /// scan) must not let hidden projects crowd out rendered ones.
+    pub(super) fn rendered_order(
+        &self,
+        visible: &[&Project],
+        expanded: &HashSet<String>,
+        searching: bool,
+    ) -> Vec<String> {
+        if searching {
+            return visible.iter().map(|project| project.id.clone()).collect();
+        }
+        fn level(
+            folders: &ProjectFolders,
+            ordered: &[(&String, &String)],
+            visible: &[&Project],
+            expanded: &HashSet<String>,
+            parent: Option<&str>,
+            order: &mut Vec<String>,
+        ) {
+            for &(id, _) in ordered {
+                if folders.parents.get(id).map(String::as_str) != parent || !expanded.contains(id) {
+                    continue;
+                }
+                level(folders, ordered, visible, expanded, Some(id), order);
+                order.extend(
+                    visible
+                        .iter()
+                        .filter(|project| folders.members.get(&project.id) == Some(id))
+                        .map(|project| project.id.clone()),
+                );
+            }
+        }
+        let mut order = Vec::new();
+        let ordered = self.ordered_folders();
+        level(self, &ordered, visible, expanded, None, &mut order);
+        order.extend(
+            visible
+                .iter()
+                .filter(|project| !self.members.contains_key(&project.id))
+                .map(|project| project.id.clone()),
+        );
+        order
+    }
+
     fn has_promotion_conflict(&self, folder: &str) -> bool {
         let parent = self.parents.get(folder);
         self.parents
@@ -2180,6 +2230,61 @@ mod tests {
         assert_eq!(recovered.members["visible"], "c");
         assert!(!recovered.members.contains_key("orphan"));
         assert!(!recovered.parents.contains_key("missing"));
+    }
+
+    #[test]
+    fn rendered_order_lists_expanded_folder_cards_before_root_cards() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects_dir = profile.path().join("projects");
+        let in_expanded = create_project(&projects_dir, "In expanded").unwrap();
+        let in_subfolder = create_project(&projects_dir, "In subfolder").unwrap();
+        let in_collapsed_subfolder =
+            create_project(&projects_dir, "In collapsed subfolder").unwrap();
+        let in_collapsed = create_project(&projects_dir, "In collapsed").unwrap();
+        let root = create_project(&projects_dir, "Root").unwrap();
+        let folders = ProjectFolders {
+            names: BTreeMap::from([
+                ("alpha".into(), "Alpha".into()),
+                ("child".into(), "Child".into()),
+                ("hiddensub".into(), "Hidden subfolder".into()),
+                ("hidden".into(), "Hidden".into()),
+            ]),
+            parents: BTreeMap::from([
+                ("child".into(), "alpha".into()),
+                ("hiddensub".into(), "alpha".into()),
+            ]),
+            members: BTreeMap::from([
+                (in_expanded.id.clone(), "alpha".into()),
+                (in_subfolder.id.clone(), "child".into()),
+                (in_collapsed_subfolder.id.clone(), "hiddensub".into()),
+                (in_collapsed.id.clone(), "hidden".into()),
+            ]),
+            ..Default::default()
+        };
+        // Sort order interleaves hidden projects between rendered ones.
+        let visible: Vec<&Project> = vec![
+            &in_collapsed,
+            &root,
+            &in_collapsed_subfolder,
+            &in_subfolder,
+            &in_expanded,
+        ];
+        let expanded: HashSet<String> = ["alpha".into(), "child".into()].into_iter().collect();
+        assert_eq!(
+            folders.rendered_order(&visible, &expanded, false),
+            [
+                in_subfolder.id.clone(),
+                in_expanded.id.clone(),
+                root.id.clone()
+            ]
+        );
+        assert_eq!(
+            folders.rendered_order(&visible, &expanded, true),
+            visible
+                .iter()
+                .map(|project| project.id.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[gpui::test]
