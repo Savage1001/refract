@@ -98,14 +98,6 @@ impl SyncKind {
         })
     }
 
-    /// Records carrying a `(width, height, depth)` extent.
-    fn is_box_like(self) -> bool {
-        matches!(
-            self,
-            Self::Box | Self::Paren | Self::VBox | Self::HBox | Self::Rule
-        )
-    }
-
     /// Glyph records that confidently identify a text line.
     fn is_glyph(self) -> bool {
         matches!(self, Self::Char | Self::Math)
@@ -476,6 +468,10 @@ impl SyncTexIndex {
         // the project or the wrong inclusion of a repeated file.
         let mut exact: Option<u32> = None;
         let mut suffix: Option<u32> = None;
+        // Suffix ambiguity is tracked across the whole loop rather than
+        // bailing early: an exact match seen later in iteration order must
+        // still win over multiple suffix matches seen earlier.
+        let mut ambiguous_suffix = false;
         for (tag, path) in &self.normalized_inputs {
             if *path == query {
                 if exact.is_some() {
@@ -486,13 +482,13 @@ impl SyncTexIndex {
                 && path.ends_with(&query)
                 && path.as_bytes().get(path.len() - query.len() - 1) == Some(&b'/')
             {
-                if suffix.is_some() && exact.is_none() {
-                    return None;
+                if suffix.is_some() {
+                    ambiguous_suffix = true;
                 }
                 suffix = Some(*tag);
             }
         }
-        exact.or(suffix)
+        exact.or_else(|| (!ambiguous_suffix).then_some(suffix).flatten())
     }
 
     fn point(&self, node: &SyncNode) -> (f64, f64) {
@@ -542,8 +538,11 @@ impl SyncTexIndex {
             std::cmp::Reverse(usize::MAX),
         );
         for (index, node) in self.nodes.iter().enumerate() {
+            // Only container boxes have descendants to search; a leaf box
+            // (`v`/`h`/`r`) has an empty subtree range and would force a
+            // needless CLI fallback when it tightly overlaps the click.
             if node.page != page
-                || !node.kind.is_box_like()
+                || !matches!(node.kind, SyncKind::Box | SyncKind::Paren)
                 || node.w <= 0
                 || node.height < 0
                 || node.depth < 0
@@ -815,10 +814,9 @@ fn cached_index_in(cache: &SyncIndexCache, path: &Path) -> Option<Arc<SyncTexInd
     let canonical = path.canonicalize().ok()?;
     let file = build_file(&canonical).ok()?;
     let metadata = file.metadata().ok()?;
-    let stamp = (
-        metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        metadata.len(),
-    );
+    // An unreadable mtime bypasses the cache entirely: a fallback stamp
+    // could serve a stale index after a same-length rebuild.
+    let stamp = (metadata.modified().ok()?, metadata.len());
     {
         let mut guard = cache
             .lock()
@@ -868,7 +866,12 @@ pub fn forward(
     let pdf = sync_output(&output)?;
     if !cancel.load(Ordering::Relaxed)
         && let Some(index) = cached_index(&pdf.with_extension("synctex.gz"))
-        && let Some(position) = index.forward(&recorder_path(&dir, &file).to_string_lossy(), line)
+        && let Some(position) = index
+            .forward(&recorder_path(&dir, &file).to_string_lossy(), line)
+            // Recorded inputs can also be project-relative, or reached
+            // through an alias of `dir` (e.g. /var vs /private/var), in
+            // which case the validated project-relative path still matches.
+            .or_else(|| index.forward(&file, line))
     {
         return Ok(position);
     }
@@ -1479,6 +1482,18 @@ Post scriptum:
         assert!(index.forward("C:/other/sections/résumé.tex", 1).is_none());
         let exact = index.forward("C:/project/sections/résumé.tex", 1).unwrap();
         assert_eq!(exact.page, 1);
+
+        // An exact match wins over any number of suffix matches, whichever
+        // order the input table happens to iterate in.
+        let exact_and_suffixes = UNICODE_FIXTURE.replace(
+            "Input:1:C:/project/sections/résumé.tex\n",
+            "Input:1:C:/project/sections/résumé.tex\nInput:7:C:/other/sections/résumé.tex\nInput:8:C:/else/sections/résumé.tex\n",
+        );
+        let index = sync_index(&exact_and_suffixes);
+        assert_eq!(
+            index.forward("C:/project/sections/résumé.tex", 1),
+            Some(exact)
+        );
     }
 
     #[test]
@@ -1510,6 +1525,37 @@ Post scriptum:
         let index = sync_index(text);
         assert_eq!(index.reverse(1, 200., 95.), None);
         assert_eq!(index.reverse(1, 169.689255, 134.764618).unwrap().line, 1);
+    }
+
+    #[test]
+    fn reverse_uses_the_container_when_a_leaf_box_tightly_overlaps() {
+        // The rule leaf tightly overlaps the click and has far less area
+        // than its container, but it has no subtree to search; the
+        // container's glyph must anchor the result instead of deferring.
+        let text = r#"SyncTeX Version:1
+Input:1:C:/project/main.tex
+Output:pdf
+Magnification:1000
+Unit:1
+X Offset:0
+Y Offset:0
+Content:
+{1
+[1,1:4736286,46220574:26673152,41484288,0
+(1,1:8799518,8865054:22609920,455111,127431
+r1,1:11162458,8865054:100000,300000,100000
+x1,1:12400362,8865054
+)
+]
+}1
+Postamble:
+Count:5
+Post scriptum:
+"#;
+        let index = sync_index(text);
+        let source = index.reverse(1, 170., 133.).unwrap();
+        assert_eq!(source.line, 1);
+        assert!(source.file.ends_with("main.tex"), "{}", source.file);
     }
 
     #[test]
