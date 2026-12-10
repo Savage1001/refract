@@ -1,13 +1,13 @@
 use super::{PageSlot, PdfViewport};
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    Window, div, prelude::*, px, rgba,
+    Window, canvas, fill, point, prelude::*, px, rgba, size,
 };
 use refract_native::pdf_raster::text::TextBounds;
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range, rc::Rc};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-struct Caret {
+pub(super) struct Caret {
     page: u32,
     offset: usize,
 }
@@ -18,6 +18,25 @@ pub(super) struct TextSelection {
     end: Caret,
     dragging: bool,
 }
+
+/// Cache key for merged highlight rectangles: the page plus the exact
+/// selection ends they were merged for.
+pub(super) type HighlightKey = (u32, Caret, Caret);
+
+/// Merged normalized highlight rectangles for one cache key, plus the
+/// slot size they were merged at. The merge thresholds are in pixels,
+/// so a zoom/resize must rebuild: reusing rectangles merged at another
+/// size could group glyphs differently at the same final zoom.
+pub(super) struct CachedHighlights {
+    width: f32,
+    height: f32,
+    rectangles: Rc<Vec<TextBounds>>,
+}
+
+/// Merged normalized highlight rectangles per selected page, reused
+/// across frames (scroll, repaint) until the selection, the page
+/// text, or the slot size changes.
+pub(super) type HighlightCache = BTreeMap<HighlightKey, CachedHighlights>;
 
 /// A drag that started on a page whose text had not been extracted
 /// yet. Positions are normalized to the page slot (like the glyph
@@ -55,10 +74,18 @@ impl TextSelection {
 }
 
 impl PdfViewport {
+    /// Drop cached highlight rectangles. Called whenever the selection
+    /// or a page's extracted text changes, so `highlights` re-merges
+    /// glyph bounds only for the new state instead of every frame.
+    pub(super) fn invalidate_highlight_cache(&self) {
+        self.highlight_cache.borrow_mut().clear();
+    }
+
     pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) {
         let had_selection = self.text_selection.take().is_some();
         self.pending_drag = None;
         self.pending_sync = None;
+        self.invalidate_highlight_cache();
         if had_selection {
             cx.notify();
         }
@@ -90,6 +117,7 @@ impl PdfViewport {
             end,
             dragging: true,
         });
+        self.invalidate_highlight_cache();
     }
 
     pub(super) fn begin_selection(
@@ -130,6 +158,7 @@ impl PdfViewport {
             end: hit,
             dragging: true,
         });
+        self.invalidate_highlight_cache();
         if needs_text {
             self.request_text(index);
             let visible = self.owner_visible(window, cx);
@@ -164,6 +193,7 @@ impl PdfViewport {
                 Some(hit) if hit != selected.end => {
                     selected.end = hit;
                     self.text_selection = Some(selected);
+                    self.invalidate_highlight_cache();
                     cx.notify();
                 }
                 // Dragging onto a page with no text yet: extract it
@@ -189,6 +219,7 @@ impl PdfViewport {
             && text.dragging
         {
             text.dragging = false;
+            self.invalidate_highlight_cache();
             cx.notify();
         }
     }
@@ -255,41 +286,75 @@ fn caret_at_normalized(
     })
 }
 
-pub(super) fn highlights(preview: &PdfViewport, index: u32, slot: &PageSlot) -> Vec<AnyElement> {
-    let Some(page) = preview.text_pages.get(&index) else {
-        return Vec::new();
+/// The selection highlight for one page: a single canvas painting every
+/// merged rectangle, or `None` when the selection does not cover this
+/// page. Merged rectangles are normalized to the page slot and cached
+/// per (page, anchor, end) at the slot size they were merged for, so
+/// scrolling and same-size repaints only rescale the cached bounds in
+/// the paint closure instead of re-merging glyphs and mounting an
+/// element per rectangle; a zoom or resize that changes the slot size
+/// re-merges.
+pub(super) fn highlights(preview: &PdfViewport, index: u32, slot: &PageSlot) -> Option<AnyElement> {
+    let selection = preview.text_selection?;
+    let page = preview.text_pages.get(&index)?;
+    let range = selection.on_page(index, page.len())?;
+    let key = (index, selection.anchor, selection.end);
+    let cached = {
+        let cache = preview.highlight_cache.borrow();
+        cache
+            .get(&key)
+            .filter(|entry| entry.width == slot.width && entry.height == slot.height)
+            .map(|entry| entry.rectangles.clone())
     };
-    let Some(range) = preview
-        .text_selection
-        .and_then(|selection| selection.on_page(index, page.len()))
-    else {
-        return Vec::new();
-    };
-    let mut rectangles: Vec<TextBounds> = Vec::new();
-    for glyph in page.bounds(range) {
-        if let Some(line) = rectangles.last_mut()
-            && (glyph.top - line.top).abs() * slot.height < 1.
-            && (glyph.bottom - line.bottom).abs() * slot.height < 1.
-            && glyph.left <= line.right + 4. / slot.width
-            && glyph.right >= line.left - 4. / slot.width
-        {
-            line.left = line.left.min(glyph.left);
-            line.right = line.right.max(glyph.right);
-        } else {
-            rectangles.push(glyph);
+    let rectangles = match cached {
+        Some(rectangles) => rectangles,
+        None => {
+            let mut merged: Vec<TextBounds> = Vec::new();
+            for glyph in page.bounds(range) {
+                if let Some(line) = merged.last_mut()
+                    && (glyph.top - line.top).abs() * slot.height < 1.
+                    && (glyph.bottom - line.bottom).abs() * slot.height < 1.
+                    && glyph.left <= line.right + 4. / slot.width
+                    && glyph.right >= line.left - 4. / slot.width
+                {
+                    line.left = line.left.min(glyph.left);
+                    line.right = line.right.max(glyph.right);
+                } else {
+                    merged.push(glyph);
+                }
+            }
+            let merged = Rc::new(merged);
+            preview.highlight_cache.borrow_mut().insert(
+                key,
+                CachedHighlights {
+                    width: slot.width,
+                    height: slot.height,
+                    rectangles: merged.clone(),
+                },
+            );
+            merged
         }
-    }
-    rectangles
-        .into_iter()
-        .map(|rect| {
-            div()
-                .absolute()
-                .left(px(rect.left * slot.width))
-                .top(px(rect.top * slot.height))
-                .w(px((rect.right - rect.left) * slot.width))
-                .h(px((rect.bottom - rect.top) * slot.height))
-                .bg(rgba(0x3970f359))
-                .into_any_element()
-        })
-        .collect()
+    };
+    Some(
+        canvas(
+            move |_, _, _| (),
+            move |bounds, (), window, _| {
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                for rect in rectangles.iter() {
+                    let rect_bounds = Bounds::new(
+                        bounds.origin + point(px(rect.left * width), px(rect.top * height)),
+                        size(
+                            px((rect.right - rect.left) * width),
+                            px((rect.bottom - rect.top) * height),
+                        ),
+                    );
+                    window.paint_quad(fill(rect_bounds, rgba(0x3970f359)));
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
 }
