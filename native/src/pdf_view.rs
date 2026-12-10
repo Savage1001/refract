@@ -21,7 +21,7 @@ use std::{
     io,
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 mod controls;
@@ -32,10 +32,18 @@ use selection::{PendingDrag, TextSelection};
 
 pub(super) const PDF_PANE_WIDTH: f32 = 352.;
 const NEARBY_PAGES: usize = 3;
-/// Background page renders in flight at once. Visible pages are queued
-/// first; `NEARBY_PAGES` prefetch pages only take leftover slots. On
-/// Windows the WinRT worker still serializes the actual renders.
-const MAX_CONCURRENT_PAGE_RENDERS: usize = 3;
+/// Background page renders in flight at once, scaled to the machine
+/// (2..=4) to match the portable worker pool's count. Visible pages are
+/// queued first; `NEARBY_PAGES` prefetch pages only take leftover slots.
+/// On Windows the WinRT worker still serializes the actual renders.
+fn max_concurrent_page_renders() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2)
+    })
+}
 /// Lazy text extractions in flight at once. Explicit requests (first
 /// selection pointer-down / double-click on a page) jump the queue;
 /// the rest run only once every visible page is rasterized.
@@ -372,7 +380,7 @@ impl PdfViewport {
         {
             // Visible pages first; nearby prefetch pages only
             // take slots the visible pages do not need.
-            let slots = MAX_CONCURRENT_PAGE_RENDERS.saturating_sub(page_inflight.len());
+            let slots = max_concurrent_page_renders().saturating_sub(page_inflight.len());
             for index in self.next_pages_to_render(&page_inflight, slots) {
                 jobs.push(PdfWork::RenderPage(
                     document.clone(),
