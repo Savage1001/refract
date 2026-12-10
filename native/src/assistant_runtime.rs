@@ -284,6 +284,12 @@ impl CodexServerHandle {
         }
     }
 
+    fn process_group(&self) -> Option<i32> {
+        self.process
+            .as_ref()
+            .map(|process| process.child.id() as i32)
+    }
+
     /// Stop the process tree, close the pipes, and collect the exit status
     /// and stderr tail for diagnostics.
     fn shutdown(mut self) -> (Option<ExitStatus>, Vec<u8>) {
@@ -450,6 +456,12 @@ fn unsubscribe_thread(
 impl WarmSession for CodexWarmSession {
     fn is_alive(&mut self) -> bool {
         self.handle.as_mut().is_some_and(|handle| handle.is_alive())
+    }
+
+    fn process_group(&self) -> Option<i32> {
+        self.handle
+            .as_ref()
+            .and_then(|handle| handle.process_group())
     }
 }
 

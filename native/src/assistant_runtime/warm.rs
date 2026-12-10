@@ -36,6 +36,15 @@ pub trait WarmSession: Send {
     fn is_alive(&mut self) -> bool {
         true
     }
+
+    /// Unix process-group id of the session's process tree, when it runs
+    /// in its own group (ours is spawned with `process_group(0)`, so the
+    /// group id is the leader pid). Lets the pool stop a session that is
+    /// currently checked out by a running turn — dropping the stored
+    /// entry alone cannot reach it. `None` when not applicable.
+    fn process_group(&self) -> Option<i32> {
+        None
+    }
 }
 
 struct WarmEntry<S> {
@@ -47,6 +56,7 @@ struct WarmEntry<S> {
 struct PoolInner<S> {
     entry: Option<WarmEntry<S>>,
     generation: u64,
+    checked_out_group: Option<i32>,
 }
 
 /// Project-scoped pool holding at most one warm provider process.
@@ -67,6 +77,7 @@ impl<S: WarmSession + 'static> WarmAssistantPool<S> {
         let inner = Arc::new(Mutex::new(PoolInner {
             entry: None,
             generation: 0,
+            checked_out_group: None,
         }));
         spawn_reaper(&inner, idle_timeout);
         Self {
@@ -100,6 +111,7 @@ impl<S: WarmSession> WarmAssistantPool<S> {
                         && !expired(entry.last_used, self.idle_timeout, Instant::now())
                         && entry.session.is_alive();
                     if usable {
+                        inner.checked_out_group = entry.session.process_group();
                         Some((entry.session, generation))
                     } else {
                         discarded = Some(entry.session);
@@ -131,6 +143,21 @@ impl<S: WarmSession> WarmAssistantPool<S> {
         drop(session);
     }
 
+    fn track_checked_out(&self, group: Option<i32>) {
+        if let Some(group) = group {
+            self.lock_inner().checked_out_group = Some(group);
+        }
+    }
+
+    fn untrack_checked_out(&self, group: Option<i32>) {
+        if let Some(group) = group {
+            let mut inner = self.lock_inner();
+            if inner.checked_out_group == Some(group) {
+                inner.checked_out_group = None;
+            }
+        }
+    }
+
     /// Tear down the warm process immediately and prevent any session
     /// currently checked out by a turn from being stored again.
     pub fn invalidate(&self) {
@@ -140,6 +167,23 @@ impl<S: WarmSession> WarmAssistantPool<S> {
             inner.entry.take().map(|entry| entry.session)
         };
         drop(discarded);
+    }
+
+    /// App-quit teardown: invalidate, and also stop the process tree of a
+    /// session currently checked out by a running turn. The pool cannot
+    /// drop that session (the turn owns it), and on Unix it runs in its
+    /// own process group, so signal the group directly; the turn then
+    /// fails its connection read and drops the handle. On Windows the
+    /// job object terminates the tree once handles close at exit.
+    pub fn shutdown(&self) {
+        let (discarded, group) = {
+            let mut inner = self.lock_inner();
+            inner.generation = inner.generation.wrapping_add(1);
+            let discarded = inner.entry.take().map(|entry| entry.session);
+            (discarded, inner.checked_out_group.take())
+        };
+        drop(discarded);
+        kill_process_group(group);
     }
 
     /// Drop the stored session when it expired at `now`. Returns whether a
@@ -166,6 +210,17 @@ impl<S: WarmSession + 'static> Default for WarmAssistantPool<S> {
     fn default() -> Self {
         Self::new(WARM_IDLE_TIMEOUT)
     }
+}
+
+fn kill_process_group(group: Option<i32>) {
+    #[cfg(unix)]
+    if let Some(group) = group
+        && let Some(pid) = rustix::process::Pid::from_raw(group)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(not(unix))]
+    let _ = group;
 }
 
 fn expired(last_used: Instant, idle_timeout: Duration, now: Instant) -> bool {
@@ -229,7 +284,12 @@ pub fn with_warm_session<S: WarmSession, R>(
             (spawn()?, generation)
         }
     };
+    // Track (spawn path; checkout already recorded it) so pool shutdown
+    // can stop this process tree even while the turn owns the session.
+    let group = session.process_group();
+    pool.track_checked_out(group);
     let result = run(&mut session);
+    pool.untrack_checked_out(group);
     match result {
         Ok(value) => {
             if !cancel.load(Ordering::Acquire) && session.is_alive() {
@@ -256,11 +316,16 @@ mod tests {
         id: usize,
         alive: Arc<AtomicBool>,
         counters: Arc<MockCounters>,
+        group: Option<i32>,
     }
 
     impl WarmSession for MockSession {
         fn is_alive(&mut self) -> bool {
             self.alive.load(Ordering::Acquire)
+        }
+
+        fn process_group(&self) -> Option<i32> {
+            self.group
         }
     }
 
@@ -279,6 +344,7 @@ mod tests {
                 id,
                 alive: Arc::new(AtomicBool::new(true)),
                 counters: counters.clone(),
+                group: None,
             })
         }
     }
@@ -473,6 +539,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(second, 2);
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_a_checked_out_process_group() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let counters = Arc::new(MockCounters::default());
+        let pool = Arc::new(WarmAssistantPool::new(Duration::from_secs(60)));
+        let cancel = AtomicBool::new(false);
+        let group_counters = counters.clone();
+        let shutting_pool = pool.clone();
+        let result = with_warm_session(
+            &pool,
+            &key("project-a"),
+            move || {
+                group_counters.spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(MockSession {
+                    id: 1,
+                    alive: Arc::new(AtomicBool::new(true)),
+                    counters: group_counters.clone(),
+                    group: Some(pid),
+                })
+            },
+            |session| {
+                shutting_pool.shutdown();
+                Ok(session.id)
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(result, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "checked-out process group was not stopped by shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
     }
 }

@@ -588,7 +588,9 @@ impl Library {
         // it down deterministically on app quit.
         let quit_pool = warm_pool.clone();
         cx.on_app_quit(move |_, _| {
-            quit_pool.invalidate();
+            // `shutdown`, not `invalidate`: a turn may own a checked-out
+            // session that invalidation alone cannot stop.
+            quit_pool.shutdown();
             std::future::ready(())
         })
         .detach();
