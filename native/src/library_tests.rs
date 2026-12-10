@@ -23,6 +23,332 @@ fn restores_the_window_state_saved_at_exit() {
 }
 
 #[gpui::test]
+fn rapid_preference_writes_serialize_and_persist_the_latest(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    // Back-to-back preference writes must not race or land out of order:
+    // the serialized background writer persists only the latest value.
+    // The burst starts and ends with different values, so retaining only
+    // the first queued write (true) would fail the final assertion.
+    cx.update(|_, app| {
+        library.update(app, |view, cx| {
+            view.set_library_grid(true, cx);
+            view.set_library_grid(false, cx);
+            view.set_library_grid(true, cx);
+            view.set_library_grid(false, cx);
+        });
+    });
+    cx.run_until_parked();
+    let path = Profile::new(profile.path()).library_preferences_file();
+    let preferences = refract_native::project_catalog::LibraryPreferences::read(&path);
+    assert!(!preferences.grid, "latest queued grid choice must persist");
+    // Later writes serialize after earlier ones: each lands in order.
+    cx.update(|_, app| {
+        library.update(app, |view, cx| view.set_library_grid(true, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        refract_native::project_catalog::LibraryPreferences::read(&path).grid,
+        "second serialized write must overwrite the first"
+    );
+    cx.update(|_, app| {
+        library.update(app, |view, cx| view.set_library_grid(false, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !refract_native::project_catalog::LibraryPreferences::read(&path).grid,
+        "third serialized write must overwrite the second"
+    );
+    cx.update(|_, app| assert!(library.read(app).pending_persistence_errors.is_empty()));
+}
+
+#[gpui::test]
+fn failed_coalesced_folder_writes_restore_the_last_persisted_state(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    let folders_path = Profile::new(profile.path()).project_folders_file();
+    let add_folder = |cx: &mut VisualTestContext, id: &'static str, name: &'static str| {
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.update_project_folders(window, cx, |folders| {
+                    folders.names.insert(id.to_owned(), name.to_owned());
+                });
+            })
+        });
+    };
+    let folder_names = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            library
+                .read(app)
+                .catalog
+                .folders
+                .names
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // A successful write advances the last-persisted snapshot.
+    add_folder(cx, "alpha", "Alpha");
+    cx.run_until_parked();
+    assert_eq!(folder_names(cx), ["alpha"]);
+    assert!(ProjectFolders::read(&projects).names.contains_key("alpha"));
+
+    // Block the target (a directory squatting on the file path) so the
+    // next writes fail. Two edits coalesce behind one another; the
+    // failure must roll back to the persisted state ("alpha" only),
+    // not to the second edit's optimistic predecessor ("alpha"+"beta").
+    fs::remove_file(&folders_path).unwrap();
+    fs::create_dir(&folders_path).unwrap();
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.update_project_folders(window, cx, |folders| {
+                folders.names.insert("beta".into(), "Beta".into());
+            });
+            view.update_project_folders(window, cx, |folders| {
+                folders.names.insert("gamma".into(), "Gamma".into());
+            });
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        folder_names(cx),
+        ["alpha"],
+        "failed writes must restore the last-persisted folders"
+    );
+
+    // Clearing the obstruction lets a retry of the move persist.
+    fs::remove_dir(&folders_path).unwrap();
+    add_folder(cx, "gamma", "Gamma");
+    cx.run_until_parked();
+    assert_eq!(folder_names(cx), ["alpha", "gamma"]);
+    let persisted = ProjectFolders::read(&projects);
+    assert!(persisted.names.contains_key("alpha"));
+    assert!(persisted.names.contains_key("gamma"));
+    assert!(!persisted.names.contains_key("beta"));
+}
+
+#[gpui::test]
+fn exit_rechecks_write_gates_after_the_persistence_drain(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+            // The exit has been popped from the navigation queue and is
+            // draining in `exit_task`; it still counts as preparing exit.
+            assert!(
+                library.preparing_exit(),
+                "exit_task must count as preparing exit"
+            );
+            // An edit landing while the exit drain is pending starts an
+            // autosave; teardown must not proceed behind it.
+            library.save_task = Some(cx.spawn_in(window, async |_, _| {
+                std::future::pending::<()>().await;
+            }));
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert_eq!(app.windows().len(), 1, "exit must wait for the save"));
+
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.save_task = None;
+            library.resume_navigation(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert!(app.windows().is_empty(), "exit proceeds once gates clear"));
+}
+
+#[gpui::test]
+fn failed_persistence_write_keeps_the_window_open_at_exit(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    // Block the project-folders file so its background write fails.
+    let folders_path = Profile::new(profile.path()).project_folders_file();
+    fs::create_dir_all(profile.path()).unwrap();
+    fs::create_dir(&folders_path).unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.update_project_folders(window, cx, |folders| {
+                folders.names.insert("alpha".into(), "Alpha".into());
+            });
+        });
+    });
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    // The failed folder save keeps the window open so its toast renders
+    // and the user can retry, instead of closing unseen.
+    app_cx.update(|app| {
+        assert_eq!(
+            app.windows().len(),
+            1,
+            "failed write must keep the window open"
+        );
+        assert!(
+            library
+                .read(app)
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("Could not save project folders")),
+            "folder-save error must surface as a toast: {:?}",
+            library
+                .read(app)
+                .toasts
+                .iter()
+                .map(|toast| toast.message.clone())
+                .collect::<Vec<_>>()
+        );
+    });
+
+    // Clearing the obstruction lets a retry of the close proceed.
+    fs::remove_dir(&folders_path).unwrap();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert!(app.windows().is_empty()));
+}
+
+#[gpui::test]
+fn exit_after_discarding_unsaved_changes_closes_without_reprompting(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.update(|window, app| library.update(app, |view, cx| view.open_project(project, window, cx)));
+    cx.run_until_parked();
+    // Mark the open editor unsaved without triggering an autosave.
+    cx.update(|_, app| {
+        library.update(app, |view, _cx| {
+            let selection = view.selection.as_mut().expect("open project");
+            let document = selection.tabs[0]
+                .editor
+                .as_mut()
+                .expect("editor tab")
+                .as_mut()
+                .expect("loaded editor");
+            document.saved = "stale".into();
+        });
+    });
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert_eq!(app.windows().len(), 1, "window waits at the discard prompt");
+        assert!(library.read(app).discard_prompt.is_some());
+    });
+
+    // Confirming the discard must close the window, not loop back into
+    // the prompt after the exit drain re-checks unsaved changes. (Click
+    // manually rather than `prompt_view::answer`, whose post-click
+    // window update cannot run once the window is gone.)
+    cx.refresh().unwrap();
+    let confirm = cx
+        .debug_bounds("prompt-confirm")
+        .expect("discard prompt action is visible");
+    cx.simulate_click(confirm.center(), Modifiers::none());
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert!(
+            app.windows().is_empty(),
+            "confirmed discard must exit without re-prompting"
+        );
+    });
+}
+
+#[gpui::test]
+fn failed_window_state_write_does_not_block_exit(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    // Squat a directory on the window-maximized file so saving the
+    // window state fails (the test window is not maximized, so exit
+    // tries to remove the path and gets an error instead).
+    let maximized_path = Profile::new(profile.path()).window_maximized_file();
+    fs::create_dir_all(profile.path()).unwrap();
+    fs::create_dir(&maximized_path).unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert!(
+            app.windows().is_empty(),
+            "best-effort window-state failure must not block closing"
+        );
+    });
+}
+
+#[gpui::test]
 fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();

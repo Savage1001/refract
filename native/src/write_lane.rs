@@ -110,6 +110,10 @@ impl Library {
     }
 
     pub(crate) fn preparing_exit(&self) -> bool {
-        self.pending_navigations.iter().any(Navigation::exits)
+        // An exit already popped from the queue and draining persistence
+        // in `exit_task` is still an exit in progress: guards keyed on
+        // this (settings saves, imports, account actions) must keep
+        // holding until teardown actually happens.
+        self.exit_task.is_some() || self.pending_navigations.iter().any(Navigation::exits)
     }
 }

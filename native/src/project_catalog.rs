@@ -37,11 +37,22 @@ impl LibraryPreferences {
     }
 
     pub fn save(self, path: &Path) -> io::Result<()> {
-        save_catalog(path, &self)
+        // Library sort/grid choices are non-critical UI preferences:
+        // atomic temp-file + persist rename, without `fsync`.
+        save_catalog_with_sync(path, &self, false)
     }
 }
 
+/// Persist `value` as JSON next to `path`, atomically replacing it via a
+/// temp file in the same directory. `sync_all` fsyncs the staged file
+/// before the rename; retain it only for critical user data (project
+/// folders/metadata), never for UI preferences. Callers on the UI thread
+/// must dispatch this through the background persistence writer.
 pub fn save_catalog(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    save_catalog_with_sync(path, value, true)
+}
+
+fn save_catalog_with_sync(path: &Path, value: &impl Serialize, sync_all: bool) -> io::Result<()> {
     let root = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -50,7 +61,9 @@ pub fn save_catalog(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let mut stage = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(&mut stage, value)?;
     stage.flush()?;
-    stage.as_file().sync_all()?;
+    if sync_all {
+        stage.as_file().sync_all()?;
+    }
     stage.persist(path).map(|_| ()).map_err(|error| error.error)
 }
 

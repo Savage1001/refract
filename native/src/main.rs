@@ -36,6 +36,7 @@ use std::{
 mod account_settings_view;
 mod asset_image;
 mod asset_view;
+mod async_persistence;
 mod bootstrap;
 mod build_log_view;
 mod commands_view;
@@ -91,6 +92,7 @@ mod workspace_view;
 mod write_lane;
 
 use asset_view::{AssetPreview, LoadedFile, load_file};
+use async_persistence::AsyncPersistence;
 pub(crate) use bootstrap::{
     initial_window_bounds, initialize_app, quit_when_last_window_closes, save_window_maximized,
 };
@@ -117,6 +119,7 @@ pub(crate) use palette::{
     DESKTOP_SCROLLBAR_WIDTH, Palette, desktop_scrollbar, project_tile_height,
 };
 use project_catalog_view::ProjectCatalogView;
+use project_folders_view::ProjectFolders;
 use project_import_view::ImportDraft;
 use project_info_view::ProjectInfoState;
 use project_management_view::{ProjectFocus, RenameDraft};
@@ -212,6 +215,22 @@ struct Library {
     comment_write_task: Option<Task<()>>,
     comment_drafts: HashMap<String, CommentDrafts>,
     save_task: Option<Task<()>>,
+    /// Serialized background writer for preferences, project folders,
+    /// workspace layout, and window state (see `async_persistence`).
+    persistence: AsyncPersistence,
+    /// Last project-folders state known to be on disk (initially the
+    /// startup read; advanced only by successful background writes).
+    /// A failed folder write restores this, not the optimistic pre-edit
+    /// state, so the UI never diverges from disk.
+    last_persisted_project_folders: ProjectFolders,
+    /// Failures from background persistence writes, drained into error
+    /// toasts by the next render (the only place with a `Window`).
+    pending_persistence_errors: Vec<String>,
+    /// Monotonic count of persistence failures. Exit draining captures
+    /// this before waiting and aborts teardown if it moved: by drain
+    /// time a render may already have drained the queue above into
+    /// toasts, so emptiness alone does not prove nothing failed.
+    persistence_error_serial: u64,
     toasts: Vec<Toast>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
@@ -224,6 +243,9 @@ struct Library {
     restore_task: Option<Task<()>>,
     pending_navigations: VecDeque<Navigation>,
     discard_prompt: Option<Task<()>>,
+    /// Set while an exit navigation waits for background persistence to
+    /// drain before the window is removed or the updater launches.
+    exit_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     project_focus: HashMap<String, ProjectFocus>,
     home_focus: FocusHandle,
@@ -356,6 +378,7 @@ struct EditorDocument {
     _editor_selection: Subscription,
 }
 
+#[derive(Clone)]
 enum Navigation {
     CloseFile(ProjectFilePath),
     Projects,
@@ -409,12 +432,19 @@ impl Library {
                 Err(error) => (Err(error), Vec::new()),
             };
             let _ = library.update_in(cx, |library, window, cx| {
-                library.catalog.reload_preferences(window, cx);
+                library
+                    .catalog
+                    .reload_preferences(&library.persistence, window, cx);
                 library
                     .outline
                     .update(cx, |outline, _| outline.reload_height());
-                library.workspace_layout.panes =
-                    PaneVisibility::read(&library.profile.workspace_layout_file());
+                // A queued pane-visibility write is newer than the file
+                // on disk; reloading would regress it (see
+                // `AsyncPersistence::is_pending`).
+                let layout_path = library.profile.workspace_layout_file();
+                if !library.persistence.is_pending(&layout_path) {
+                    library.workspace_layout.panes = PaneVisibility::read(&layout_path);
+                }
                 library.set_projects(projects, window, cx);
                 if !recovery_warnings.is_empty() {
                     for warning in &recovery_warnings {
@@ -489,7 +519,14 @@ impl Library {
         .detach();
         let outline_owner = cx.weak_entity();
         let outline_dir = projects_dir.clone();
-        let outline = cx.new(move |cx| OutlinePane::new(&outline_dir, outline_owner.clone(), cx));
+        // One writer shared with the outline pane, so the exit drain in
+        // `navigate` also awaits pending outline-height writes (their
+        // per-job callbacks keep reporting to the right entity).
+        let persistence = AsyncPersistence::default();
+        let outline_persistence = persistence.clone();
+        let outline = cx.new(move |cx| {
+            OutlinePane::new(&outline_dir, outline_owner.clone(), outline_persistence, cx)
+        });
         let project_query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search")
@@ -501,6 +538,7 @@ impl Library {
             }
         });
         let catalog = ProjectCatalogView::new(&projects_dir, window, cx);
+        let last_persisted_project_folders = catalog.folders.clone();
         let settings = SettingsView::new(&projects_dir, window, cx);
         let profile = Profile::from_projects_dir(&projects_dir);
         let workspace_layout =
@@ -550,6 +588,10 @@ impl Library {
             comment_write_task: None,
             comment_drafts: HashMap::new(),
             save_task: None,
+            persistence,
+            last_persisted_project_folders,
+            pending_persistence_errors: Vec::new(),
+            persistence_error_serial: 0,
             toasts: Vec::new(),
             save_queue: VecDeque::new(),
             build_task: None,
@@ -562,6 +604,7 @@ impl Library {
             restore_task: None,
             pending_navigations: VecDeque::new(),
             discard_prompt: None,
+            exit_task: None,
             focus_handle,
             project_focus: HashMap::new(),
             home_focus: cx.focus_handle().tab_stop(true).tab_index(0),
@@ -1316,6 +1359,14 @@ impl Library {
         cx.notify();
     }
 
+    /// Record a background persistence failure. Render drains these into
+    /// error toasts, since reporting happens without a `Window` at hand.
+    pub(crate) fn note_persistence_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.persistence_error_serial = self.persistence_error_serial.wrapping_add(1);
+        self.pending_persistence_errors.push(message);
+        cx.notify();
+    }
+
     fn show_toast(
         &mut self,
         message: impl Into<SharedString>,
@@ -1586,6 +1637,7 @@ impl Library {
         self.start_pending_project_setting(window, cx);
         loop {
             if self.discard_prompt.is_some()
+                || self.exit_task.is_some()
                 || self.busy(WriteLane::NAVIGATION)
                 || (self.preparing_exit() && !self.ready_to_exit())
             {
@@ -1749,7 +1801,7 @@ impl Library {
             return DispatchOutcome::Deferred(navigation);
         }
         if !self.has_unsaved_changes(&navigation, cx) {
-            self.navigate(navigation, window, cx);
+            self.navigate(navigation, window, cx, false);
             return DispatchOutcome::Done;
         }
         let answer = prompt_view::open(
@@ -1773,7 +1825,7 @@ impl Library {
                         library.queue_navigation(navigation);
                     } else {
                         closed = closing_window;
-                        library.navigate(navigation, window, cx);
+                        library.navigate(navigation, window, cx, true);
                     }
                 }
                 // Drain whatever queued behind this navigation (also when
@@ -1788,7 +1840,13 @@ impl Library {
         DispatchOutcome::Done
     }
 
-    fn navigate(&mut self, navigation: Navigation, window: &mut Window, cx: &mut Context<Self>) {
+    fn navigate(
+        &mut self,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        discard_confirmed: bool,
+    ) {
         if !matches!(&navigation, Navigation::CloseFile(_)) {
             let saved = self.flush_chat_draft(cx);
             if !saved && navigation.exits() {
@@ -1803,10 +1861,109 @@ impl Library {
                 return;
             }
         }
-        if navigation.exits()
-            && let Err(error) = save_window_maximized(&self.profile, window.is_maximized())
-        {
-            eprintln!("Couldn't save the Refract window state: {error}");
+        if navigation.exits() {
+            // Non-critical preference: persist on the background writer
+            // instead of blocking the UI thread on the way out.
+            let profile = self.profile.clone();
+            let maximized = window.is_maximized();
+            let path = profile.window_maximized_file();
+            self.persistence.enqueue(
+                cx,
+                path,
+                "Couldn’t save the Refract window state.",
+                move || save_window_maximized(&profile, maximized),
+                |_, _| {},
+                // Best-effort preference: log failures instead of noting
+                // them as persistence errors, so a read-only profile dir
+                // or full disk can never make the window unclosable.
+                // (Critical writes — project folders — still abort exit.)
+                |_, _, message| eprintln!("{message}"),
+            );
+            if self.exit_task.is_some() {
+                // A drain is already pending; it re-checks every lane,
+                // including the write just enqueued above.
+                return;
+            }
+            if !self.persistence.is_idle() {
+                // Defer teardown until every persistence lane drains, so
+                // the writes above (and any recent folder edit) reach
+                // disk instead of dying with the window. The window is
+                // still alive then, so failures can still be toasted.
+                let persistence = self.persistence.clone();
+                let exit = navigation.clone();
+                let errors_before = self.persistence_error_serial;
+                self.exit_task = Some(cx.spawn_in(window, async move |library, cx| {
+                    persistence.drain().await;
+                    let _ = library.update_in(cx, |library, window, cx| {
+                        library.exit_task = None;
+                        if library.persistence_error_serial != errors_before
+                            || !library.pending_persistence_errors.is_empty()
+                        {
+                            // A write failed (e.g. project folders): keep
+                            // the window open so the toast actually renders
+                            // and the user can retry instead of the error
+                            // flashing unseen as the window disappears.
+                            for message in
+                                std::mem::take(&mut library.pending_persistence_errors)
+                            {
+                                library.show_toast(message, true, window, cx);
+                            }
+                            // The exit is aborted, so anything queued
+                            // behind it must resume instead of stranding.
+                            library.resume_navigation(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        // The editor stayed interactive during the drain:
+                        // a new edit may have started an autosave (or a
+                        // snapshot, or become unsaved) whose gates were
+                        // clear when this exit was dispatched. Re-check
+                        // them now and, if anything is pending, hand the
+                        // exit back to the normal navigation queue, which
+                        // re-runs dispatch (and this drain) once it clears.
+                        let blocked = library.discard_prompt.is_some()
+                            || library.project_action_prompt.is_some()
+                            || library.entry_delete_prompt.is_some()
+                            || library.busy(WriteLane::NAVIGATION)
+                            || library.busy(WriteLane::NAVIGATION_QUEUE)
+                            || library.snapshot_needed
+                            || !library.persistence.is_idle()
+                            || !library.ready_to_exit()
+                            // A confirmed discard intentionally leaves
+                            // the buffer dirty; re-checking it here would
+                            // reopen the discard prompt forever.
+                            || (!discard_confirmed
+                                && library.has_unsaved_changes(&exit, cx));
+                        if blocked {
+                            library.queue_navigation(exit);
+                            library.resume_navigation(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        if !library.flush_chat_draft(cx) {
+                            let _ = prompt_view::open(
+                                window,
+                                cx,
+                                "Refract could not finish closing safely.",
+                                Some(
+                                    "Refract couldn’t save your chat draft. Try again before closing.",
+                                ),
+                                "Return to Refract",
+                                None,
+                            );
+                            return;
+                        }
+                        match exit {
+                            Navigation::CloseWindow => window.remove_window(),
+                            Navigation::RestartForUpdate => {
+                                library.launch_prepared_update(window, cx)
+                            }
+                            _ => {}
+                        }
+                    });
+                }));
+                return;
+            }
         }
         match navigation {
             Navigation::CloseFile(file) => self.close_file(&file, window, cx),
@@ -1869,6 +2026,13 @@ impl Library {
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_count += 1;
+        // Background persistence failures arrive without a Window; surface
+        // them here, where toasts can be shown.
+        if !self.pending_persistence_errors.is_empty() {
+            for message in std::mem::take(&mut self.pending_persistence_errors) {
+                self.show_toast(message, true, window, cx);
+            }
+        }
         let palette = Palette::for_theme(cx);
         // Pure projection: expired landing/reorder motions are cleared by
         // expiry timers scheduled when they start (see

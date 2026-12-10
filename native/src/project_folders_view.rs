@@ -32,6 +32,7 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Instant,
 };
 
@@ -40,7 +41,7 @@ const FOLDER_BORDER: f32 = 1.;
 const FOLDER_BODY_INDENT: f32 = 16.;
 const FOLDER_GRID_END_PADDING: f32 = 12.;
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 pub(super) struct ProjectFolders {
     pub(super) names: BTreeMap<String, String>,
     pub(super) members: BTreeMap<String, String>,
@@ -536,24 +537,50 @@ impl Library {
         cx.notify();
     }
 
-    fn update_project_folders(
+    pub(super) fn update_project_folders(
         &mut self,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut ProjectFolders),
     ) -> bool {
         let mut folders = self.catalog.folders.clone();
         edit(&mut folders);
-        if let Err(error) = save_catalog(&ProjectFolders::path(&self.projects_dir), &folders) {
-            self.show_toast(
-                format!("Could not save project folders. {error}"),
-                true,
-                window,
-                cx,
-            );
-            return false;
-        }
-        self.catalog.folders = folders;
+        // Apply immediately and persist on the background writer, which
+        // keeps `fsync` (critical user data) off the UI thread. Writes
+        // for this path serialize latest-write-wins, so rapid folder
+        // edits never land out of order; failures surface as a toast.
+        self.catalog.folders = folders.clone();
+        let path = ProjectFolders::path(&self.projects_dir);
+        let attempted = Arc::new(folders.clone());
+        self.persistence.enqueue(
+            cx,
+            path.clone(),
+            "Could not save project folders.",
+            move || save_catalog(&path, &folders),
+            {
+                // Only a successful write advances the persisted snapshot.
+                let attempted = attempted.clone();
+                move |library, _cx| {
+                    library.last_persisted_project_folders = (*attempted).clone();
+                }
+            },
+            {
+                let attempted = attempted.clone();
+                move |library, cx, message| {
+                    // The reporter only runs for the latest write, so
+                    // restore the last-persisted snapshot (not this
+                    // edit's optimistic predecessor, which may itself
+                    // never have reached disk) when nothing newer has
+                    // replaced it in memory; a retry of the same move
+                    // then re-attempts the save instead of
+                    // short-circuiting on the optimistic state.
+                    if library.catalog.folders == *attempted {
+                        library.catalog.folders = library.last_persisted_project_folders.clone();
+                    }
+                    library.note_persistence_error(message, cx);
+                }
+            },
+        );
         cx.notify();
         true
     }
