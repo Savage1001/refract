@@ -309,7 +309,11 @@ impl Library {
         // the library. The drain caps produced thumbnails at
         // MAX_ENTRIES; the queue itself is not truncated.
         let query = self.project_query.read(cx).value().to_lowercase();
-        let visible = self.catalog.visible_projects(&projects, &query);
+        let visible_indices = self.catalog.visible_project_indices(&projects, &query);
+        let visible: Vec<&Project> = visible_indices
+            .iter()
+            .map(|&index| &projects[index])
+            .collect();
         let rendered = self.catalog.folders.rendered_order(
             &visible,
             &self.catalog.expanded_folders,
