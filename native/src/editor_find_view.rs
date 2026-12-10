@@ -92,6 +92,10 @@ pub(super) struct EditorFind {
     /// background task lands, each resolving from the match the previous
     /// step landed on.
     pending_seeks: std::collections::VecDeque<bool>,
+    /// Selection captured when the first queued navigation was pressed;
+    /// replay seeds from it so caret movement during the debounce does
+    /// not change where the queued steps start.
+    pending_seed: Option<Range<usize>>,
     _query_changed: Subscription,
 }
 
@@ -104,6 +108,11 @@ impl EditorFind {
 
     /// Supersede any pending debounced recomputation: bump the generation
     /// and flag cancellation so its result is discarded on completion.
+    fn clear_pending_seeks(&mut self) {
+        self.pending_seeks.clear();
+        self.pending_seed = None;
+    }
+
     fn invalidate_pending_find(&mut self) {
         self.find_generation = self.find_generation.wrapping_add(1);
         if let Some(cancelled) = &self.find_cancelled {
@@ -116,7 +125,7 @@ impl EditorFind {
 
     pub(super) fn reset_selection(&mut self, cx: &mut App) {
         self.invalidate_pending_find();
-        self.pending_seeks.clear();
+        self.clear_pending_seeks();
         self.previous_selection = None;
         self.clear_highlight(cx);
     }
@@ -154,6 +163,7 @@ impl EditorFind {
             find_cancelled: None,
             pending_key: None,
             pending_seeks: std::collections::VecDeque::new(),
+            pending_seed: None,
             _query_changed: query_changed,
         }
     }
@@ -207,7 +217,7 @@ impl Library {
         // A new query supersedes any debounced recomputation for the old
         // one; `seek_find` then rebuilds the cache for the new key once.
         self.editor_find.invalidate_pending_find();
-        self.editor_find.pending_seeks.clear();
+        self.editor_find.clear_pending_seeks();
         let query = self.editor_find.query.read(cx).value();
         self.editor_find.pattern = FindQuery::new(
             query.as_ref(),
@@ -284,7 +294,7 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.editor_find.invalidate_pending_find();
-        self.editor_find.pending_seeks.clear();
+        self.editor_find.clear_pending_seeks();
         let content = editor.read(cx).value();
         let matches = self
             .editor_find
@@ -366,17 +376,22 @@ impl Library {
                 library.editor_find.find_cancelled = None;
                 library.editor_find.pending_key = None;
                 if !library.editor_find.visible {
-                    library.editor_find.pending_seeks.clear();
+                    library.editor_find.clear_pending_seeks();
                     return;
                 }
                 if !library.editor_find.pending_seeks.is_empty() {
                     // Navigations queued while the cache was stale: apply
                     // each in order against the ranges just recomputed,
-                    // resolving every step from the match the previous
-                    // step landed on (the deferred selection extension
-                    // has not run yet, so the live selection cannot be
-                    // re-read between steps).
-                    let mut virtual_selection = selected_bytes(&editor, window, cx);
+                    // seeded from the selection captured at the first
+                    // press and resolving every step from the match the
+                    // previous step landed on (the deferred selection
+                    // extension has not run yet, so the live selection
+                    // cannot be re-read between steps).
+                    let mut virtual_selection = library
+                        .editor_find
+                        .pending_seed
+                        .take()
+                        .unwrap_or_else(|| selected_bytes(&editor, window, cx));
                     while let Some(backward) = library.editor_find.pending_seeks.pop_front() {
                         let direction = if backward {
                             FindDirection::Before(virtual_selection.start)
@@ -420,7 +435,7 @@ impl Library {
         self.editor_find.doc_revision = self.editor_find.doc_revision.wrapping_add(1);
         self.editor_find.invalidate_pending_find();
         // Any queued navigation was computed against pre-edit offsets.
-        self.editor_find.pending_seeks.clear();
+        self.editor_find.clear_pending_seeks();
     }
 
     pub(super) fn refresh_find_for_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -527,6 +542,11 @@ impl Library {
                 self.apply_seek_result(&editor, &results, edge, window, cx);
             } else {
                 self.schedule_find_recompute(editor.clone(), window, cx);
+                if self.editor_find.pending_seeks.is_empty() {
+                    // Seed replay from the selection at press time; later
+                    // presses advance from the matches landed on.
+                    self.editor_find.pending_seed = Some(range.clone());
+                }
                 self.editor_find.pending_seeks.push_back(backward);
             }
         }
@@ -1172,7 +1192,18 @@ mod tests {
             // instead of pointing at stale offsets.
             assert!(view.editor_find.highlight.is_none());
             assert_eq!(view.editor_find.pending_seeks.len(), 2);
+            assert_eq!(view.editor_find.pending_seed, Some(29..29));
             assert!(!view.cache_is_current(&other_editor, app));
+        });
+
+        // Moving the caret mid-debounce must not re-seed the queued steps:
+        // replay still starts from the press-time selection (end of text),
+        // not from the new caret position inside the second match.
+        cx.update(|window, app| {
+            let position = other_editor.read(app).text().offset_to_position(8);
+            other_editor.update(app, |editor, cx| {
+                editor.set_cursor_position(position, window, cx)
+            });
         });
         cx.executor().advance_clock(FIND_EDIT_DELAY);
         cx.run_until_parked();
@@ -1185,6 +1216,7 @@ mod tests {
             assert_eq!(view.editor_find.matches.len(), 4);
             assert!(view.cache_is_current(&other_editor, app));
             assert!(view.editor_find.pending_seeks.is_empty());
+            assert!(view.editor_find.pending_seed.is_none());
             assert_eq!(view.editor_find.status, "2 / 4");
             assert_eq!(
                 view.editor_find.highlight.as_ref().unwrap().get_ranges(app),
