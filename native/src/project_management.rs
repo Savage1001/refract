@@ -47,7 +47,8 @@ pub fn duplicate_project(projects_dir: &Path, project: &Project) -> io::Result<P
     let source = project_directory(projects_dir, project)?;
     let metadata_path = source.join(".refract.json");
     let bytes = read_project_metadata(&source, &metadata_path)?;
-    let current: Project = serde_json::from_slice(&bytes)?;
+    let mut current: Project = serde_json::from_slice(&bytes)?;
+    current.refresh_derived();
     if current.id != project.id {
         return Err(invalid_metadata());
     }
@@ -293,7 +294,9 @@ fn encode_metadata(fields: &Map<String, Value>) -> io::Result<(Project, Vec<u8>)
     if bytes.len() > METADATA_LIMIT {
         return Err(invalid_metadata());
     }
-    Ok((serde_json::from_slice(&bytes)?, bytes))
+    let mut project: Project = serde_json::from_slice(&bytes)?;
+    project.refresh_derived();
+    Ok((project, bytes))
 }
 
 fn invalid_metadata() -> io::Error {

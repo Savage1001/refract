@@ -1,7 +1,9 @@
 use super::{
     Library, Palette,
-    project_drag::{ProjectLanding, ProjectLift},
-    project_folders_view::{FolderLanding, FolderLift, ProjectFolderSlide, ProjectFolders},
+    project_drag::{ProjectDropPreview, ProjectLanding, ProjectLift},
+    project_folders_view::{
+        FolderDragState, FolderLanding, FolderLift, ProjectFolderSlide, ProjectFolders,
+    },
     vertically_lifted_card::CardPosition,
 };
 use gpui::{
@@ -16,7 +18,7 @@ use icu_collator::{Collator, CollatorBorrowed};
 use icu_locale_core::Locale;
 use refract_native::{
     Project,
-    project_catalog::{LibraryPreferences, ProjectSort, latest_edits, visible_projects},
+    project_catalog::{LibraryPreferences, ProjectSort, latest_edits, visible_indices},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -73,6 +75,33 @@ pub(super) struct ProjectCatalogView {
     edit_scan: Option<EditScan>,
     collator: Option<CollatorBorrowed<'static>>,
     _sort_changed: Subscription,
+    /// Cached visible-project indices, recomputed only when the key changes.
+    visible_cache: RefCell<Option<CachedVisibleProjects>>,
+    /// Bumped whenever the stored project list changes: by
+    /// `Library::set_projects` and by `replace_project` for in-place edits.
+    pub(super) projects_revision: u64,
+    edits_revision: u64,
+    /// Drop preview last painted for the active project drag, recorded
+    /// during render so the `on_drag_move` throttle compares against what
+    /// is actually on screen (an unrelated redraw can repaint mid-drag).
+    /// Interior mutability: render paths only have `&self`.
+    pub(super) project_drag_preview: RefCell<Option<ProjectDropPreview>>,
+    /// Folder drag state last recorded during render, for the same
+    /// `on_drag_move` throttling reason as `project_drag_preview`.
+    pub(super) folder_drag_state: RefCell<Option<FolderDragState>>,
+}
+
+#[derive(PartialEq)]
+struct VisibleCacheKey {
+    projects_revision: u64,
+    edits_revision: u64,
+    sort: ProjectSort,
+    query: String,
+}
+
+struct CachedVisibleProjects {
+    key: VisibleCacheKey,
+    indices: Rc<[usize]>,
 }
 
 struct EditScan {
@@ -143,6 +172,11 @@ impl ProjectCatalogView {
             edit_scan: None,
             collator,
             _sort_changed: sort_changed,
+            visible_cache: RefCell::default(),
+            projects_revision: 0,
+            edits_revision: 0,
+            project_drag_preview: RefCell::default(),
+            folder_drag_state: RefCell::default(),
         }
     }
 
@@ -157,12 +191,24 @@ impl ProjectCatalogView {
         });
     }
 
-    pub(super) fn visible_projects<'a>(
-        &self,
-        projects: &'a [Project],
-        query: &str,
-    ) -> Vec<&'a Project> {
-        visible_projects(
+    /// Indices of the projects matching `query` in display order, backed by
+    /// a cache that is invalidated only when the project list, query, sort,
+    /// or edit times change — so repeat renders during scrolling, hover, and
+    /// unrelated notifications do not re-filter or re-sort (ICU collation).
+    pub(super) fn visible_project_indices(&self, projects: &[Project], query: &str) -> Rc<[usize]> {
+        let key = VisibleCacheKey {
+            projects_revision: self.projects_revision,
+            edits_revision: self.edits_revision,
+            sort: self.preferences.sort,
+            query: query.to_owned(),
+        };
+        if let Some(cached) = self.visible_cache.borrow().as_ref()
+            && cached.key == key
+            && cached.indices.iter().all(|index| *index < projects.len())
+        {
+            return cached.indices.clone();
+        }
+        let indices: Rc<[usize]> = visible_indices(
             projects,
             query,
             self.preferences.sort,
@@ -173,6 +219,30 @@ impl ProjectCatalogView {
                     .map_or_else(|| a.cmp(b), |collator| collator.compare(a, b))
             },
         )
+        .into();
+        *self.visible_cache.borrow_mut() = Some(CachedVisibleProjects {
+            key,
+            indices: indices.clone(),
+        });
+        indices
+    }
+
+    fn set_edits(&mut self, edits: HashMap<String, SystemTime>) {
+        self.edits = edits;
+        self.edits_revision += 1;
+    }
+
+    /// Replace a stored project record in place (entry moves, project
+    /// setting changes) and invalidate the visible-projects cache, so
+    /// returning to the projects list never shows the old record. Returns
+    /// whether a stored entry was replaced.
+    pub(super) fn replace_project(&mut self, projects: &mut [Project], project: Project) -> bool {
+        let Some(stored) = projects.iter_mut().find(|stored| stored.id == project.id) else {
+            return false;
+        };
+        *stored = project;
+        self.projects_revision += 1;
+        true
     }
 
     pub(super) fn cancel_edit_scan(&mut self) {
@@ -249,7 +319,7 @@ impl Library {
         let projects = match &self.projects {
             Some(Ok(projects)) if !projects.is_empty() => projects.clone(),
             _ => {
-                self.catalog.edits.clear();
+                self.catalog.set_edits(HashMap::new());
                 return;
             }
         };
@@ -266,7 +336,7 @@ impl Library {
                 return;
             }
             let _ = library.update(cx, |library, cx| {
-                library.catalog.edits = dates;
+                library.catalog.set_edits(dates);
                 library.catalog.edit_scan = None;
                 cx.notify();
             });
@@ -275,5 +345,181 @@ impl Library {
             cancel,
             _task: task,
         });
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use crate::initialize_app;
+    use gpui::TestAppContext;
+    use gpui_component::Root;
+    use refract_native::{create_project, list_projects, rename_project, trash_project};
+    use std::time::Duration;
+
+    #[gpui::test]
+    fn visible_project_cache_invalidates_on_query_sort_list_and_edit_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects_dir = profile.path().join("projects");
+        let alpha = create_project(&projects_dir, "Alpha").unwrap();
+        create_project(&projects_dir, "Beta").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects_dir.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        macro_rules! visible {
+            ($query:expr) => {{
+                cx.update(|_, app| {
+                    library.update(app, |view, _| {
+                        let records = view.projects.as_ref().unwrap().as_ref().unwrap();
+                        let indices = view.catalog.visible_project_indices(records, $query);
+                        let names = indices
+                            .iter()
+                            .map(|index| records[*index].name.clone())
+                            .collect::<Vec<_>>();
+                        (indices, names)
+                    })
+                })
+            }};
+        }
+
+        // Both projects are visible; a repeat call with unchanged inputs is
+        // served from the cache (same allocation). Creation timestamps can
+        // tie at millisecond resolution, so only the set is asserted here.
+        let (indices, mut names) = visible!("");
+        names.sort();
+        assert_eq!(names, ["Alpha", "Beta"]);
+        let (cached, mut cached_names) = visible!("");
+        assert!(Rc::ptr_eq(&indices, &cached));
+        cached_names.sort();
+        assert_eq!(cached_names, names);
+
+        // Query edits invalidate, then cache again.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.project_query.update(cx, |input, cx| {
+                    input.set_value("ALP", window, cx);
+                });
+            });
+        });
+        let (filtered, names) = visible!("alp");
+        assert_eq!(names, ["Alpha"]);
+        assert!(!Rc::ptr_eq(&indices, &filtered));
+        let (filtered_cached, _) = visible!("alp");
+        assert!(Rc::ptr_eq(&filtered, &filtered_cached));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.project_query.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+            });
+        });
+
+        // Sort changes invalidate.
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.catalog.preferences.sort = ProjectSort::Name;
+                cx.notify();
+            });
+        });
+        let (sorted, names) = visible!("");
+        assert_eq!(names, ["Alpha", "Beta"]);
+        assert!(!Rc::ptr_eq(&indices, &sorted));
+
+        // Renaming replaces the project list and invalidates; the renamed
+        // project no longer matches its old lowercased name.
+        rename_project(&projects_dir, &alpha, "Zeta").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.set_projects(list_projects(&projects_dir), window, cx);
+            });
+        });
+        let (renamed, names) = visible!("");
+        assert_eq!(names, ["Beta", "Zeta"]);
+        assert!(!Rc::ptr_eq(&sorted, &renamed));
+        let (_, names) = visible!("alp");
+        assert!(names.is_empty());
+        let (_, names) = visible!("zet");
+        assert_eq!(names, ["Zeta"]);
+
+        // Adding a project invalidates.
+        let gamma = create_project(&projects_dir, "Gamma").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.set_projects(list_projects(&projects_dir), window, cx);
+            });
+        });
+        let (added, names) = visible!("");
+        assert_eq!(names, ["Beta", "Gamma", "Zeta"]);
+        assert!(!Rc::ptr_eq(&renamed, &added));
+
+        // Deleting a project invalidates.
+        let beta = list_projects(&projects_dir)
+            .unwrap()
+            .into_iter()
+            .find(|project| project.name == "Beta")
+            .unwrap();
+        trash_project(&projects_dir, &beta).unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.set_projects(list_projects(&projects_dir), window, cx);
+            });
+        });
+        let (deleted, names) = visible!("");
+        assert_eq!(names, ["Gamma", "Zeta"]);
+        assert!(!Rc::ptr_eq(&added, &deleted));
+
+        // Edit-time updates invalidate on their own: prime the cache in
+        // Edited mode (Gamma most recent), then change only the edit times
+        // (Zeta now most recent) with no sort or list change.
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                let mut edits = HashMap::new();
+                edits.insert(
+                    gamma.id.clone(),
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(200),
+                );
+                edits.insert(
+                    alpha.id.clone(),
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+                );
+                view.catalog.preferences.sort = ProjectSort::Edited;
+                view.catalog.set_edits(edits);
+                cx.notify();
+            });
+        });
+        let (primed, names) = visible!("");
+        assert_eq!(names, ["Gamma", "Zeta"]);
+        assert!(!Rc::ptr_eq(&deleted, &primed));
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                let mut edits = HashMap::new();
+                edits.insert(
+                    gamma.id.clone(),
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+                );
+                edits.insert(
+                    alpha.id.clone(),
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(200),
+                );
+                view.catalog.set_edits(edits);
+                cx.notify();
+            });
+        });
+        let (edited, names) = visible!("");
+        assert_eq!(names, ["Zeta", "Gamma"]);
+        assert!(!Rc::ptr_eq(&primed, &edited));
+        let (edited_cached, edited_names) = visible!("");
+        assert!(Rc::ptr_eq(&edited, &edited_cached));
+        assert_eq!(edited_names, ["Zeta", "Gamma"]);
     }
 }

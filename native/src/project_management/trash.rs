@@ -197,7 +197,8 @@ fn read_entry(trash: &Path, id: &str) -> io::Result<Option<(DeletedProject, Proj
 fn project_identity(directory: &Path, id: &str) -> io::Result<Project> {
     check_directory(directory)?;
     let path = directory.join(".refract.json");
-    let project: Project = serde_json::from_slice(&read_project_metadata(directory, &path)?)?;
+    let mut project: Project = serde_json::from_slice(&read_project_metadata(directory, &path)?)?;
+    project.refresh_derived();
     if project.id != id {
         return Err(invalid_metadata());
     }

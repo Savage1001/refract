@@ -146,7 +146,8 @@ pub fn move_project_entry_with_references(
 
     let metadata_path = folder.join(".refract.json");
     let metadata = read_project_metadata(&folder, &metadata_path)?;
-    let current: Project = serde_json::from_slice(&metadata)?;
+    let mut current: Project = serde_json::from_slice(&metadata)?;
+    current.refresh_derived();
     if current.id != project.id {
         return Err(invalid_destination());
     }
@@ -166,8 +167,10 @@ pub fn move_project_entry_with_references(
         if next.len() > METADATA_LIMIT {
             return Err(invalid_destination());
         }
+        let mut updated: Project = serde_json::from_slice(&next)?;
+        updated.refresh_derived();
         (
-            serde_json::from_slice(&next)?,
+            updated,
             Some(RecordEdit::prepare(metadata_path, metadata, next)?),
         )
     } else {
