@@ -1,9 +1,11 @@
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use crate::{MAX_PROJECT_FILE_DEPTH, ProjectFilePath};
@@ -204,6 +206,27 @@ pub(crate) fn source_path(project_dir: &Path, file: &str) -> io::Result<PathBuf>
     Ok(target)
 }
 
+/// In-process locks serializing concurrent saves of the same project file
+/// (editor autosave vs. assistant tools), keyed by canonical target path.
+/// Weak entries are pruned on each lookup so paths of files that are no
+/// longer being saved do not accumulate for the life of the process.
+static SAVE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+
+fn save_lock_for(target: &Path) -> Arc<Mutex<()>> {
+    let locks = SAVE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, weak| weak.upgrade().is_some());
+    if let Some(lock) = locks.get(&key).and_then(|weak| weak.upgrade()) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 pub fn save_source(
     projects_dir: &Path,
     project: &Project,
@@ -213,6 +236,11 @@ pub fn save_source(
 ) -> io::Result<()> {
     let folder = project_directory(projects_dir, project)?;
     let target = source_path(&folder, file)?;
+    // Serialize writers of this file for the whole check-stage-persist flow.
+    let target_lock = save_lock_for(&target);
+    let _save_guard = target_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let conflict = || {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -225,10 +253,9 @@ pub fn save_source(
     if expected == edited {
         return Ok(());
     }
-    if edited.len() > SOURCE_LIMIT
-        || !crate::file_preview::is_text_asset(file, edited.as_bytes())
-        || !crate::file_preview::is_text_asset(file, expected.as_bytes())
-    {
+    // `expected` already matched the on-disk text validated on load or by
+    // the previous save, so only the new content needs the text scan.
+    if edited.len() > SOURCE_LIMIT || !crate::file_preview::is_text_asset(file, edited.as_bytes()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "The draft must be text within the preview size limit.",
@@ -270,6 +297,10 @@ pub fn save_source(
         return Err(comments_conflict());
     }
     let target = source_path(&folder, file)?;
+    // Re-verify against disk right before persisting: the in-process lock
+    // cannot exclude external writers (another editor or sync client may
+    // have replaced the file during staging, possibly preserving length
+    // and mtime), so only a content comparison is safe here.
     if read_local_file(&folder, &target, SOURCE_LIMIT)? != expected.as_bytes() {
         return Err(conflict());
     }

@@ -30,6 +30,7 @@ use std::{
     fs, io,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -215,6 +216,7 @@ struct Library {
     comment_write_task: Option<Task<()>>,
     comment_drafts: HashMap<String, CommentDrafts>,
     save_task: Option<Task<()>>,
+    save_debounce_timer: Option<Task<()>>,
     /// Serialized background writer for preferences, project folders,
     /// workspace layout, and window state (see `async_persistence`).
     persistence: AsyncPersistence,
@@ -372,14 +374,23 @@ struct FileTab {
 
 struct EditorDocument {
     state: Entity<EditorState>,
-    saved: String,
+    saved: Arc<str>,
     saved_hash: [u8; 32],
     saved_len: usize,
+    dirty: bool,
     save_error: Option<String>,
     revision: u64,
     saved_revision: u64,
     _autosave: Subscription,
     _editor_selection: Subscription,
+}
+
+impl EditorDocument {
+    /// Whether the editor rope still equals the saved text. Borrows the
+    /// rope and compares chunk-wise, so it never materializes the document.
+    fn matches_saved(&self, cx: &App) -> bool {
+        self.state.read(cx).text().eq(&*self.saved)
+    }
 }
 
 #[derive(Clone)]
@@ -592,6 +603,7 @@ impl Library {
             comment_write_task: None,
             comment_drafts: HashMap::new(),
             save_task: None,
+            save_debounce_timer: None,
             persistence,
             last_persisted_project_folders,
             pending_persistence_errors: Vec::new(),
@@ -833,9 +845,10 @@ impl Library {
                         });
                     EditorDocument {
                         state,
-                        saved: source,
+                        saved: source.into(),
                         saved_hash,
                         saved_len,
+                        dirty: false,
                         save_error: None,
                         revision: 0,
                         saved_revision: 0,
@@ -921,6 +934,7 @@ impl Library {
             .and_then(|tab| tab.editor.as_mut()?.as_mut().ok());
         if let Some(document) = document {
             document.revision = document.revision.wrapping_add(1);
+            document.dirty = true;
         }
     }
 
@@ -972,6 +986,14 @@ impl Library {
                     &self.home_focus
                 });
             window.focus(focus, cx);
+        }
+        // Closing can be the moment a no-write debounced save drains
+        // (edits undone back to the saved text): nothing else resumes
+        // the build that those edits invalidated, so kick it here — but
+        // only once navigation drains, lest a queued navigation have to
+        // wait for (or cancel) a build it outranks.
+        if !self.has_pending_navigation() {
+            self.start_queued_build(window, cx);
         }
         cx.notify();
     }
@@ -1271,6 +1293,9 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // The typing path checks the dirty flag only. Explicit saves also
+        // compare the rope for programmatic edits (`set_value` emits no
+        // `Change`), which is alloc-free but not the per-keystroke path.
         if let Some(selection) = &mut self.selection
             && selection.tabs.iter().any(|tab| {
                 tab.path == file
@@ -1279,7 +1304,7 @@ impl Library {
                         .as_ref()
                         .and_then(|editor| editor.as_ref().ok())
                         .is_some_and(|editor| {
-                            editor.saved != editor.state.read(cx).value().as_ref()
+                            editor.dirty || (explicit && !editor.matches_saved(cx))
                         })
             })
         {
@@ -1299,14 +1324,65 @@ impl Library {
                 explicit,
             });
         }
+        if explicit {
+            self.flush_pending_saves(window, cx);
+            // An explicit save can drain the queue without a write (the
+            // text already matches disk); resume on the next tick so a
+            // queued build runs instead of staying invalidated forever.
+            cx.spawn_in(window, async move |library, cx| {
+                let _ = library.update_in(cx, |library, window, cx| {
+                    library.resume_navigation(window, cx);
+                    if library.save_task.is_none() && library.save_queue.is_empty() {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.schedule_save_debounce(window, cx);
+        }
+    }
+
+    /// Debounce autosaves: each edit resets the 500ms idle timer (mirroring
+    /// `schedule_draft_save` for chat drafts) instead of writing per keystroke.
+    fn schedule_save_debounce(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let delay = cx.background_executor().timer(Duration::from_millis(500));
+        self.save_debounce_timer = Some(cx.spawn_in(window, async move |library, cx| {
+            delay.await;
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.save_debounce_timer = None;
+                library.start_next_save(window, cx);
+                // The drain may have started no write (text already equals
+                // disk, e.g. edits undone within the debounce window): no
+                // save completion callback follows, so resume queued
+                // navigation/builds and report the lane going idle here.
+                library.resume_navigation(window, cx);
+                if library.save_task.is_none() && library.save_queue.is_empty() {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Flush any pending debounced save now: cancel the timer and start the
+    /// write lane. Used by explicit saves, before compiling, and on navigation.
+    fn flush_pending_saves(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.save_debounce_timer = None;
         self.start_next_save(window, cx);
     }
 
     fn start_next_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Lane-completion callbacks land here directly; an armed debounce
+        // timer means the editor is still in a typing burst, so defer to
+        // the timer instead of writing early. Explicit flushes clear the
+        // timer before calling, as does the timer callback itself.
+        if self.save_debounce_timer.is_some() {
+            return;
+        }
         if self.busy(WriteLane::SAVE_SNAPSHOT) {
             return;
         }
-        let (project, file, explicit, expected, edited, edited_revision) = loop {
+        let (project, file, explicit, expected, edited, had_save_error, edited_revision) = loop {
             let Some(selection) = &mut self.selection else {
                 self.save_queue.clear();
                 return;
@@ -1322,21 +1398,27 @@ impl Library {
             else {
                 continue;
             };
-            let edited = document.state.read(cx).value();
-            if document.saved == edited.as_ref() {
+            if document.matches_saved(cx) {
+                document.dirty = false;
                 document.saved_revision = document.revision;
                 if explicit && document.save_error.is_none() {
                     self.show_toast("File saved", false, window, cx);
                 }
                 continue;
             }
+            // The one full materialization per actual write (not per keystroke).
+            let edited: Arc<str> = Arc::from(document.state.read(cx).value().as_str());
+            let had_save_error = document.save_error.is_some();
             document.save_error = None;
+            // Snapshot taken: edits during the flight set `dirty` again.
+            document.dirty = false;
             break (
                 selection.project.clone(),
                 file,
                 explicit,
                 document.saved.clone(),
-                edited.to_string(),
+                edited,
+                had_save_error,
                 document.revision,
             );
         };
@@ -1356,6 +1438,9 @@ impl Library {
                 if result.is_err() {
                     library.save_queue.retain(|queued| queued.file != file);
                 }
+                // Only re-render Library when a visible status changed: the
+                // error banner appeared/cleared, or an explicit-save toast.
+                let mut status_changed = false;
                 if let Some(selection) = &mut library.selection {
                     if let Some(document) = selection
                         .tabs
@@ -1365,12 +1450,17 @@ impl Library {
                     {
                         match result {
                             Ok((saved, hash, len)) => {
+                                status_changed |= had_save_error;
                                 document.saved = saved;
                                 document.saved_hash = hash;
                                 document.saved_len = len;
                                 document.saved_revision = edited_revision;
                             }
-                            Err(error) => document.save_error = Some(error.to_string()),
+                            Err(error) => {
+                                status_changed = true;
+                                document.save_error = Some(error.to_string());
+                                document.dirty = true;
+                            }
                         }
                     }
                     if saved
@@ -1383,18 +1473,25 @@ impl Library {
                 if saved {
                     if explicit {
                         library.show_toast("File saved", false, window, cx);
+                        status_changed = true;
                     }
                     library.schedule_snapshot(window, cx);
                 }
-                library.start_next_save(window, cx);
+                if library.save_debounce_timer.is_none() {
+                    library.start_next_save(window, cx);
+                }
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
                 }
                 library.resume_navigation(window, cx);
-                cx.notify();
+                // Also notify when the save lane drained to idle: panes
+                // render `busy(PROJECT_IDLE)` controls from Library renders.
+                if status_changed || (library.save_task.is_none() && library.save_queue.is_empty())
+                {
+                    cx.notify();
+                }
             });
         }));
-        cx.notify();
     }
 
     /// Record a background persistence failure. Render drains these into
@@ -1781,9 +1878,7 @@ impl Library {
                 tab.editor
                     .as_ref()
                     .and_then(|editor| editor.as_ref().ok())
-                    .is_some_and(|document| {
-                        document.state.read(cx).value().as_ref() != document.saved.as_str()
-                    })
+                    .is_some_and(|document| !document.matches_saved(cx))
             })
         })
     }
@@ -1820,6 +1915,10 @@ impl Library {
         {
             return DispatchOutcome::Blocked(navigation);
         }
+        // Flush debounced autosaves first: navigation then waits on the
+        // write lane (and any save failure still reaches the discard
+        // prompt) instead of on the debounce timer.
+        self.flush_pending_saves(window, cx);
         if navigation.exits() {
             self.settings.prepare_exit();
         }

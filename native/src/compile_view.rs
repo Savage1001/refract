@@ -245,6 +245,9 @@ impl Library {
         } else if let Some(selection) = &mut self.selection {
             selection.build.invalidate(cx);
             selection.build.force_next = true;
+            // Compiling reads the project from disk: flush debounced edits
+            // now (the build then waits for the save like any other lane).
+            self.flush_pending_saves(window, cx);
             self.start_queued_build(window, cx);
             cx.notify();
         }
@@ -691,6 +694,7 @@ mod tests {
             editor.update(app, |input, cx| input.focus(window, cx));
         });
         cx.simulate_input("New draft");
+        cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         cx.update(|_, app| {
             let selection = library.read(app).selection.as_ref().unwrap();

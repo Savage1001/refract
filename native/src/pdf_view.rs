@@ -1722,6 +1722,8 @@ mod tests {
                 .update(app, |input, cx| input.focus(window, cx));
         });
         cx.simulate_input("Broken build");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
         cx.run_until_parked();
         assert!(!output.exists());
         cx.update(|_, app| {

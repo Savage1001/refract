@@ -1378,7 +1378,7 @@ impl Library {
                     .editor
                     .as_ref()
                     .and_then(|editor| editor.as_ref().ok())
-                    .is_some_and(|editor| editor.saved != editor.state.read(cx).value().as_ref())
+                    .is_some_and(|editor| !editor.matches_saved(cx))
         });
         if conflicting {
             return Err("Save pending changes before moving this item.");
@@ -2530,6 +2530,8 @@ mod tests {
             });
         });
         cx.simulate_input("Updated ");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
         cx.run_until_parked();
         assert_eq!(
             fs::read_to_string(folder.join("chapters/intro.tex")).unwrap(),
