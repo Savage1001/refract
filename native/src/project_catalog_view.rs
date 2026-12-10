@@ -77,7 +77,8 @@ pub(super) struct ProjectCatalogView {
     _sort_changed: Subscription,
     /// Cached visible-project indices, recomputed only when the key changes.
     visible_cache: RefCell<Option<CachedVisibleProjects>>,
-    /// Bumped by `Library::set_projects` whenever the project list is replaced.
+    /// Bumped whenever the stored project list changes: by
+    /// `Library::set_projects` and by `replace_project` for in-place edits.
     pub(super) projects_revision: u64,
     edits_revision: u64,
     /// Drop preview last painted for the active project drag, recorded
@@ -229,6 +230,19 @@ impl ProjectCatalogView {
     fn set_edits(&mut self, edits: HashMap<String, SystemTime>) {
         self.edits = edits;
         self.edits_revision += 1;
+    }
+
+    /// Replace a stored project record in place (entry moves, project
+    /// setting changes) and invalidate the visible-projects cache, so
+    /// returning to the projects list never shows the old record. Returns
+    /// whether a stored entry was replaced.
+    pub(super) fn replace_project(&mut self, projects: &mut [Project], project: Project) -> bool {
+        let Some(stored) = projects.iter_mut().find(|stored| stored.id == project.id) else {
+            return false;
+        };
+        *stored = project;
+        self.projects_revision += 1;
+        true
     }
 
     pub(super) fn cancel_edit_scan(&mut self) {

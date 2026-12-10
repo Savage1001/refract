@@ -165,11 +165,8 @@ impl Library {
                     info.writing = None;
                     match updated {
                         Ok(project) => {
-                            if let Some(Ok(projects)) = &mut library.projects
-                                && let Some(stored) =
-                                    projects.iter_mut().find(|project| project.id == id)
-                            {
-                                *stored = project.clone();
+                            if let Some(Ok(projects)) = &mut library.projects {
+                                library.catalog.replace_project(projects, project.clone());
                             }
                             selection.project = project;
                         }

@@ -1464,12 +1464,9 @@ impl Library {
             window.close_dialog(cx);
         }
         let restored_focus = window.focused(cx);
-        if let Some(Ok(projects)) = &mut self.projects
-            && let Some(stored) = projects
-                .iter_mut()
-                .find(|project| project.id == moved.project.id)
-        {
-            *stored = moved.project.clone();
+        if let Some(Ok(projects)) = &mut self.projects {
+            self.catalog
+                .replace_project(projects, moved.project.clone());
         }
         let Some(selection) = &mut self.selection else {
             return;
