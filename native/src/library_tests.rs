@@ -37,32 +37,35 @@ fn rapid_preference_writes_serialize_and_persist_the_latest(cx: &mut TestAppCont
     cx.run_until_parked();
     // Back-to-back preference writes must not race or land out of order:
     // the serialized background writer persists only the latest value.
+    // The burst starts and ends with different values, so retaining only
+    // the first queued write (true) would fail the final assertion.
     cx.update(|_, app| {
         library.update(app, |view, cx| {
             view.set_library_grid(true, cx);
             view.set_library_grid(false, cx);
             view.set_library_grid(true, cx);
+            view.set_library_grid(false, cx);
         });
     });
     cx.run_until_parked();
     let path = Profile::new(profile.path()).library_preferences_file();
     let preferences = refract_native::project_catalog::LibraryPreferences::read(&path);
-    assert!(preferences.grid, "latest queued grid choice must persist");
+    assert!(!preferences.grid, "latest queued grid choice must persist");
     // Later writes serialize after earlier ones: each lands in order.
-    cx.update(|_, app| {
-        library.update(app, |view, cx| view.set_library_grid(false, cx));
-    });
-    cx.run_until_parked();
-    assert!(
-        !refract_native::project_catalog::LibraryPreferences::read(&path).grid,
-        "second serialized write must overwrite the first"
-    );
     cx.update(|_, app| {
         library.update(app, |view, cx| view.set_library_grid(true, cx));
     });
     cx.run_until_parked();
     assert!(
         refract_native::project_catalog::LibraryPreferences::read(&path).grid,
+        "second serialized write must overwrite the first"
+    );
+    cx.update(|_, app| {
+        library.update(app, |view, cx| view.set_library_grid(false, cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        !refract_native::project_catalog::LibraryPreferences::read(&path).grid,
         "third serialized write must overwrite the second"
     );
     cx.update(|_, app| assert!(library.read(app).pending_persistence_errors.is_empty()));
@@ -142,6 +145,109 @@ fn failed_coalesced_folder_writes_restore_the_last_persisted_state(cx: &mut Test
     assert!(persisted.names.contains_key("alpha"));
     assert!(persisted.names.contains_key("gamma"));
     assert!(!persisted.names.contains_key("beta"));
+}
+
+#[gpui::test]
+fn exit_rechecks_write_gates_after_the_persistence_drain(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+            // An edit landing while the exit drain is pending starts an
+            // autosave; teardown must not proceed behind it.
+            library.save_task = Some(cx.spawn_in(window, async |_, _| {
+                std::future::pending::<()>().await;
+            }));
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert_eq!(app.windows().len(), 1, "exit must wait for the save"));
+
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.save_task = None;
+            library.resume_navigation(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert!(app.windows().is_empty(), "exit proceeds once gates clear"));
+}
+
+#[gpui::test]
+fn failed_persistence_write_keeps_the_window_open_at_exit(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    // Block the project-folders file so its background write fails.
+    let folders_path = Profile::new(profile.path()).project_folders_file();
+    fs::create_dir_all(profile.path()).unwrap();
+    fs::create_dir(&folders_path).unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.update_project_folders(window, cx, |folders| {
+                folders.names.insert("alpha".into(), "Alpha".into());
+            });
+        });
+    });
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    // The failed folder save keeps the window open so its toast renders
+    // and the user can retry, instead of closing unseen.
+    app_cx.update(|app| {
+        assert_eq!(
+            app.windows().len(),
+            1,
+            "failed write must keep the window open"
+        );
+        assert!(
+            library
+                .read(app)
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("Could not save project folders")),
+            "folder-save error must surface as a toast: {:?}",
+            library
+                .read(app)
+                .toasts
+                .iter()
+                .map(|toast| toast.message.clone())
+                .collect::<Vec<_>>()
+        );
+    });
+
+    // Clearing the obstruction lets a retry of the close proceed.
+    fs::remove_dir(&folders_path).unwrap();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert!(app.windows().is_empty()));
 }
 
 #[gpui::test]

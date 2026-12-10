@@ -226,6 +226,11 @@ struct Library {
     /// Failures from background persistence writes, drained into error
     /// toasts by the next render (the only place with a `Window`).
     pending_persistence_errors: Vec<String>,
+    /// Monotonic count of persistence failures. Exit draining captures
+    /// this before waiting and aborts teardown if it moved: by drain
+    /// time a render may already have drained the queue above into
+    /// toasts, so emptiness alone does not prove nothing failed.
+    persistence_error_serial: u64,
     toasts: Vec<Toast>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
@@ -586,6 +591,7 @@ impl Library {
             persistence,
             last_persisted_project_folders,
             pending_persistence_errors: Vec::new(),
+            persistence_error_serial: 0,
             toasts: Vec::new(),
             save_queue: VecDeque::new(),
             build_task: None,
@@ -1356,6 +1362,7 @@ impl Library {
     /// Record a background persistence failure. Render drains these into
     /// error toasts, since reporting happens without a `Window` at hand.
     pub(crate) fn note_persistence_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.persistence_error_serial = self.persistence_error_serial.wrapping_add(1);
         self.pending_persistence_errors.push(message);
         cx.notify();
     }
@@ -1873,12 +1880,60 @@ impl Library {
                 // still alive then, so failures can still be toasted.
                 let persistence = self.persistence.clone();
                 let exit = navigation.clone();
+                let errors_before = self.persistence_error_serial;
                 self.exit_task = Some(cx.spawn_in(window, async move |library, cx| {
                     persistence.drain().await;
                     let _ = library.update_in(cx, |library, window, cx| {
                         library.exit_task = None;
-                        for message in std::mem::take(&mut library.pending_persistence_errors) {
-                            library.show_toast(message, true, window, cx);
+                        if library.persistence_error_serial != errors_before
+                            || !library.pending_persistence_errors.is_empty()
+                        {
+                            // A write failed (e.g. project folders): keep
+                            // the window open so the toast actually renders
+                            // and the user can retry instead of the error
+                            // flashing unseen as the window disappears.
+                            for message in
+                                std::mem::take(&mut library.pending_persistence_errors)
+                            {
+                                library.show_toast(message, true, window, cx);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        // The editor stayed interactive during the drain:
+                        // a new edit may have started an autosave (or a
+                        // snapshot, or become unsaved) whose gates were
+                        // clear when this exit was dispatched. Re-check
+                        // them now and, if anything is pending, hand the
+                        // exit back to the normal navigation queue, which
+                        // re-runs dispatch (and this drain) once it clears.
+                        let blocked = library.discard_prompt.is_some()
+                            || library.project_action_prompt.is_some()
+                            || library.entry_delete_prompt.is_some()
+                            || library.busy(WriteLane::NAVIGATION)
+                            || library.busy(WriteLane::NAVIGATION_QUEUE)
+                            || library.snapshot_needed
+                            || !library.persistence.is_idle()
+                            || !library.ready_to_exit()
+                            || library.has_unsaved_changes(&exit, cx);
+                        if blocked {
+                            library.queue_navigation(exit);
+                            library.resume_navigation(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        if !library.flush_chat_draft(cx) {
+                            let _ = prompt_view::open(
+                                window,
+                                cx,
+                                "Refract could not finish closing safely.",
+                                Some(
+                                    "Refract couldn’t save your chat draft. Try again before closing.",
+                                ),
+                                "Return to Refract",
+                                None,
+                            );
+                            return;
                         }
                         match exit {
                             Navigation::CloseWindow => window.remove_window(),
