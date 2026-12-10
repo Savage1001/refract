@@ -104,9 +104,6 @@ impl WorkspaceBuild {
 
 impl Library {
     pub(super) fn start_queued_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Compiling reads the project from disk: flush debounced edits now
-        // (the build then waits for the save like any other write lane).
-        self.flush_pending_saves(window, cx);
         if self.busy(WriteLane::PROJECT_IDLE) || window.has_active_dialog(cx) {
             return;
         }
@@ -248,6 +245,9 @@ impl Library {
         } else if let Some(selection) = &mut self.selection {
             selection.build.invalidate(cx);
             selection.build.force_next = true;
+            // Compiling reads the project from disk: flush debounced edits
+            // now (the build then waits for the save like any other lane).
+            self.flush_pending_saves(window, cx);
             self.start_queued_build(window, cx);
             cx.notify();
         }

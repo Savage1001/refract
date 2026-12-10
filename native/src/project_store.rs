@@ -212,14 +212,16 @@ pub(crate) fn source_path(project_dir: &Path, file: &str) -> io::Result<PathBuf>
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
-    modified: Option<SystemTime>,
+    modified: SystemTime,
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     let metadata = fs::metadata(path).ok()?;
+    // Fail closed: an unreadable mtime yields no stamp, so `save_source`
+    // falls back to the full read-and-compare instead of trusting length.
     Some(FileStamp {
         len: metadata.len(),
-        modified: metadata.modified().ok(),
+        modified: metadata.modified().ok()?,
     })
 }
 

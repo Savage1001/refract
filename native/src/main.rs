@@ -1449,7 +1449,10 @@ impl Library {
                     library.start_snapshot(window, cx);
                 }
                 library.resume_navigation(window, cx);
-                if status_changed {
+                // Also notify when the save lane drained to idle: panes
+                // render `busy(PROJECT_IDLE)` controls from Library renders.
+                if status_changed || (library.save_task.is_none() && library.save_queue.is_empty())
+                {
                     cx.notify();
                 }
             });
