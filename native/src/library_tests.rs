@@ -1387,6 +1387,38 @@ fn debounced_autosave_coalesces_bursts_and_flushes_on_save_compile_and_close(
         assert!(fs::read_to_string(pdf).unwrap().contains("OriginalABCD\n"));
     });
 
+    // Lane-completion callbacks must not bypass an armed debounce, and a
+    // burst undone back to the saved text must still resume the queued
+    // build when the timer drains the queue without starting a write.
+    cx.update(|window, app| {
+        let editor = library.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.simulate_input("X");
+    assert_eq!(disk(), "OriginalABCD\n");
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.start_next_save(window, cx);
+            assert!(library.save_task.is_none());
+        });
+        let editor = library.read(app).active_editor().unwrap();
+        let cursor = crate::editor_find_view::selected_bytes(&editor, window, app).start;
+        crate::editor_find_view::replace_editor_bytes(&editor, cursor - 1..cursor, "", window, app);
+    });
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(disk(), "OriginalABCD\n");
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.save_queue.is_empty());
+        assert!(library.save_debounce_timer.is_none());
+        let selection = library.selection.as_ref().unwrap();
+        assert!(!selection.build.queued);
+        assert!(selection.build.pdf().is_some());
+        let document = selection.tabs[0].editor.as_ref().unwrap().as_ref().unwrap();
+        assert!(!document.dirty);
+    });
+
     // Closing the tab flushes the pending debounce before the tab goes away.
     cx.update(|window, app| {
         let editor = library.read(app).active_editor().unwrap();

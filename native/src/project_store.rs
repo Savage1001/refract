@@ -5,8 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use crate::{MAX_PROJECT_FILE_DEPTH, ProjectFilePath};
@@ -207,27 +206,11 @@ pub(crate) fn source_path(project_dir: &Path, file: &str) -> io::Result<PathBuf>
     Ok(target)
 }
 
-/// Cheap `(mtime, len)` fingerprint used to skip the second full read in
-/// [`save_source`] when the target provably has not moved since the first.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: SystemTime,
-}
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = fs::metadata(path).ok()?;
-    // Fail closed: an unreadable mtime yields no stamp, so `save_source`
-    // falls back to the full read-and-compare instead of trusting length.
-    Some(FileStamp {
-        len: metadata.len(),
-        modified: metadata.modified().ok()?,
-    })
-}
-
 /// In-process locks serializing concurrent saves of the same project file
 /// (editor autosave vs. assistant tools), keyed by canonical target path.
-static SAVE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+/// Weak entries are pruned on each lookup so paths of files that are no
+/// longer being saved do not accumulate for the life of the process.
+static SAVE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
 fn save_lock_for(target: &Path) -> Arc<Mutex<()>> {
     let locks = SAVE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -235,10 +218,13 @@ fn save_lock_for(target: &Path) -> Arc<Mutex<()>> {
     let mut locks = locks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks
-        .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    locks.retain(|_, weak| weak.upgrade().is_some());
+    if let Some(lock) = locks.get(&key).and_then(|weak| weak.upgrade()) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 pub fn save_source(
@@ -261,7 +247,6 @@ pub fn save_source(
             "The file changed on disk after it was opened.",
         )
     };
-    let initial_stamp = file_stamp(&target);
     if read_local_file(&folder, &target, SOURCE_LIMIT)? != expected.as_bytes() {
         return Err(conflict());
     }
@@ -312,10 +297,11 @@ pub fn save_source(
         return Err(comments_conflict());
     }
     let target = source_path(&folder, file)?;
-    // Unchanged stamp: the first read already proved the content. Any
-    // difference falls back to the full read-and-compare below.
-    let unchanged = initial_stamp.is_some() && file_stamp(&target) == initial_stamp;
-    if !unchanged && read_local_file(&folder, &target, SOURCE_LIMIT)? != expected.as_bytes() {
+    // Re-verify against disk right before persisting: the in-process lock
+    // cannot exclude external writers (another editor or sync client may
+    // have replaced the file during staging, possibly preserving length
+    // and mtime), so only a content comparison is safe here.
+    if read_local_file(&folder, &target, SOURCE_LIMIT)? != expected.as_bytes() {
         return Err(conflict());
     }
 

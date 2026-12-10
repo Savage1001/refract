@@ -1318,6 +1318,15 @@ impl Library {
         }
         if explicit {
             self.flush_pending_saves(window, cx);
+            // An explicit save can drain the queue without a write (the
+            // text already matches disk); resume on the next tick so a
+            // queued build runs instead of staying invalidated forever.
+            cx.spawn_in(window, async move |library, cx| {
+                let _ = library.update_in(cx, |library, window, cx| {
+                    library.resume_navigation(window, cx);
+                });
+            })
+            .detach();
         } else {
             self.schedule_save_debounce(window, cx);
         }
@@ -1332,6 +1341,14 @@ impl Library {
             let _ = library.update_in(cx, |library, window, cx| {
                 library.save_debounce_timer = None;
                 library.start_next_save(window, cx);
+                // The drain may have started no write (text already equals
+                // disk, e.g. edits undone within the debounce window): no
+                // save completion callback follows, so resume queued
+                // navigation/builds and report the lane going idle here.
+                library.resume_navigation(window, cx);
+                if library.save_task.is_none() && library.save_queue.is_empty() {
+                    cx.notify();
+                }
             });
         }));
     }
@@ -1344,6 +1361,13 @@ impl Library {
     }
 
     fn start_next_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Lane-completion callbacks land here directly; an armed debounce
+        // timer means the editor is still in a typing burst, so defer to
+        // the timer instead of writing early. Explicit flushes clear the
+        // timer before calling, as does the timer callback itself.
+        if self.save_debounce_timer.is_some() {
+            return;
+        }
         if self.busy(WriteLane::SAVE_SNAPSHOT) {
             return;
         }
