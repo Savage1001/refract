@@ -9,12 +9,20 @@ use std::io;
 
 pub(super) use portable::forget_cached_documents;
 
+/// The portable workers' live cache generation, captured when the
+/// viewport schedules background work (see
+/// `portable::read_retained_document_at`).
+pub(super) fn cache_generation() -> u64 {
+    portable::cache_generation()
+}
+
 /// Page sizes and links from one parse of the document (see
-/// `portable::read_retained_document`).
+/// `portable::read_retained_document_at`).
 pub(super) fn read_document_metadata(
     document: &RetainedPdf,
+    generation: u64,
 ) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
-    match portable::read_retained_document(document) {
+    match portable::read_retained_document_at(document, generation) {
         Ok((sizes, links)) => (Ok(sizes), links),
         Err(error) => (Err(error), Vec::new()),
     }
@@ -39,9 +47,13 @@ pub(super) fn raster_retained_pdf_uncancellable(
 }
 
 /// Page text from the same cached parsed document as the metadata and
-/// renders above (see `portable::read_retained_text`).
-pub(super) fn read_retained_text(document: &RetainedPdf, index: u32) -> io::Result<TextPage> {
-    portable::read_retained_text(document, index)
+/// renders above (see `portable::read_retained_text_at`).
+pub(super) fn read_retained_text(
+    document: &RetainedPdf,
+    index: u32,
+    generation: u64,
+) -> io::Result<TextPage> {
+    portable::read_retained_text_at(document, index, generation)
 }
 
 fn build_frame(page: portable::Page) -> io::Result<RasterizedPage> {

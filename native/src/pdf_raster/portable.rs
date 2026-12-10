@@ -247,13 +247,32 @@ pub fn render_retained_cancellable(
     dispatch_render(document, request, true)
 }
 
+/// The live cache generation. Callers that schedule background work
+/// capture this when the work is queued and pass it back through the
+/// `_at` reads below, so a read queued before a forget cannot re-cache
+/// the superseded document under the new generation.
+pub fn cache_generation() -> u64 {
+    current_generation()
+}
+
 /// Page sizes and links from the one cached parse of the document.
 /// Reading the sizes and the links used to parse the PDF twice per load.
 #[cfg(feature = "pdf-links")]
 pub fn read_retained_document(
     document: &RetainedPdf,
 ) -> io::Result<(Vec<PageSize>, Vec<Vec<super::links::PdfLink>>)> {
-    dispatch_borrowed(document, current_generation(), |pdf, sizes| {
+    read_retained_document_at(document, current_generation())
+}
+
+/// [`read_retained_document`] at a captured cache generation: a
+/// generation superseded by a forget in the meantime answers through
+/// a scoped parse instead of re-caching the old document.
+#[cfg(feature = "pdf-links")]
+pub fn read_retained_document_at(
+    document: &RetainedPdf,
+    generation: u64,
+) -> io::Result<(Vec<PageSize>, Vec<Vec<super::links::PdfLink>>)> {
+    dispatch_borrowed(document, generation, |pdf, sizes| {
         // Reuse the sizes the worker computed when it parsed the
         // document, and refuse oversized documents before walking
         // their links.
@@ -265,7 +284,18 @@ pub fn read_retained_document(
 /// Text of one page from the one cached parse of the document.
 #[cfg(feature = "pdf-text")]
 pub fn read_retained_text(document: &RetainedPdf, index: u32) -> io::Result<super::text::TextPage> {
-    with_parsed_document(document, move |pdf| {
+    read_retained_text_at(document, index, current_generation())
+}
+
+/// [`read_retained_text`] at a captured cache generation (see
+/// [`read_retained_document_at`]).
+#[cfg(feature = "pdf-text")]
+pub fn read_retained_text_at(
+    document: &RetainedPdf,
+    index: u32,
+    generation: u64,
+) -> io::Result<super::text::TextPage> {
+    dispatch_with_pdf_at(document, generation, move |pdf| {
         super::text::page_text_from_pdf(pdf, index)
     })
 }
