@@ -1042,16 +1042,22 @@ fn source_position(dir: &Path, fields: &HashMap<String, String>) -> io::Result<S
 }
 
 /// Whether a recorded SyncTeX input resolves to the validated project file
-/// `file` under `dir`. `recorder_path` lexically resolves `.`/`..` against
-/// `dir` (an absolute recorded input replaces it), and canonicalization
-/// equates symlinked aliases of the same file; the lexical result is the
-/// fallback when either side cannot be canonicalized.
+/// `file` under `dir`. The recorded path is joined to `dir` (or taken
+/// absolute) with its `.`/`..` components preserved for the filesystem to
+/// resolve: lexically collapsing `..` first would misresolve
+/// `alias/../file` when `alias` is a symlink to a directory elsewhere.
+/// Only canonical-path equality with the validated file counts; any
+/// resolution failure defers to the CLI.
 fn recorded_input_matches(dir: &Path, recorded: &str, file: &str) -> bool {
     let expected = recorder_path(dir, file);
-    let resolved = recorder_path(dir, recorded);
+    let resolved = if Path::new(recorded).is_absolute() {
+        PathBuf::from(recorded)
+    } else {
+        dir.join(recorded)
+    };
     match (resolved.canonicalize(), expected.canonicalize()) {
         (Ok(resolved), Ok(expected)) => resolved == expected,
-        _ => resolved == expected,
+        _ => false,
     }
 }
 
@@ -1598,6 +1604,52 @@ Post scriptum:
             "C:/other/sections/example.tex",
             "sections/example.tex"
         ));
+    }
+
+    #[test]
+    fn recorded_input_through_a_symlink_and_dotdot_stays_outside() {
+        #[cfg(unix)]
+        fn symlink_dir(target: &Path, link: &Path) -> io::Result<()> {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        fn symlink_dir(target: &Path, link: &Path) -> io::Result<()> {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        fn symlink_dir(_target: &Path, _link: &Path) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no symlink_dir"))
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().join("project");
+        fs::create_dir_all(dir.join("sections")).unwrap();
+        fs::write(dir.join("sections/example.tex"), "Project").unwrap();
+        // `alias` points outside the project, so the physical resolution
+        // of `alias/../sections/example.tex` is profile/sections/..., even
+        // though lexical `..` collapse would land on the project file.
+        let external = profile.path().join("external");
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir_all(profile.path().join("sections")).unwrap();
+        fs::write(profile.path().join("sections/example.tex"), "Outside").unwrap();
+        if symlink_dir(&external, &dir.join("alias")).is_err() {
+            return;
+        }
+        assert!(!recorded_input_matches(
+            &dir,
+            "alias/../sections/example.tex",
+            "sections/example.tex"
+        ));
+
+        // An alias that really points at the project's own directory
+        // resolves to the validated file and is accepted.
+        if symlink_dir(&dir.join("sections"), &dir.join("selfalias")).is_ok() {
+            assert!(recorded_input_matches(
+                &dir,
+                "selfalias/example.tex",
+                "sections/example.tex"
+            ));
+        }
     }
 
     #[test]
