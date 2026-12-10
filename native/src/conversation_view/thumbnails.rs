@@ -1,9 +1,7 @@
-use super::{
-    Attachment, ConversationPane, Palette, asset_image, chat_button, read_conversation_image,
-};
+use super::{Attachment, ConversationPane, Palette, asset_image, read_conversation_image};
 use gpui::{
-    Context, ObjectFit, RenderImage, SharedString, Task, Window, canvas, div, img, prelude::*, px,
-    rgb,
+    App, Context, ObjectFit, RenderImage, SharedString, Task, WeakEntity, Window, canvas, div, img,
+    prelude::*, px, rgb,
 };
 use gpui_component::tooltip::Tooltip;
 use std::{
@@ -33,6 +31,31 @@ impl ConversationThumbnails {
     }
 }
 
+/// Open the full image for an attachment preview. The preview button is
+/// built with app-level handlers so it can also be constructed inside
+/// list items, which have no `Context<ConversationPane>`; the pane is
+/// reached through the weak entity instead.
+fn activate_attachment_preview(
+    view: &WeakEntity<ConversationPane>,
+    file: &Attachment,
+    window: &mut Window,
+    app: &mut App,
+) {
+    let Some(owner) = view
+        .read_with(app, |pane, _| pane.owner.clone())
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let file = file.clone();
+    window.defer(app, move |window, app| {
+        let _ = owner.update(app, |library, cx| {
+            library.preview_conversation_image(file, window, cx)
+        });
+    });
+}
+
 pub(super) struct AttachmentPreviews<'a> {
     images: &'a ConversationThumbnails,
     visible: Rc<RefCell<HashSet<String>>>,
@@ -40,10 +63,22 @@ pub(super) struct AttachmentPreviews<'a> {
 
 impl<'a> AttachmentPreviews<'a> {
     pub(super) fn new(images: &'a ConversationThumbnails) -> Self {
-        Self {
-            images,
-            visible: Rc::default(),
-        }
+        Self::with_visible(images, Rc::default())
+    }
+
+    /// Previews sharing an existing visible-token set. List items build
+    /// their previews through this so their canvases report into the
+    /// same set the panel observes; a fresh set per item would never
+    /// reach `refresh_thumbnails` and history thumbnails would not load.
+    pub(super) fn with_visible(
+        images: &'a ConversationThumbnails,
+        visible: Rc<RefCell<HashSet<String>>>,
+    ) -> Self {
+        Self { images, visible }
+    }
+
+    pub(super) fn visible_set(&self) -> Rc<RefCell<HashSet<String>>> {
+        self.visible.clone()
     }
 
     pub(super) fn observe(
@@ -77,7 +112,7 @@ impl<'a> AttachmentPreviews<'a> {
         &self,
         file: &Attachment,
         palette: Palette,
-        cx: &Context<ConversationPane>,
+        view: &WeakEntity<ConversationPane>,
     ) -> gpui::Stateful<gpui::Div> {
         let row = div()
             .id(SharedString::from(file.token.clone()))
@@ -120,38 +155,51 @@ impl<'a> AttachmentPreviews<'a> {
         };
         let file = file.clone();
         let label = format!("Preview {}", file.name);
+        let click_view = view.clone();
+        let click_file = file.clone();
+        let key_view = view.clone();
+        let key_file = file.clone();
         row.child(
-            chat_button(
-                "preview-attachment",
-                palette,
-                cx,
-                move |pane, window, cx| {
-                    if let Some(owner) = pane.owner.clone() {
-                        let file = file.clone();
-                        window.defer(cx, move |window, app| {
-                            let _ = owner.update(app, |library, cx| {
-                                library.preview_conversation_image(file, window, cx)
-                            });
-                        });
+            div()
+                .id("preview-attachment")
+                .debug_selector(|| "preview-attachment".into())
+                .role(gpui::Role::Button)
+                .tab_index(1)
+                .rounded_md()
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(rgb(palette.muted))
+                .hover(move |style| style.bg(rgb(palette.selection)))
+                .focus(move |style| style.text_color(rgb(palette.focus)))
+                .on_click(move |event, window, app| {
+                    if matches!(
+                        event,
+                        gpui::ClickEvent::Mouse(_) | gpui::ClickEvent::Touch(_)
+                    ) {
+                        activate_attachment_preview(&click_view, &click_file, window, app);
                     }
-                },
-            )
-            .aria_label(label.clone())
-            .w(px(92.))
-            .h(px(66.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(palette.input_border))
-            .overflow_hidden()
-            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-            .child(
-                img(bitmap.clone())
-                    .id("attachment-thumbnail")
-                    .w(px(90.))
-                    .h(px(64.))
-                    .aspect_ratio(90. / 64.)
-                    .object_fit(ObjectFit::Cover),
-            ),
+                })
+                .on_key_down(move |event: &gpui::KeyDownEvent, window, app| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        activate_attachment_preview(&key_view, &key_file, window, app);
+                    }
+                })
+                .aria_label(label.clone())
+                .w(px(92.))
+                .h(px(66.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(palette.input_border))
+                .overflow_hidden()
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                .child(
+                    img(bitmap.clone())
+                        .id("attachment-thumbnail")
+                        .w(px(90.))
+                        .h(px(64.))
+                        .aspect_ratio(90. / 64.)
+                        .object_fit(ObjectFit::Cover),
+                ),
         )
     }
 }

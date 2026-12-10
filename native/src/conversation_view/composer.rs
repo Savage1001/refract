@@ -396,7 +396,7 @@ impl ConversationPane {
                                 .id(SharedString::from(item.token.clone()))
                                 .relative()
                                 .flex_none()
-                                .child(previews.render(item, palette, cx))
+                                .child(previews.render(item, palette, &cx.weak_entity()))
                                 .child(
                                     chat_button("remove-attachment", palette, cx, move |pane, window, cx| {
                                         if let Some(owner) = pane.owner.clone() {
