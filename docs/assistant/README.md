@@ -28,7 +28,7 @@ During an assistant response, Refract gives Codex, OpenCode, and Antigravity a t
 
 ## Fast assistant tools
 
-Codex, OpenCode, and Antigravity receive a temporary authenticated MCP connection named `refract` for each response. It expires when the response finishes or is cancelled, and a resumed conversation gets a fresh connection.
+Codex, OpenCode, and Antigravity receive a temporary authenticated MCP connection named `refract` for each response. Authorization expires when the response finishes or is cancelled, and a resumed conversation gets a fresh token. For warm Codex sessions, the loopback server stays bound and rejects requests between turns.
 
 Refract passes the token through per-thread app-server configuration for Codex, the provider process environment for OpenCode, and ACP session parameters for Antigravity. The token stays out of Refract chat and project configuration.
 
@@ -63,7 +63,7 @@ File operations avoid starting a shell for each call. Calls are serialized per r
 
 ## Response speed and diagnostics
 
-- **Codex.** Refract starts a fresh project-specific app-server for one turn and terminates its process tree when the response finishes or is cancelled. Refract stores the thread ID in chat history so the next response can resume that thread in a new process with a fresh tool connection.
+- **Codex.** Refract can reuse a project-specific app-server between turns for up to five minutes of idle time. It unsubscribes the thread after each turn and stores the thread ID in chat history, so the next response can resume with fresh model settings and tool authorization. Switching or closing the project, changing the provider or connection mode, signing in or out, replacing the managed runtime, stopping a response, or a cancelled or failed turn discards the warm process. Exiting or restarting Refract also stops it.
 - **Codex cancellation.** Refract sends a turn interrupt and waits up to five seconds. If the turn is still running, Refract terminates the process tree before taking the recovery snapshot.
 - **OpenCode.** Refract starts a fresh process per response. Responses with Refract tools use a private standalone server with the current temporary connection. Before resuming, Refract clears the session's prior execution state so a stale claim cannot indefinitely queue the next turn. Global OpenCode service settings stay unchanged.
 
