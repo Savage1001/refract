@@ -204,7 +204,9 @@ fn serve(stream: &mut TcpStream, host: &str, state: &Arc<Mutex<ToolTurnState>>) 
     let Some(authorization) = authorization else {
         // No turn is active: the credential a warm provider process may
         // still remember is expired, whatever it presents.
-        return send_response(stream, "403 Forbidden", None);
+        let sent = send_response(stream, "403 Forbidden", None);
+        drain_request(stream);
+        return sent;
     };
     let request = receive_request(&mut BufReader::new(&mut *stream), host, &authorization);
     match request {
@@ -218,14 +220,43 @@ fn serve(stream: &mut TcpStream, host: &str, state: &Arc<Mutex<ToolTurnState>>) 
                 bool::from(active.as_bytes().ct_eq(authorization.as_slice()))
             });
             let Some(tools) = state.tools.as_mut().filter(|_| authorized) else {
-                return send_response(stream, "403 Forbidden", None);
+                drop(state);
+                let sent = send_response(stream, "403 Forbidden", None);
+                drain_request(stream);
+                return sent;
             };
             match response(request, tools) {
                 Some(response) => send_response(stream, "200 OK", Some(response)),
                 None => send_response(stream, "202 Accepted", None),
             }
         }
-        Err(failure) => send_response(stream, failure.status(), None),
+        Err(failure) => {
+            let sent = send_response(stream, failure.status(), None);
+            drain_request(stream);
+            sent
+        }
+    }
+}
+
+/// Briefly consume whatever request bytes remain after a rejection was
+/// answered without reading the body. Closing a socket with unread bytes
+/// queued resets the connection on some stacks (Windows: connection-reset
+/// failing the peer's in-flight write); draining first turns the close
+/// into a clean FIN after the response.
+fn drain_request(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut buffered = [0_u8; 2048];
+    let mut drained = 0_usize;
+    loop {
+        match stream.read(&mut buffered) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                drained += count;
+                if drained >= MAX_BODY {
+                    break;
+                }
+            }
+        }
     }
 }
 
