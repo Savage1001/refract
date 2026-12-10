@@ -523,7 +523,10 @@ impl Library {
         // tears it down now instead of at the next turn or idle expiry.
         if matches!(
             action,
-            AccountAction::SignOut | AccountAction::SignIn { .. } | AccountAction::Select(_)
+            AccountAction::SignOut
+                | AccountAction::SignIn { .. }
+                | AccountAction::Select(_)
+                | AccountAction::Download
         ) {
             self.invalidate_warm_process();
         }

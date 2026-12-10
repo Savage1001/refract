@@ -268,7 +268,7 @@ impl AssistantProvider for crate::codex_account::CodexConnection {
         let cwd = request.cwd.to_path_buf();
         warm_codex_turn(
             pool,
-            WarmKey::new(request.cwd, format!("codex-account:{}", self.account_key())),
+            WarmKey::new(request.cwd, self.warm_discriminator()),
             || {
                 let command = self
                     .app_server_command(&cwd)

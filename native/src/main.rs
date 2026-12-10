@@ -582,6 +582,16 @@ impl Library {
         let profile = Profile::from_projects_dir(&projects_dir);
         let workspace_layout =
             WorkspaceLayout::new(PaneVisibility::read(&profile.workspace_layout_file()));
+        let warm_pool = std::sync::Arc::new(WarmAssistantPool::default());
+        // GPUI quit paths may exit without dropping entities, which would
+        // orphan a warm provider process in its own process group. Tear
+        // it down deterministically on app quit.
+        let quit_pool = warm_pool.clone();
+        cx.on_app_quit(move |_, _| {
+            quit_pool.invalidate();
+            std::future::ready(())
+        })
+        .detach();
         Self {
             projects_dir,
             profile,
@@ -609,7 +619,7 @@ impl Library {
             keyboard_focus: false,
             rename_draft: None,
             selection: None,
-            warm_pool: std::sync::Arc::new(WarmAssistantPool::default()),
+            warm_pool,
             warm_tool_server: None,
             tree_task: None,
             entry_write_task: None,
@@ -2149,6 +2159,12 @@ impl Library {
                 }));
                 return;
             }
+        }
+        if navigation.exits() {
+            // Window close / update restart may exit without dropping
+            // entities; stop the warm process tree deterministically
+            // (it can also hold the executable open during a restart).
+            self.discard_warm_assistant();
         }
         match navigation {
             Navigation::CloseFile(file) => self.close_file(&file, window, cx),
