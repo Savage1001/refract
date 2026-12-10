@@ -1641,8 +1641,13 @@ impl Library {
         let pane = selection.file_tree.downgrade();
         let destination = entry.destination().clone();
         let workspace_focus = self.focus_handle.clone();
+        let library = cx.weak_entity();
         window.defer(cx, move |window, app| {
-            if window.focused(app) != restored_focus {
+            if !library
+                .read_with(app, |library, _| library.is_active_tab())
+                .unwrap_or(false)
+                || window.focused(app) != restored_focus
+            {
                 return;
             }
             if let Some(newer) = newer_focus {

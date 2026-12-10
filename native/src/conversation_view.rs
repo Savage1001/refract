@@ -2179,7 +2179,7 @@ impl Library {
         let viewport = window.viewport_size();
         self.workspace_layout.chat_height(
             f32::from(viewport.width),
-            f32::from(viewport.height),
+            f32::from(self.workspace_viewport_height(window)),
             has_messages,
         )
     }
@@ -2220,7 +2220,7 @@ impl Render for ConversationPane {
                             .map(|_| {
                                 library.workspace_layout.chat_height(
                                     f32::from(viewport.width),
-                                    f32::from(viewport.height),
+                                    f32::from(library.workspace_viewport_height(window)),
                                     has_messages,
                                 )
                             })

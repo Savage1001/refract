@@ -1663,7 +1663,7 @@ impl Library {
         cx.notify();
     }
 
-    fn close_model_menu(
+    pub(crate) fn close_model_menu(
         &mut self,
         restore_focus: bool,
         window: &mut Window,

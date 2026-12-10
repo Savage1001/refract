@@ -34,10 +34,11 @@ impl Library {
     }
 
     pub(super) fn pdf_is_visible(&self, window: &Window) -> bool {
-        self.selection.as_ref().is_some_and(|selection| {
-            self.displayed_panes(selection, f32::from(window.viewport_size().width))
-                .preview
-        })
+        self.is_active_tab()
+            && self.selection.as_ref().is_some_and(|selection| {
+                self.displayed_panes(selection, f32::from(window.viewport_size().width))
+                    .preview
+            })
     }
 
     fn save_panes(&mut self, previous: PaneVisibility, cx: &mut Context<Self>) {
@@ -414,7 +415,10 @@ impl Library {
             let horizontal = divider == Divider::Chat;
             let viewport = window.viewport_size();
             let (delta, extent) = if horizontal {
-                (drag.origin - position, viewport.height)
+                (
+                    drag.origin - position,
+                    self.workspace_viewport_height(window),
+                )
             } else {
                 (position - drag.origin, viewport.width)
             };
@@ -446,7 +450,7 @@ impl Library {
         let horizontal = divider == Divider::Chat;
         let viewport = window.viewport_size();
         let extent = if horizontal {
-            viewport.height
+            self.workspace_viewport_height(window)
         } else {
             viewport.width
         };

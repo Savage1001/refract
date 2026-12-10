@@ -8,17 +8,21 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Write},
     path::Path,
+    sync::Mutex,
 };
 use uuid::Uuid;
 
 mod archive;
 mod legacy;
+mod tab_drafts;
 mod trash;
 pub use archive::ProjectArchive;
 pub use legacy::migrate_legacy_projects;
+pub use tab_drafts::{create_tab_project, finalize_tab_project, recover_tab_projects};
 use trash::move_project;
 pub use trash::{DeletedProject, list_deleted_projects, restore_deleted_project, trash_project};
 
+const DEFAULT_NAME: &str = "New Project";
 const DEFAULT_SOURCE: &str = r"\documentclass[11pt]{article}
 \usepackage[margin=1in]{geometry}
 \usepackage{amsmath,amssymb}
@@ -37,8 +41,12 @@ const DEFAULT_SOURCE: &str = r"\documentclass[11pt]{article}
 
 pub fn create_project(projects_dir: &Path, name: &str) -> io::Result<Project> {
     let name = name.trim();
-    let fields = new_metadata(if name.is_empty() { "New Project" } else { name });
-    publish_project(projects_dir, &fields, |stage| {
+    let fields = new_metadata(if name.is_empty() { DEFAULT_NAME } else { name });
+    publish_blank_project(projects_dir, &fields)
+}
+
+fn publish_blank_project(projects_dir: &Path, fields: &Map<String, Value>) -> io::Result<Project> {
+    publish_project(projects_dir, fields, |stage| {
         write_new_file(&stage.join("main.tex"), DEFAULT_SOURCE.as_bytes())
     })
 }
@@ -256,11 +264,16 @@ pub fn update_project_setting(
     })
 }
 
+static PROJECT_METADATA_WRITE: Mutex<()> = Mutex::new(());
+
 fn update_project_metadata(
     projects_dir: &Path,
     project: &Project,
     update: impl FnOnce(&mut Map<String, Value>),
 ) -> io::Result<Project> {
+    let _write = PROJECT_METADATA_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let folder = checked_project_directory(projects_dir, project)?;
     let path = folder.join(".refract.json");
     let original = read_project_metadata(&folder, &path)?;
@@ -269,9 +282,18 @@ fn update_project_metadata(
         return Err(invalid_metadata());
     }
     update(&mut fields);
-    let (project, metadata) = encode_metadata(&fields)?;
+    persist_project_metadata(&folder, &original, &fields)
+}
+
+fn persist_project_metadata(
+    folder: &Path,
+    original: &[u8],
+    fields: &Map<String, Value>,
+) -> io::Result<Project> {
+    let path = folder.join(".refract.json");
+    let (project, metadata) = encode_metadata(fields)?;
     let staged = stage_file(&path, &metadata)?;
-    if read_project_metadata(&folder, &path)? != original {
+    if read_project_metadata(folder, &path)? != original {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "Project metadata changed during the update",

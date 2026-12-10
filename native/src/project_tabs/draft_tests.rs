@@ -1,0 +1,179 @@
+use super::*;
+use crate::{Library, Root, initialize_app};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use std::{fs, path::Path, time::Duration};
+
+fn mount<'a>(
+    cx: &'a mut TestAppContext,
+    projects: &Path,
+) -> (Entity<ProjectTabs>, &'a mut VisualTestContext) {
+    cx.update(initialize_app);
+    let mut tabs = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| ProjectTabs::new(projects.to_path_buf(), window, cx));
+        tabs = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.run_until_parked();
+    (tabs.unwrap(), cx)
+}
+
+fn click(cx: &mut VisualTestContext, selector: &str) {
+    cx.refresh().unwrap();
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn active_library(tabs: &Entity<ProjectTabs>, cx: &mut VisualTestContext) -> Entity<Library> {
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        let id = tabs.active.as_ref().expect("new project tab is active");
+        tabs.projects
+            .iter()
+            .find(|tab| &tab.id == id)
+            .expect("active project tab exists")
+            .view
+            .clone()
+    })
+}
+
+// Read through a fresh Home library as well as the backend, so a stale
+// controller catalog cannot hide a project accidentally persisted on disk.
+fn home_library(projects: &Path, cx: &mut VisualTestContext) -> Entity<Library> {
+    let home =
+        cx.update(|window, app| app.new(|cx| Library::new(projects.to_path_buf(), window, cx)));
+    cx.run_until_parked();
+    home
+}
+
+#[gpui::test]
+fn closing_untouched_draft_after_startup_snapshot_discards_it(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let (tabs, cx) = mount(cx, &projects);
+    click(cx, "project-tabs-open");
+    let library = active_library(&tabs, cx);
+    let directory = cx.update(|_, app| {
+        library
+            .read(app)
+            .selection
+            .as_ref()
+            .unwrap()
+            .project_directory
+            .clone()
+    });
+
+    // Startup snapshots must not count as a user edit or promote a draft.
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.snapshot_timer.is_none());
+        assert!(library.snapshot_task.is_none());
+        assert!(!library.snapshot_needed);
+    });
+    let id = cx.update(|_, app| tabs.read(app).active.clone().unwrap());
+    click(cx, &format!("project-tab-close-{id}"));
+    cx.update(|_, app| {
+        assert!(tabs.read(app).active.is_none());
+        assert!(tabs.read(app).projects.is_empty());
+    });
+    assert!(
+        !directory.exists(),
+        "discard must remove the draft directory"
+    );
+    assert!(refract_native::list_projects(&projects).unwrap().is_empty());
+    assert!(
+        refract_native::list_deleted_projects(&projects)
+            .unwrap()
+            .is_empty()
+    );
+    let home = home_library(&projects, cx);
+    cx.update(|_, app| {
+        assert!(
+            home.read(app)
+                .projects
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[gpui::test]
+fn closing_edited_draft_flushes_debounce_and_preserves_reopenable_source(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let (tabs, cx) = mount(cx, &projects);
+    click(cx, "project-tabs-open");
+    let library = active_library(&tabs, cx);
+    cx.update(|window, app| {
+        let editor = library
+            .read(app)
+            .active_editor()
+            .expect("blank draft source editor");
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.simulate_input("% draft must survive closing before autosave\n");
+    let expected = cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.save_debounce_timer.is_some());
+        assert!(library.save_task.is_none());
+        assert!(!library.save_queue.is_empty());
+        library
+            .active_editor()
+            .unwrap()
+            .read(app)
+            .value()
+            .to_string()
+    });
+    // No clock advance: closing must flush the pending edit itself.
+    let id = cx.update(|_, app| tabs.read(app).active.clone().unwrap());
+    click(cx, &format!("project-tab-close-{id}"));
+    cx.update(|_, app| {
+        assert!(tabs.read(app).active.is_none());
+        assert!(tabs.read(app).projects.is_empty());
+    });
+    let catalog = refract_native::list_projects(&projects).unwrap();
+    assert_eq!(catalog.len(), 1, "edited draft must become a real project");
+    let project = catalog.into_iter().next().unwrap();
+    cx.update(|_, app| {
+        let home = tabs.read(app).home.read(app);
+        let listed = home.projects.as_ref().unwrap().as_ref().unwrap();
+        assert!(listed.iter().any(|item| item.id == project.id));
+    });
+    assert!(
+        refract_native::list_deleted_projects(&projects)
+            .unwrap()
+            .is_empty()
+    );
+    let home = home_library(&projects, cx);
+    cx.update(|window, app| {
+        home.update(app, |home, cx| {
+            let catalog = home.projects.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(catalog[0].id, project.id);
+            home.open_project(project, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let home = home.read(app);
+        assert_eq!(
+            home.active_editor().unwrap().read(app).value().as_ref(),
+            expected
+        );
+        let directory = &home.selection.as_ref().unwrap().project_directory;
+        assert_eq!(
+            fs::read_to_string(directory.join("main.tex")).unwrap(),
+            expected
+        );
+    });
+}

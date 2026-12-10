@@ -1508,17 +1508,25 @@ impl Library {
 
     fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.prepared.is_some() {
-            self.request_navigation(Navigation::RestartForUpdate, window, cx);
+            if let Some(tab) = &self.tab {
+                tab.defer(window, cx, |tabs, window, cx| {
+                    tabs.request_exit(Navigation::RestartForUpdate, window, cx);
+                });
+            } else {
+                self.request_navigation(Navigation::RestartForUpdate, window, cx);
+            }
         }
     }
 
     pub(super) fn launch_prepared_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(installer) = self.settings.prepared.take() else {
+            self.abort_tabbed_exit(window, cx);
             return;
         };
         match installer.launch() {
             Ok(()) => window.remove_window(),
             Err(error) => {
+                self.abort_tabbed_exit(window, cx);
                 self.settings.message =
                     format!("Update did not finish: {error}. Check for updates to retry.");
                 cx.notify();

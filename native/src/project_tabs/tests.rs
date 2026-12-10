@@ -1,0 +1,255 @@
+use super::ProjectTabs;
+use crate::{Library, Navigation, initialize_app};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_component::{Root, WindowExt as _, input::Position};
+use std::{fs, path::PathBuf, time::Duration};
+
+const FIRST: &str = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND: &str = "b3b9ffb5-13c0-4d22-b427-54520347684b";
+const FIRST_ROW: &str = "project-created-b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND_ROW: &str = "project-created-b3b9ffb5-13c0-4d22-b427-54520347684b";
+const FIRST_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684a";
+const FIRST_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684b";
+
+fn projects_fixture() -> (tempfile::TempDir, PathBuf) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects_dir = profile.path().join("projects");
+    for (id, name) in [(FIRST, "First"), (SECOND, "Second")] {
+        let project_dir = projects_dir.join(id);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join(".refract.json"),
+            serde_json::json!({"id": id, "name": name, "created": "2026-01-01T00:00:00Z"})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(project_dir.join("main.tex"), format!("{name}\n")).unwrap();
+    }
+    (profile, projects_dir)
+}
+
+fn mount(
+    cx: &mut TestAppContext,
+    projects_dir: PathBuf,
+) -> (Entity<ProjectTabs>, &mut VisualTestContext) {
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut tabs = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| ProjectTabs::new(projects_dir, window, cx));
+        tabs = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.run_until_parked();
+    (tabs.unwrap(), cx)
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.refresh().unwrap();
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn active_view(
+    cx: &mut VisualTestContext,
+    tabs: &Entity<ProjectTabs>,
+    id: &str,
+) -> Entity<Library> {
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.active.as_deref(), Some(id));
+        tabs.projects
+            .iter()
+            .find(|tab| tab.id == id)
+            .unwrap()
+            .view
+            .clone()
+    })
+}
+
+fn append_source(cx: &mut VisualTestContext, view: &Entity<Library>, column: u32, text: &str) {
+    cx.update(|window, app| {
+        let editor = view.read(app).active_editor().expect("source editor");
+        editor.update(app, |editor, cx| {
+            editor.set_cursor_position(Position::new(0, column), window, cx);
+            editor.focus(window, cx);
+        });
+    });
+    cx.simulate_input(text);
+}
+
+#[gpui::test]
+fn project_tabs_keep_editors_and_background_saves_isolated(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let first_source = projects_dir.join(FIRST).join("main.tex");
+    let second_source = projects_dir.join(SECOND).join("main.tex");
+    let (tabs, cx) = mount(cx, projects_dir);
+
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    let first_editor = cx.update(|_, app| first.read(app).active_editor().unwrap());
+    append_source(cx, &first, 5, " pending");
+    assert_eq!(fs::read_to_string(&first_source).unwrap(), "First\n");
+
+    click(cx, "project-tabs-home");
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+    let second_editor = cx.update(|_, app| second.read(app).active_editor().unwrap());
+    assert_ne!(first_editor.entity_id(), second_editor.entity_id());
+    append_source(cx, &second, 6, " changed");
+
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "First pending\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&second_source).unwrap(),
+        "Second changed\n"
+    );
+
+    click(cx, FIRST_TAB);
+    let reopened = active_view(cx, &tabs, FIRST);
+    cx.update(|_, app| {
+        assert_eq!(
+            reopened.read(app).active_editor().unwrap().entity_id(),
+            first_editor.entity_id()
+        );
+    });
+    click(cx, "project-tabs-home");
+    click(cx, FIRST_ROW);
+    cx.update(|_, app| assert_eq!(tabs.read(app).projects.len(), 2));
+
+    append_source(cx, &first, 13, " closing");
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "First pending\n"
+    );
+    click(cx, FIRST_CLOSE);
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "First pending closing\n"
+    );
+    assert_eq!(
+        active_view(cx, &tabs, SECOND).entity_id(),
+        second.entity_id()
+    );
+
+    click(cx, SECOND_CLOSE);
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert!(tabs.active.is_none());
+        assert!(tabs.projects.is_empty());
+    });
+}
+
+#[gpui::test]
+fn keeping_edits_after_a_background_save_failure_cancels_window_exit(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let first_source = projects_dir.join(FIRST).join("main.tex");
+    let (tabs, cx) = mount(cx, projects_dir);
+
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    fs::write(&first_source, "External edit\n").unwrap();
+    append_source(cx, &first, 5, " draft");
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    active_view(cx, &tabs, SECOND);
+
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.request_exit(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| assert!(window.has_active_dialog(app)));
+    click(cx, "prompt-cancel");
+
+    cx.update(|window, app| {
+        assert!(!window.has_active_dialog(app));
+        assert_eq!(tabs.read(app).projects.len(), 2);
+        let draft = first.read(app).active_editor().unwrap();
+        assert_eq!(draft.read(app).value().as_str(), "First draft\n");
+    });
+    assert_eq!(fs::read_to_string(first_source).unwrap(), "External edit\n");
+}
+
+#[gpui::test]
+fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects_dir = profile.path().join("projects");
+    let projects = [
+        "Notes",
+        "Conference results and supplemental figures",
+        "Supplementary tables for the journal",
+        "Field observations and appendices",
+        "Revision notes for the spring draft",
+    ]
+    .map(|name| refract_native::create_project(&projects_dir, name).unwrap());
+    let first = projects[0].id.clone();
+    let last = projects.last().unwrap().id.clone();
+    let count = projects.len();
+    let (tabs, cx) = mount(cx, projects_dir);
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            for project in projects {
+                tabs.open_project(project, window, cx);
+            }
+            tabs.activate(Some(first), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let widths = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let scroll = &tabs.read(app).scroll;
+            (0..count)
+                .map(|index| scroll.bounds_for_item(index).unwrap().size.width)
+                .collect::<Vec<_>>()
+        })
+    };
+    let wide = widths(cx);
+    assert!(wide[0] < wide[1], "tab widths should follow their labels");
+    cx.update(|_, app| assert_eq!(tabs.read(app).scroll.max_offset().x, px(0.)));
+
+    cx.simulate_resize(size(px(540.), px(900.)));
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert_eq!(widths(cx), wide, "overflow must not shrink project tabs");
+    cx.update(|_, app| assert!(tabs.read(app).scroll.max_offset().x > px(0.)));
+    let home = cx.debug_bounds("project-tabs-home").unwrap();
+    let add = cx.debug_bounds("project-tabs-open").unwrap();
+
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| tabs.activate(Some(last), window, cx));
+    });
+    cx.refresh().unwrap();
+    cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        let offset = scroll.offset().x;
+        let viewport = scroll.bounds();
+        let tab = scroll.bounds_for_item(count - 1).unwrap();
+        assert!(
+            offset < px(0.),
+            "activating an overflowed tab should scroll"
+        );
+        assert!(tab.left() + offset >= viewport.left() - px(1.));
+        assert!(tab.right() + offset <= viewport.right() + px(1.));
+    });
+    assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
+    assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));
+}

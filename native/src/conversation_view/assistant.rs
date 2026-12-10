@@ -483,6 +483,23 @@ impl ConversationPane {
 }
 
 impl Library {
+    pub(crate) fn cancel_project_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(selection) = &self.selection {
+            let running = selection.conversation.update(cx, |pane, cx| {
+                if let Some(turn) = &pane.running {
+                    turn.cancel.store(true, Ordering::Release);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if running {
+                self.invalidate_warm_process();
+            }
+        }
+    }
+
     /// Tear the warm provider process down immediately (provider/mode
     /// change, account sign-out/in, Stop). The tool server stays bound;
     /// its per-turn credential is already revoked between turns.

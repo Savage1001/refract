@@ -63,9 +63,10 @@ pub use project_file_path::{
     InvalidProjectFilePath, MAX_PROJECT_COMPONENT_BYTES, MAX_PROJECT_FILE_DEPTH, ProjectFilePath,
 };
 pub use project_management::{
-    DeletedProject, ProjectArchive, ProjectSetting, create_project, duplicate_project,
-    has_one_link, list_deleted_projects, migrate_legacy_projects, rename_project,
-    restore_deleted_project, trash_project, update_project_setting,
+    DeletedProject, ProjectArchive, ProjectSetting, create_project, create_tab_project,
+    duplicate_project, finalize_tab_project, has_one_link, list_deleted_projects,
+    migrate_legacy_projects, recover_tab_projects, rename_project, restore_deleted_project,
+    trash_project, update_project_setting,
 };
 pub(crate) use project_store::{
     METADATA_LIMIT, SOURCE_LIMIT, is_project_id, project_directory, read_local_file,

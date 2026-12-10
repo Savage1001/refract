@@ -100,11 +100,19 @@ pub(super) fn project_menu_item(
 impl Library {
     pub(super) fn set_projects(
         &mut self,
-        projects: io::Result<Vec<Project>>,
+        mut projects: io::Result<Vec<Project>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(projects) = &projects {
+        if let Ok(projects) = &mut projects {
+            self.catalog_promotions
+                .retain(|id, _| !projects.iter().any(|project| &project.id == id));
+            projects.extend(self.catalog_promotions.values().cloned());
+            for project in projects.iter_mut() {
+                if let Some(open) = self.open_projects.get(&project.id) {
+                    project.clone_from(open);
+                }
+            }
             let mut previous = std::mem::take(&mut self.project_focus);
             self.project_focus = projects
                 .iter()
@@ -183,6 +191,11 @@ impl Library {
                 let source = library.project_action_source.take();
                 match result {
                     Ok((project, projects)) => {
+                        if action == "delete"
+                            && let Some(id) = &source
+                        {
+                            library.catalog_promotions.remove(id);
+                        }
                         library.set_projects(projects, window, cx);
                         if library.selection.is_none()
                             && library.project_open_sequence == sequence
@@ -190,7 +203,7 @@ impl Library {
                         {
                             if let Some(project) = project {
                                 library.open_project(project, window, cx);
-                            } else {
+                            } else if library.is_active_tab() {
                                 let next = library
                                     .projects
                                     .as_ref()
@@ -213,7 +226,8 @@ impl Library {
                             window,
                             cx,
                         );
-                        if library.selection.is_none()
+                        if library.is_active_tab()
+                            && library.selection.is_none()
                             && library.project_open_sequence == sequence
                             && let Some(focus) =
                                 source.and_then(|id| library.project_focus.get(&id))
@@ -252,6 +266,16 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         if !self.can_create_project() || self.project_menu.as_deref() != Some(project.id.as_str()) {
+            return;
+        }
+        if matches!(action, ProjectAction::Delete) && self.open_projects.contains_key(&project.id) {
+            self.dismiss_project_menu(cx);
+            self.show_toast(
+                "Close the project tab before deleting the project.",
+                false,
+                window,
+                cx,
+            );
             return;
         }
         let (title, confirm) = match action {
@@ -568,7 +592,7 @@ impl Library {
         }
     }
 
-    fn open_rename_dialog(
+    pub(super) fn open_rename_dialog(
         &mut self,
         project: Project,
         return_focus: FocusHandle,
@@ -580,6 +604,14 @@ impl Library {
             return;
         }
         self.dismiss_project_menu(cx);
+        if self.open_projects.contains_key(&project.id)
+            && let Some(tab) = &self.tab
+        {
+            tab.defer(window, cx, move |tabs, window, cx| {
+                tabs.rename_open_project(project.id, window, cx);
+            });
+            return;
+        }
         let name = project.name.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let invalid = Rc::new(Cell::new(false));
@@ -680,9 +712,15 @@ impl Library {
                         if let Some(selection) = &mut library.selection
                             && selection.project.id == project.id
                         {
-                            selection.project = project;
+                            selection.project = project.clone();
                         }
-                        library.set_projects(projects, window, cx);
+                        if let Some(tab) = library.tab.as_ref().filter(|tab| !tab.is_home()) {
+                            tab.defer(window, cx, move |tabs, _, cx| {
+                                tabs.update_project(project, cx);
+                            });
+                        } else {
+                            library.set_projects(projects, window, cx);
+                        }
                     }
                     Err(error) => library.show_toast(
                         format!("Couldn’t rename project. {error}"),

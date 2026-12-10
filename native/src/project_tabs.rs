@@ -1,0 +1,628 @@
+use crate::{
+    Library, Navigation, Palette, async_persistence::AsyncPersistence, editor_views::EditorViews,
+    project_tab_strip::project_tab_strip,
+};
+use gpui::{
+    App, Context, Entity, FocusHandle, ScrollHandle, Task, WeakEntity, Window, div, prelude::*,
+};
+use gpui_component::WindowExt as _;
+use refract_native::{Project, create_tab_project, finalize_tab_project};
+use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod draft_tests;
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests;
+
+pub(super) struct TabBinding {
+    tabs: WeakEntity<ProjectTabs>,
+    pub(super) project_id: Option<String>,
+    active: bool,
+}
+
+impl TabBinding {
+    pub(super) fn is_home(&self) -> bool {
+        self.project_id.is_none()
+    }
+
+    pub(super) fn defer(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&mut ProjectTabs, &mut Window, &mut Context<ProjectTabs>) + 'static,
+    ) {
+        let tabs = self.tabs.clone();
+        window.defer(cx, move |window, app| {
+            let _ = tabs.update(app, |tabs, cx| f(tabs, window, cx));
+        });
+    }
+}
+
+pub(super) struct ProjectTab {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) focus: FocusHandle,
+    pub(super) close_focus: FocusHandle,
+    view: Entity<Library>,
+    is_draft: bool,
+}
+
+struct WindowExit {
+    navigation: Navigation,
+    remaining: VecDeque<String>,
+}
+
+pub(super) struct ProjectTabs {
+    projects_dir: PathBuf,
+    persistence: AsyncPersistence,
+    editor_views: Rc<RefCell<EditorViews>>,
+    pub(super) home: Entity<Library>,
+    pub(super) home_focus: FocusHandle,
+    pub(super) add_focus: FocusHandle,
+    pub(super) projects: Vec<ProjectTab>,
+    pub(super) active: Option<String>,
+    pub(super) scroll: ScrollHandle,
+    creation: Option<Task<()>>,
+    draft_finalization: Option<Task<()>>,
+    closing: Option<String>,
+    exit: Option<WindowExit>,
+}
+
+impl ProjectTabs {
+    pub(super) fn new(projects_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let persistence = AsyncPersistence::default();
+        let editor_views = Rc::default();
+        let tabs = cx.weak_entity();
+        let home = cx.new(|cx| {
+            Library::new_view(
+                projects_dir.clone(),
+                persistence.clone(),
+                Rc::clone(&editor_views),
+                Some(TabBinding {
+                    tabs,
+                    project_id: None,
+                    active: true,
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe_window_bounds(window, |tabs, _, cx| {
+            if let Some(index) = tabs.active_index() {
+                tabs.scroll.scroll_to_item(index);
+            }
+            cx.notify();
+        })
+        .detach();
+        Self {
+            projects_dir,
+            persistence,
+            editor_views,
+            home,
+            home_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            add_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            projects: Vec::new(),
+            active: None,
+            scroll: ScrollHandle::new(),
+            creation: None,
+            draft_finalization: None,
+            closing: None,
+            exit: None,
+        }
+    }
+
+    pub(super) fn start_update_checks(&self, window: &Window, cx: &mut Context<Self>) {
+        self.home
+            .update(cx, |home, cx| home.start_update_checks(window, cx));
+    }
+
+    pub(super) fn can_switch(&self) -> bool {
+        self.closing.is_none() && self.exit.is_none()
+    }
+
+    pub(super) fn can_create_project_tab(&self, cx: &App) -> bool {
+        self.can_switch() && self.creation.is_none() && self.home.read(cx).projects.is_some()
+    }
+
+    pub(super) fn create_project_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_create_project_tab(cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        let projects_dir = self.projects_dir.clone();
+        let create = cx
+            .background_executor()
+            .spawn(async move { create_tab_project(&projects_dir) });
+        self.creation = Some(cx.spawn_in(window, async move |tabs, cx| {
+            let result = create.await;
+            let _ = tabs.update_in(cx, |tabs, window, cx| {
+                tabs.creation = None;
+                match result {
+                    Ok(project) => {
+                        let id = project.id.clone();
+                        let reveal = tabs.can_switch() && !window.has_active_dialog(cx);
+                        tabs.attach_project(project, true, reveal, window, cx);
+                        if let Some(exit) = &mut tabs.exit {
+                            exit.remaining.push_back(id);
+                        }
+                    }
+                    Err(error) => {
+                        tabs.active_view().update(cx, |view, cx| {
+                            view.show_toast(
+                                format!("Couldn’t create a project. {error}"),
+                                true,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                if tabs.exit.is_some() && tabs.closing.is_none() {
+                    tabs.advance_exit(window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn activate(
+        &mut self,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_switch() && !window.has_active_dialog(cx) {
+            self.set_active(id, window, cx);
+        }
+    }
+
+    pub(super) fn active_view(&self) -> &Entity<Library> {
+        self.active_index()
+            .map_or(&self.home, |index| &self.projects[index].view)
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        let id = self.active.as_ref()?;
+        self.projects.iter().position(|tab| &tab.id == id)
+    }
+
+    fn set_active(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let index = id
+            .as_ref()
+            .and_then(|id| self.projects.iter().position(|tab| tab.id == *id));
+        if id.is_some() && index.is_none() {
+            return;
+        }
+        let changed = self.active != id;
+        if changed {
+            self.active_view()
+                .update(cx, |view, cx| view.set_tab_active(false, window, cx));
+            self.active = id;
+        }
+        let focus = if let Some(index) = index {
+            self.scroll.scroll_to_item(index);
+            &self.projects[index].focus
+        } else {
+            &self.home_focus
+        };
+        window.focus(focus, cx);
+        if changed {
+            self.active_view()
+                .update(cx, |view, cx| view.set_tab_active(true, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_project(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exit.is_some() {
+            return;
+        }
+        let reveal = self.active.is_none() && self.can_switch() && !window.has_active_dialog(cx);
+        self.attach_project(project, false, reveal, window, cx);
+    }
+
+    fn attach_project(
+        &mut self,
+        project: Project,
+        is_draft: bool,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = project.id.clone();
+        if self.projects.iter().any(|tab| tab.id == id) {
+            if reveal {
+                self.set_active(Some(id), window, cx);
+            }
+            return;
+        }
+        self.home.update(cx, |home, cx| {
+            home.open_projects.insert(id.clone(), project.clone());
+            cx.notify();
+        });
+        let tabs = cx.weak_entity();
+        let view = cx.new(|cx| {
+            Library::new_view(
+                self.projects_dir.clone(),
+                self.persistence.clone(),
+                Rc::clone(&self.editor_views),
+                Some(TabBinding {
+                    tabs,
+                    project_id: Some(id.clone()),
+                    active: false,
+                }),
+                window,
+                cx,
+            )
+        });
+        self.projects.push(ProjectTab {
+            id: id.clone(),
+            name: project.name.clone(),
+            focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            close_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            view: view.clone(),
+            is_draft,
+        });
+        if reveal {
+            self.set_active(Some(id), window, cx);
+        }
+        view.update(cx, |view, cx| view.open_project(project, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn rename_open_project(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_switch() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(tab) = self.projects.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let view = tab.view.clone();
+        self.set_active(Some(id), window, cx);
+        view.update(cx, |view, cx| {
+            if let Some(selection) = &view.selection {
+                view.open_rename_dialog(
+                    selection.project.clone(),
+                    view.project_name_focus.clone(),
+                    window,
+                    cx,
+                );
+            }
+        });
+    }
+
+    pub(super) fn update_project(&mut self, project: Project, cx: &mut Context<Self>) {
+        if let Some(tab) = self.projects.iter_mut().find(|tab| tab.id == project.id) {
+            tab.name.clone_from(&project.name);
+        }
+        self.home.update(cx, |home, cx| {
+            if let Some(open) = home.open_projects.get_mut(&project.id) {
+                *open = project.clone();
+            }
+            if let Some(Ok(projects)) = &mut home.projects
+                && let Some(existing) = projects.iter_mut().find(|item| item.id == project.id)
+            {
+                *existing = project;
+                home.catalog.projects_revision += 1;
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_switch() && !window.has_active_dialog(cx) {
+            self.prepare_project_close(id, window, cx);
+        }
+    }
+
+    fn prepare_project_close(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.projects.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        self.closing = Some(id.to_owned());
+        tab.view.update(cx, |view, cx| {
+            view.request_navigation(Navigation::CloseProjectTab, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn finish_project_close(
+        &mut self,
+        id: String,
+        proceed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing.as_deref() != Some(id.as_str()) {
+            return;
+        }
+        if !proceed {
+            self.closing = None;
+            self.exit = None;
+            self.set_active(Some(id), window, cx);
+        } else if self.exit.is_some() {
+            self.closing = None;
+            self.advance_exit(window, cx);
+        } else if let Some(index) = self.projects.iter().position(|tab| tab.id == id) {
+            if self.projects[index].is_draft {
+                self.finalize_draft(index, window, cx);
+            } else {
+                self.closing = None;
+                self.remove_project_tab(index, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_project_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.projects.remove(index);
+        let had_focus = tab.close_focus.is_focused(window) || tab.focus.is_focused(window);
+        let project = tab.view.update(cx, |view, cx| {
+            view.warm_pool.shutdown();
+            view.release_project(window, cx)
+        });
+        if !tab.is_draft
+            && let Some(project) = project
+        {
+            self.update_project(project, cx);
+        }
+        self.home.update(cx, |home, cx| {
+            home.open_projects.remove(&tab.id);
+            if home.is_active_tab() {
+                home.refresh_project_edits(cx);
+                home.refresh_project_thumbnails(window, cx);
+            }
+            cx.notify();
+        });
+        if self.active.as_deref() == Some(tab.id.as_str()) {
+            let next = self
+                .projects
+                .get(index)
+                .or_else(|| {
+                    index
+                        .checked_sub(1)
+                        .and_then(|index| self.projects.get(index))
+                })
+                .map(|tab| tab.id.clone());
+            self.set_active(next, window, cx);
+        } else if had_focus {
+            self.set_active(self.active.clone(), window, cx);
+        }
+    }
+
+    fn finalize_draft(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.projects[index];
+        let id = tab.id.clone();
+        let project = tab
+            .view
+            .read(cx)
+            .selection
+            .as_ref()
+            .expect("open draft")
+            .project
+            .clone();
+        self.closing = Some(id.clone());
+        let projects_dir = self.projects_dir.clone();
+        let finish = cx
+            .background_executor()
+            .spawn(async move { finalize_tab_project(&projects_dir, &project) });
+        self.draft_finalization = Some(cx.spawn_in(window, async move |tabs, cx| {
+            let result = finish.await;
+            let _ = tabs.update_in(cx, |tabs, window, cx| {
+                tabs.draft_finalization = None;
+                tabs.closing = None;
+                match result {
+                    Ok(Some(project)) => {
+                        tabs.projects[index].is_draft = false;
+                        tabs.projects[index].view.update(cx, |view, _| {
+                            if let Some(selection) = &mut view.selection {
+                                selection.project = project.clone();
+                            }
+                        });
+                        tabs.update_project(project.clone(), cx);
+                        tabs.home.update(cx, |home, cx| {
+                            if let Some(Ok(projects)) = &home.projects
+                                && !projects.iter().any(|item| item.id == project.id)
+                            {
+                                let mut projects = projects.clone();
+                                projects.push(project.clone());
+                                home.set_projects(Ok(projects), window, cx);
+                                home.catalog_promotions.insert(project.id.clone(), project);
+                                cx.notify();
+                            }
+                        });
+                        if tabs.exit.is_none() {
+                            tabs.remove_project_tab(index, window, cx);
+                        }
+                    }
+                    Ok(None) => tabs.remove_project_tab(index, window, cx),
+                    Err(error) => {
+                        tabs.exit = None;
+                        tabs.set_active(Some(id), window, cx);
+                        tabs.active_view().update(cx, |view, cx| {
+                            view.show_toast(
+                                format!("Couldn’t close the new project. {error}"),
+                                true,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }
+                if tabs.exit.is_some() {
+                    tabs.advance_exit(window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn request_exit(
+        &mut self,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_switch() {
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            if matches!(navigation, Navigation::RestartForUpdate)
+                || self.home.read(cx).settings.dialog_open()
+            {
+                window.close_dialog(cx);
+            } else {
+                return;
+            }
+        }
+        let remaining = self
+            .active
+            .iter()
+            .cloned()
+            .chain(
+                self.projects
+                    .iter()
+                    .filter(|tab| self.active.as_ref() != Some(&tab.id))
+                    .map(|tab| tab.id.clone()),
+            )
+            .collect();
+        self.exit = Some(WindowExit {
+            navigation,
+            remaining,
+        });
+        self.advance_exit(window, cx);
+        cx.notify();
+    }
+
+    fn advance_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let exit = self.exit.as_mut().expect("window exit in progress");
+        if let Some(id) = exit.remaining.pop_front() {
+            self.prepare_project_close(&id, window, cx);
+        } else if self.creation.is_none() {
+            if let Some(index) = self.projects.iter().position(|tab| tab.is_draft) {
+                self.finalize_draft(index, window, cx);
+                return;
+            }
+            let navigation = exit.navigation.clone();
+            self.home.update(cx, |home, cx| {
+                home.request_navigation(navigation, window, cx)
+            });
+        }
+    }
+
+    pub(super) fn abort_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exit = None;
+        self.set_active(None, window, cx);
+    }
+}
+
+impl Render for ProjectTabs {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let strip = project_tab_strip(self, window, Palette::for_theme(cx), cx);
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(self.active_view().clone())
+            .when(!self.can_switch(), |body| {
+                body.child(div().absolute().inset_0().occlude())
+            });
+        let root = div()
+            .id("project-tabs-window")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .capture_key_down(cx.listener(|tabs, _: &gpui::KeyDownEvent, window, cx| {
+                if !tabs.can_switch() {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|tabs, _: &crate::SaveSource, window, cx| {
+                let view = tabs.active_view();
+                if tabs.can_switch() && !view.read(cx).focus_handle.contains_focused(window, cx) {
+                    view.update(cx, |view, cx| view.save_active_file(window, cx));
+                }
+            }))
+            .child(strip)
+            .child(body);
+        #[cfg(windows)]
+        let root = root.children(crate::window_chrome::overlay(window, false));
+        root
+    }
+}
+
+impl Library {
+    pub(super) fn is_active_tab(&self) -> bool {
+        self.tab.as_ref().is_none_or(|tab| tab.active)
+    }
+
+    fn set_tab_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = &mut self.tab {
+            tab.active = active;
+            if active && tab.is_home() {
+                self.refresh_project_edits(cx);
+                self.refresh_project_thumbnails(window, cx);
+            }
+        }
+        if active {
+            self.request_pdf_frame(window, cx);
+            self.apply_pending_source_target(window, cx);
+        } else {
+            self.divider_drag = None;
+            self.entry_menu = None;
+            self.project_menu = None;
+            self.commands.close();
+            self.close_model_menu(false, window, cx);
+            self.sync_pdf_visibility(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn show_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, |tabs, window, cx| {
+                tabs.activate(None, window, cx)
+            });
+        } else {
+            self.request_navigation(Navigation::Projects, window, cx);
+        }
+    }
+
+    pub(super) fn finish_project_tab_close(
+        &self,
+        proceed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = &self.tab
+            && let Some(id) = &tab.project_id
+        {
+            let id = id.clone();
+            tab.defer(window, cx, move |tabs, window, cx| {
+                tabs.finish_project_close(id, proceed, window, cx);
+            });
+        }
+    }
+
+    pub(super) fn abort_tabbed_exit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, |tabs, window, cx| tabs.abort_exit(window, cx));
+        }
+    }
+}
