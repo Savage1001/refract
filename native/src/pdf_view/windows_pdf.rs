@@ -411,13 +411,10 @@ fn hayro_worker_loop(receiver: mpsc::Receiver<HayroJob>, cache_generation: &Atom
                 generation,
                 reply,
             } => {
-                let result = with_cached_pdf(
-                    &mut cache,
-                    key,
-                    generation,
-                    cache_generation,
-                    |pdf| Ok(document_links_from_pdf(pdf)),
-                );
+                let result =
+                    with_cached_pdf(&mut cache, key, generation, cache_generation, |pdf| {
+                        Ok(document_links_from_pdf(pdf))
+                    });
                 let _ = reply.send(result);
             }
             HayroJob::Text {
@@ -426,12 +423,8 @@ fn hayro_worker_loop(receiver: mpsc::Receiver<HayroJob>, cache_generation: &Atom
                 index,
                 reply,
             } => {
-                let result = with_cached_pdf(
-                    &mut cache,
-                    key,
-                    generation,
-                    cache_generation,
-                    |pdf| {
+                let result =
+                    with_cached_pdf(&mut cache, key, generation, cache_generation, |pdf| {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             page_text_from_pdf(pdf, index)
                         }))
@@ -441,8 +434,7 @@ fn hayro_worker_loop(receiver: mpsc::Receiver<HayroJob>, cache_generation: &Atom
                                 "Could not read text from the PDF",
                             ))
                         })
-                    },
-                );
+                    });
                 let _ = reply.send(result);
             }
             HayroJob::Forget { generation } => {
