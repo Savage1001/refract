@@ -106,13 +106,13 @@ impl EditorFind {
         }
     }
 
-    /// Supersede any pending debounced recomputation: bump the generation
-    /// and flag cancellation so its result is discarded on completion.
     fn clear_pending_seeks(&mut self) {
         self.pending_seeks.clear();
         self.pending_seed = None;
     }
 
+    /// Supersede any pending debounced recomputation: bump the generation
+    /// and flag cancellation so its result is discarded on completion.
     fn invalidate_pending_find(&mut self) {
         self.find_generation = self.find_generation.wrapping_add(1);
         if let Some(cancelled) = &self.find_cancelled {
