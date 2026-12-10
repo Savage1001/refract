@@ -57,6 +57,7 @@ struct PoolInner<S> {
     entry: Option<WarmEntry<S>>,
     generation: u64,
     checked_out_group: Option<i32>,
+    shut_down: bool,
 }
 
 /// Project-scoped pool holding at most one warm provider process.
@@ -78,6 +79,7 @@ impl<S: WarmSession + 'static> WarmAssistantPool<S> {
             entry: None,
             generation: 0,
             checked_out_group: None,
+            shut_down: false,
         }));
         spawn_reaper(&inner, idle_timeout);
         Self {
@@ -105,20 +107,25 @@ impl<S: WarmSession> WarmAssistantPool<S> {
         let checked_out = {
             let mut inner = self.lock_inner();
             let generation = inner.generation;
-            match inner.entry.take() {
-                Some(mut entry) => {
-                    let usable = entry.key == *key
-                        && !expired(entry.last_used, self.idle_timeout, Instant::now())
-                        && entry.session.is_alive();
-                    if usable {
-                        inner.checked_out_group = entry.session.process_group();
-                        Some((entry.session, generation))
-                    } else {
-                        discarded = Some(entry.session);
-                        None
+            if inner.shut_down {
+                discarded = inner.entry.take().map(|entry| entry.session);
+                None
+            } else {
+                match inner.entry.take() {
+                    Some(mut entry) => {
+                        let usable = entry.key == *key
+                            && !expired(entry.last_used, self.idle_timeout, Instant::now())
+                            && entry.session.is_alive();
+                        if usable {
+                            inner.checked_out_group = entry.session.process_group();
+                            Some((entry.session, generation))
+                        } else {
+                            discarded = Some(entry.session);
+                            None
+                        }
                     }
+                    None => None,
                 }
-                None => None,
             }
         };
         drop(discarded);
@@ -143,10 +150,23 @@ impl<S: WarmSession> WarmAssistantPool<S> {
         drop(session);
     }
 
-    fn track_checked_out(&self, group: Option<i32>) {
-        if let Some(group) = group {
-            self.lock_inner().checked_out_group = Some(group);
+    fn is_shut_down(&self) -> bool {
+        self.lock_inner().shut_down
+    }
+
+    /// Record the checked-out session's process group so [`Self::shutdown`]
+    /// can stop it mid-turn. Returns `false` (storing nothing) after
+    /// shutdown, so a session spawned concurrently with shutdown is
+    /// discarded by the caller instead of orphaned.
+    fn track_checked_out(&self, group: Option<i32>) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.shut_down {
+            return false;
         }
+        if let Some(group) = group {
+            inner.checked_out_group = Some(group);
+        }
+        true
     }
 
     fn untrack_checked_out(&self, group: Option<i32>) {
@@ -170,7 +190,10 @@ impl<S: WarmSession> WarmAssistantPool<S> {
     }
 
     /// App-quit teardown: invalidate, and also stop the process tree of a
-    /// session currently checked out by a running turn. The pool cannot
+    /// session currently checked out by a running turn. Shutdown is
+    /// terminal — checkout and spawn refuse afterwards, and a session
+    /// whose spawn raced shutdown is discarded by `with_warm_session`
+    /// instead of orphaned. The pool cannot
     /// drop that session (the turn owns it), and on Unix it runs in its
     /// own process group, so signal the group directly; the turn then
     /// fails its connection read and drops the handle. On Windows the
@@ -178,6 +201,7 @@ impl<S: WarmSession> WarmAssistantPool<S> {
     pub fn shutdown(&self) {
         let (discarded, group) = {
             let mut inner = self.lock_inner();
+            inner.shut_down = true;
             inner.generation = inner.generation.wrapping_add(1);
             let discarded = inner.entry.take().map(|entry| entry.session);
             (discarded, inner.checked_out_group.take())
@@ -280,14 +304,22 @@ pub fn with_warm_session<S: WarmSession, R>(
         // Capture the generation before spawning: an invalidation during
         // the (slow) spawn must still discard the fresh session.
         None => {
+            if pool.is_shut_down() {
+                return Err(ProviderError::cancelled());
+            }
             let generation = pool.generation();
             (spawn()?, generation)
         }
     };
     // Track (spawn path; checkout already recorded it) so pool shutdown
     // can stop this process tree even while the turn owns the session.
+    // If shutdown raced the spawn, it could not see this group yet:
+    // discard the fresh session instead of orphaning its process.
     let group = session.process_group();
-    pool.track_checked_out(group);
+    if !pool.track_checked_out(group) {
+        drop(session);
+        return Err(ProviderError::cancelled());
+    }
     let result = run(&mut session);
     pool.untrack_checked_out(group);
     match result {
@@ -486,6 +518,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, 1);
+        assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+        assert!(!pool.has_warm_for(&key("project-a")));
+    }
+
+    #[test]
+    fn shutdown_before_spawn_prevents_spawning() {
+        let pool: WarmAssistantPool<MockSession> = WarmAssistantPool::new(Duration::from_secs(60));
+        pool.shutdown();
+        let cancel = AtomicBool::new(false);
+        let error = with_warm_session(
+            &pool,
+            &key("project-a"),
+            || panic!("must not spawn after shutdown"),
+            |_: &mut MockSession| -> Result<usize, ProviderError> {
+                panic!("must not run after shutdown")
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::provider_error::ProviderErrorKind::Cancelled
+        );
+    }
+
+    #[test]
+    fn shutdown_during_spawn_discards_the_fresh_session() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = Arc::new(WarmAssistantPool::new(Duration::from_secs(60)));
+        let cancel = AtomicBool::new(false);
+        let base_spawn = spawn_mock(&counters);
+        let shutting_pool = pool.clone();
+        let error = with_warm_session(
+            &pool,
+            &key("project-a"),
+            move || {
+                shutting_pool.shutdown();
+                base_spawn()
+            },
+            |_: &mut MockSession| -> Result<usize, ProviderError> {
+                panic!("turn must not run on a session spawned into shutdown")
+            },
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::provider_error::ProviderErrorKind::Cancelled
+        );
+        assert_eq!(counters.spawned.load(Ordering::SeqCst), 1);
         assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
         assert!(!pool.has_warm_for(&key("project-a")));
     }
