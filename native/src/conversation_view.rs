@@ -604,7 +604,10 @@ impl ConversationPane {
     }
 
     /// Number of list items: one per history message, plus the pending
-    /// prompt rendered after them while a turn is running.
+    /// prompt and the trailing assistant-status item rendered after
+    /// them while a turn is running. The status stays inside the
+    /// scrollable list so it sits right below the latest message; only
+    /// the idle 1px live region lives outside the list.
     fn message_list_item_count(&self) -> usize {
         self.history
             .as_ref()
@@ -614,6 +617,7 @@ impl ConversationPane {
                     .as_ref()
                     .is_some_and(|turn| turn.pending.is_some()),
             )
+            + usize::from(self.running.is_some())
     }
 
     /// Place the anchored item at the top of the list (the list's top
@@ -621,9 +625,21 @@ impl ConversationPane {
     /// replaces the old prepaint pass that nudged a `ScrollHandle`
     /// offset until the prompt sat 12px from the viewport top.
     fn apply_prompt_anchor(&self) -> bool {
-        let Some((index, _)) = self.prompt_anchor.take() else {
+        let Some((index, _)) = self.prompt_anchor.get() else {
             return false;
         };
+        // Async reply parses (PR #351's background markdown pipeline;
+        // always zero with synchronous parsing) must land first:
+        // consuming the anchor now would measure the trailing reply at
+        // its 0px placeholder height and never re-anchor once the real
+        // height arrives. Deferred anchors stay set and retry on the
+        // next render (Render requests another frame while deferred).
+        // Returning true keeps callers from falling back to
+        // scroll-to-end while the anchor is merely deferred.
+        if self.reply_parses.get() != 0 {
+            return true;
+        }
+        self.prompt_anchor.set(None);
         self.message_list.scroll_to(ListOffset {
             item_ix: index,
             offset_in_item: px(0.),
@@ -2200,6 +2216,11 @@ impl Render for ConversationPane {
                 .child("+"),
             );
         self.sync_message_list();
+        if self.prompt_anchor.get().is_some() {
+            // Anchor deferred on in-flight reply parses (see
+            // `apply_prompt_anchor`); keep rendering until they land.
+            window.request_animation_frame();
+        }
         let previews = AttachmentPreviews::new(&self.thumbnails);
         let arrival = self.arriving_message.get().and_then(|(index, start)| {
             if !cx.reduce_motion()
@@ -2296,14 +2317,30 @@ impl Render for ConversationPane {
                         // viewport. Read the pane back through the app to
                         // build each visible item from current state.
                         let rendered = view.read_with(app, |pane, _| {
-                            let previews = AttachmentPreviews::with_visible(
-                                &pane.thumbnails,
-                                previews_visible.clone(),
-                            );
                             let history_len = pane
                                 .history
                                 .as_ref()
                                 .map_or(0, |history| history.messages.len());
+                            let pending_count = usize::from(
+                                pane.running
+                                    .as_ref()
+                                    .is_some_and(|turn| turn.pending.is_some()),
+                            );
+                            // Trailing assistant-status item: inside the
+                            // scrollable list so it sits right below the
+                            // latest message instead of at the pane bottom.
+                            if pane.running.is_some() && index == history_len + pending_count {
+                                // Top margin separates the status from the
+                                // preceding message block's bottom margin.
+                                return div()
+                                    .mt_2()
+                                    .child(pane.assistant_status(palette))
+                                    .into_any_element();
+                            }
+                            let previews = AttachmentPreviews::with_visible(
+                                &pane.thumbnails,
+                                previews_visible.clone(),
+                            );
                             let pending_message = (index == history_len)
                                 .then(|| {
                                     pane.running.as_ref().and_then(RunningTurn::pending_message)
@@ -2318,25 +2355,25 @@ impl Render for ConversationPane {
                                 pending_message.as_ref()
                             }
                             .unwrap_or(&unsupported);
-                            (
-                                message_content(index, message, &previews, pane, palette, &view),
-                                matches!(message, Message::User { .. }),
-                            )
+                            let is_user = matches!(message, Message::User { .. });
+                            let element =
+                                message_content(index, message, &previews, pane, palette, &view)
+                                    .when_some(
+                                        arrival.filter(|(target, _)| *target == index),
+                                        |block, (_, progress)| {
+                                            block.opacity(progress).when(is_user, |block| {
+                                                block.relative().top(px(5. * (1. - progress)))
+                                            })
+                                        },
+                                    );
+                            let element = if has_pending && index == pending_index {
+                                element.debug_selector(|| "pending-assistant-prompt".into())
+                            } else {
+                                element
+                            };
+                            element.into_any_element()
                         });
-                        let (mut element, is_user) =
-                            rendered.unwrap_or_else(|_| (div().id(index), false));
-                        element = element.when_some(
-                            arrival.filter(|(target, _)| *target == index),
-                            |block, (_, progress)| {
-                                block.opacity(progress).when(is_user, |block| {
-                                    block.relative().top(px(5. * (1. - progress)))
-                                })
-                            },
-                        );
-                        if has_pending && index == pending_index {
-                            element = element.debug_selector(|| "pending-assistant-prompt".into());
-                        }
-                        element.into_any_element()
+                        rendered.unwrap_or_else(|_| div().id(index).into_any_element())
                     })
                     .flex_1()
                     .min_h(px(0.))
@@ -2344,11 +2381,12 @@ impl Render for ConversationPane {
                     // 4px here plus the message block's 8px top margin
                     // puts an anchored prompt 12px from the viewport top,
                     // as the old scroll-offset pass did. The bottom
-                    // padding mirrors the old in-scroll tail spacer in
-                    // the scrollable content height; the spacer below
-                    // the list supplies the visible gap after the status.
+                    // padding is the tail spacer after the last item
+                    // (message or status) inside the scrollable content:
+                    // 16px beyond the last block's 8px bottom margin,
+                    // measured from the margin edge.
                     .pt(px(4.))
-                    .pb(px(16.)),
+                    .pb(px(24.)),
                 )
             }
         };
@@ -2392,11 +2430,12 @@ impl Render for ConversationPane {
                         .clone()
                         .map(|error| div().text_color(rgb(palette.warning)).child(error)),
                 )
-                .child(
-                    history
-                        .child(self.assistant_status(palette))
-                        .child(div().h(px(16.)).flex_none()),
-                )
+                .child(history.when(self.running.is_none(), |history| {
+                    // Idle: only the 1px live region lives outside
+                    // the list; while running the status renders as
+                    // a trailing list item (see the list closure).
+                    history.child(self.assistant_status(palette))
+                }))
                 .children(self.assistant_permission(palette, cx))
                 .children(self.composer.as_ref().map(|composer| {
                     self.composer_view(
@@ -3429,12 +3468,9 @@ mod tests {
                 Box::leak(format!("chat-message-{}", count - 1).into_boxed_str());
             let last_bounds = cx.debug_bounds(last_selector);
             let last_present = last_bounds.is_some();
-            // Gap to the bottom of the scroll container, whose spacer
-            // below the list provides the tail spacing.
-            let last_gap = cx
-                .debug_bounds("chat-messages")
-                .zip(last_bounds)
-                .map(|(container, bounds)| container.bottom() - bounds.bottom());
+            // Gap below the last item to the list viewport bottom: the
+            // list's bottom padding is the only tail spacer now.
+            let last_gap = last_bounds.map(|bounds| viewport.bottom() - bounds.bottom());
             (
                 count,
                 top,
