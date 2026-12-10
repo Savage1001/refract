@@ -378,10 +378,22 @@ impl Library {
             // the collector frontier, so a slow queue head cannot let
             // them process the whole library into `pending`.
             let limit_reached = Arc::new(AtomicBool::new(false));
+            // Lookahead permits: workers await one before claiming, the
+            // collector returns one per frontier-advanced sequence, and
+            // closing the sender wakes permit waiters on cancellation,
+            // cap, or collector exit. Awaiting (never spinning) keeps
+            // small background pools from starving the queue-head worker
+            // whose outcome the frontier is waiting on.
+            let (permit_send, permit_receive) = async_channel::bounded(QUEUE_LOOKAHEAD);
+            for _ in 0..QUEUE_LOOKAHEAD {
+                let _ = permit_send.try_send(());
+            }
+            let mut permit_send = Some(permit_send);
             let mut workers = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 workers.push(executor.spawn(thumbnail_worker(
                     claim.clone(),
+                    permit_receive.clone(),
                     root.clone(),
                     Arc::clone(&existing),
                     send.clone(),
@@ -409,6 +421,7 @@ impl Library {
                     pending.insert(message.0, message.1);
                 }
                 let mut batch: Vec<(String, Thumbnail)> = Vec::new();
+                let frontier_before = next_seq;
                 while let Some(outcome) = pending.remove(&next_seq) {
                     next_seq += 1;
                     if let Some((id, thumbnail)) = outcome
@@ -419,11 +432,22 @@ impl Library {
                     }
                     if scanned.len() >= MAX_ENTRIES {
                         limit_reached.store(true, Ordering::Relaxed);
+                        // Wake permit waiters; they also see the flag.
+                        drop(permit_send.take());
                     }
                 }
                 claim
                     .pop_limit
                     .store(next_seq + QUEUE_LOOKAHEAD, Ordering::Relaxed);
+                // Replenish one permit per frontier-advanced sequence.
+                // Outstanding permits (channel tokens + claimed-not-yet-
+                // returned) never exceed QUEUE_LOOKAHEAD total, so the
+                // bounded channel always has room for a returned permit.
+                if let Some(sender) = &permit_send {
+                    for _ in frontier_before..next_seq {
+                        let _ = sender.try_send(());
+                    }
+                }
                 if !batch.is_empty()
                     && library
                         .update_in(cx, |library, window, cx| {
@@ -435,14 +459,19 @@ impl Library {
                         })
                         .is_err()
                 {
-                    // Release any workers spinning at the lookahead window.
+                    // Release any workers waiting on lookahead permits.
                     limit_reached.store(true, Ordering::Relaxed);
+                    drop(permit_send.take());
                     break;
                 }
             }
-            // Dropping the receiver closes the channel, so workers still
-            // blocked on a send (or about to pop the next project) stop
-            // promptly when the scan was cancelled or capped.
+            // Close the permit channel before awaiting the workers, so
+            // any still waiting for a permit wake and exit instead of
+            // deadlocking the join. Dropping the result receiver then
+            // fails workers blocked on a send; together with the stop
+            // flags this stops every worker promptly on cancellation,
+            // cap, or collector exit.
+            drop(permit_send.take());
             drop(receive);
             for worker in workers {
                 worker.await;
@@ -577,11 +606,13 @@ impl QueueClaim {
     /// Claim the next queue sequence within the lookahead window ahead
     /// of the collector's frontier. Returns `None` when the queue is
     /// exhausted, the scan was cancelled, or the produced thumbnail cap
-    /// was reached. Workers reaching the window spin until the
-    /// collector recomputes `pop_limit` from the advanced frontier (or
-    /// a stop flag lands); the sequence they are waiting on is always
-    /// already claimed by another worker, so the frontier cannot
-    /// deadlock behind the window.
+    /// was reached. The synchronous pool's dedicated threads spin here
+    /// until the collector recomputes `pop_limit` from the advanced
+    /// frontier (or a stop flag lands); the async worker instead awaits
+    /// a lookahead permit before claiming, so it never spins inside a
+    /// poll. Either way the sequence at the window frontier is always
+    /// already claimed by another worker, so admission cannot deadlock
+    /// behind the window.
     fn claim(&self, cancelled: &AtomicBool, limit_reached: &AtomicBool) -> Option<usize> {
         loop {
             if cancelled.load(Ordering::Relaxed) || limit_reached.load(Ordering::Relaxed) {
@@ -608,6 +639,7 @@ impl QueueClaim {
 
 async fn thumbnail_worker(
     claim: QueueClaim,
+    permits: async_channel::Receiver<()>,
     root: PathBuf,
     existing: Arc<HashMap<String, Thumbnail>>,
     send: async_channel::Sender<ThumbnailOutcome>,
@@ -619,6 +651,15 @@ async fn thumbnail_worker(
             || limit_reached.load(Ordering::Relaxed)
             || send.is_closed()
         {
+            break;
+        }
+        // Await a lookahead permit instead of spinning at the window:
+        // spinning inside a poll can occupy every background-executor
+        // thread on a small pool and starve the very worker whose
+        // outcome the frontier is waiting on. The collector replenishes
+        // one permit per admitted sequence and closes the channel on
+        // cancellation, cap, or exit, waking permit waiters with Err.
+        if permits.recv().await.is_err() {
             break;
         }
         let Some(seq) = claim.claim(&cancelled, &limit_reached) else {
