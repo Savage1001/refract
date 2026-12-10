@@ -38,16 +38,6 @@ pub(super) fn raster_retained_pdf_uncancellable(
     build_frame(portable::render_retained(document, request)?)
 }
 
-/// Portable renders never abort on a cache forget (a superseded job
-/// renders through a scoped parse), so the uncancellable entry point
-/// is the same render.
-pub(super) fn raster_retained_pdf_uncancellable(
-    document: &RetainedPdf,
-    request: PageRequest,
-) -> io::Result<RasterizedPage> {
-    raster_retained_pdf(document, request)
-}
-
 /// Page text from the same cached parsed document as the metadata and
 /// renders above (see `portable::read_retained_text`).
 pub(super) fn read_retained_text(document: &RetainedPdf, index: u32) -> io::Result<TextPage> {
