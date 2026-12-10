@@ -367,10 +367,13 @@ mod tests {
             library.update(app, |view, cx| {
                 {
                     let selection = view.selection.as_mut().unwrap();
-                    selection.set_tree(refract_native::project_tree(
-                        &view.projects_dir.clone(),
-                        &selection.project.clone(),
-                    ));
+                    selection.set_tree(
+                        refract_native::project_tree(
+                            &view.projects_dir.clone(),
+                            &selection.project.clone(),
+                        ),
+                        cx,
+                    );
                 }
                 view.refresh_file_thumbnails(window, cx);
                 cx.notify();

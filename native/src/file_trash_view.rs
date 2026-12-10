@@ -195,7 +195,7 @@ impl Library {
         };
         let removed = |path: &ProjectFilePath| entry_contains(&entry.path, entry.kind(), path);
         self.tree_task = None;
-        selection.set_tree(tree);
+        selection.set_tree(tree, cx);
         selection.build.invalidate(cx);
         selection.expanded_folders.retain(|path| !removed(path));
         selection.tabs.retain(|tab| !removed(&tab.path));
@@ -422,7 +422,7 @@ impl Library {
             return;
         };
         self.tree_task = None;
-        selection.set_tree(tree);
+        selection.set_tree(tree, cx);
         selection.build.invalidate(cx);
         let root = selection
             .project

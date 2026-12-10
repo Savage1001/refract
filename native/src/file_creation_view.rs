@@ -364,7 +364,7 @@ impl Library {
                 if let Some(selection) = &mut library.selection
                     && selection.project.id == id
                 {
-                    selection.set_tree(tree);
+                    selection.set_tree(tree, cx);
                     match result {
                         Ok(path) => {
                             selection.build.invalidate(cx);
@@ -454,7 +454,7 @@ impl Library {
                 {
                     if let Some(tree) = tree {
                         library.tree_task = None;
-                        selection.set_tree(tree);
+                        selection.set_tree(tree, cx);
                         selection.build.invalidate(cx);
                     }
                     if let Some(error) = error {
@@ -631,6 +631,12 @@ mod tests {
             ),
         ] {
             cx.refresh().unwrap();
+            // Flush the creation completion and draw it: the
+            // harness does not draw between the parked completion
+            // task and this bounds read.
+            cx.update(|window, app| {
+                let _ = window.draw(app);
+            });
             let actions = cx.debug_bounds(action).unwrap();
             cx.simulate_click(actions.center(), gpui::Modifiers::none());
             cx.simulate_keystrokes("up up enter");

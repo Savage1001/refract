@@ -51,7 +51,6 @@ pub(super) struct OutlinePane {
     rows_focus: FocusHandle,
     divider_focus: FocusHandle,
     measurement: Rc<Cell<Option<OutlineMeasurement>>>,
-    pub(super) file_scroll: ScrollHandle,
     math_context: Arc<OnceLock<Arc<KatexContext>>>,
     retired_images: Arc<Mutex<Vec<Arc<RenderImage>>>>,
     theme_task: Rc<RefCell<Option<Task<()>>>>,
@@ -259,7 +258,6 @@ impl OutlinePane {
             rows_focus: cx.focus_handle(),
             divider_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             measurement: Rc::default(),
-            file_scroll: ScrollHandle::new(),
             math_context: Arc::new(OnceLock::new()),
             retired_images: Arc::default(),
             theme_task: Rc::default(),
@@ -396,29 +394,30 @@ impl OutlinePane {
     }
 
     fn resize_outline(&mut self, target: Pixels, cx: &mut Context<Self>) {
-        let visible_height = self
+        let (taken_height, file_tree_height) = self
             .owner
             .as_ref()
             .and_then(|owner| {
                 owner
-                    .read_with(cx, |library, _| {
-                        library.selection.as_ref().and_then(|selection| {
+                    .read_with(cx, |library, cx| {
+                        let taken = library.selection.as_ref().and_then(|selection| {
                             let taken = selection.sidebar_disclosure.take_outline_height();
                             selection.sidebar_disclosure.settle();
                             taken
-                        })
+                        });
+                        let file_tree_height = library.file_tree_scroll(cx).bounds.size.height;
+                        (taken, file_tree_height)
                     })
                     .ok()
             })
-            .flatten()
-            .unwrap_or(self.scroll.bounds().size.height);
+            .unwrap_or((None, px(0.)));
+        let visible_height = taken_height.unwrap_or(self.scroll.bounds().size.height);
         if self.rows.is_empty() {
             cx.notify();
             return;
         }
         let content_height = self.scroll.bounds().size.height + self.scroll.max_offset().y;
-        let maximum = (visible_height + self.file_scroll.bounds().size.height
-            - MIN_FILE_TREE_HEIGHT)
+        let maximum = (visible_height + file_tree_height - MIN_FILE_TREE_HEIGHT)
             .min(content_height)
             .max(MIN_OUTLINE_HEIGHT);
         self.height = Some(target.clamp(MIN_OUTLINE_HEIGHT, maximum));
@@ -625,6 +624,9 @@ impl Library {
                 selection.sidebar_disclosure.settle();
             }
         }
+        if let Some(selection) = &self.selection {
+            selection.notify_file_tree(cx);
+        }
         cx.notify();
     }
 
@@ -745,7 +747,7 @@ impl Render for OutlinePane {
                     .on_scroll(cx.listener(|pane, _, _, cx| {
                         if let Some(owner) = pane.owner.clone() {
                             let _ = owner.update(cx, |library, cx| {
-                                if library.settle_sidebar_disclosure() {
+                                if library.settle_sidebar_disclosure(cx) {
                                     cx.notify();
                                 }
                             });

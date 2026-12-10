@@ -110,8 +110,10 @@ use file_move_view::{EntryMenu, EntryMoveDraft};
 use file_search_view::{FileSearch, RefractAssets};
 use file_thumbnails::FileThumbnails;
 use file_trash_view::DeletedFilesDialog;
+use file_tree_view::FileTreePane;
 pub(crate) use file_tree_view::{
-    FileDropZone, FileTreeDrag, collect_expanded_folders, file_tree_row_height, folder_children,
+    FileDropZone, FileTreeDrag, FileTreeScroll, collect_expanded_folders,
+    expanded_folders_fingerprint, file_tree_row_height, folder_children, folder_contains_focused,
     preferred_source, visible_folder_extent,
 };
 pub(crate) use library_list_view::{PROJECT_ACTIONS_GAP, PROJECT_DATE_WIDTH};
@@ -271,7 +273,13 @@ struct Selection {
     project: Project,
     project_directory: PathBuf,
     tree: Option<io::Result<Vec<ProjectEntry>>>,
+    /// Bumped by every `set_tree`, so the file-tree pane can recompute
+    /// its flattened rows only when the tree actually changed.
+    tree_revision: u64,
     file_thumbnails: FileThumbnails,
+    /// The sidebar file tree as its own entity (see `OutlinePane`):
+    /// rendered as a cached child, so unrelated Library updates skip it.
+    file_tree: Entity<FileTreePane>,
 
     expanded_folders: HashSet<ProjectFilePath>,
     tree_root_names: Rc<[String]>,
@@ -319,7 +327,17 @@ struct Selection {
 }
 
 impl Selection {
-    fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>) {
+    /// Mark the file-tree pane dirty. Called at mutation sites
+    /// (outside Library render) so the pane is already dirty when
+    /// the next Library render draws its cached subtree, avoiding
+    /// the one-frame stale frame a mid-render notify can suffer.
+    /// `needs_sync` in the pane remains as a safety net for any
+    /// site missed here.
+    fn notify_file_tree(&self, cx: &mut App) {
+        gpui::App::notify(cx, self.file_tree.entity_id());
+    }
+
+    fn set_tree(&mut self, mut tree: io::Result<Vec<ProjectEntry>>, cx: &mut App) {
         if let Ok(entries) = &mut tree {
             self.file_order.apply(&ProjectFilePath::ROOT, entries);
         }
@@ -327,12 +345,14 @@ impl Selection {
         self.sidebar_disclosure
             .tree_changed(tree.as_deref().unwrap_or_default());
         self.tree = Some(tree);
+        self.tree_revision = self.tree_revision.wrapping_add(1);
         self.refresh_tree_name_cache();
         if let Some(motion) = &mut self.file_drag {
             motion.rearm_rows();
             self.file_drag_rows.borrow_mut().clear();
         }
         self.file_thumbnails.tree_changed();
+        self.notify_file_tree(cx);
     }
 
     fn refresh_tree_name_cache(&mut self) {
@@ -516,7 +536,7 @@ impl Library {
                 let folder_slide = !slides.is_empty();
                 slides.clear();
                 view.queue_file_drag_return(window, cx);
-                if view.settle_sidebar_disclosure() || folder_slide {
+                if view.settle_sidebar_disclosure(cx) || folder_slide {
                     cx.notify();
                 }
             }
@@ -677,7 +697,12 @@ impl Library {
             project: project.clone(),
             project_directory: self.projects_dir.join(&project.id),
             tree: None,
+            tree_revision: 0,
             file_thumbnails: FileThumbnails::default(),
+            file_tree: {
+                let owner = cx.weak_entity();
+                cx.new(move |cx| FileTreePane::new(owner, cx))
+            },
 
             expanded_folders: HashSet::new(),
             tree_root_names: Rc::default(),
@@ -732,7 +757,7 @@ impl Library {
                     if let Ok(entries) = &tree {
                         collect_expanded_folders(entries, &mut selection.expanded_folders);
                     }
-                    selection.set_tree(tree);
+                    selection.set_tree(tree, cx);
                     selection.retained_restore_stages = retained;
                 }
                 library.refresh_file_thumbnails(window, cx);
@@ -760,6 +785,7 @@ impl Library {
         }
         self.editor_find.reset_selection(cx);
         selection.file = Some(file.clone());
+        selection.notify_file_tree(cx);
         if let Some(asset) = selection.asset_preview.take() {
             asset.release(window);
         }
@@ -1045,16 +1071,26 @@ impl Library {
         cx.notify();
     }
 
-    fn settle_sidebar_disclosure(&self) -> bool {
-        self.selection
+    fn settle_sidebar_disclosure(&self, cx: &mut App) -> bool {
+        let settled = self
+            .selection
             .as_ref()
-            .is_some_and(|selection| selection.sidebar_disclosure.settle())
+            .is_some_and(|selection| selection.sidebar_disclosure.settle());
+        if settled && let Some(selection) = &self.selection {
+            selection.notify_file_tree(cx);
+        }
+        settled
     }
 
-    fn resume_sidebar_disclosure(&self, cx: &App) -> bool {
-        self.selection
+    fn resume_sidebar_disclosure(&self, cx: &mut App) -> bool {
+        let resumed = self
+            .selection
             .as_ref()
-            .is_some_and(|selection| selection.sidebar_disclosure.resume(cx))
+            .is_some_and(|selection| selection.sidebar_disclosure.resume(cx));
+        if resumed && let Some(selection) = &self.selection {
+            selection.notify_file_tree(cx);
+        }
+        resumed
     }
 
     fn toggle_folder(
@@ -1079,10 +1115,10 @@ impl Library {
         }
         let shared = SharedString::from(path);
         let focus = selection.sidebar_disclosure.folder_focus(&shared, cx);
-        if !expanded && focus.children.contains_focused(window, cx) {
+        if !expanded && folder_contains_focused(selection, path, window, cx) {
             window.focus(&focus.trigger, cx);
         }
-        let scroll_bounds = self.outline.read(cx).file_scroll.bounds();
+        let scroll_bounds = selection.file_tree.read(cx).scroll_snapshot().bounds;
         let limit = (scroll_bounds.bottom() - row_bottom).max(px(0.));
         let extent = if row_bottom > scroll_bounds.top()
             && let Some(Ok(entries)) = &selection.tree
@@ -1106,6 +1142,7 @@ impl Library {
             window,
             cx,
         );
+        selection.notify_file_tree(cx);
         cx.notify();
     }
 
@@ -1199,7 +1236,7 @@ impl Library {
                 {
                     library.tree_task = None;
                     selection.clear_comparisons();
-                    selection.set_tree(tree);
+                    selection.set_tree(tree, cx);
                     selection.versions = Some(versions);
                     let mut reload_source = None;
                     match result {
@@ -1820,7 +1857,7 @@ impl Library {
         .detach();
     }
 
-    fn clear_finished_landings(&mut self, cx: &App) -> bool {
+    fn clear_finished_landings(&mut self, cx: &mut App) -> bool {
         let now = cx.background_executor().now();
         let mut cleared = false;
         if self.selection.is_some()
@@ -1856,6 +1893,9 @@ impl Library {
             {
                 selection.entry_landing = None;
                 cleared = true;
+            }
+            if cleared {
+                selection.notify_file_tree(cx);
             }
         }
         cleared
