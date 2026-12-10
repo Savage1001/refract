@@ -164,6 +164,12 @@ fn exit_rechecks_write_gates_after_the_persistence_drain(cx: &mut TestAppContext
     cx.update(|window, app| {
         library.update(app, |library, cx| {
             library.request_navigation(Navigation::CloseWindow, window, cx);
+            // The exit has been popped from the navigation queue and is
+            // draining in `exit_task`; it still counts as preparing exit.
+            assert!(
+                library.preparing_exit(),
+                "exit_task must count as preparing exit"
+            );
             // An edit landing while the exit drain is pending starts an
             // autosave; teardown must not proceed behind it.
             library.save_task = Some(cx.spawn_in(window, async |_, _| {
@@ -248,6 +254,98 @@ fn failed_persistence_write_keeps_the_window_open_at_exit(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     app_cx.update(|app| assert!(app.windows().is_empty()));
+}
+
+#[gpui::test]
+fn exit_after_discarding_unsaved_changes_closes_without_reprompting(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.update(|window, app| library.update(app, |view, cx| view.open_project(project, window, cx)));
+    cx.run_until_parked();
+    // Mark the open editor unsaved without triggering an autosave.
+    cx.update(|_, app| {
+        library.update(app, |view, _cx| {
+            let selection = view.selection.as_mut().expect("open project");
+            let document = selection.tabs[0]
+                .editor
+                .as_mut()
+                .expect("editor tab")
+                .as_mut()
+                .expect("loaded editor");
+            document.saved = "stale".into();
+        });
+    });
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert_eq!(app.windows().len(), 1, "window waits at the discard prompt");
+        assert!(library.read(app).discard_prompt.is_some());
+    });
+
+    // Confirming the discard must close the window, not loop back into
+    // the prompt after the exit drain re-checks unsaved changes. (Click
+    // manually rather than `prompt_view::answer`, whose post-click
+    // window update cannot run once the window is gone.)
+    cx.refresh().unwrap();
+    let confirm = cx
+        .debug_bounds("prompt-confirm")
+        .expect("discard prompt action is visible");
+    cx.simulate_click(confirm.center(), Modifiers::none());
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert!(
+            app.windows().is_empty(),
+            "confirmed discard must exit without re-prompting"
+        );
+    });
+}
+
+#[gpui::test]
+fn failed_window_state_write_does_not_block_exit(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    // Squat a directory on the window-maximized file so saving the
+    // window state fails (the test window is not maximized, so exit
+    // tries to remove the path and gets an error instead).
+    let maximized_path = Profile::new(profile.path()).window_maximized_file();
+    fs::create_dir_all(profile.path()).unwrap();
+    fs::create_dir(&maximized_path).unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| Library::new(projects, window, cx));
+        library = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert!(
+            app.windows().is_empty(),
+            "best-effort window-state failure must not block closing"
+        );
+    });
 }
 
 #[gpui::test]

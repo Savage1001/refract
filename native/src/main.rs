@@ -1637,6 +1637,7 @@ impl Library {
         self.start_pending_project_setting(window, cx);
         loop {
             if self.discard_prompt.is_some()
+                || self.exit_task.is_some()
                 || self.busy(WriteLane::NAVIGATION)
                 || (self.preparing_exit() && !self.ready_to_exit())
             {
@@ -1800,7 +1801,7 @@ impl Library {
             return DispatchOutcome::Deferred(navigation);
         }
         if !self.has_unsaved_changes(&navigation, cx) {
-            self.navigate(navigation, window, cx);
+            self.navigate(navigation, window, cx, false);
             return DispatchOutcome::Done;
         }
         let answer = prompt_view::open(
@@ -1824,7 +1825,7 @@ impl Library {
                         library.queue_navigation(navigation);
                     } else {
                         closed = closing_window;
-                        library.navigate(navigation, window, cx);
+                        library.navigate(navigation, window, cx, true);
                     }
                 }
                 // Drain whatever queued behind this navigation (also when
@@ -1839,7 +1840,13 @@ impl Library {
         DispatchOutcome::Done
     }
 
-    fn navigate(&mut self, navigation: Navigation, window: &mut Window, cx: &mut Context<Self>) {
+    fn navigate(
+        &mut self,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        discard_confirmed: bool,
+    ) {
         if !matches!(&navigation, Navigation::CloseFile(_)) {
             let saved = self.flush_chat_draft(cx);
             if !saved && navigation.exits() {
@@ -1866,7 +1873,11 @@ impl Library {
                 "Couldn’t save the Refract window state.",
                 move || save_window_maximized(&profile, maximized),
                 |_, _| {},
-                |library, cx, message| library.note_persistence_error(message, cx),
+                // Best-effort preference: log failures instead of noting
+                // them as persistence errors, so a read-only profile dir
+                // or full disk can never make the window unclosable.
+                // (Critical writes — project folders — still abort exit.)
+                |_, _, message| eprintln!("{message}"),
             );
             if self.exit_task.is_some() {
                 // A drain is already pending; it re-checks every lane,
@@ -1897,6 +1908,9 @@ impl Library {
                             {
                                 library.show_toast(message, true, window, cx);
                             }
+                            // The exit is aborted, so anything queued
+                            // behind it must resume instead of stranding.
+                            library.resume_navigation(window, cx);
                             cx.notify();
                             return;
                         }
@@ -1915,7 +1929,11 @@ impl Library {
                             || library.snapshot_needed
                             || !library.persistence.is_idle()
                             || !library.ready_to_exit()
-                            || library.has_unsaved_changes(&exit, cx);
+                            // A confirmed discard intentionally leaves
+                            // the buffer dirty; re-checking it here would
+                            // reopen the discard prompt forever.
+                            || (!discard_confirmed
+                                && library.has_unsaved_changes(&exit, cx));
                         if blocked {
                             library.queue_navigation(exit);
                             library.resume_navigation(window, cx);
