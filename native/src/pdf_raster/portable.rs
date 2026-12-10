@@ -551,9 +551,11 @@ fn run_worker(queue: Arc<SharedQueue>) {
         // to the worker; hayro calls below catch their own panics, and a
         // panicking render resets the render cache afterwards.
         let mut panicked = false;
-        if job_generation < generation {
-            // Superseded while queued: parse into scoped locals and cache
-            // nothing, leaving the current document untouched.
+        if job_generation < generation || job_generation < CACHE_GENERATION.load(Ordering::SeqCst) {
+            // Superseded while queued (the live-generation check also
+            // covers a worker that had not started, or was respawned,
+            // when the forget landed): parse into scoped locals and
+            // cache nothing, leaving the current document untouched.
             match open_document(&document, panic_message) {
                 Ok(scoped_pdf) => match page_sizes_catching(&scoped_pdf, panic_message) {
                     Ok(scoped_sizes) => {
