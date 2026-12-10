@@ -75,10 +75,6 @@ Reserved 2026-12-05 for parallel fix-first (P0) work from the full-codebase audi
 - [x] **RF-024** Update the private GitHub repository with the verified working project and keep README/setup instructions aligned with the actual build. The private repository contains the project; setup and verification guidance reflects the current build and recorded test results.
 - [x] **RF-025** Support clickable links in compiled PDF previews while preserving double-click source finding on ordinary page content. Desktop tests verify external and internal links in a compiled document and SyncTeX navigation on ordinary page content.
 
-## Latest release verification
-
-`VERSION` is 0.4.0. GitHub lists **Refract 0.4.0** (tag `v0.4.0`, published 2026-12-05, the latest release) with Windows, macOS, Linux and Arch installer assets; see `RELEASE-NOTES-0.4.0.md` for the 0.4.0 summary and GitHub Releases for the earlier pre-release history. Merged since that release: #260 (trim agent instructions), #261 (remove Prism comparisons from documentation), #262 (align PDF thumbnails in the project grid), #263 (reserve RF-033 through RF-037), #264 (encrypt Unix Codex account tokens at rest, RF-034), #265 (verify snapshot archives against their manifest digest before restore, RF-035), #266 (journal restore comment updates; non-fatal startup recovery, RF-036), #267 (gate releases on green checks and derive previous installers, RF-037), and #268 (bound hung TeX steps and provider turns with timeouts, RF-033). The historical v0.1.11 release run recorded 217 passes and 19 skips. Open tasks retain their specific remaining requirements, including networking-disabled checks, comprehensive visual review, Codex recovery and attachment investigation, and security follow-up.
-
 - [x] **RF-027** Add a persisted Standard/Fast speed control to the Codex model picker and apply it to new and resumed CLI runs.
 
 - [x] **RF-028** Polish action icons and sidebar tools, consolidate workspace layouts, move trust details out of the breadcrumb, and address whole-app visual and keyboard review findings.
