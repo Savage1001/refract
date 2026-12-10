@@ -404,10 +404,22 @@ impl SyncTexIndex {
     /// line after a paragraph, which carries the paragraph-ending kern)
     /// also returns `None` for the CLI to resolve.
     pub fn forward(&self, file: &str, line: u32) -> Option<PdfPosition> {
+        self.forward_with_matched_input(file, line)
+            .map(|(position, _)| position)
+    }
+
+    /// [`Self::forward`] plus the recorded input path that matched, so
+    /// callers matching by project-relative suffix can verify the selected
+    /// input really is their validated file before trusting the position.
+    pub(crate) fn forward_with_matched_input(
+        &self,
+        file: &str,
+        line: u32,
+    ) -> Option<(PdfPosition, String)> {
         if line == 0 {
             return None;
         }
-        let tag = self.matching_tag(file)?;
+        let (tag, input) = self.matching_input(file)?;
         let mut best: Option<(u8, &SyncNode)> = None;
         for node in &self.nodes {
             if node.tag != tag || node.line != i64::from(line) {
@@ -428,11 +440,14 @@ impl SyncTexIndex {
         if node.page == 0 || !x.is_finite() || !y.is_finite() {
             return None;
         }
-        Some(PdfPosition {
-            page: node.page,
-            x,
-            y,
-        })
+        Some((
+            PdfPosition {
+                page: node.page,
+                x,
+                y,
+            },
+            input,
+        ))
     }
 
     /// The source position for a click at big-point `(x, y)` from the page's
@@ -456,7 +471,7 @@ impl SyncTexIndex {
         self.nearest_source(0..self.nodes.len(), page, x, y)
     }
 
-    fn matching_tag(&self, file: &str) -> Option<u32> {
+    fn matching_input(&self, file: &str) -> Option<(u32, String)> {
         let query = normalize_sync_path(file);
         if query.is_empty() {
             return None;
@@ -488,7 +503,8 @@ impl SyncTexIndex {
                 suffix = Some(*tag);
             }
         }
-        exact.or_else(|| (!ambiguous_suffix).then_some(suffix).flatten())
+        let tag = exact.or_else(|| (!ambiguous_suffix).then_some(suffix).flatten())?;
+        Some((tag, self.inputs.get(&tag)?.clone()))
     }
 
     fn point(&self, node: &SyncNode) -> (f64, f64) {
@@ -866,14 +882,22 @@ pub fn forward(
     let pdf = sync_output(&output)?;
     if !cancel.load(Ordering::Relaxed)
         && let Some(index) = cached_index(&pdf.with_extension("synctex.gz"))
-        && let Some(position) = index
-            .forward(&recorder_path(&dir, &file).to_string_lossy(), line)
-            // Recorded inputs can also be project-relative, or reached
-            // through an alias of `dir` (e.g. /var vs /private/var), in
-            // which case the validated project-relative path still matches.
-            .or_else(|| index.forward(&file, line))
     {
-        return Ok(position);
+        // Recorded inputs can also be project-relative, or reached through
+        // an alias of `dir` (e.g. /var vs /private/var), in which case the
+        // absolute recorder query misses and the project-relative retry
+        // matches. A suffix retry can also select an external input that
+        // merely shares the relative path, so the matched recorded input
+        // must resolve back to the validated project file before its
+        // position is trusted; otherwise the CLI path below decides.
+        let recorded = recorder_path(&dir, &file).to_string_lossy().into_owned();
+        for query in [recorded.as_str(), file.as_str()] {
+            if let Some((position, input)) = index.forward_with_matched_input(query, line)
+                && recorded_input_matches(&dir, &input, &file)
+            {
+                return Ok(position);
+            }
+        }
     }
     let selection = match forward_query(toolchain, &dir, &file, line, &pdf, cancel) {
         Ok(fields) => fields,
@@ -1015,6 +1039,20 @@ fn source_position(dir: &Path, fields: &HashMap<String, String>) -> io::Result<S
         .filter(|line| *line >= 1)
         .ok_or_else(|| invalid("Invalid SyncTeX result"))?;
     checked_source_position(dir, input, line)
+}
+
+/// Whether a recorded SyncTeX input resolves to the validated project file
+/// `file` under `dir`. `recorder_path` lexically resolves `.`/`..` against
+/// `dir` (an absolute recorded input replaces it), and canonicalization
+/// equates symlinked aliases of the same file; the lexical result is the
+/// fallback when either side cannot be canonicalized.
+fn recorded_input_matches(dir: &Path, recorded: &str, file: &str) -> bool {
+    let expected = recorder_path(dir, file);
+    let resolved = recorder_path(dir, recorded);
+    match (resolved.canonicalize(), expected.canonicalize()) {
+        (Ok(resolved), Ok(expected)) => resolved == expected,
+        _ => resolved == expected,
+    }
 }
 
 /// Project-containment validation shared by the CLI result and the in-memory
@@ -1525,6 +1563,41 @@ Post scriptum:
         let index = sync_index(text);
         assert_eq!(index.reverse(1, 200., 95.), None);
         assert_eq!(index.reverse(1, 169.689255, 134.764618).unwrap().line, 1);
+    }
+
+    #[test]
+    fn recorded_inputs_must_resolve_to_the_validated_project_file() {
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().join("project");
+        fs::create_dir_all(dir.join("sections")).unwrap();
+        fs::write(dir.join("sections/example.tex"), "Project").unwrap();
+        fs::create_dir_all(profile.path().join("other/sections")).unwrap();
+        fs::write(profile.path().join("other/sections/example.tex"), "Outside").unwrap();
+        fs::create_dir_all(profile.path().join("sections")).unwrap();
+        fs::write(profile.path().join("sections/example.tex"), "Escaped").unwrap();
+
+        // The same recorded spellings a suffix retry could select.
+        assert!(recorded_input_matches(
+            &dir,
+            "./sections/example.tex",
+            "sections/example.tex"
+        ));
+        let outside = profile.path().join("other/sections/example.tex");
+        assert!(!recorded_input_matches(
+            &dir,
+            &outside.to_string_lossy(),
+            "sections/example.tex"
+        ));
+        assert!(!recorded_input_matches(
+            &dir,
+            "../sections/example.tex",
+            "sections/example.tex"
+        ));
+        assert!(!recorded_input_matches(
+            &dir,
+            "C:/other/sections/example.tex",
+            "sections/example.tex"
+        ));
     }
 
     #[test]
