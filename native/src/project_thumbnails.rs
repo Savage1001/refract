@@ -155,8 +155,14 @@ pub(super) struct ProjectThumbnails {
     /// cannot make the next scan skip persisting them, or write an
     /// index whose records point at stale PNG files. Records only: the
     /// baseline must not retain strong `RenderImage`/PNG-byte references
-    /// to thumbnails the live entries have already replaced.
-    persisted: HashMap<String, Arc<ThumbnailRecord>>,
+    /// to thumbnails the live entries have already replaced. Shared
+    /// behind a mutex so the background save commits it in the same
+    /// operation that writes the cache, independently of the UI task
+    /// (which cancellation may drop mid-save).
+    persisted: Arc<Mutex<HashMap<String, Arc<ThumbnailRecord>>>>,
+    /// Serializes cache saves across refreshes so a slower save cannot
+    /// overwrite a newer scan's index after it.
+    save_lock: Arc<Mutex<()>>,
     scan: Option<Scan>,
 }
 
@@ -223,7 +229,14 @@ impl ProjectThumbnails {
         self.set_entries(entries);
         if saved {
             self.migrated_from_legacy = false;
-            self.persisted = persisted_records(&self.entries);
+            // The save task already committed this baseline when it
+            // wrote the cache; assigning again is idempotent and keeps
+            // direct finish_scan callers (tests) honest.
+            *self
+                .persisted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                persisted_records(&self.entries);
         }
     }
 
@@ -305,17 +318,18 @@ impl Library {
             .thumbnails
             .loaded
             .then(|| self.thumbnails.entries.clone());
-        // Persisted baseline for the save decision: what the split cache
-        // on disk currently holds, regardless of any live partial merges
-        // from a cancelled scan.
-        let persisted = self.thumbnails.persisted.clone();
+        // Shared persisted baseline + save lock: the background save
+        // commits the baseline when it writes the cache, so a cancelled
+        // scan dropped mid-save cannot leave disk and baseline diverged.
+        let persisted = Arc::clone(&self.thumbnails.persisted);
+        let save_lock = Arc::clone(&self.thumbnails.save_lock);
         let pending_migration = self.thumbnails.migrated_from_legacy;
         let cancel = Arc::new(AtomicBool::new(false));
         let executor = cx.background_executor().clone();
         let guard = cancel.clone();
         let task = cx.spawn_in(window, async move |library, cx| {
-            let (existing, persisted, migrated_from_legacy) = match existing {
-                Some(existing) => (existing, persisted, pending_migration),
+            let (existing, migrated_from_legacy) = match existing {
+                Some(existing) => (existing, pending_migration),
                 None => {
                     let load_dir = cache_dir.clone();
                     let load_legacy = legacy_path.clone();
@@ -327,12 +341,17 @@ impl Library {
                     }
                     let _ = library.update_in(cx, |library, window, cx| {
                         library.thumbnails.set_entries(cached.clone());
-                        library.thumbnails.persisted = persisted_records(&cached);
+                        *library
+                            .thumbnails
+                            .persisted
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            persisted_records(&cached);
                         library.thumbnails.migrated_from_legacy = migrated;
                         library.thumbnails.release_replaced(window);
                         cx.notify();
                     });
-                    (cached.clone(), persisted_records(&cached), migrated)
+                    (cached, migrated)
                 }
             };
             // Bounded worker pool on the background executor, mirroring
@@ -403,31 +422,40 @@ impl Library {
                 worker.await;
             }
             // Persist the split cache only once the scan completed without
-            // cancellation, comparing against the persisted baseline (not
-            // the live entries, which may hold a cancelled scan's partial
-            // merges that never reached disk); a cancelled scan keeps its
-            // partial merges and the pending-migration flag for the next
-            // refresh. The background task rechecks cancellation before
-            // writing, in case the scan was cancelled after being queued.
+            // cancellation. The decision compares against a snapshot of
+            // the persisted baseline (not the live entries, which may
+            // hold a cancelled scan's partial merges that never reached
+            // disk); the commit itself re-reads the baseline under the
+            // save lock, rechecks cancellation before writing, and
+            // advances the baseline in the same operation, so even a
+            // save that finishes after this task is dropped (cancellation
+            // mid-save) leaves disk and baseline in agreement. A scan
+            // cancelled before the save keeps its partial merges and the
+            // pending-migration flag for the next refresh.
+            let baseline = persisted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let mut saved = false;
             if !guard.load(Ordering::Relaxed)
-                && should_save_cache(migrated_from_legacy, &persisted, &scanned)
+                && should_save_cache(migrated_from_legacy, &baseline, &scanned)
             {
-                let previous = persisted.clone();
+                let persisted = Arc::clone(&persisted);
+                let save_lock = Arc::clone(&save_lock);
                 let entries = scanned.clone();
                 let save_cancel = guard.clone();
                 saved = executor
                     .spawn(async move {
-                        !save_cancel.load(Ordering::Relaxed)
-                            && save_cache(
-                                &cache_dir,
-                                &legacy_path,
-                                &projects,
-                                migrated_from_legacy,
-                                &previous,
-                                &entries,
-                            )
-                            .is_ok()
+                        commit_thumbnails_cache(
+                            &persisted,
+                            &save_lock,
+                            &cache_dir,
+                            &legacy_path,
+                            &projects,
+                            migrated_from_legacy,
+                            &entries,
+                            &save_cancel,
+                        )
                     })
                     .await;
             }
@@ -786,22 +814,26 @@ fn rasterize_thumbnail(
     request: PageRequest,
     _cancelled: &AtomicBool,
 ) -> io::Result<(Arc<RenderImage>, Vec<u8>)> {
-    #[cfg(windows)]
-    let _render_guard = WINDOWS_THUMBNAIL_RENDER
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Workers queued on the lock above passed the pre-render recheck in
-    // `load_thumbnail` before cancellation landed; recheck now so they
-    // bail instead of submitting a render ahead of the interactive
-    // request that follows a cancelled scan.
-    #[cfg(windows)]
-    if _cancelled.load(Ordering::Relaxed) {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Thumbnail scan cancelled",
-        ));
-    }
-    let page = super::pdf_view::raster_pdf_bytes(pdf, request)?;
+    // The lock scopes only the dispatch into the FIFO PDF worker:
+    // workers queued on it passed the pre-render recheck in
+    // `load_thumbnail` before cancellation landed, so recheck with the
+    // lock held and bail instead of submitting a stale render. PNG
+    // encoding below runs unlocked so the next thumbnail can dispatch
+    // while this one encodes.
+    let page = {
+        #[cfg(windows)]
+        let _render_guard = WINDOWS_THUMBNAIL_RENDER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(windows)]
+        if _cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Thumbnail scan cancelled",
+            ));
+        }
+        super::pdf_view::raster_pdf_bytes(pdf, request)?
+    };
     let image = page.image;
     let size = image.size(0);
     let (width, height): (u32, u32) = (size.width.into(), size.height.into());
@@ -932,6 +964,54 @@ fn should_save_cache(
     current: &HashMap<String, Thumbnail>,
 ) -> bool {
     migrated_from_legacy || cache_changed(previous, current)
+}
+
+/// Serialize and commit one cache save on the background thread doing
+/// the writing. The save lock serializes saves across refreshes, and
+/// the persisted baseline advances in this same operation exactly when
+/// `save_cache` succeeds — independently of the cancellable UI task
+/// awaiting the result. A scan cancelled before the lock is taken (or
+/// while queued on it) bails before writing; a scan cancelled mid-write
+/// still finishes the write and the baseline commit together, so the
+/// disk and the baseline can never diverge the way a dropped UI task
+/// recording success afterwards could leave them.
+#[allow(clippy::too_many_arguments)]
+fn commit_thumbnails_cache(
+    persisted: &Arc<Mutex<HashMap<String, Arc<ThumbnailRecord>>>>,
+    save_lock: &Mutex<()>,
+    cache_dir: &Path,
+    legacy_path: &Path,
+    projects: &[Project],
+    rewrite_pngs: bool,
+    entries: &HashMap<String, Thumbnail>,
+    cancelled: &AtomicBool,
+) -> bool {
+    let _save_guard = save_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cancelled.load(Ordering::Relaxed) {
+        return false;
+    }
+    let previous = persisted
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if save_cache(
+        cache_dir,
+        legacy_path,
+        projects,
+        rewrite_pngs,
+        &previous,
+        entries,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    *persisted
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = persisted_records(entries);
+    true
 }
 
 fn load_split_cache(cache_dir: &Path) -> Option<HashMap<String, Thumbnail>> {
@@ -1748,7 +1828,7 @@ mod tests {
 
         let mut thumbnails = ProjectThumbnails::default();
         thumbnails.set_entries(existing.clone());
-        thumbnails.persisted = persisted_records(&existing);
+        *thumbnails.persisted.lock().unwrap() = persisted_records(&existing);
         thumbnails.migrated_from_legacy = migrated;
         let legacy_first = existing.get(&all_projects[0].id).cloned();
 
@@ -1812,9 +1892,10 @@ mod tests {
         // save forever, leaving the merged thumbnails unpersisted.)
         assert!(legacy_path.exists());
         assert!(!index_path(&cache_dir).exists());
-        assert_eq!(thumbnails.persisted.len(), existing.len());
+        let baseline = thumbnails.persisted.lock().unwrap().clone();
+        assert_eq!(baseline.len(), existing.len());
         assert_eq!(
-            thumbnails.persisted[&all_projects[0].id].as_ref(),
+            baseline[&all_projects[0].id].as_ref(),
             existing[&all_projects[0].id].record.as_ref()
         );
         assert!(!should_save_cache(
@@ -1822,21 +1903,32 @@ mod tests {
             &persisted_records(&thumbnails.entries),
             &thumbnails.entries
         ));
-        assert!(should_save_cache(
-            false,
-            &thumbnails.persisted,
-            &thumbnails.entries
-        ));
+        assert!(should_save_cache(false, &baseline, &thumbnails.entries));
         assert!(should_save_cache(
             thumbnails.migrated_from_legacy,
-            &thumbnails.persisted,
+            &baseline,
             &thumbnails.entries
         ));
+        // A commit whose cancellation flag is already set writes nothing
+        // and leaves the baseline untouched (the recheck inside the
+        // serialized commit, where a queued save rechecks again).
+        assert!(!commit_thumbnails_cache(
+            &thumbnails.persisted,
+            &thumbnails.save_lock,
+            &cache_dir,
+            &legacy_path,
+            &all_projects,
+            thumbnails.migrated_from_legacy,
+            &thumbnails.entries,
+            &AtomicBool::new(true),
+        ));
+        assert!(!index_path(&cache_dir).exists());
+        assert_eq!(thumbnails.persisted.lock().unwrap().len(), 1);
 
         // Uncancelled scan to completion, persisted exactly as refresh
         // does: workers see the live entries (partial merges included),
-        // the save compares against the persisted baseline, then finish
-        // with the saved flag advances that baseline.
+        // the save decision compares against the persisted baseline, and
+        // the serialized commit advances it as it writes.
         let scanned = load_project_thumbnails_with(
             &projects_dir,
             all_projects.clone(),
@@ -1845,28 +1937,41 @@ mod tests {
             |_, project, _, _| Ok(Some(fake_thumbnail(project))),
         );
         assert_eq!(scanned.len(), all_projects.len());
-        let saved = should_save_cache(
-            thumbnails.migrated_from_legacy,
-            &thumbnails.persisted,
-            &scanned,
-        ) && save_cache(
-            &cache_dir,
-            &legacy_path,
-            &all_projects,
-            thumbnails.migrated_from_legacy,
-            &thumbnails.persisted,
-            &scanned,
-        )
-        .is_ok();
+        let baseline = thumbnails.persisted.lock().unwrap().clone();
+        let saved = should_save_cache(thumbnails.migrated_from_legacy, &baseline, &scanned)
+            && commit_thumbnails_cache(
+                &thumbnails.persisted,
+                &thumbnails.save_lock,
+                &cache_dir,
+                &legacy_path,
+                &all_projects,
+                thumbnails.migrated_from_legacy,
+                &scanned,
+                &AtomicBool::new(false),
+            );
         assert!(saved);
+        // The commit advanced the baseline itself, before finish_scan
+        // records success on the UI task: a save that finishes after
+        // cancellation dropped its UI task still leaves the disk and
+        // the baseline in agreement for the next scan.
+        let committed = thumbnails.persisted.lock().unwrap().clone();
+        assert_eq!(committed.len(), scanned.len());
+        assert!(
+            scanned
+                .iter()
+                .all(|(id, thumbnail)| { committed[id].as_ref() == thumbnail.record.as_ref() })
+        );
         thumbnails.finish_scan(scanned.clone(), saved);
         assert!(!thumbnails.migrated_from_legacy);
         assert_eq!(thumbnails.entries.len(), scanned.len());
         assert!(scanned.keys().all(|id| thumbnails.entries.contains_key(id)));
-        assert_eq!(thumbnails.persisted.len(), scanned.len());
-        assert!(scanned.iter().all(|(id, thumbnail)| {
-            thumbnails.persisted[id].as_ref() == thumbnail.record.as_ref()
-        }));
+        let persisted_after = thumbnails.persisted.lock().unwrap().clone();
+        assert_eq!(persisted_after.len(), scanned.len());
+        assert!(
+            scanned.iter().all(|(id, thumbnail)| {
+                persisted_after[id].as_ref() == thumbnail.record.as_ref()
+            })
+        );
 
         // index.json, the per-project PNGs, and a cache reload all agree.
         assert!(!legacy_path.exists());

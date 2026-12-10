@@ -141,16 +141,17 @@ impl ProjectFolders {
         }
         fn level(
             folders: &ProjectFolders,
+            ordered: &[(&String, &String)],
             visible: &[&Project],
             expanded: &HashSet<String>,
             parent: Option<&str>,
             order: &mut Vec<String>,
         ) {
-            for (id, _) in folders.ordered_folders() {
+            for &(id, _) in ordered {
                 if folders.parents.get(id).map(String::as_str) != parent || !expanded.contains(id) {
                     continue;
                 }
-                level(folders, visible, expanded, Some(id), order);
+                level(folders, ordered, visible, expanded, Some(id), order);
                 order.extend(
                     visible
                         .iter()
@@ -160,7 +161,8 @@ impl ProjectFolders {
             }
         }
         let mut order = Vec::new();
-        level(self, visible, expanded, None, &mut order);
+        let ordered = self.ordered_folders();
+        level(self, &ordered, visible, expanded, None, &mut order);
         order.extend(
             visible
                 .iter()
