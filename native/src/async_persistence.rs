@@ -208,3 +208,91 @@ async fn run_lane(
         }
     }
 }
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use crate::initialize_app;
+    use gpui::{Context, TestAppContext, Window, div, prelude::*};
+    use std::path::Path;
+
+    struct Probe;
+
+    impl gpui::Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn replacement_queued_behind_a_running_write_supersedes_the_middle_job(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(initialize_app);
+        let records = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let mut probe = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Probe);
+            probe = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let probe = probe.unwrap();
+        let persistence = AsyncPersistence::default();
+        let path = PathBuf::from("probe-persistence.json");
+        macro_rules! enqueue_job {
+            ($label:expr) => {{
+                let records = records.clone();
+                cx.update(|_, app| {
+                    probe.update(app, |_, pcx| {
+                        persistence.enqueue(
+                            pcx,
+                            path.clone(),
+                            "probe",
+                            move || {
+                                records.lock().unwrap().push($label);
+                                Ok(())
+                            },
+                            |_, _| {},
+                            |_, _, _| {},
+                        );
+                    });
+                });
+            }};
+        }
+
+        enqueue_job!("first");
+        // Tick the executor until the lane worker has taken the first
+        // job (running, nothing pending): it is now in flight, with its
+        // background work not yet run.
+        let lane_started = |persistence: &AsyncPersistence, path: &Path| {
+            persistence
+                .lanes
+                .lock()
+                .unwrap()
+                .get(path)
+                .is_some_and(|lane| {
+                    let state = lane.lock().unwrap();
+                    state.running && state.pending.is_none()
+                })
+        };
+        for _ in 0..32 {
+            if lane_started(&persistence, &path) {
+                break;
+            }
+            cx.executor().tick();
+        }
+        assert!(lane_started(&persistence, &path), "first job never started");
+
+        // Two replacements queued behind the running write: only the
+        // latest may execute after it.
+        enqueue_job!("middle");
+        enqueue_job!("last");
+        cx.run_until_parked();
+        assert_eq!(
+            *records.lock().unwrap(),
+            ["first", "last"],
+            "coalesced middle write must never execute"
+        );
+    }
+}
