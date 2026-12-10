@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +32,12 @@ const THUMBNAIL_CHANNEL_CAPACITY: usize = 8;
 /// Results merged (and notified) per batch on the UI task while a scan
 /// streams in, so cards populate progressively.
 const THUMBNAIL_BATCH_SIZE: usize = 4;
+/// How far past the collector's queue-order frontier workers may claim
+/// projects. A slow queue head otherwise lets the other workers process
+/// the whole library into the collector's pending map before the cap
+/// frontier advances; the window bounds that run-ahead (and the
+/// rendered images held pending) while still overlapping rasterizes.
+const QUEUE_LOOKAHEAD: usize = 16;
 
 /// Metadata of a compiled PDF, captured before it is read for a thumbnail,
 /// so an unchanged file can skip the read and hash entirely.
@@ -362,17 +368,20 @@ impl Library {
             // whole scan.
             let existing = Arc::new(existing);
             let worker_count = thumbnail_worker_count(queue_projects.len());
-            let queue = Arc::new(Mutex::new(queue_projects.into_iter().enumerate()));
+            let claim = QueueClaim::new(queue_projects);
             let (send, receive) = async_channel::bounded(THUMBNAIL_CHANNEL_CAPACITY);
             // Produced-thumbnail cap (`MAX_ENTRIES`), distinct from the
             // cancellation guard, applied in queue order below: hitting
             // it stops the workers, but the scan still counts as
             // completed, so the cache save and `finish_scan` still run.
+            // Workers may claim at most QUEUE_LOOKAHEAD sequences past
+            // the collector frontier, so a slow queue head cannot let
+            // them process the whole library into `pending`.
             let limit_reached = Arc::new(AtomicBool::new(false));
             let mut workers = Vec::with_capacity(worker_count);
             for _ in 0..worker_count {
                 workers.push(executor.spawn(thumbnail_worker(
-                    Arc::clone(&queue),
+                    claim.clone(),
                     root.clone(),
                     Arc::clone(&existing),
                     send.clone(),
@@ -412,6 +421,9 @@ impl Library {
                         limit_reached.store(true, Ordering::Relaxed);
                     }
                 }
+                claim
+                    .pop_limit
+                    .store(next_seq + QUEUE_LOOKAHEAD, Ordering::Relaxed);
                 if !batch.is_empty()
                     && library
                         .update_in(cx, |library, window, cx| {
@@ -423,6 +435,8 @@ impl Library {
                         })
                         .is_err()
                 {
+                    // Release any workers spinning at the lookahead window.
+                    limit_reached.store(true, Ordering::Relaxed);
                     break;
                 }
             }
@@ -541,8 +555,59 @@ fn thumbnail_worker_count(queue_len: usize) -> usize {
 /// exactly once so the collector can admit results in queue order.
 type ThumbnailOutcome = (usize, Option<(String, Thumbnail)>);
 
+/// Shared scan queue with claim state: workers claim sequences through
+/// `next_index`, at most up to `pop_limit` (collector frontier +
+/// `QUEUE_LOOKAHEAD`).
+#[derive(Clone)]
+struct QueueClaim {
+    projects: Arc<Vec<Project>>,
+    next_index: Arc<AtomicUsize>,
+    pop_limit: Arc<AtomicUsize>,
+}
+
+impl QueueClaim {
+    fn new(projects: Vec<Project>) -> Self {
+        Self {
+            projects: Arc::new(projects),
+            next_index: Arc::new(AtomicUsize::new(0)),
+            pop_limit: Arc::new(AtomicUsize::new(QUEUE_LOOKAHEAD)),
+        }
+    }
+
+    /// Claim the next queue sequence within the lookahead window ahead
+    /// of the collector's frontier. Returns `None` when the queue is
+    /// exhausted, the scan was cancelled, or the produced thumbnail cap
+    /// was reached. Workers reaching the window spin until the
+    /// collector recomputes `pop_limit` from the advanced frontier (or
+    /// a stop flag lands); the sequence they are waiting on is always
+    /// already claimed by another worker, so the frontier cannot
+    /// deadlock behind the window.
+    fn claim(&self, cancelled: &AtomicBool, limit_reached: &AtomicBool) -> Option<usize> {
+        loop {
+            if cancelled.load(Ordering::Relaxed) || limit_reached.load(Ordering::Relaxed) {
+                return None;
+            }
+            let seq = self.next_index.load(Ordering::Relaxed);
+            if seq >= self.projects.len() {
+                return None;
+            }
+            if seq >= self.pop_limit.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+                continue;
+            }
+            if self
+                .next_index
+                .compare_exchange_weak(seq, seq + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(seq);
+            }
+        }
+    }
+}
+
 async fn thumbnail_worker(
-    queue: Arc<Mutex<std::iter::Enumerate<std::vec::IntoIter<Project>>>>,
+    claim: QueueClaim,
     root: PathBuf,
     existing: Arc<HashMap<String, Thumbnail>>,
     send: async_channel::Sender<ThumbnailOutcome>,
@@ -556,35 +621,16 @@ async fn thumbnail_worker(
         {
             break;
         }
-        let Some((seq, project)) = next_project(&queue, &cancelled, &limit_reached) else {
+        let Some(seq) = claim.claim(&cancelled, &limit_reached) else {
             break;
         };
-        let outcome =
-            load_queued_thumbnail(&root, &project, &existing, &cancelled, &load_thumbnail)
-                .map(|thumbnail| (project.id.clone(), thumbnail));
+        let project = &claim.projects[seq];
+        let outcome = load_queued_thumbnail(&root, project, &existing, &cancelled, &load_thumbnail)
+            .map(|thumbnail| (project.id.clone(), thumbnail));
         if send.send((seq, outcome)).await.is_err() {
             break;
         }
     }
-}
-
-/// Pop the next queued project with its queue sequence. Returns `None`
-/// when the queue is exhausted, the scan was cancelled, or the produced
-/// thumbnail cap was reached. Both stop flags are checked before every
-/// pop so all workers stop promptly (a rasterize already in flight
-/// still finishes and reports its outcome, then the worker exits).
-fn next_project(
-    queue: &Mutex<std::iter::Enumerate<std::vec::IntoIter<Project>>>,
-    cancelled: &AtomicBool,
-    limit_reached: &AtomicBool,
-) -> Option<(usize, Project)> {
-    if cancelled.load(Ordering::Relaxed) || limit_reached.load(Ordering::Relaxed) {
-        return None;
-    }
-    queue
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .next()
 }
 
 /// Load one queued project's thumbnail, falling back to its cached entry
@@ -607,8 +653,9 @@ where
 /// executor to drive the async workers deterministically). Production
 /// refresh uses `thumbnail_worker` on the background executor and
 /// streams the same per-project results to the UI; both drivers share
-/// `next_project`/`load_queued_thumbnail`, the stop flags, and
-/// queue-order cap admission, differing only in the result transport.
+/// `QueueClaim`/`load_queued_thumbnail`, the stop flags, the lookahead
+/// window, and queue-order cap admission, differing only in the result
+/// transport.
 #[cfg(all(test, feature = "ui-tests"))]
 fn load_project_thumbnails(
     root: &Path,
@@ -631,24 +678,26 @@ where
     F: Fn(&Path, &Project, Option<&Thumbnail>, &AtomicBool) -> io::Result<Option<Thumbnail>> + Sync,
 {
     let worker_count = thumbnail_worker_count(projects.len());
-    let queue = Mutex::new(projects.into_iter().enumerate());
+    let claim = QueueClaim::new(projects);
     let (send, receive) = std::sync::mpsc::sync_channel(THUMBNAIL_CHANNEL_CAPACITY);
     // Produced-thumbnail cap, distinct from cancellation, applied in
     // queue order: outcomes are admitted only through a contiguous
     // frontier from sequence 0, so a fast late arrival cannot take a
-    // slot from a slower earlier project. Workers stop popping once
-    // the frontier admits MAX_ENTRIES thumbnails.
+    // slot from a slower earlier project. Workers stop claiming once
+    // the frontier admits MAX_ENTRIES thumbnails, and may claim at
+    // most QUEUE_LOOKAHEAD sequences past the frontier.
     let limit_reached = Arc::new(AtomicBool::new(false));
     let mut entries = HashMap::new();
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             let send = send.clone();
-            let queue = &queue;
+            let claim = claim.clone();
             let load = &load;
             let limit_reached = Arc::clone(&limit_reached);
             scope.spawn(move || {
-                while let Some((seq, project)) = next_project(queue, cancelled, &limit_reached) {
-                    let outcome = load_queued_thumbnail(root, &project, existing, cancelled, load)
+                while let Some(seq) = claim.claim(cancelled, &limit_reached) {
+                    let project = &claim.projects[seq];
+                    let outcome = load_queued_thumbnail(root, project, existing, cancelled, load)
                         .map(|thumbnail| (project.id.clone(), thumbnail));
                     if send.send((seq, outcome)).is_err() {
                         break;
@@ -672,6 +721,9 @@ where
                     limit_reached.store(true, Ordering::Relaxed);
                 }
             }
+            claim
+                .pop_limit
+                .store(next_seq + QUEUE_LOOKAHEAD, Ordering::Relaxed);
             if entries.len() >= MAX_ENTRIES {
                 break;
             }
@@ -1809,7 +1861,7 @@ mod tests {
         );
         assert!(
             load_calls.load(Ordering::Relaxed)
-                <= MAX_ENTRIES + THUMBNAIL_CHANNEL_CAPACITY + 2 * MAX_THUMBNAIL_WORKERS,
+                <= MAX_ENTRIES + QUEUE_LOOKAHEAD + 2 * MAX_THUMBNAIL_WORKERS,
             "workers kept loading past the produced cap: {} calls",
             load_calls.load(Ordering::Relaxed)
         );
@@ -1817,9 +1869,13 @@ mod tests {
 
     /// The cap selects the first `MAX_ENTRIES` successful results in
     /// queue order, not completion order: the first queued project's
-    /// loader blocks until the last queued project's loader has run, so
-    /// every later project finishes first. The delayed head must still
-    /// be admitted, and the fast tail must not take its slot.
+    /// loader blocks until the loader at the edge of the lookahead
+    /// window has run, so the intervening projects finish first. The
+    /// delayed head must still
+    /// be admitted, the fast tail must not take its slot, and workers
+    /// must not run unboundedly ahead of the blocked frontier: no
+    /// loader at or beyond the lookahead window may run before the
+    /// head releases.
     #[test]
     fn produced_cap_applies_in_queue_order_not_completion_order() {
         let profile = tempfile::tempdir().unwrap();
@@ -1830,17 +1886,29 @@ mod tests {
         let first_id = projects.first().unwrap().id.clone();
         let last_id = projects.last().unwrap().id.clone();
         let first_id_run = first_id.clone();
-        let last_id_run = last_id.clone();
+        let release_id_run = projects[QUEUE_LOOKAHEAD - 1].id.clone();
+        let sequences: Arc<HashMap<String, usize>> = Arc::new(
+            projects
+                .iter()
+                .enumerate()
+                .map(|(seq, project)| (project.id.clone(), seq))
+                .collect(),
+        );
         let released = Arc::new(AtomicBool::new(false));
         let releasing = Arc::clone(&released);
+        let ran_past_window = Arc::new(AtomicBool::new(false));
+        let past_window = Arc::clone(&ran_past_window);
         let scanned = load_project_thumbnails_with(
             &projects_dir,
             projects.clone(),
             &HashMap::new(),
             &AtomicBool::new(false),
             move |_, project, _, _| {
-                if project.id == last_id_run {
+                if project.id == release_id_run {
                     releasing.store(true, Ordering::Relaxed);
+                }
+                if sequences[&project.id] >= QUEUE_LOOKAHEAD && !released.load(Ordering::Relaxed) {
+                    past_window.store(true, Ordering::Relaxed);
                 }
                 if project.id == first_id_run {
                     // Bounded spin: a broken pool fails the asserts below
@@ -1863,6 +1931,10 @@ mod tests {
         assert!(scanned.contains_key(&projects[MAX_ENTRIES - 1].id));
         assert!(!scanned.contains_key(&projects[MAX_ENTRIES].id));
         assert!(!scanned.contains_key(&last_id));
+        assert!(
+            !ran_past_window.load(Ordering::Relaxed),
+            "workers ran past the lookahead window behind the blocked head"
+        );
     }
 
     /// The save-or-skip decision happens inside the save lock against
