@@ -715,6 +715,11 @@ impl PdfViewport {
             // The pixel budget shrank while the worker rendered this frame.
             Ok(_) if request.pixel_budget > self.pixel_budget() => return,
             Ok(_) => "The rendered PDF page exceeds the preview size limit.".to_owned(),
+            // Cancelled because a forget superseded this render while
+            // it was queued: drop it silently so the scheduler can
+            // requeue the page if it is still needed, instead of
+            // recording a permanent failure for it.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return,
             Err(error) => error.to_string(),
         };
         self.failed_pages.insert(request.index, error);
@@ -1404,12 +1409,18 @@ fn render_pdf_link(
 #[cfg(windows)]
 mod windows_pdf;
 #[cfg(windows)]
-use windows_pdf::{forget_cached_documents, raster_retained_pdf, read_document_metadata};
+use windows_pdf::{
+    forget_cached_documents, raster_retained_pdf, raster_retained_pdf_uncancellable,
+    read_document_metadata,
+};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use portable_pdf::{forget_cached_documents, raster_retained_pdf, read_document_metadata};
+use portable_pdf::{
+    forget_cached_documents, raster_retained_pdf, raster_retained_pdf_uncancellable,
+    read_document_metadata,
+};
 
 /// Drop the active backend's cached PDF parse (project-close lifecycle;
 /// hide/replace call the backend function directly).
@@ -1428,7 +1439,9 @@ pub(super) fn raster_pdf_bytes(
     bytes: Arc<Vec<u8>>,
     request: PageRequest,
 ) -> io::Result<RasterizedPage> {
-    raster_retained_pdf(&RetainedPdf::Bytes(bytes), request)
+    // Thumbnails and asset previews render uncancellably: a preview
+    // forget (hide/replace/close) must not abort them.
+    raster_retained_pdf_uncancellable(&RetainedPdf::Bytes(bytes), request)
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -1994,6 +2007,41 @@ mod tests {
                     .as_deref(),
                 Some("Retained text")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn interrupted_render_is_dropped_without_recording_a_failure(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let mut view = PdfViewport {
+                viewport: size(px(320. + 2. * INSET), px(100.)),
+                ..PdfViewport::default()
+            };
+            let size = PageSize {
+                width: 320.,
+                height: 480.,
+            };
+            view.set_document(Ok(vec![size; 2]), window);
+            // A render cancelled by a cache forget arrives as
+            // Interrupted at the still-current generation (hide/replace
+            // forget without bumping it): it must not wedge the page
+            // into failed_pages, so the scheduler can requeue it.
+            view.accept_page(
+                view.request(0, 1.),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "superseded")),
+                window,
+            );
+            assert!(view.failed_pages.is_empty());
+            assert_eq!(view.next_page_to_render(), Some(0));
+            // Ordinary failures still record and occupy the page.
+            view.accept_page(
+                view.request(0, 1.),
+                Err(io::Error::other("render failed")),
+                window,
+            );
+            assert_eq!(view.failed_pages.len(), 1);
+            assert_eq!(view.next_page_to_render(), Some(1));
         });
     }
 
