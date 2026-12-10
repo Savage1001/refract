@@ -1,4 +1,4 @@
-use gpui::{Context, WeakEntity};
+use gpui::{AsyncApp, Context};
 use std::{
     collections::HashMap,
     future::poll_fn,
@@ -9,11 +9,19 @@ use std::{
 };
 
 type Work = Box<dyn FnOnce() -> io::Result<()> + Send>;
-type ErrorReporter<V> = Arc<dyn Fn(&mut V, &mut Context<V>, String) + Send + Sync>;
+/// Per-job callbacks, type-erased at enqueue time (each captures the
+/// enqueueing entity's weak handle). Storing them on the job — rather
+/// than on whoever spawned the lane worker — keeps every coalesced
+/// write's own reporter: a replacement queued behind a running write
+/// must report with its own context, not the running job's.
+type SuccessCallback = Box<dyn FnOnce(&mut AsyncApp) + Send>;
+type ErrorCallback = Box<dyn FnOnce(&mut AsyncApp, String) + Send>;
 
 struct Job {
     work: Work,
     error_prefix: &'static str,
+    on_success: Option<SuccessCallback>,
+    on_error: ErrorCallback,
 }
 
 #[derive(Default)]
@@ -101,8 +109,20 @@ impl AsyncPersistence {
         path: PathBuf,
         error_prefix: &'static str,
         work: impl FnOnce() -> io::Result<()> + Send + 'static,
+        on_success: impl Fn(&mut V, &mut Context<V>) + Send + Sync + 'static,
         report_error: impl Fn(&mut V, &mut Context<V>, String) + Send + Sync + 'static,
     ) {
+        // Bind both callbacks to this job (and this entity) up front, so
+        // a job queued behind a running one still reports through its
+        // own closures when the lane worker reaches it.
+        let success_view = cx.weak_entity();
+        let on_success: SuccessCallback = Box::new(move |app: &mut AsyncApp| {
+            let _ = success_view.update(app, |view, cx| on_success(view, cx));
+        });
+        let error_view = cx.weak_entity();
+        let on_error: ErrorCallback = Box::new(move |app: &mut AsyncApp, message: String| {
+            let _ = error_view.update(app, |view, cx| report_error(view, cx, message));
+        });
         let lane = {
             let mut lanes = self.lanes.lock().expect("persistence lanes");
             lanes
@@ -115,6 +135,8 @@ impl AsyncPersistence {
             state.pending = Some(Job {
                 work: Box::new(work),
                 error_prefix,
+                on_success: Some(on_success),
+                on_error,
             });
             if state.running {
                 false
@@ -127,21 +149,18 @@ impl AsyncPersistence {
             return;
         }
         let executor = cx.background_executor().clone();
-        let reporter: ErrorReporter<V> = Arc::new(report_error);
         let waiters = self.drain_waiters.clone();
-        cx.spawn(async move |view: WeakEntity<V>, cx| {
-            run_lane(view, cx, lane, executor, reporter, waiters).await;
+        cx.spawn(async move |_, cx| {
+            run_lane(cx, lane, executor, waiters).await;
         })
         .detach();
     }
 }
 
-async fn run_lane<V: 'static>(
-    view: WeakEntity<V>,
-    cx: &mut gpui::AsyncApp,
+async fn run_lane(
+    cx: &mut AsyncApp,
     lane: Arc<Mutex<LaneState>>,
     executor: gpui::BackgroundExecutor,
-    reporter: ErrorReporter<V>,
     drain_waiters: Arc<Mutex<Vec<Waker>>>,
 ) {
     loop {
@@ -163,16 +182,28 @@ async fn run_lane<V: 'static>(
                 }
             }
         };
-        let Job { work, error_prefix } = job;
+        let Job {
+            work,
+            error_prefix,
+            on_success,
+            on_error,
+        } = job;
         let result = executor.spawn(async move { work() }).await;
-        if let Err(error) = result {
-            // A newer write is already queued for this path; its outcome
-            // supersedes this failure, so only report a failure that is
-            // still the latest word on the file.
-            let superseded = lane.lock().expect("persistence lane").pending.is_some();
-            if !superseded {
-                let message = format!("{error_prefix} {error}");
-                let _ = view.update(cx, |view, cx| reporter(view, cx, message));
+        match result {
+            Ok(()) => {
+                if let Some(on_success) = on_success {
+                    on_success(cx);
+                }
+            }
+            Err(error) => {
+                // A newer write is already queued for this path; its outcome
+                // supersedes this failure, so only report a failure that is
+                // still the latest word on the file — through this job's own
+                // callback, which captured its enqueueing entity and context.
+                let superseded = lane.lock().expect("persistence lane").pending.is_some();
+                if !superseded {
+                    on_error(cx, format!("{error_prefix} {error}"));
+                }
             }
         }
     }

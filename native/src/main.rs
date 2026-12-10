@@ -119,6 +119,7 @@ pub(crate) use palette::{
     DESKTOP_SCROLLBAR_WIDTH, Palette, desktop_scrollbar, project_tile_height,
 };
 use project_catalog_view::ProjectCatalogView;
+use project_folders_view::ProjectFolders;
 use project_import_view::ImportDraft;
 use project_info_view::ProjectInfoState;
 use project_management_view::{ProjectFocus, RenameDraft};
@@ -217,6 +218,11 @@ struct Library {
     /// Serialized background writer for preferences, project folders,
     /// workspace layout, and window state (see `async_persistence`).
     persistence: AsyncPersistence,
+    /// Last project-folders state known to be on disk (initially the
+    /// startup read; advanced only by successful background writes).
+    /// A failed folder write restores this, not the optimistic pre-edit
+    /// state, so the UI never diverges from disk.
+    last_persisted_project_folders: ProjectFolders,
     /// Failures from background persistence writes, drained into error
     /// toasts by the next render (the only place with a `Window`).
     pending_persistence_errors: Vec<String>,
@@ -508,7 +514,14 @@ impl Library {
         .detach();
         let outline_owner = cx.weak_entity();
         let outline_dir = projects_dir.clone();
-        let outline = cx.new(move |cx| OutlinePane::new(&outline_dir, outline_owner.clone(), cx));
+        // One writer shared with the outline pane, so the exit drain in
+        // `navigate` also awaits pending outline-height writes (their
+        // per-job callbacks keep reporting to the right entity).
+        let persistence = AsyncPersistence::default();
+        let outline_persistence = persistence.clone();
+        let outline = cx.new(move |cx| {
+            OutlinePane::new(&outline_dir, outline_owner.clone(), outline_persistence, cx)
+        });
         let project_query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search")
@@ -520,6 +533,7 @@ impl Library {
             }
         });
         let catalog = ProjectCatalogView::new(&projects_dir, window, cx);
+        let last_persisted_project_folders = catalog.folders.clone();
         let settings = SettingsView::new(&projects_dir, window, cx);
         let profile = Profile::from_projects_dir(&projects_dir);
         let workspace_layout =
@@ -569,7 +583,8 @@ impl Library {
             comment_write_task: None,
             comment_drafts: HashMap::new(),
             save_task: None,
-            persistence: AsyncPersistence::default(),
+            persistence,
+            last_persisted_project_folders,
             pending_persistence_errors: Vec::new(),
             toasts: Vec::new(),
             save_queue: VecDeque::new(),
@@ -1843,6 +1858,7 @@ impl Library {
                 path,
                 "Couldn’t save the Refract window state.",
                 move || save_window_maximized(&profile, maximized),
+                |_, _| {},
                 |library, cx, message| library.note_persistence_error(message, cx),
             );
             if self.exit_task.is_some() {

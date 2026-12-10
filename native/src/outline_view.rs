@@ -234,7 +234,12 @@ impl Render for OutlineDrag {
 }
 
 impl OutlinePane {
-    pub(super) fn new(projects: &Path, owner: WeakEntity<Library>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        projects: &Path,
+        owner: WeakEntity<Library>,
+        persistence: AsyncPersistence,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let theme_subscription =
             cx.observe_global::<gpui_component::Theme>(|_view, cx| cx.notify());
         let preferences = refract_native::profile_path::Profile::from_projects_dir(projects)
@@ -243,7 +248,7 @@ impl OutlinePane {
             expanded: true,
             height: read_height(&preferences),
             preferences,
-            persistence: AsyncPersistence::default(),
+            persistence,
             editor: None,
             rows: Vec::new(),
             rows_current: false,
@@ -431,6 +436,7 @@ impl OutlinePane {
                 path.clone(),
                 "Couldn’t save the outline height.",
                 move || write_height(&path, height),
+                |_, _| {},
                 |outline, cx, message| {
                     if let Some(owner) = outline.owner.clone() {
                         let _ = owner.update(cx, |library, cx| {

@@ -49,6 +49,7 @@ impl Library {
                 path.clone(),
                 "Couldn’t save the visible workspace panes.",
                 move || current.save(&path),
+                |_, _| {},
                 |library, cx, message| library.note_persistence_error(message, cx),
             );
         }

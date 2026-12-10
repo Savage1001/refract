@@ -537,14 +537,13 @@ impl Library {
         cx.notify();
     }
 
-    fn update_project_folders(
+    pub(super) fn update_project_folders(
         &mut self,
         _window: &Window,
         cx: &mut Context<Self>,
         edit: impl FnOnce(&mut ProjectFolders),
     ) -> bool {
-        let previous = self.catalog.folders.clone();
-        let mut folders = previous.clone();
+        let mut folders = self.catalog.folders.clone();
         edit(&mut folders);
         // Apply immediately and persist on the background writer, which
         // keeps `fsync` (critical user data) off the UI thread. Writes
@@ -553,22 +552,30 @@ impl Library {
         self.catalog.folders = folders.clone();
         let path = ProjectFolders::path(&self.projects_dir);
         let attempted = Arc::new(folders.clone());
-        let previous = Arc::new(previous);
         self.persistence.enqueue(
             cx,
             path.clone(),
             "Could not save project folders.",
             move || save_catalog(&path, &folders),
             {
+                // Only a successful write advances the persisted snapshot.
+                let attempted = attempted.clone();
+                move |library, _cx| {
+                    library.last_persisted_project_folders = (*attempted).clone();
+                }
+            },
+            {
                 let attempted = attempted.clone();
                 move |library, cx, message| {
                     // The reporter only runs for the latest write, so
-                    // restore the pre-edit snapshot when nothing newer
-                    // has replaced it in memory; a retry of the same
-                    // move then re-attempts the save instead of
+                    // restore the last-persisted snapshot (not this
+                    // edit's optimistic predecessor, which may itself
+                    // never have reached disk) when nothing newer has
+                    // replaced it in memory; a retry of the same move
+                    // then re-attempts the save instead of
                     // short-circuiting on the optimistic state.
                     if library.catalog.folders == *attempted {
-                        library.catalog.folders = (*previous).clone();
+                        library.catalog.folders = library.last_persisted_project_folders.clone();
                     }
                     library.note_persistence_error(message, cx);
                 }

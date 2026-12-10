@@ -69,6 +69,82 @@ fn rapid_preference_writes_serialize_and_persist_the_latest(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn failed_coalesced_folder_writes_restore_the_last_persisted_state(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    cx.update(initialize_app);
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    cx.run_until_parked();
+    let folders_path = Profile::new(profile.path()).project_folders_file();
+    let add_folder = |cx: &mut VisualTestContext, id: &'static str, name: &'static str| {
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.update_project_folders(window, cx, |folders| {
+                    folders.names.insert(id.to_owned(), name.to_owned());
+                });
+            })
+        });
+    };
+    let folder_names = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            library
+                .read(app)
+                .catalog
+                .folders
+                .names
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // A successful write advances the last-persisted snapshot.
+    add_folder(cx, "alpha", "Alpha");
+    cx.run_until_parked();
+    assert_eq!(folder_names(cx), ["alpha"]);
+    assert!(ProjectFolders::read(&projects).names.contains_key("alpha"));
+
+    // Block the target (a directory squatting on the file path) so the
+    // next writes fail. Two edits coalesce behind one another; the
+    // failure must roll back to the persisted state ("alpha" only),
+    // not to the second edit's optimistic predecessor ("alpha"+"beta").
+    fs::remove_file(&folders_path).unwrap();
+    fs::create_dir(&folders_path).unwrap();
+    cx.update(|window, app| {
+        library.update(app, |view, cx| {
+            view.update_project_folders(window, cx, |folders| {
+                folders.names.insert("beta".into(), "Beta".into());
+            });
+            view.update_project_folders(window, cx, |folders| {
+                folders.names.insert("gamma".into(), "Gamma".into());
+            });
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        folder_names(cx),
+        ["alpha"],
+        "failed writes must restore the last-persisted folders"
+    );
+
+    // Clearing the obstruction lets a retry of the move persist.
+    fs::remove_dir(&folders_path).unwrap();
+    add_folder(cx, "gamma", "Gamma");
+    cx.run_until_parked();
+    assert_eq!(folder_names(cx), ["alpha", "gamma"]);
+    let persisted = ProjectFolders::read(&projects);
+    assert!(persisted.names.contains_key("alpha"));
+    assert!(persisted.names.contains_key("gamma"));
+    assert!(!persisted.names.contains_key("beta"));
+}
+
+#[gpui::test]
 fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
