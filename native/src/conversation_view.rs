@@ -63,7 +63,18 @@ pub(super) struct ConversationPane {
     image_task: Option<Task<()>>,
     thumbnails: ConversationThumbnails,
     scroll: ScrollHandle,
-    prompt_anchor: Rc<Cell<Option<usize>>>,
+    /// Pending scroll anchor to the latest prompt: `(message index,
+    /// applied once)`. The anchor stays set through one stable frame
+    /// after its first application, because assistant replies now parse
+    /// in the background — the first prepaint can measure heights from
+    /// still-empty reply parts, and the anchor must re-apply once the
+    /// landed parse grows them.
+    prompt_anchor: Rc<Cell<Option<(usize, bool)>>>,
+    /// Assistant reply parses currently in flight for this conversation
+    /// (see `markdown::assistant_reply`); the prompt anchor waits for
+    /// them to land so it measures final reply heights. Replaced
+    /// whenever a conversation is shown.
+    reply_parses: Rc<Cell<usize>>,
     arriving_message: Cell<Option<(usize, Instant)>>,
     /// `SharedString` conversions of assistant reply texts, keyed by message
     /// index, so rendering an unchanged reply does not allocate a fresh
@@ -515,13 +526,15 @@ impl ConversationPane {
 
     fn show_history(&mut self, history: Conversation) {
         self.reply_sources.borrow_mut().clear();
+        self.reply_parses = Rc::new(Cell::new(0));
         self.arriving_message.set(None);
         self.scroll = ScrollHandle::new();
         self.prompt_anchor = Rc::new(Cell::new(
             history
                 .messages
                 .iter()
-                .rposition(|message| matches!(message, Message::User { .. })),
+                .rposition(|message| matches!(message, Message::User { .. }))
+                .map(|index| (index, false)),
         ));
         if self.prompt_anchor.get().is_none() {
             self.scroll.scroll_to_bottom();
@@ -2079,6 +2092,7 @@ impl Render for ConversationPane {
             );
         let scroll = self.scroll.clone();
         let prompt_anchor = self.prompt_anchor.clone();
+        let reply_parses = self.reply_parses.clone();
         let previews = AttachmentPreviews::new(&self.thumbnails);
         let arrival = self.arriving_message.get().and_then(|(index, start)| {
             if !cx.reduce_motion()
@@ -2114,18 +2128,29 @@ impl Render for ConversationPane {
                 if viewport.size.height <= px(0.) {
                     return;
                 }
-                if let Some(index) = prompt_anchor.get()
+                if let Some((index, applied)) = prompt_anchor.get()
+                    && reply_parses.get() == 0
                     && let Some(prompt) = scroll.bounds_for_item(index)
                 {
-                    prompt_anchor.set(None);
                     let mut offset = scroll.offset();
                     // GPUI populates the scroll viewport during prepaint. Use the
                     // measured bounds to keep the same gap above the latest prompt.
                     let y = (viewport.top() + px(12.) - prompt.top())
                         .clamp(-scroll.max_offset().y, px(0.));
+                    // The counter gate above waited out in-flight reply
+                    // parses, so heights are final — but the scroll range
+                    // still reflects the last painted frame, so keep the
+                    // anchor through the first application: only a frame
+                    // that finds the prompt already at the anchored
+                    // offset (range and heights stable) releases it.
+                    prompt_anchor.set(Some((index, true)));
                     if offset.y != y {
                         offset.y = y;
                         scroll.set_offset(offset);
+                        window.defer(cx, |window, _| window.refresh());
+                    } else if applied {
+                        prompt_anchor.set(None);
+                    } else {
                         window.defer(cx, |window, _| window.refresh());
                     }
                 }
@@ -2484,6 +2509,8 @@ fn message_content(
         }
         Message::Assistant { text } => block.pr_3().child(markdown::assistant_reply(
             index,
+            pane.active.as_str().into(),
+            pane.reply_parses.clone(),
             pane.reply_source(index, text),
             palette,
         )),

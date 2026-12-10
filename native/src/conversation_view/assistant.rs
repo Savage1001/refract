@@ -580,7 +580,8 @@ impl Library {
             pane.error = None;
             pane.announcement = None;
             if let Some(history) = &pane.history {
-                pane.prompt_anchor.set(Some(history.messages.len()));
+                pane.prompt_anchor
+                    .set(Some((history.messages.len(), false)));
                 pane.arriving_message.set(
                     (!cx.reduce_motion())
                         .then(|| (history.messages.len(), cx.background_executor().now())),
