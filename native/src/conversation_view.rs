@@ -3,10 +3,10 @@ use super::{
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
-    App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, Pixels,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas, div,
-    img, list, point, prelude::*, px, rgb, rgba, svg,
+    App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit,
+    Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas,
+    div, img, list, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -597,11 +597,13 @@ impl ConversationPane {
         self.history = Some(history);
         // A fresh history invalidates every measured item height, so the
         // list resets instead of splicing. Without a user prompt there
-        // is no anchor to apply, so scroll to the end explicitly,
-        // matching the old scroll-to-bottom default.
+        // is no anchor to apply, so follow the tail explicitly,
+        // matching the old scroll-to-bottom default. Tail-following
+        // (unlike a one-shot scroll_to_end) keeps the end across the
+        // placeholder-height frames while async reply parses land.
         self.message_list.reset(self.message_list_item_count());
         if !self.apply_prompt_anchor() {
-            self.message_list.scroll_to_end();
+            self.message_list.set_follow_mode(FollowMode::Tail);
         }
     }
 
@@ -652,6 +654,11 @@ impl ConversationPane {
             item_ix: index,
             offset_in_item: px(0.),
         });
+        // Converting to Normal (not just stopping following) keeps the
+        // placeholder-height walk-up frames from re-engaging tail
+        // following via the list's at-bottom check, which would jump
+        // the view to the end before the anchor lands.
+        self.message_list.set_follow_mode(FollowMode::Normal);
         true
     }
 
@@ -2266,6 +2273,7 @@ impl Render for ConversationPane {
                             item_ix: index,
                             offset_in_item: px(0.),
                         });
+                        anchor_list.set_follow_mode(FollowMode::Normal);
                         window.defer(cx, |window, _| window.refresh());
                     }
                     _ => {}
@@ -3428,6 +3436,31 @@ mod tests {
         });
         cx.run_until_parked();
 
+        // Pump frames until the two-phase prompt anchor resolves
+        // (parses landed + repainted); a single refresh can lag the
+        // deferred consume frame.
+        let settle_anchor = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                cx.refresh().unwrap();
+                let pending = cx.update(|_, app| {
+                    library
+                        .read(app)
+                        .selection
+                        .as_ref()
+                        .unwrap()
+                        .conversation
+                        .read(app)
+                        .prompt_anchor
+                        .get()
+                        .is_some()
+                });
+                if !pending {
+                    break;
+                }
+                cx.run_until_parked();
+            }
+        };
+
         // 120 messages: 60 unique prompt/reply pairs.
         cx.update(|_window, app| {
             library.update(app, |view, cx| {
@@ -3463,6 +3496,10 @@ mod tests {
             });
         });
         cx.refresh().unwrap();
+        // Let background reply parses land (the two-phase anchor waits
+        // for them before consuming), then repaint at final heights.
+        cx.run_until_parked();
+        settle_anchor(cx);
 
         // Reads back (item count, logical top item, rendered item count,
         // gap to the first item, gap to item 118, whether the last item
@@ -3538,6 +3575,8 @@ mod tests {
             });
         });
         cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
         let (count, top, rendered, first_gap, _, last_rendered, _) = read_state(cx);
         assert_eq!(count, 120);
         assert_eq!(top, 0);
@@ -3546,21 +3585,30 @@ mod tests {
         assert!((1..40).contains(&rendered), "rendered {rendered}");
 
         // Scrolling to the end shows the last message with the 16px tail
-        // spacer below it.
+        // spacer below it. Tail-following (the mechanism `show_history`
+        // uses for prompt-less histories) keeps the end across frames
+        // where reply heights are still async placeholders; a one-shot
+        // scroll_to_end would be converted to a walked-up anchor by
+        // the placeholder layout and never return to the end.
         cx.update(|_window, app| {
             library.update(app, |view, cx| {
                 let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
                 pane_entity.update(cx, |pane, cx| {
-                    pane.message_list.scroll_to_end();
+                    pane.message_list.set_follow_mode(gpui::FollowMode::Tail);
                     cx.notify();
                 });
             });
         });
         cx.refresh().unwrap();
-        let (count, _, _, first_gap, _, last_rendered, last_gap) = read_state(cx);
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let (count, top, _, first_gap, _, last_rendered, last_gap) = read_state(cx);
         assert_eq!(count, 120);
         assert_eq!(first_gap, None);
-        assert!(last_rendered);
+        assert!(
+            last_rendered,
+            "last item not painted at scroll end, top={top}"
+        );
         assert!(
             last_gap.is_some_and(|gap| gap >= px(16.)),
             "expected the 16px tail spacer below the last message, got {last_gap:?}"
@@ -3583,6 +3631,8 @@ mod tests {
                 });
             });
         });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
         cx.refresh().unwrap();
         let (count, _, _, _, _, last_rendered, last_gap) = read_state(cx);
         assert_eq!(count, 121);
@@ -3616,6 +3666,8 @@ mod tests {
             });
         });
         cx.refresh().unwrap();
+        cx.run_until_parked();
+        settle_anchor(cx);
         let (count, top, _, first_gap, _, last_rendered, last_gap) = read_state(cx);
         assert_eq!(count, 2);
         assert_eq!(top, 0);
@@ -3654,6 +3706,8 @@ mod tests {
             });
         });
         cx.refresh().unwrap();
+        cx.run_until_parked();
+        settle_anchor(cx);
         let (count, top, _, first_gap, prompt_gap, last_rendered, _) = read_state(cx);
         assert_eq!(count, 120);
         assert!(
@@ -3666,6 +3720,115 @@ mod tests {
             "expected the prompt below the viewport top, got {prompt_gap:?}"
         );
         assert!(last_rendered);
+    }
+
+    #[gpui::test]
+    fn prompt_anchor_survives_first_paint_and_reapplies_after_parses_land(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        // 120 messages; the final reply is long, so its landed height
+        // (vs. the 0px async placeholder) decides whether the anchored
+        // prompt's tail fills the viewport.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    let mut messages = Vec::new();
+                    for pair in 0..60 {
+                        messages.push(Message::User {
+                            text: format!("Unique prompt {pair}"),
+                            attachments: None,
+                        });
+                        messages.push(Message::Assistant {
+                            text: if pair == 59 {
+                                format!(
+                                    "Unique reply {pair}\n\n{}",
+                                    "Supporting detail. ".repeat(60)
+                                )
+                            } else {
+                                format!("Unique reply {pair}")
+                            },
+                        });
+                    }
+                    pane.show_history(Conversation {
+                        messages,
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        let pane_state = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, app| {
+                let chat = library
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .conversation
+                    .read(app);
+                (
+                    chat.prompt_anchor.get(),
+                    chat.reply_parses.get(),
+                    chat.message_list.logical_scroll_top().item_ix,
+                    chat.message_list.viewport_bounds().top(),
+                )
+            })
+        };
+
+        // Frame 1: the list paints with placeholder reply heights, async
+        // parses are in flight, and the anchor must survive unconsumed
+        // (flipped to painted) instead of being spent against 0px
+        // heights. The placeholder tail cannot fill the viewport, so
+        // layout walks up above the prompt for now.
+        cx.refresh().unwrap();
+        let (anchor, parses, top, _) = pane_state(cx);
+        assert_eq!(anchor, Some((118, true)), "anchor consumed too early");
+        assert!(
+            parses > 0,
+            "expected in-flight reply parses after first paint"
+        );
+        assert!(top < 118, "placeholder heights should walk up, top={top}");
+
+        // Parses land: the anchor re-applies against final heights
+        // (long tail now fills the viewport) and is consumed, leaving
+        // the prompt 12px from the viewport top.
+        cx.run_until_parked();
+        // Refresh is lazy about deferred frames; pump until the
+        // two-phase anchor has resolved (bounded).
+        for _ in 0..10 {
+            cx.refresh().unwrap();
+            if pane_state(cx).0.is_none() {
+                break;
+            }
+            cx.run_until_parked();
+        }
+        let (anchor, parses, top, viewport_top) = pane_state(cx);
+        assert_eq!(
+            anchor, None,
+            "anchor not consumed: parses={parses} top={top}"
+        );
+        assert_eq!(parses, 0);
+        assert_eq!(top, 118);
+        let prompt = cx.debug_bounds("chat-message-118").unwrap();
+        assert_eq!(prompt.top() - viewport_top, px(12.));
     }
 
     #[gpui::test]
