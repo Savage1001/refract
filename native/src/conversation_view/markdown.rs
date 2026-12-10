@@ -2071,6 +2071,8 @@ mod tests {
     fn background_parse_keeps_previous_parts_visible_and_rerenders_on_colour_change(
         cx: &mut gpui::TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use gpui::{Context, Render};
 
         struct ColourReplyView {
