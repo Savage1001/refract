@@ -186,10 +186,10 @@ pub(super) fn project_tab_strip(
                 |tabs, window, cx| tabs.create_project_tab(window, cx),
             )
             .role(Role::Button)
-            .aria_label("New project")
+            .aria_label("New project tab")
             .flex_none()
             .w(px(28.))
-            .tooltip(|window, cx| Tooltip::new("New project").build(window, cx))
+            .tooltip(|window, cx| Tooltip::new("New project tab").build(window, cx))
             .child(
                 svg()
                     .path("refract/plus.svg")

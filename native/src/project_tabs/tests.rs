@@ -1,6 +1,6 @@
 use super::ProjectTabs;
 use crate::{Library, Navigation, initialize_app};
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use gpui_component::{Root, WindowExt as _, input::Position};
 use std::{fs, path::PathBuf, time::Duration};
 

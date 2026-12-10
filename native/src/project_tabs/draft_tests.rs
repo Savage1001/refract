@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Library, Root, initialize_app};
+use gpui::test::TestWindowExt as _;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::{fs, path::Path, time::Duration};
 
@@ -20,7 +21,7 @@ fn mount<'a>(
 
 fn click(cx: &mut VisualTestContext, selector: &str) {
     cx.refresh().unwrap();
-    let bounds = cx.debug_bounds(selector).expect(selector);
+    let bounds = cx.update(|window, _| window.find(selector.to_owned()).bounds());
     cx.simulate_click(bounds.center(), Modifiers::none());
     cx.run_until_parked();
 }
@@ -176,4 +177,34 @@ fn closing_edited_draft_flushes_debounce_and_preserves_reopenable_source(cx: &mu
             expected
         );
     });
+}
+
+#[gpui::test]
+fn window_close_discards_untouched_drafts_and_keeps_edited_ones(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let (tabs, cx) = mount(cx, &projects);
+    click(cx, "project-tabs-open");
+    let untouched = cx.update(|_, app| tabs.read(app).active.clone().unwrap());
+    click(cx, "project-tabs-open");
+    let edited = active_library(&tabs, cx);
+    cx.update(|window, app| {
+        let editor = edited.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.simulate_input("% kept on window close");
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.request_exit(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(!projects.join(untouched).exists());
+    let catalog = refract_native::list_projects(&projects).unwrap();
+    assert_eq!(catalog.len(), 1);
+    let saved = refract_native::read_source(&projects, &catalog[0], "main.tex").unwrap();
+    assert!(saved.contains("% kept on window close"));
 }
