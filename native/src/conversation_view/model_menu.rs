@@ -807,6 +807,8 @@ impl ModelMenu {
                         pane.provider = Some(key.0);
                         pane.schedule_draft_save(cx);
                     });
+                    // A warm process belongs to the previous provider.
+                    library.invalidate_warm_process();
                     cx.notify();
                 }
             }

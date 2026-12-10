@@ -3,6 +3,7 @@ use crate::{
     managed_codex::{self, RuntimeProgress},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -273,10 +274,31 @@ impl CodexConnection {
         self.workspace.key()
     }
 
+    /// Stable identity of the process this connection would spawn, for
+    /// warm-session keys. The access token is baked into the process
+    /// environment at spawn and renewed near expiry by
+    /// `CodexAccount::connection`, so the identity must change with it —
+    /// by SHA-256 digest only, never the raw token.
+    pub fn warm_discriminator(&self) -> String {
+        warm_discriminator_for(
+            self.account_key(),
+            &self.executable,
+            &self.session.access_token,
+        )
+    }
+
     pub fn app_server_command(&self, workspace: &Path) -> io::Result<Command> {
         self.workspace
             .app_server_command(&self.executable, workspace, &self.session.access_token)
     }
+}
+
+fn warm_discriminator_for(account_key: &str, executable: &Path, access_token: &str) -> String {
+    format!(
+        "codex-account:{account_key}:{}:{:x}",
+        executable.display(),
+        Sha256::digest(access_token.as_bytes())
+    )
 }
 
 /// Storage/workspace failures inside `connection()` are not sign-in
@@ -293,4 +315,32 @@ fn auth_error(error: oauth::Error) -> io::Error {
         oauth::Error::Failed(_) => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warm_discriminator_for;
+    use std::path::Path;
+
+    #[test]
+    fn warm_discriminator_rotates_with_the_access_token_without_leaking_it() {
+        let executable = Path::new("runtime/codex");
+        let first = warm_discriminator_for("account-1", executable, "token-one");
+        assert_eq!(
+            first,
+            warm_discriminator_for("account-1", executable, "token-one")
+        );
+        let renewed = warm_discriminator_for("account-1", executable, "token-two");
+        assert_ne!(first, renewed);
+        assert_ne!(
+            first,
+            warm_discriminator_for("account-2", executable, "token-one")
+        );
+        assert_ne!(
+            first,
+            warm_discriminator_for("account-1", Path::new("runtime/codex-v2"), "token-one")
+        );
+        assert!(!first.contains("token-one"));
+        assert!(first.starts_with("codex-account:account-1:"));
+    }
 }

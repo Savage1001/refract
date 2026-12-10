@@ -199,6 +199,10 @@ impl CodexRequest {
         Self::new(id, "turn/start", params)
     }
 
+    pub fn unsubscribe(id: u64, thread_id: &str) -> Self {
+        Self::new(id, "thread/unsubscribe", json!({"threadId": thread_id}))
+    }
+
     pub fn interrupt(id: u64, thread_id: &str, turn_id: &str) -> Self {
         Self::new(
             id,

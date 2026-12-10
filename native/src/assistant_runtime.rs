@@ -13,6 +13,8 @@ pub use crate::provider_error::{ProviderError, ProviderErrorKind};
 pub mod antigravity;
 pub mod codex_catalog;
 pub mod opencode;
+pub mod warm;
+pub use warm::{WarmAssistantPool, WarmKey, WarmSession};
 #[cfg(feature = "desktop")]
 mod provider;
 #[cfg(feature = "desktop")]
@@ -20,9 +22,9 @@ pub use provider::*;
 use std::{
     io::{self, BufReader, Write},
     path::PathBuf,
-    process::{ChildStdin, ChildStdout, Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
@@ -75,10 +77,6 @@ impl Default for TurnDeadline {
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 const OUTGOING_LIMIT: usize = 8 * 1024 * 1024;
 
-const INITIALIZE_REQUEST: u64 = 1;
-const THREAD_REQUEST: u64 = 2;
-const TURN_REQUEST: u64 = 3;
-const INTERRUPT_REQUEST: u64 = 4;
 pub(super) const REPLY_LIMIT: usize = 64 * 1024 * 1024;
 
 pub struct CodexTurnRequest<'a> {
@@ -111,112 +109,359 @@ pub fn run_codex(
     mut update: impl FnMut(CodexUpdate<'_>),
 ) -> Result<CodexTurnReply, ProviderError> {
     let mut session_id = request.session_id.map(str::to_owned);
-    let result = with_connection(command, cancel, |connection, cwd| {
-        run_connection(
-            connection,
-            cwd,
-            request,
-            cancel,
-            &mut session_id,
-            &mut update,
-        )
-    });
+    if cancelled(cancel) {
+        return Err(ProviderError::cancelled().with_session(session_id));
+    }
+    let handle = CodexServerHandle::spawn(command)?;
+    let cwd = handle.cwd.clone();
+    let result = run_connection(
+        handle.connection(),
+        &cwd,
+        request,
+        cancel,
+        &mut session_id,
+        &mut update,
+        true,
+    );
+    let (status, stderr) = handle.shutdown();
     match result {
         Ok(text) => Ok(CodexTurnReply {
             session_id: session_id.expect("completed Codex turns have a session"),
             text,
         }),
-        Err(error) => Err(error.with_session(session_id)),
+        Err(error) => {
+            Err(attach_diagnostics(error, status.as_ref(), &stderr).with_session(session_id))
+        }
     }
 }
 
 fn with_connection<T>(
-    mut command: Command,
+    command: Command,
     cancel: &AtomicBool,
     run: impl FnOnce(&Connection, &str) -> Result<T, ProviderError>,
 ) -> Result<T, ProviderError> {
     if cancelled(cancel) {
         return Err(ProviderError::cancelled());
     }
-    let cwd = command
-        .get_current_dir()
-        .filter(|path| path.is_absolute())
-        .and_then(protocol_path)
-        .ok_or_else(|| ProviderError::other("Codex requires an absolute UTF-8 project directory"))?
-        .to_owned();
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        // Stderr is captured as a bounded, redacted tail for diagnostics;
-        // it is never persisted into chat history.
-        .stderr(Stdio::piped());
-    let process = ManagedProcess::spawn(command).map_err(|error| {
-        ProviderError::new(ProviderErrorKind::Spawn, "Could not start Codex app server")
-            .with_io_kind(error.kind())
-    })?;
-    let (result, status, stderr) = thread::scope(move |scope| {
-        // The process must be stopped before the scope tries to join workers
-        // that may still be waiting on its pipes.
-        let mut process = process;
-        let stdin = process
-            .child
-            .stdin
-            .take()
-            .ok_or_else(|| ProviderError::other("Codex input pipe is unavailable"))?;
-        let stdout = process
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| ProviderError::other("Codex output pipe is unavailable"))?;
-        let stderr_pipe = process
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| ProviderError::other("Codex error pipe is unavailable"))?;
-        let (events, incoming) = mpsc::sync_channel(2);
-        let (outgoing, requests) = mpsc::sync_channel(2);
-        let reader_events = events.clone();
-        thread::Builder::new()
-            .name("refract-codex-output".into())
-            .spawn_scoped(scope, move || read_pipe(stdout, reader_events))
-            .map_err(|_| ProviderError::other("Could not start the Codex output reader"))?;
-        thread::Builder::new()
-            .name("refract-codex-input".into())
-            .spawn_scoped(scope, move || write_pipe(stdin, requests, events))
-            .map_err(|_| ProviderError::other("Could not start the Codex input writer"))?;
-        let diagnostics = thread::Builder::new()
-            .name("refract-codex-stderr".into())
-            .spawn_scoped(scope, move || {
-                read_bounded_tail(stderr_pipe, crate::provider_error::DIAGNOSTICS_LIMIT)
-            })
-            .map_err(|_| ProviderError::other("Could not start the Codex error reader"))?;
-        let connection = Connection { incoming, outgoing };
-        let result = run(&connection, &cwd);
-        drop(connection);
-        // Stop the process so its pipes close, then record the exit status
-        // that used to be discarded with the child.
-        process.stop();
-        let status = process.child.wait().ok();
-        let stderr = diagnostics
-            .join()
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        Ok::<_, ProviderError>((result, status, stderr))
-    })?;
+    let handle = CodexServerHandle::spawn(command)?;
+    let cwd = handle.cwd.clone();
+    let result = run(handle.connection(), &cwd);
+    let (status, stderr) = handle.shutdown();
     match result {
         Ok(value) => Ok(value),
-        Err(mut error) => {
-            if error.diagnostics().is_none() {
-                let diagnostics = diagnostics_text(status.as_ref(), &stderr, &[]);
-                if !diagnostics.is_empty() {
-                    error = error
-                        .with_exit_code(status.as_ref().and_then(|status| status.code()))
-                        .with_diagnostics(Some(diagnostics));
-                }
-            }
-            Err(error)
+        Err(error) => Err(attach_diagnostics(error, status.as_ref(), &stderr)),
+    }
+}
+
+fn attach_diagnostics(
+    mut error: ProviderError,
+    status: Option<&ExitStatus>,
+    stderr: &[u8],
+) -> ProviderError {
+    if error.diagnostics().is_none() {
+        let diagnostics = diagnostics_text(status, stderr, &[]);
+        if !diagnostics.is_empty() {
+            error = error
+                .with_exit_code(status.and_then(|status| status.code()))
+                .with_diagnostics(Some(diagnostics));
         }
+    }
+    error
+}
+
+/// A spawned Codex app-server process plus the threads serving its pipes.
+///
+/// Unlike the previous scoped one-turn connection, the reader/writer
+/// threads are detached and the channels stay open, so the process can be
+/// kept warm between turns: request ids come from a per-connection counter
+/// and `initialize` runs only on the first turn. Dropping the handle stops
+/// the whole process tree.
+pub struct CodexServerHandle {
+    connection: Option<Connection>,
+    process: Option<ManagedProcess>,
+    io_threads: Vec<thread::JoinHandle<()>>,
+    stderr_thread: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
+    cwd: String,
+    initialized: bool,
+}
+
+impl CodexServerHandle {
+    pub fn spawn(mut command: Command) -> Result<Self, ProviderError> {
+        let cwd = command
+            .get_current_dir()
+            .filter(|path| path.is_absolute())
+            .and_then(protocol_path)
+            .ok_or_else(|| {
+                ProviderError::other("Codex requires an absolute UTF-8 project directory")
+            })?
+            .to_owned();
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Stderr is captured as a bounded, redacted tail for diagnostics;
+            // it is never persisted into chat history.
+            .stderr(Stdio::piped());
+        let mut process = ManagedProcess::spawn(command).map_err(|error| {
+            ProviderError::new(ProviderErrorKind::Spawn, "Could not start Codex app server")
+                .with_io_kind(error.kind())
+        })?;
+        let mut handle = Self {
+            connection: None,
+            process: None,
+            io_threads: Vec::new(),
+            stderr_thread: None,
+            cwd,
+            initialized: false,
+        };
+        let spawn_threads = (|| -> Result<(), ProviderError> {
+            let stdin = process
+                .child
+                .stdin
+                .take()
+                .ok_or_else(|| ProviderError::other("Codex input pipe is unavailable"))?;
+            let stdout = process
+                .child
+                .stdout
+                .take()
+                .ok_or_else(|| ProviderError::other("Codex output pipe is unavailable"))?;
+            let stderr_pipe = process
+                .child
+                .stderr
+                .take()
+                .ok_or_else(|| ProviderError::other("Codex error pipe is unavailable"))?;
+            let (events, incoming) = mpsc::sync_channel(2);
+            let (outgoing, requests) = mpsc::sync_channel(2);
+            let reader_events = events.clone();
+            handle.io_threads.push(
+                thread::Builder::new()
+                    .name("refract-codex-output".into())
+                    .spawn(move || read_pipe(stdout, reader_events))
+                    .map_err(|_| ProviderError::other("Could not start the Codex output reader"))?,
+            );
+            handle.io_threads.push(
+                thread::Builder::new()
+                    .name("refract-codex-input".into())
+                    .spawn(move || write_pipe(stdin, requests, events))
+                    .map_err(|_| ProviderError::other("Could not start the Codex input writer"))?,
+            );
+            handle.stderr_thread = Some(
+                thread::Builder::new()
+                    .name("refract-codex-stderr".into())
+                    .spawn(move || {
+                        read_bounded_tail(stderr_pipe, crate::provider_error::DIAGNOSTICS_LIMIT)
+                    })
+                    .map_err(|_| ProviderError::other("Could not start the Codex error reader"))?,
+            );
+            handle.connection = Some(Connection {
+                incoming,
+                outgoing,
+                next_id: AtomicU64::new(1),
+            });
+            Ok(())
+        })();
+        match spawn_threads {
+            Ok(()) => {
+                handle.process = Some(process);
+                Ok(handle)
+            }
+            Err(error) => {
+                process.stop();
+                Err(error)
+            }
+        }
+    }
+
+    fn connection(&self) -> &Connection {
+        self.connection
+            .as_ref()
+            .expect("a spawned handle always has a connection")
+    }
+
+    fn is_alive(&mut self) -> bool {
+        match self.process.as_mut() {
+            Some(process) => process.try_finish().is_ok_and(|status| status.is_none()),
+            None => false,
+        }
+    }
+
+    fn process_group(&self) -> Option<i32> {
+        self.process
+            .as_ref()
+            .map(|process| process.child.id() as i32)
+    }
+
+    /// Stop the process tree, close the pipes, and collect the exit status
+    /// and stderr tail for diagnostics.
+    fn shutdown(mut self) -> (Option<ExitStatus>, Vec<u8>) {
+        let status = match self.process.take() {
+            Some(mut process) => {
+                process.stop();
+                process.child.wait().ok()
+            }
+            None => None,
+        };
+        drop(self.connection.take());
+        for worker in self.io_threads.drain(..) {
+            let _ = worker.join();
+        }
+        let stderr = self
+            .stderr_thread
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        (status, stderr)
+    }
+}
+
+impl Drop for CodexServerHandle {
+    fn drop(&mut self) {
+        // Stop the tree synchronously; the pipe threads then exit on their
+        // own once the dropped connection closes their channels, so they
+        // are detached instead of joined on paths like pool invalidation.
+        if let Some(mut process) = self.process.take() {
+            process.stop();
+        }
+        drop(self.connection.take());
+        drop(std::mem::take(&mut self.io_threads));
+        drop(self.stderr_thread.take());
+    }
+}
+
+/// A warm Codex app-server process kept between turns by
+/// [`warm::WarmAssistantPool`]. `handle` is `None` once the process has
+/// been torn down after a failed turn or a failed unsubscribe; the pool
+/// then discards the session via [`WarmSession::is_alive`].
+pub struct CodexWarmSession {
+    handle: Option<CodexServerHandle>,
+}
+
+impl CodexWarmSession {
+    pub fn spawn(command: Command) -> Result<Self, ProviderError> {
+        Ok(Self {
+            handle: Some(CodexServerHandle::spawn(command)?),
+        })
+    }
+
+    pub fn run_turn(
+        &mut self,
+        request: CodexTurnRequest<'_>,
+        cancel: &AtomicBool,
+        mut update: impl FnMut(CodexUpdate<'_>),
+    ) -> Result<CodexTurnReply, ProviderError> {
+        let mut session_id = request.session_id.map(str::to_owned);
+        let Some(handle) = self.handle.as_mut() else {
+            return Err(ProviderError::other(
+                "Codex warm session is no longer usable",
+            ));
+        };
+        let cwd = handle.cwd.clone();
+        let initialize = !handle.initialized;
+        let result = run_connection(
+            handle.connection(),
+            &cwd,
+            request,
+            cancel,
+            &mut session_id,
+            &mut update,
+            initialize,
+        );
+        match result {
+            Ok(text) => {
+                let thread_id = session_id.expect("completed Codex turns have a session");
+                if let Some(handle) = self.handle.as_mut() {
+                    handle.initialized = true;
+                    // The pinned server ignores thread/resume configuration
+                    // overrides (per-turn MCP token, model, instructions)
+                    // while this connection is still subscribed to the
+                    // thread. Unsubscribing after every turn lets the next
+                    // resume apply the fresh configuration; if that fails,
+                    // tear the process down (the reply above still stands)
+                    // so the next turn starts cold with correct config.
+                    if unsubscribe_thread(handle.connection(), &thread_id, cancel).is_err() {
+                        self.shutdown_handle();
+                    }
+                }
+                Ok(CodexTurnReply {
+                    session_id: thread_id,
+                    text,
+                })
+            }
+            Err(error) => {
+                let error = self.discard_with_diagnostics(error);
+                Err(error.with_session(session_id))
+            }
+        }
+    }
+
+    fn shutdown_handle(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.shutdown();
+        }
+    }
+
+    /// Tear the process down and fold its exit status and redacted stderr
+    /// tail into the error, exactly as the cold path reports them.
+    fn discard_with_diagnostics(&mut self, error: ProviderError) -> ProviderError {
+        match self.handle.take() {
+            Some(handle) => {
+                let (status, stderr) = handle.shutdown();
+                attach_diagnostics(error, status.as_ref(), &stderr)
+            }
+            None => error,
+        }
+    }
+}
+
+fn unsubscribe_thread(
+    connection: &Connection,
+    thread_id: &str,
+    cancel: &AtomicBool,
+) -> Result<(), ProviderError> {
+    let id = connection.next_id();
+    connection.request(CodexRequest::unsubscribe(id, thread_id))?;
+    // Unsubscribing only starts the close: a resume raced against it is
+    // rejected ("thread is closing; retry ... after the thread is
+    // closed"). Wait for both the reply and the thread/closed
+    // notification (either order) before the session is reusable.
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    let (mut replied, mut closed) = (false, false);
+    while !(replied && closed) {
+        if cancelled(cancel) {
+            return Err(ProviderError::cancelled());
+        }
+        if Instant::now() >= deadline {
+            return Err(ProviderError::timeout("Codex thread/unsubscribe timed out"));
+        }
+        match connection.poll(Some(deadline))?.1 {
+            Some(CodexMessage::Reply {
+                id: reply_id,
+                result,
+            }) if reply_id == id => {
+                result.map_err(|error| ProviderError::protocol(error.message))?;
+                replied = true;
+            }
+            Some(CodexMessage::Notification(event))
+                if event.thread_id.as_deref() == Some(thread_id)
+                    && matches!(event.kind, CodexEventKind::ThreadClosed) =>
+            {
+                closed = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl WarmSession for CodexWarmSession {
+    fn is_alive(&mut self) -> bool {
+        self.handle.as_mut().is_some_and(|handle| handle.is_alive())
+    }
+
+    fn process_group(&self) -> Option<i32> {
+        self.handle
+            .as_ref()
+            .and_then(|handle| handle.process_group())
     }
 }
 
@@ -293,9 +538,14 @@ impl<W: Write> Write for LimitedWriter<'_, W> {
 struct Connection {
     incoming: Receiver<Incoming>,
     outgoing: SyncSender<Outgoing>,
+    next_id: AtomicU64,
 }
 
 impl Connection {
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn send(&self, message: Outgoing) -> Result<(), ProviderError> {
         self.outgoing
             .try_send(message)
@@ -358,6 +608,7 @@ fn run_connection(
     cancel: &AtomicBool,
     session_id: &mut Option<String>,
     update: &mut impl FnMut(CodexUpdate<'_>),
+    initialize: bool,
 ) -> Result<String, ProviderError> {
     run_connection_with_deadline(
         connection,
@@ -367,9 +618,11 @@ fn run_connection(
         session_id,
         update,
         TurnDeadline::default(),
+        initialize,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_connection_with_deadline(
     connection: &Connection,
     cwd: &str,
@@ -378,6 +631,7 @@ fn run_connection_with_deadline(
     session_id: &mut Option<String>,
     update: &mut impl FnMut(CodexUpdate<'_>),
     deadline: TurnDeadline,
+    initialize: bool,
 ) -> Result<String, ProviderError> {
     let images = request
         .images
@@ -388,21 +642,25 @@ fn run_connection_with_deadline(
                 .ok_or_else(|| ProviderError::other("Codex requires UTF-8 attachment paths"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    connection.request(CodexRequest::initialize(
-        INITIALIZE_REQUEST,
-        request.account_connection,
-    ))?;
-    connection.reply(INITIALIZE_REQUEST, "initialize", cancel)?;
-    connection.request(CodexRequest::initialized())?;
+    if initialize {
+        let initialize_id = connection.next_id();
+        connection.request(CodexRequest::initialize(
+            initialize_id,
+            request.account_connection,
+        ))?;
+        connection.reply(initialize_id, "initialize", cancel)?;
+        connection.request(CodexRequest::initialized())?;
+    }
+    let thread_request_id = connection.next_id();
     connection.request(CodexRequest::thread(
-        THREAD_REQUEST,
+        thread_request_id,
         cwd,
         request.session_id,
         &request.options,
         request.account_connection,
     ))?;
     let thread = connection
-        .reply(THREAD_REQUEST, "thread", cancel)?
+        .reply(thread_request_id, "thread", cancel)?
         .thread
         .map(|thread| thread.id)
         .filter(|id| !id.is_empty())
@@ -413,8 +671,9 @@ fn run_connection_with_deadline(
         return Err(ProviderError::cancelled());
     }
 
+    let turn_request_id = connection.next_id();
     connection.request(CodexRequest::start_turn(
-        TURN_REQUEST,
+        turn_request_id,
         cwd,
         &thread,
         request.prompt,
@@ -422,7 +681,15 @@ fn run_connection_with_deadline(
         request.options.reasoning_effort,
     ))?;
     let mut turn = TurnState::default();
-    run_turn_with_deadline(connection, &thread, &mut turn, cancel, update, deadline)
+    run_turn_with_deadline(
+        connection,
+        &thread,
+        &mut turn,
+        cancel,
+        update,
+        deadline,
+        turn_request_id,
+    )
 }
 
 #[derive(Default)]
@@ -477,11 +744,12 @@ fn run_turn_with_deadline(
     cancel: &AtomicBool,
     update: &mut impl FnMut(CodexUpdate<'_>),
     mut deadline: TurnDeadline,
+    turn_request_id: u64,
 ) -> Result<String, ProviderError> {
     let startup_deadline = Instant::now() + RPC_TIMEOUT;
     let mut stop_deadline = None;
     let mut started = false;
-    let mut interrupt_sent = false;
+    let mut interrupt_id: Option<u64> = None;
     loop {
         let stopping = stop_deadline.is_some() || cancelled(cancel);
         if stopping {
@@ -489,15 +757,14 @@ fn run_turn_with_deadline(
             if turn.outcome.is_some() || Instant::now() >= *deadline {
                 return Err(ProviderError::cancelled());
             }
-            if !interrupt_sent && let Some(turn_id) = &turn.id {
+            if interrupt_id.is_none()
+                && let Some(turn_id) = &turn.id
+            {
+                let id = connection.next_id();
                 connection
-                    .request(CodexRequest::interrupt(
-                        INTERRUPT_REQUEST,
-                        thread_id,
-                        turn_id,
-                    ))
+                    .request(CodexRequest::interrupt(id, thread_id, turn_id))
                     .map_err(|_| ProviderError::cancelled())?;
-                interrupt_sent = true;
+                interrupt_id = Some(id);
             }
         } else if started && let Some(result) = &turn.outcome {
             result.as_ref().map_err(Clone::clone)?;
@@ -523,10 +790,7 @@ fn run_turn_with_deadline(
             deadline.observe();
         }
         match message {
-            Some(CodexMessage::Reply {
-                id: TURN_REQUEST,
-                result,
-            }) => {
+            Some(CodexMessage::Reply { id, result }) if id == turn_request_id => {
                 let result = result.map_err(|error| {
                     if stopping {
                         ProviderError::cancelled()
@@ -539,10 +803,7 @@ fn run_turn_with_deadline(
                 }
                 started = true;
             }
-            Some(CodexMessage::Reply {
-                id: INTERRUPT_REQUEST,
-                result: Err(_),
-            }) => {
+            Some(CodexMessage::Reply { id, result: Err(_) }) if Some(id) == interrupt_id => {
                 return Err(ProviderError::cancelled());
             }
             Some(CodexMessage::Notification(event))
@@ -577,7 +838,14 @@ mod tests {
         while let Some(message) = messages.read_next().unwrap() {
             events.send(Incoming::Message(message)).unwrap();
         }
-        (Connection { incoming, outgoing }, requests)
+        (
+            Connection {
+                incoming,
+                outgoing,
+                next_id: AtomicU64::new(1),
+            },
+            requests,
+        )
     }
 
     #[cfg(all(unix, feature = "codex-account"))]
@@ -705,6 +973,7 @@ mod tests {
                     }
                 })
             },
+            true,
         )
         .unwrap();
         assert_eq!(session.as_deref(), Some("thread-1"));
@@ -720,6 +989,137 @@ mod tests {
                 "deny"
             ]
         );
+    }
+
+    #[test]
+    fn a_warm_connection_runs_a_second_turn_without_reinitializing() {
+        let (connection, requests) = fixture(concat!(
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"First.\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+            "{\"id\":4,\"result\":{}}\n",
+            "{\"method\":\"thread/closed\",\"params\":{\"threadId\":\"thread-1\"}}\n",
+            "{\"id\":5,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"id\":6,\"result\":{\"turn\":{\"id\":\"turn-2\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-2\"}}}\n",
+            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Second.\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-2\",\"status\":\"completed\"}}}\n",
+        ));
+        let cancel = AtomicBool::new(false);
+        let mut session = None;
+        let first = run_connection(
+            &connection,
+            "test-project",
+            request(),
+            &cancel,
+            &mut session,
+            &mut |_| {},
+            true,
+        )
+        .unwrap();
+        assert_eq!(first, "First.");
+        // Warm sessions unsubscribe after each turn so the next resume
+        // applies fresh configuration (rotated MCP token, model, ...).
+        unsubscribe_thread(&connection, "thread-1", &cancel).unwrap();
+        let mut resumed = request();
+        resumed.session_id = Some("thread-1");
+        let second = run_connection(
+            &connection,
+            "test-project",
+            resumed,
+            &cancel,
+            &mut session,
+            &mut |_| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(second, "Second.");
+        assert_eq!(session.as_deref(), Some("thread-1"));
+        assert_eq!(
+            methods(requests),
+            [
+                "initialize",
+                "initialized",
+                "thread/start",
+                "turn/start",
+                "thread/unsubscribe",
+                "thread/resume",
+                "turn/start",
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an installed, authenticated Codex CLI and live model tool calls"]
+    fn warm_codex_applies_rotated_tool_credentials_on_one_process() {
+        use crate::{
+            assistant_launch::discover_codex_cli,
+            assistant_protocol::{CodexThreadOptions, ToolConnection},
+            assistant_tools::{AssistantToolServer, AssistantTools},
+            conversation::ConversationId,
+            create_project,
+        };
+        let cli = discover_codex_cli().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let workspace = root.path().join(&project.id);
+        let server = AssistantToolServer::start().unwrap();
+        let make_tools = || {
+            AssistantTools::new(
+                root.path().to_owned(),
+                project.clone(),
+                ConversationId::default(),
+                std::sync::Arc::new(AtomicBool::new(false)),
+            )
+        };
+        let mut warm = CodexWarmSession::spawn(cli.app_server_command(&workspace)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let prompt = "Use the project_list tool from the refract MCP server and reply with the exact JSON it returns, with no other text.";
+        let run = |warm: &mut CodexWarmSession, session_id: Option<&str>, token: &str| {
+            warm.run_turn(
+                CodexTurnRequest {
+                    account_connection: false,
+                    session_id,
+                    prompt,
+                    images: &[],
+                    options: CodexThreadOptions {
+                        tools: Some(ToolConnection {
+                            url: server.url(),
+                            token,
+                        }),
+                        ..Default::default()
+                    },
+                },
+                &cancel,
+                |_| {},
+            )
+        };
+        let first_token = server.begin_turn(make_tools()).unwrap();
+        let first = run(&mut warm, None, &first_token).unwrap();
+        assert!(
+            first.text.contains("main.tex"),
+            "first turn tool reply: {first:?}"
+        );
+        assert!(
+            warm.handle.is_some(),
+            "warm process must survive a successful turn"
+        );
+        server.end_turn();
+        let second_token = server.begin_turn(make_tools()).unwrap();
+        assert_ne!(first_token, second_token);
+        let second = run(&mut warm, Some(&first.session_id), &second_token).unwrap();
+        assert!(
+            warm.handle.is_some(),
+            "warm process must be reused for the second turn"
+        );
+        assert!(
+            second.text.contains("main.tex"),
+            "second turn must use the rotated credential, not the first turn's: {second:?}"
+        );
+        server.finish();
     }
 
     #[test]
@@ -746,6 +1146,7 @@ mod tests {
                     cancel.store(true, Ordering::Relaxed);
                 }
             },
+            true,
         )
         .unwrap_err();
         assert_eq!(session.as_deref(), Some("thread-1"));
@@ -784,7 +1185,11 @@ mod tests {
     fn a_hung_turn_times_out_and_keeps_its_session() {
         let (events, incoming) = mpsc::sync_channel(16);
         let (outgoing, requests) = mpsc::sync_channel(16);
-        let connection = Connection { incoming, outgoing };
+        let connection = Connection {
+            incoming,
+            outgoing,
+            next_id: AtomicU64::new(1),
+        };
         // Keep the sender alive so the channel stays open and silent, like a
         // hung CLI that acknowledged the turn and then produced nothing.
         let _held_open = &events;
@@ -809,6 +1214,7 @@ mod tests {
             &mut session,
             &mut |_| {},
             TurnDeadline::new(Duration::from_secs(30), Duration::from_millis(150)),
+            true,
         )
         .unwrap_err();
         assert_eq!(error.kind(), ProviderErrorKind::Timeout);

@@ -13,7 +13,8 @@ use refract_native::{
     assistant_preferences::AssistantConnection,
     assistant_protocol::ToolConnection,
     assistant_runtime::{
-        AssistantProvider, CodexUpdate, TurnRequest, antigravity::PermissionRequest,
+        AssistantProvider, CodexUpdate, CodexWarmSession, TurnRequest, WarmAssistantPool,
+        antigravity::PermissionRequest,
     },
     assistant_tools::{AssistantToolServer, AssistantTools, claims_successful_build},
     codex_connection::CodexMode,
@@ -243,6 +244,8 @@ struct TurnWork {
     provider: InstalledProvider,
     model_selection: ModelSelection,
     prompt: PendingPrompt,
+    pool: Arc<WarmAssistantPool<CodexWarmSession>>,
+    tool_server: Arc<AssistantToolServer>,
 }
 
 struct CompletedTurn {
@@ -279,7 +282,62 @@ fn run_turn(
     let engine_instructions = tools.engine_instructions();
     let instructions = tools.instructions();
     let successful_build = tools.build_status();
-    let server = AssistantToolServer::start(tools)?;
+    // Install this turn on the warm tool server with a fresh token. The
+    // server stays bound for the next turn, but `end_turn` below clears
+    // the credential and tools whatever path the turn takes, so requests
+    // between turns are rejected.
+    let token = work.tool_server.begin_turn(tools)?;
+    let result = run_turn_active(
+        &work,
+        runtime,
+        account_key,
+        &engine_instructions,
+        &instructions,
+        &successful_build,
+        &token,
+        cancel,
+        notices,
+    );
+    let project = work
+        .tool_server
+        .end_turn()
+        .unwrap_or_else(|| work.project.clone());
+    let finished = result?;
+    // The tool credential was revoked by `end_turn` above, before these
+    // final reads: no late tool call can modify the project mid-scan.
+    let tree = project_tree(&work.projects, &project);
+    let versions = snapshot_project(&work.projects, &project)
+        .and_then(|_| list_versions(&work.projects, &project));
+    Ok(CompletedTurn {
+        history: finished.history,
+        reply_text: finished.reply_text,
+        tree,
+        versions,
+        checkpoint_error: finished.checkpoint_error,
+        project,
+    })
+}
+
+/// The provider-facing part of a turn, before the tool turn is ended and
+/// the project tree/versions are collected (see `run_turn`).
+struct FinishedTurn {
+    history: io::Result<Conversation>,
+    reply_text: Option<String>,
+    checkpoint_error: Option<io::Error>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_turn_active(
+    work: &TurnWork,
+    runtime: &dyn AssistantProvider,
+    account_key: Option<&str>,
+    engine_instructions: &str,
+    instructions: &str,
+    successful_build: &Arc<AtomicBool>,
+    token: &str,
+    cancel: &Arc<AtomicBool>,
+    notices: async_channel::Sender<TurnNotice>,
+) -> io::Result<FinishedTurn> {
     check_turn_cancellation(cancel)?;
     let (mut turn, context) = begin_conversation_turn(
         &work.projects,
@@ -290,7 +348,7 @@ fn run_turn(
             prompt: &work.prompt.text,
             attachments: &work.prompt.attachments,
             codex_account: account_key,
-            build_instructions: Some(&instructions),
+            build_instructions: Some(instructions),
         },
     )?;
     let _ = notices.try_send(TurnNotice::Saved);
@@ -311,7 +369,8 @@ fn run_turn(
         }
     };
     let mut execute = |prompt: &str, session_id: Option<&str>, images: &[PathBuf]| match runtime
-        .run_turn(
+        .run_turn_warm(
+            &work.pool,
             TurnRequest {
                 cwd: &context.workspace,
                 session_id,
@@ -320,10 +379,10 @@ fn run_turn(
                 model: Some(work.model_selection.model.as_str()),
                 effort: work.model_selection.effort.as_deref(),
                 fast_mode: work.model_selection.fast_mode,
-                developer_instructions: Some(&engine_instructions),
+                developer_instructions: Some(engine_instructions),
                 tools: Some(ToolConnection {
-                    url: server.url(),
-                    token: server.token(),
+                    url: work.tool_server.url(),
+                    token,
                 }),
                 title_only: false,
             },
@@ -396,31 +455,51 @@ fn run_turn(
     // session; otherwise it is reported alongside any history failure.
     let checkpoint_error = checkpoint_error
         .filter(|_| history.is_err() || session.as_deref() != checkpointed_session.as_deref());
-    let project = server.finish().unwrap_or(work.project);
-    let tree = project_tree(&work.projects, &project);
-    let versions = snapshot_project(&work.projects, &project)
-        .and_then(|_| list_versions(&work.projects, &project));
-    Ok(CompletedTurn {
+    Ok(FinishedTurn {
         history,
         reply_text,
-        tree,
-        versions,
         checkpoint_error,
-        project,
     })
 }
 
 impl ConversationPane {
     fn cancel_turn(&mut self, cx: &mut Context<Self>) {
-        if let Some(assistant) = &self.running
-            && !assistant.cancel.swap(true, Ordering::AcqRel)
-        {
+        let Some(assistant) = &self.running else {
+            return;
+        };
+        let first_stop = !assistant.cancel.swap(true, Ordering::AcqRel);
+        // Invalidate on every explicit stop while the turn is tracked, not
+        // just the first flag flip: cancellation during preparation may
+        // never reach the pool, checking back in can race the flag, and
+        // `end_turn` sets the same flag during finalization — a stop then
+        // must still tear a just-checked-in process down.
+        if let Some(owner) = &self.owner {
+            let _ = owner.update(cx, |library, _| library.invalidate_warm_process());
+        }
+        if first_stop {
             cx.notify();
         }
     }
 }
 
 impl Library {
+    /// Tear the warm provider process down immediately (provider/mode
+    /// change, account sign-out/in, Stop). The tool server stays bound;
+    /// its per-turn credential is already revoked between turns.
+    pub(crate) fn invalidate_warm_process(&self) {
+        self.warm_pool.invalidate();
+    }
+
+    /// Tear the warm assistant process and its tool server down
+    /// immediately: no session crosses a project boundary, and a session
+    /// still checked out by a running turn is discarded on its check-in.
+    pub(crate) fn discard_warm_assistant(&mut self) {
+        self.invalidate_warm_process();
+        if let Some(server) = self.warm_tool_server.take() {
+            server.discard();
+        }
+    }
+
     pub(super) fn send_assistant_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy(WriteLane::PROJECT_IDLE) || self.has_pending_navigation() {
             return;
@@ -465,6 +544,26 @@ impl Library {
             return;
         }
         let sequence = self.project_open_sequence;
+        // Lazily bind the one tool server for this project's warm session;
+        // it stays bound across turns and is discarded on project switch.
+        let tool_server = match &self.warm_tool_server {
+            Some(server) => server.clone(),
+            None => match AssistantToolServer::start() {
+                Ok(server) => {
+                    let server = Arc::new(server);
+                    self.warm_tool_server = Some(server.clone());
+                    server
+                }
+                Err(error) => {
+                    pane_entity.update(cx, |pane, cx| {
+                        pane.error = Some(format!("Couldn’t start assistant tools. {error}"));
+                        cx.notify();
+                    });
+                    cx.notify();
+                    return;
+                }
+            },
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let (notify, events) = async_channel::bounded(8);
         let background_cancel = cancel.clone();
@@ -512,6 +611,8 @@ impl Library {
             provider,
             model_selection,
             prompt: pending.clone(),
+            pool: self.warm_pool.clone(),
+            tool_server,
         };
         self.flush_chat_draft(cx);
         let run = cx
