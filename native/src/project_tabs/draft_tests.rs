@@ -1,7 +1,6 @@
 use super::*;
 use crate::{Library, Root, initialize_app};
-use gpui::test::TestWindowExt as _;
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use std::{fs, path::Path, time::Duration};
 
 fn mount<'a>(
@@ -15,14 +14,27 @@ fn mount<'a>(
         tabs = Some(view.clone());
         Root::new(view, window, cx)
     });
+    cx.simulate_resize(size(px(1440.), px(900.)));
     cx.run_until_parked();
     (tabs.unwrap(), cx)
 }
 
-fn click(cx: &mut VisualTestContext, selector: &str) {
+fn click_add(cx: &mut VisualTestContext) {
     cx.refresh().unwrap();
-    let bounds = cx.update(|window, _| window.find(selector.to_owned()).bounds());
+    let bounds = cx
+        .debug_bounds("project-tabs-open")
+        .expect("new project button");
     cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn close_active_tab(tabs: &Entity<ProjectTabs>, cx: &mut VisualTestContext) {
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            let id = tabs.active.clone().expect("project tab is active");
+            tabs.close_project(&id, window, cx);
+        });
+    });
     cx.run_until_parked();
 }
 
@@ -55,7 +67,7 @@ fn closing_untouched_draft_after_startup_snapshot_discards_it(cx: &mut TestAppCo
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let (tabs, cx) = mount(cx, &projects);
-    click(cx, "project-tabs-open");
+    click_add(cx);
     let library = active_library(&tabs, cx);
     let directory = cx.update(|_, app| {
         library
@@ -76,8 +88,7 @@ fn closing_untouched_draft_after_startup_snapshot_discards_it(cx: &mut TestAppCo
         assert!(library.snapshot_task.is_none());
         assert!(!library.snapshot_needed);
     });
-    let id = cx.update(|_, app| tabs.read(app).active.clone().unwrap());
-    click(cx, &format!("project-tab-close-{id}"));
+    close_active_tab(&tabs, cx);
     cx.update(|_, app| {
         assert!(tabs.read(app).active.is_none());
         assert!(tabs.read(app).projects.is_empty());
@@ -113,7 +124,7 @@ fn closing_edited_draft_flushes_debounce_and_preserves_reopenable_source(cx: &mu
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let (tabs, cx) = mount(cx, &projects);
-    click(cx, "project-tabs-open");
+    click_add(cx);
     let library = active_library(&tabs, cx);
     cx.update(|window, app| {
         let editor = library
@@ -136,8 +147,7 @@ fn closing_edited_draft_flushes_debounce_and_preserves_reopenable_source(cx: &mu
             .to_string()
     });
     // No clock advance: closing must flush the pending edit itself.
-    let id = cx.update(|_, app| tabs.read(app).active.clone().unwrap());
-    click(cx, &format!("project-tab-close-{id}"));
+    close_active_tab(&tabs, cx);
     cx.update(|_, app| {
         assert!(tabs.read(app).active.is_none());
         assert!(tabs.read(app).projects.is_empty());
@@ -186,9 +196,9 @@ fn window_close_discards_untouched_drafts_and_keeps_edited_ones(cx: &mut TestApp
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let (tabs, cx) = mount(cx, &projects);
-    click(cx, "project-tabs-open");
+    click_add(cx);
     let untouched = cx.update(|_, app| tabs.read(app).active.clone().unwrap());
-    click(cx, "project-tabs-open");
+    click_add(cx);
     let edited = active_library(&tabs, cx);
     cx.update(|window, app| {
         let editor = edited.read(app).active_editor().unwrap();
