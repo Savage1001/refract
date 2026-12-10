@@ -184,7 +184,7 @@ pub enum RetainedPdf {
 
 #[cfg(any(feature = "portable-pdf", feature = "pdf-links", feature = "pdf-text"))]
 impl RetainedPdf {
-    pub(crate) fn pdf_data(&self) -> io::Result<hayro_syntax::PdfData> {
+    pub fn pdf_data(&self) -> io::Result<hayro_syntax::PdfData> {
         match self {
             Self::Bytes(bytes) => Ok(bytes.clone().into()),
             Self::File(file) => Ok(Arc::new(file.map()?).into()),

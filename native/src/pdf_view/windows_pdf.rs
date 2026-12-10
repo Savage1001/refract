@@ -1,10 +1,12 @@
 use super::{PageRequest, RasterizedPage, io};
 use crate::asset_image;
+use hayro_syntax::Pdf;
 use refract_native::{
     pdf_raster::{
         MAX_PDF_PAGES, PageSize,
-        links::{PdfLink, retained_document_links},
+        links::{PdfLink, document_links_from_pdf},
         page_layout,
+        text::{TextPage, page_text_from_pdf},
     },
     tex::{PreviewFile, RetainedPdf},
 };
@@ -41,11 +43,26 @@ const SCALE_MILLI: u64 = 1000;
 /// no oversized render has been observed yet.
 static WINRT_DPI_SCALE_MILLI: AtomicU32 = AtomicU32::new(0);
 
-/// Bumped every time the cached document is forgotten. Render jobs carry
-/// the generation from dispatch time; a queued job whose generation has
-/// been superseded is answered without invoking WinRT.
+/// Bumped every time the cached documents are forgotten. Render and
+/// hayro jobs carry the generation from dispatch time; a queued job
+/// whose generation has been superseded is answered without invoking
+/// WinRT, or through a scoped hayro parse that caches nothing.
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PDF_WORKER: OnceLock<Mutex<Option<mpsc::Sender<PdfJob>>>> = OnceLock::new();
+
+/// Dedicated hayro worker for links and page text. WinRT owns rendering
+/// and page geometry, but it cannot share its parsed document with the
+/// hayro parser, so this worker keeps one parsed `hayro_syntax::Pdf`
+/// warm and serves every links/text read for the current document
+/// instead of re-parsing the PDF per page.
+static HAYRO_WORKER: OnceLock<Mutex<Option<mpsc::Sender<HayroJob>>>> = OnceLock::new();
+
+/// Number of hayro parses performed by the hayro worker, including
+/// scoped parses for superseded jobs. Test-only proof that repeated
+/// reads reuse a single parse (the tests counting it hold
+/// `pdf_worker_test_lock`, like every other shared-worker test).
+#[cfg(test)]
+static HAYRO_PARSE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Identity of a retained PDF, by allocation rather than content: cloning
 /// the inner `Arc` keeps the allocation (and its address) alive for as long
@@ -122,6 +139,32 @@ enum PdfJob {
     },
 }
 
+/// A hayro-parsed document kept warm on the hayro worker thread. The
+/// `RetainedKey` keeps the source allocation (bytes or mapped file)
+/// alive for as long as the parse is cached.
+struct CachedHayroPdf {
+    key: RetainedKey,
+    generation: u64,
+    pdf: Pdf,
+}
+
+enum HayroJob {
+    Links {
+        key: RetainedKey,
+        generation: u64,
+        reply: mpsc::Sender<io::Result<Vec<Vec<PdfLink>>>>,
+    },
+    Text {
+        key: RetainedKey,
+        generation: u64,
+        index: u32,
+        reply: mpsc::Sender<io::Result<TextPage>>,
+    },
+    Forget {
+        generation: u64,
+    },
+}
+
 pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::PageSizes {
@@ -170,22 +213,82 @@ fn dispatch_render(
         .map_err(|_| io::Error::other("The Windows PDF worker stopped unexpectedly."))?
 }
 
-/// Supersedes the worker's cached open document without blocking the
-/// caller: bump the cache generation so queued renders are skipped, and
-/// queue a fire-and-forget forget for the worker to drop the cached
-/// document (and the retained-PDF/stream references it holds) on its own
-/// thread. The cached document's `RetainedKey` keeps the retained PDF
-/// (for a file-backed document, its `PreviewFile` and temp file) alive
-/// until that drop runs, so callers may release their own reference
-/// immediately. A no-op send when no worker has started yet: forgetting
-/// must not start the worker just to clear an empty cache. Callers on
-/// project close/hide/replace use this before releasing the retained PDF
-/// itself.
+/// The shared cache generation, captured when the viewport schedules
+/// background work and carried through the hayro reads below, so a
+/// read queued before a forget cannot re-cache the superseded
+/// document under the new generation (a metadata read in particular
+/// must capture it before its WinRT size read, not after).
+pub(super) fn cache_generation() -> u64 {
+    CACHE_GENERATION.load(Ordering::Acquire)
+}
+
+/// Text of one page from the hayro worker's cached parse, so lazy
+/// per-page extraction reuses the document already parsed for links
+/// instead of re-parsing the whole PDF for every page.
+pub(super) fn read_retained_text(
+    document: &RetainedPdf,
+    index: u32,
+    generation: u64,
+) -> io::Result<TextPage> {
+    let (reply, result) = mpsc::channel();
+    dispatch_hayro(HayroJob::Text {
+        key: RetainedKey::from_retained(document),
+        generation,
+        index,
+        reply,
+    })?;
+    result
+        .recv()
+        .map_err(|_| io::Error::other("The Windows hayro PDF worker stopped unexpectedly."))?
+}
+
+/// Links from the hayro worker's cached parse (see `read_retained_text`).
+fn read_cached_links(document: &RetainedPdf, generation: u64) -> io::Result<Vec<Vec<PdfLink>>> {
+    let (reply, result) = mpsc::channel();
+    dispatch_hayro(HayroJob::Links {
+        key: RetainedKey::from_retained(document),
+        generation,
+        reply,
+    })?;
+    result
+        .recv()
+        .map_err(|_| io::Error::other("The Windows hayro PDF worker stopped unexpectedly."))?
+}
+
+/// Supersedes both workers' cached documents without blocking the
+/// caller: bump the shared cache generation so queued renders and
+/// hayro reads are skipped or answered scoped, and queue fire-and-
+/// forget forgets for each worker to drop its cached document (and
+/// the retained-PDF/stream references it holds) on its own thread.
+/// Each cached document's `RetainedKey` keeps the retained PDF (for a
+/// file-backed document, its `PreviewFile` and temp file) alive until
+/// that drop runs, so callers may release their own reference
+/// immediately. A no-op send when no worker has started yet:
+/// forgetting must not start one just to clear an empty cache.
+/// Callers on project close/hide/replace use this before releasing
+/// the retained PDF itself.
 pub(super) fn forget_cached_documents() {
     let generation = CACHE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(worker) = PDF_WORKER.get() {
         forget_worker(worker, generation);
     }
+    if let Some(worker) = HAYRO_WORKER.get() {
+        forget_hayro_worker(worker, generation);
+    }
+}
+
+fn forget_hayro_worker(worker: &Mutex<Option<mpsc::Sender<HayroJob>>>, generation: u64) {
+    let sender = {
+        let Ok(guard) = worker.lock() else {
+            return;
+        };
+        let Some(sender) = guard.as_ref() else {
+            return;
+        };
+        sender.clone()
+    };
+    // Fire-and-forget: a dead worker dropped its cache while unwinding.
+    let _ = sender.send(HayroJob::Forget { generation });
 }
 
 fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>, generation: u64) {
@@ -247,6 +350,168 @@ fn spawn_pdf_worker() -> io::Result<mpsc::Sender<PdfJob>> {
         .spawn(move || pdf_worker_loop(receiver, &CACHE_GENERATION, &DOCUMENT_OPEN_COUNT))
         .map_err(io::Error::other)?;
     Ok(sender)
+}
+
+fn ensure_hayro_worker_started() -> io::Result<mpsc::Sender<HayroJob>> {
+    let worker = HAYRO_WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = worker
+        .lock()
+        .map_err(|_| io::Error::other("The Windows hayro PDF worker is unavailable."))?;
+    match guard.as_ref() {
+        Some(sender) => Ok(sender.clone()),
+        None => {
+            let sender = spawn_hayro_worker()?;
+            *guard = Some(sender.clone());
+            Ok(sender)
+        }
+    }
+}
+
+fn dispatch_hayro(job: HayroJob) -> io::Result<()> {
+    let worker = HAYRO_WORKER.get_or_init(|| Mutex::new(None));
+    let sender = ensure_hayro_worker_started()?;
+    match sender.send(job) {
+        Ok(()) => Ok(()),
+        // The worker died before taking the job. Drop that sender so the
+        // next call respawns a worker, and retry this job once on it.
+        Err(mpsc::SendError(job)) => {
+            let mut guard = worker
+                .lock()
+                .map_err(|_| io::Error::other("The Windows hayro PDF worker is unavailable."))?;
+            let replacement = spawn_hayro_worker()?;
+            *guard = Some(replacement.clone());
+            drop(guard);
+            replacement
+                .send(job)
+                .map_err(|_| io::Error::other("The Windows hayro PDF worker stopped unexpectedly."))
+        }
+    }
+}
+
+fn spawn_hayro_worker() -> io::Result<mpsc::Sender<HayroJob>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("refract-pdf-hayro".into())
+        .spawn(move || hayro_worker_loop(receiver, &CACHE_GENERATION))
+        .map_err(io::Error::other)?;
+    Ok(sender)
+}
+
+/// Owns the one cached hayro parse. Links and per-page text both run
+/// here against that parse, so neither re-opens the PDF; a job for a
+/// different document (or a `Forget`) drops the parse before its
+/// replacement is opened. Hayro is pure Rust, so this thread needs no
+/// COM apartment.
+fn hayro_worker_loop(receiver: mpsc::Receiver<HayroJob>, cache_generation: &AtomicU64) {
+    let mut cache: Option<CachedHayroPdf> = None;
+    while let Ok(job) = receiver.recv() {
+        match job {
+            HayroJob::Links {
+                key,
+                generation,
+                reply,
+            } => {
+                let result =
+                    with_cached_pdf(&mut cache, key, generation, cache_generation, |pdf| {
+                        Ok(document_links_from_pdf(pdf))
+                    });
+                let _ = reply.send(result);
+            }
+            HayroJob::Text {
+                key,
+                generation,
+                index,
+                reply,
+            } => {
+                let result =
+                    with_cached_pdf(&mut cache, key, generation, cache_generation, |pdf| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            page_text_from_pdf(pdf, index)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Could not read text from the PDF",
+                            ))
+                        })
+                    });
+                let _ = reply.send(result);
+            }
+            HayroJob::Forget { generation } => {
+                // Clear only a parse cached before this forget: a
+                // delayed Forget can arrive after a read at the new
+                // generation already reopened the cache, and that
+                // newer parse must survive. Dropping `cache` here
+                // releases the parsed document and the
+                // retained-PDF/mapped-file references it holds.
+                if cache
+                    .as_ref()
+                    .is_some_and(|cached| cached.generation < generation)
+                {
+                    cache = None;
+                }
+            }
+        }
+    }
+    // The channel closed: `cache` drops here, on the thread that made it.
+}
+
+fn with_cached_pdf<T>(
+    cache: &mut Option<CachedHayroPdf>,
+    key: RetainedKey,
+    generation: u64,
+    cache_generation: &AtomicU64,
+    operation: impl FnOnce(&Pdf) -> io::Result<T>,
+) -> io::Result<T> {
+    if generation < cache_generation.load(Ordering::Acquire) {
+        // Superseded while queued (the live-generation check also
+        // covers a worker that had not started when the forget
+        // landed): parse into a scoped local and cache nothing,
+        // leaving the current document untouched.
+        let pdf = parse_hayro_pdf(&key)?;
+        return operation(&pdf);
+    }
+    // A hit needs the same document at this job's generation: a
+    // same-key entry parsed before the generation advanced is stale
+    // (the pending Forget would clear it anyway), so parse at the
+    // job's generation and let the entry survive that Forget.
+    if cache
+        .as_ref()
+        .is_none_or(|cached| !cached.key.matches(&key) || cached.generation != generation)
+    {
+        // Drop the previous parse before opening its replacement, so a
+        // failed open never leaves the wrong document cached.
+        *cache = None;
+        let pdf = parse_hayro_pdf(&key)?;
+        *cache = Some(CachedHayroPdf {
+            key,
+            generation,
+            pdf,
+        });
+    }
+    operation(&cache.as_ref().expect("cache was just populated").pdf)
+}
+
+fn parse_hayro_pdf(key: &RetainedKey) -> io::Result<Pdf> {
+    let data = key.retained().pdf_data()?;
+    #[cfg(test)]
+    HAYRO_PARSE_COUNT.fetch_add(1, Ordering::SeqCst);
+    // The backing data is immutable and this parse is local to the
+    // hayro worker thread.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Pdf::new(data).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Couldn’t open PDF. {error:?}"),
+            )
+        })
+    }))
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Couldn’t open PDF.",
+        ))
+    })
 }
 
 /// Owns the cached open document. Every `PdfDocument` is opened, used, and
@@ -449,15 +714,16 @@ fn page_sizes(pdf: &PdfDocument) -> io::Result<Vec<PageSize>> {
 
 /// Page sizes and links for a newly retained document. WinRT owns page
 /// geometry on Windows and cannot share its parsed document with the
-/// hayro parser used for links, so the sizes come from the PDF worker
-/// (reusing its cached document) and the links are read from the
-/// buffered/mapped input exactly once, here.
+/// hayro parser, so the sizes come from the PDF worker (reusing its
+/// cached document) and the links from the hayro worker's cached parse,
+/// which the per-page text reads below then reuse.
 pub(super) fn read_document_metadata(
     document: &RetainedPdf,
+    generation: u64,
 ) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
     let sizes = read_page_sizes(document);
     let links = if sizes.is_ok() {
-        retained_document_links(document).unwrap_or_default()
+        read_cached_links(document, generation).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -684,6 +950,8 @@ fn with_mta<T: Send>(operation: impl FnOnce() -> io::Result<T> + Send) -> io::Re
     // Without an anchor, a short-lived test thread that initialises and
     // tears down its own apartment can be the last MTA thread out, and a
     // later WinRT activation on the worker thread crashes in the runtime.
+    // (Tests calling this hold `forget_test_lock`, so the forget below
+    // cannot land inside another worker test's generation assertions.)
     if ensure_pdf_worker_started().is_ok() {
         forget_cached_documents();
         let _ = read_page_sizes(&RetainedPdf::Bytes(Arc::new(Vec::new())));
@@ -1202,5 +1470,55 @@ mod tests {
         .unwrap();
         assert_eq!((disk_frame.current, disk_frame.count), (1, 2));
         assert_eq!(disk_frame.image.as_bytes(0), asset.image.as_bytes(0));
+    }
+
+    #[test]
+    fn repeated_text_extraction_reuses_one_parse_until_forgotten() {
+        let _guard = forget_test_lock();
+        let first_text = "BT /F1 12 Tf 30 390 Td (First page) Tj ET\n";
+        let second_text = "BT /F1 12 Tf 30 390 Td (Second page) Tj ET\n";
+        let objects: [String; _] = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R /Annots [8 0 R] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 450] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{first_text}endstream",
+                first_text.len()
+            ),
+            format!(
+                "<< /Length {} >>\nstream\n{second_text}endstream",
+                second_text.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            "<< /Type /Annot /Subtype /Link /Rect [100 315 200 375] /Dest [4 0 R /Fit] >>".into(),
+        ];
+        let retained = RetainedPdf::Bytes(Arc::new(crate::pdf_test_fixture::document(&objects)));
+
+        forget_cached_documents();
+        let parses = || HAYRO_PARSE_COUNT.load(Ordering::SeqCst);
+        let baseline = parses();
+
+        // Both pages' lazy text comes from the single cached parse.
+        let first = read_retained_text(&retained, 0, cache_generation()).unwrap();
+        assert_eq!(first.text(0..first.len()), "First page");
+        assert_eq!(parses(), baseline + 1);
+        let second = read_retained_text(&retained, 1, cache_generation()).unwrap();
+        assert_eq!(second.text(0..second.len()), "Second page");
+        assert_eq!(parses(), baseline + 1);
+
+        // Links share that parse instead of opening the PDF again.
+        let (sizes, links) = read_document_metadata(&retained, cache_generation());
+        assert_eq!(sizes.unwrap().len(), 2);
+        assert_eq!(links[0].len(), 1);
+        assert_eq!(parses(), baseline + 1);
+
+        // Forgetting releases the cached parse: the next read parses
+        // again and still returns the same text.
+        forget_cached_documents();
+        let again = read_retained_text(&retained, 0, cache_generation()).unwrap();
+        assert_eq!(again.text(0..again.len()), "First page");
+        assert_eq!(parses(), baseline + 2);
+        forget_cached_documents();
     }
 }

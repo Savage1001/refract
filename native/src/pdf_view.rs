@@ -11,7 +11,7 @@ use refract_native::{
         MAX_RASTER_PIXELS, PageRequest, PageSize,
         links::{LinkTarget, PdfLink},
         stack::{INSET, PageSlot, PageStack, per_page_budget},
-        text::{TextPage, retained_page_text},
+        text::TextPage,
     },
     tex::{RetainedPdf, synctex::PdfPosition},
 };
@@ -412,6 +412,11 @@ impl PdfViewport {
         sequence: u64,
     ) {
         let (generation, document_generation) = (self.generation, self.document_generation);
+        // Captured here, on the scheduling thread, before the work is
+        // queued on the background executor: a forget that lands while
+        // the job waits then marks it superseded instead of letting it
+        // re-cache the old document under the new generation.
+        let cache_generation = cache_generation();
         let slot = match &work {
             PdfWork::ReadDocument(_) => PdfTaskSlot::Document,
             PdfWork::RenderPage(_, request) => PdfTaskSlot::Page(request.index),
@@ -420,7 +425,7 @@ impl PdfViewport {
         let background = cx.background_executor().spawn(async move {
             match work {
                 PdfWork::ReadDocument(document) => {
-                    let (sizes, links) = read_document_metadata(&document);
+                    let (sizes, links) = read_document_metadata(&document, cache_generation);
                     PdfUpdate::Document(document, sizes, links)
                 }
                 PdfWork::RenderPage(document, request) => {
@@ -428,7 +433,7 @@ impl PdfViewport {
                 }
                 PdfWork::ExtractText(document, index) => PdfUpdate::TextPage(
                     index,
-                    retained_page_text(&document, index).unwrap_or_default(),
+                    read_retained_text(&document, index, cache_generation).unwrap_or_default(),
                 ),
             }
         });
@@ -1418,16 +1423,16 @@ fn render_pdf_link(
 mod windows_pdf;
 #[cfg(windows)]
 use windows_pdf::{
-    forget_cached_documents, raster_retained_pdf, raster_retained_pdf_uncancellable,
-    read_document_metadata,
+    cache_generation, forget_cached_documents, raster_retained_pdf,
+    raster_retained_pdf_uncancellable, read_document_metadata, read_retained_text,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use portable_pdf::{
-    forget_cached_documents, raster_retained_pdf, raster_retained_pdf_uncancellable,
-    read_document_metadata,
+    cache_generation, forget_cached_documents, raster_retained_pdf,
+    raster_retained_pdf_uncancellable, read_document_metadata, read_retained_text,
 };
 
 /// Serializes every in-process test that submits jobs to the Windows
@@ -1486,7 +1491,15 @@ pub(super) fn raster_pdf_bytes(_: Arc<Vec<u8>>, _: PageRequest) -> io::Result<Ra
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn read_document_metadata(_: &RetainedPdf) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
+fn cache_generation() -> u64 {
+    0
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn read_document_metadata(
+    _: &RetainedPdf,
+    _: u64,
+) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
     (
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1506,6 +1519,14 @@ pub(super) fn forget_cached_pdf() {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn raster_retained_pdf(_: &RetainedPdf, _: PageRequest) -> io::Result<RasterizedPage> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Inline PDF rendering is unavailable on this platform.",
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn read_retained_text(_: &RetainedPdf, _: u32, _: u64) -> io::Result<TextPage> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Inline PDF rendering is unavailable on this platform.",

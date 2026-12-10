@@ -349,9 +349,10 @@ fn extract(data: PdfData, index: u32) -> io::Result<TextPage> {
 }
 
 /// Text of one page, read from an already-parsed PDF. Used by
-/// [`retained_page_text`] for lazy per-page extraction; each background
-/// extraction still owns its parser state.
-pub(crate) fn page_text_from_pdf(pdf: &Pdf, index: u32) -> io::Result<TextPage> {
+/// [`retained_page_text`] and by the cached-document workers (the
+/// portable workers and the Windows hayro worker), so lazy per-page
+/// extraction reuses one parse instead of re-parsing per page.
+pub fn page_text_from_pdf(pdf: &Pdf, index: u32) -> io::Result<TextPage> {
     let page = pdf.pages().get(index as usize).ok_or_else(invalid_pdf)?;
     let (width, height) = page.render_dimensions();
     if width <= 0. || height <= 0. || !width.is_finite() || !height.is_finite() {

@@ -52,7 +52,7 @@ fn parse_document_links(data: PdfData) -> io::Result<Vec<Vec<PdfLink>>> {
 /// Links for every page, read from an already-parsed PDF so callers that
 /// also need page sizes parse the document only once. A parser panic
 /// yields no links instead of failing the caller.
-pub(crate) fn document_links_from_pdf(pdf: &Pdf) -> Vec<Vec<PdfLink>> {
+pub fn document_links_from_pdf(pdf: &Pdf) -> Vec<Vec<PdfLink>> {
     std::panic::catch_unwind(AssertUnwindSafe(|| links_from_pdf(pdf))).unwrap_or_default()
 }
 
