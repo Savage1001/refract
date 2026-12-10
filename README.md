@@ -21,10 +21,10 @@ Refract is a native desktop application built in Rust and GPUI. Your projects, e
 
 ## Features
 
-- **LaTeX editor.** Syntax highlighting, section outline, find and replace, and automatic saving. Use **Commands** or `Ctrl+Space` (`Cmd+Space` on macOS) for command suggestions. Select with the arrow keys and insert with `Enter` or `Tab`.
-- **Compilation.** Choose pdfLaTeX, XeLaTeX, or LuaLaTeX under **Tools → Project Info**. Existing projects default to pdfLaTeX. Enable **Draft mode** there for faster preview builds with `graphicx` placeholders, then disable it for final output. Documents can override `graphicx` draft settings.
-- **PDF preview and SyncTeX.** After a successful build, use **Show in PDF** to jump from source to preview. Double-click a PDF position to jump back to its source, or focus a page and press `Enter` to use the last synchronized position or the page center. SyncTeX navigation requires an up-to-date preview. Preview project PDFs and SVGs up to 32 MiB. Unsupported binary files stay out of the text editor.
-- **Project management.** Create projects locally or import and export ZIP archives. Imports preserve empty folders and let you choose a root when the archive contains multiple LaTeX documents. Automatic version snapshots support diff and restore, alongside inline comments and 30-day trash recovery.
+- **LaTeX editor.** Syntax highlighting, section outline, find and replace, and automatic saving. Open command suggestions with **Commands** or `Ctrl+Space` (`Cmd+Space` on macOS), then select with the arrow keys and insert with `Enter` or `Tab`.
+- **Compilation.** pdfLaTeX is the default, with XeLaTeX and LuaLaTeX selectable per project under **Tools → Project Info**. Enable **Draft mode** there for faster previews with `graphicx` placeholders, and turn it off for final output.
+- **PDF preview and SyncTeX.** With a current build, use **Show in PDF** to jump from source to preview, or double-click the preview or press `Enter` on a focused page to jump back. Preview project PDFs and SVGs up to 32 MiB.
+- **Project management.** Create projects or import and export ZIPs, with empty folders preserved and a choice of root document on import. Use automatic snapshots to diff and restore versions, leave inline comments, and recover items from trash for 30 days.
 - **Optional AI assistants.** Diagnose build errors, look up TeX packages, and edit project files through a scoped local MCP server with supported providers.
 
 See [TODO.md](TODO.md) for planned improvements and verification work.
@@ -45,7 +45,7 @@ Download the installer or package for your platform from [GitHub Releases](https
 
 1. Close Refract before installing or upgrading. Setup stops if any process named `Refract.exe` is running and leaves that process alone.
 2. Run the installer. Windows may display a security warning because the installer is unsigned.
-3. Starting with `0.3.1-pre-release-2`, Setup downloads checksum-verified TinyTeX and SyncTeX to `%LOCALAPPDATA%\Refract\dependencies` on first install. This requires internet access. Setup reuses a complete toolchain, and Refract discovers it automatically.
+3. Setup downloads checksum-verified TinyTeX and SyncTeX to `%LOCALAPPDATA%\Refract\dependencies` on first install. This requires internet access. Setup reuses a complete toolchain, and Refract discovers it automatically.
 4. If Setup fails, it returns a nonzero exit code and writes `setup-error.log` in the dependencies directory. Rerun the installer to retry.
 
 Uninstalling preserves projects and settings under `%APPDATA%\Refract` and the managed TeX installation. See the [updates guide](docs/updates/README.md) for Windows and macOS update tracks and release assets.
@@ -95,14 +95,12 @@ AI integration is optional. Conversations keep their saved messages and attachme
 
 | Provider | How to connect | What to expect |
 | --- | --- | --- |
-| ChatGPT account (default Codex connection) | From the home screen, choose **Settings → Download Codex → Continue with ChatGPT** | On Windows, Refract downloads and verifies the managed runtime and reuses it afterward. Approve access in your browser. ChatGPT manages [plan usage and limits](https://chatgpt.com/settings/usage). |
+| ChatGPT account (default Codex connection) | On Windows, macOS, or Linux, open **Settings**, choose **Download Codex** if needed, then choose **Continue with ChatGPT**. | Refract verifies and reuses the managed runtime. Approve access to your plan in your browser. ChatGPT manages [plan usage and limits](https://chatgpt.com/settings/usage). |
 | Codex CLI | Set **Codex connection** to **Codex CLI** in **Settings** | Uses a separately installed and authenticated Codex CLI. |
 | OpenCode | Install and configure OpenCode separately | Uses OpenCode's own CLI, default model, and credentials. |
-| Google Antigravity | Choose **Settings → Antigravity connection → Sign in with Google** | Uses the official CLI and Google's [Agent Client Protocol interface](https://antigravity.google/docs/cli/acp/). Google manages credentials and plan usage. [Google Antigravity terms](https://antigravity.google/terms/). |
+| Google Antigravity | In **Settings**, choose **Sign in with Google** under **Antigravity connection**, then select **Antigravity** in the project model picker. | Refract installs the official CLI if needed and displays tool permission prompts in chat. [Agent Client Protocol interface](https://antigravity.google/docs/cli/acp/) and [Google Antigravity terms](https://antigravity.google/terms/). |
 
-Refract shows download progress if it needs to install Antigravity, then opens Google sign-in in your browser. If you already signed in through the CLI, Settings shows that connection and offers **Sign out** for the shared account. Open a project and select **Antigravity** in the conversation model picker. Available models and thinking levels come from your Antigravity account. Refract shows tool permission requests in the conversation.
-
-See the [assistant reference](docs/assistant/README.md) for attachment previews, LaTeX diagnosis, project-scoped MCP tools, process lifecycle, and reasoning-effort shortcuts.
+See the [assistant reference](docs/assistant/README.md) for provider connection details, attachment previews, LaTeX diagnosis, project-scoped MCP tools, process lifecycle, and reasoning-effort shortcuts.
 
 Google Antigravity and its icon are trademarks of Google LLC.
 
@@ -115,7 +113,7 @@ Standard setups need no environment changes. On Linux, Refract looks for `pdflat
 | `REFRACT_TEX_BIN` | Absolute path to a custom TeX Live or TinyTeX executable directory. Set it at launch to override the managed toolchain and `PATH`. Restart Refract after changing it. |
 | `REFRACT_DATA_DIR` | Custom profile directory set at launch. Defaults to `%APPDATA%\Refract` on Windows or the `refract` profile on macOS and Linux. See the [native app guide](native/README.md) for legacy profiles. |
 
-Refract release packages contain no TeX distribution or replacement SyncTeX binary. See the [third-party review](docs/third-party-review.md) for the distribution boundary, third-party notices, and historical cleanup requirements.
+Refract release packages contain no TeX distribution or replacement SyncTeX binary. See the [third-party review](docs/third-party-review.md) for the distribution boundary and third-party notices.
 
 ## Building from Source
 
