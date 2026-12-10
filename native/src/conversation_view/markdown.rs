@@ -129,6 +129,20 @@ struct ReplyState {
     reparse_task: Option<Task<()>>,
 }
 
+impl Drop for ReplyState {
+    fn drop(&mut self) {
+        // An in-flight parse whose state is unmounted (pane collapsed,
+        // chat switched, row virtualized away) is cancelled with its
+        // task before `install_parse` can run; release its
+        // pending-parse count so the pane's scroll anchor is not
+        // blocked forever.
+        if self.parse_generation != 0 {
+            self.pending_parses
+                .set(self.pending_parses.get().saturating_sub(1));
+        }
+    }
+}
+
 // Cloning a part only bumps `Arc`s and `SharedString`s: inline paragraphs and
 // containers are shared, and formula images share their GPU texture. Frame
 // rendering iterates `&ReplyPart` instead of cloning the parts tree.
@@ -804,6 +818,13 @@ fn stable_block_boundary(text: &str) -> Option<usize> {
             // A list item after a blank line continues the same (loose)
             // list; committing before it would split one list into two.
             let next_is_list = spaces <= 3 && is_list_marker(line[spaces..].trim_end());
+            if indented && is_list {
+                // An indented continuation paragraph belongs to the
+                // list item above: restore the flag the blank line
+                // cleared so the next blank line still records this
+                // block as a list.
+                block_is_list = true;
+            }
             if !(indented && is_list) && !(next_is_quote && is_quote) && !(next_is_list && is_list)
             {
                 last = Some(split);
@@ -1695,6 +1716,13 @@ mod tests {
                 "Intro $a_eof^2$.\n\n> Quote $b_eof$.\n\n",
                 "Intro $a_eof^2$.\n\n> Quote $b_eof$.\n\n> More $c_eof$.",
             ],
+            // An indented continuation paragraph is still part of the
+            // list item: the block must stay marked as a list across it
+            // so the trailing blank line does not commit at EOF.
+            [
+                "Intro $a_eof^2$.\n\n- First $b_eof$\n\n  Continuation $c_eof$.\n\n",
+                "Intro $a_eof^2$.\n\n- First $b_eof$\n\n  Continuation $c_eof$.\n\n- Second $d_eof$",
+            ],
         ] {
             let mut base = "";
             let mut committed = CommittedReply::empty(0x27272a);
@@ -1751,6 +1779,26 @@ mod tests {
         state.parse_generation = 3;
         state.adopt_pending_parses(newer.clone());
         assert_eq!(newer.get(), 0);
+    }
+
+    #[test]
+    fn dropping_reply_state_with_a_parse_in_flight_releases_its_count() {
+        // Unmounting mid-parse cancels the task before `install_parse`
+        // can decrement; `Drop` must release the count itself or the
+        // pane's scroll anchor would wait forever.
+        let counter = Rc::new(Cell::new(1));
+        let mut state = ReplyState::new("First $x_drop^2$.".into(), 0x27272a);
+        state.pending_parses = counter.clone();
+        state.parse_generation = 7;
+        drop(state);
+        assert_eq!(counter.get(), 0);
+
+        // No parse in flight: drop leaves other states' counts alone.
+        let mut state = ReplyState::new("First $x_drop^2$.".into(), 0x27272a);
+        state.pending_parses = counter.clone();
+        counter.set(2);
+        drop(state);
+        assert_eq!(counter.get(), 2);
     }
 
     #[test]
