@@ -625,6 +625,8 @@ mod tests {
 
     #[gpui::test]
     fn keeps_version_and_file_disclosures_independent(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let project = create_project(profile.path(), "Paper").unwrap();
         let folder = profile.path().join(&project.id);

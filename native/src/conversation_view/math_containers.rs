@@ -266,6 +266,8 @@ mod tests {
 
     #[gpui::test]
     fn keeps_the_complete_list_number_on_one_line(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         struct ListItemPreview;
 
         impl Render for ListItemPreview {

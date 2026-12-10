@@ -151,6 +151,8 @@ mod tests {
 
     #[gpui::test]
     fn indents_selected_lines_and_preserves_direction_and_undo(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Indentation").unwrap();

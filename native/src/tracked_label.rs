@@ -95,6 +95,8 @@ mod tests {
 
     #[gpui::test]
     fn places_the_spacing_after_each_cluster(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         cx.add_empty_window().update(|window, _| {
             let shaped = window.text_system().shape_line(
                 "ABC".into(),

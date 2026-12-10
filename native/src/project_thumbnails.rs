@@ -750,6 +750,7 @@ mod tests {
 
     #[gpui::test]
     fn grid_thumbnail_stays_at_the_top_when_a_project_title_wraps(cx: &mut TestAppContext) {
+        // (The shared worker lock is taken in assert_grid_icon_alignment.)
         assert_grid_icon_alignment(cx, true);
     }
 
@@ -759,6 +760,8 @@ mod tests {
     }
 
     fn assert_grid_icon_alignment(cx: &mut TestAppContext, with_preview: bool) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let short = create_project(&projects, "Short title").unwrap();
@@ -892,6 +895,8 @@ mod tests {
 
     #[test]
     fn matching_pdf_metadata_short_circuits_before_reading_the_pdf() {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Fast path").unwrap();
@@ -936,6 +941,8 @@ mod tests {
 
     #[test]
     fn changed_pdf_invalidates_the_cached_thumbnail() {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use std::time::Duration;
 
         let profile = tempfile::tempdir().unwrap();
@@ -966,6 +973,8 @@ mod tests {
 
     #[test]
     fn legacy_cache_migrates_to_index_and_per_project_pngs() {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use std::time::Duration;
 
         let profile = tempfile::tempdir().unwrap();

@@ -900,6 +900,8 @@ mod tests {
     fn streaming_timer_reparses_the_pending_reply_at_interval_expiry(
         cx: &mut gpui::TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use gpui::{Context, Render};
 
         struct StreamingReplyView {

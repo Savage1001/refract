@@ -963,6 +963,8 @@ mod tests {
     fn keyboard_stop_recovers_the_draft_and_keeps_stop_visible_during_antigravity_permission(
         cx: &mut TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

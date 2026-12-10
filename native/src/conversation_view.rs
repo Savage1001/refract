@@ -2543,6 +2543,8 @@ mod tests {
 
     #[gpui::test]
     fn reopening_a_chat_keeps_its_unavailable_provider_and_blocks_sending(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -2630,6 +2632,8 @@ mod tests {
 
     #[gpui::test]
     fn opens_existing_chats_and_creates_and_renames_a_conversation(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

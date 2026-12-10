@@ -2008,6 +2008,15 @@ mod tests {
         );
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
 
+        // A genuinely settled recording can only exist STABLE_STAMP_AGE
+        // after the stamp's latest time, and any later edit's change
+        // time is at least that much newer. Recreate that separation
+        // before editing: a rapid edit can land in the same filesystem
+        // timestamp tick as the creation above (Windows FILE_BASIC_INFO
+        // times were measured quantized to ~0.5ms), leaving every stamp
+        // field unchanged despite the different bytes.
+        std::thread::sleep(STABLE_STAMP_AGE + Duration::from_millis(100));
+
         // Same-size in-place edit (same file identity) with the
         // last-write/modification time restored: only the change time
         // (Windows FILE_BASIC_INFO ChangeTime, Unix ctime) differs, so

@@ -73,6 +73,8 @@ mod tests {
 
     #[gpui::test]
     fn completes_commands_at_the_caret_with_keyboard_and_pointer(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

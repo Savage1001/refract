@@ -1044,6 +1044,8 @@ mod tests {
 
     #[gpui::test]
     fn settings_opens_at_its_centered_position_with_motion_enabled(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         cx.update(|app| {
             crate::initialize_app(app);
@@ -1068,6 +1070,8 @@ mod tests {
 
     #[gpui::test]
     fn settings_button_shows_restored_focus_only_for_keyboard_input(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         cx.update(|app| {
             crate::initialize_app(app);
@@ -1132,6 +1136,8 @@ mod tests {
 
     #[gpui::test]
     fn settings_keeps_sign_out_visible_during_antigravity_refresh(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         cx.update(crate::initialize_app);
         let mut library = None;
@@ -1158,6 +1164,8 @@ mod tests {
 
     #[gpui::test]
     fn settings_read_and_save_the_existing_update_track(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         UpdateTrack::Beta.save(profile.path()).unwrap();
         cx.update(|app| {
@@ -1323,6 +1331,8 @@ mod tests {
 
     #[gpui::test]
     fn ready_update_action_paints_the_primary_color(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         cx.update(|app| {
             crate::initialize_app(app);

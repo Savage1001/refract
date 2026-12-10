@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -40,6 +40,11 @@ const SCALE_MILLI: u64 = 1000;
 /// 1500 means the renderer returned 1.5x the destination size. Zero means
 /// no oversized render has been observed yet.
 static WINRT_DPI_SCALE_MILLI: AtomicU32 = AtomicU32::new(0);
+
+/// Bumped every time the cached document is forgotten. Render jobs carry
+/// the generation from dispatch time; a queued job whose generation has
+/// been superseded is answered without invoking WinRT.
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PDF_WORKER: OnceLock<Mutex<Option<mpsc::Sender<PdfJob>>>> = OnceLock::new();
 
 /// Identity of a retained PDF, by allocation rather than content: cloning
@@ -81,6 +86,7 @@ impl RetainedKey {
 /// alive for the document's lifetime.
 struct CachedDocument {
     key: RetainedKey,
+    generation: u64,
     document: PdfDocument,
     _stream: Option<InMemoryRandomAccessStream>,
 }
@@ -88,14 +94,30 @@ struct CachedDocument {
 enum PdfJob {
     PageSizes {
         key: RetainedKey,
+        generation: u64,
         reply: mpsc::Sender<io::Result<Vec<PageSize>>>,
     },
     Render {
         key: RetainedKey,
+        generation: u64,
+        /// Preview renders abort when superseded; thumbnail/asset
+        /// renders pass `false` so an unrelated preview forget cannot
+        /// cancel them (they render scoped instead; see
+        /// `with_cached_document`).
+        abort_if_superseded: bool,
         request: PageRequest,
         reply: mpsc::Sender<io::Result<RasterizedPage>>,
     },
     Forget {
+        generation: u64,
+    },
+    /// Test-only gate: signals `started`, then blocks the worker until
+    /// `release` yields, so a test can queue jobs behind a known-busy
+    /// worker instead of relying on how long a render takes.
+    #[cfg(test)]
+    Gate {
+        started: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
         reply: mpsc::Sender<()>,
     },
 }
@@ -104,6 +126,7 @@ pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::PageSizes {
         key: RetainedKey::from_retained(document),
+        generation: CACHE_GENERATION.load(Ordering::Acquire),
         reply,
     })?;
     result
@@ -115,9 +138,30 @@ pub(super) fn raster_retained_pdf(
     document: &RetainedPdf,
     request: PageRequest,
 ) -> io::Result<RasterizedPage> {
+    dispatch_render(document, request, true)
+}
+
+/// Like `raster_retained_pdf`, but a cache forget does not abort the
+/// render: a superseded job renders through a scoped document instead
+/// of replying `Interrupted`. For thumbnails and asset previews, whose
+/// lifecycle is independent of the preview pane's forgets.
+pub(super) fn raster_retained_pdf_uncancellable(
+    document: &RetainedPdf,
+    request: PageRequest,
+) -> io::Result<RasterizedPage> {
+    dispatch_render(document, request, false)
+}
+
+fn dispatch_render(
+    document: &RetainedPdf,
+    request: PageRequest,
+    abort_if_superseded: bool,
+) -> io::Result<RasterizedPage> {
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::Render {
         key: RetainedKey::from_retained(document),
+        generation: CACHE_GENERATION.load(Ordering::Acquire),
+        abort_if_superseded,
         request,
         reply,
     })?;
@@ -126,19 +170,25 @@ pub(super) fn raster_retained_pdf(
         .map_err(|_| io::Error::other("The Windows PDF worker stopped unexpectedly."))?
 }
 
-/// Drops the worker's cached open document (and the retained-PDF/stream
-/// references it holds) on the worker thread, so its file handles are
-/// released before this returns. A no-op when no worker has started yet:
-/// forgetting must not start the worker just to clear an empty cache.
-/// Callers on project close/hide/replace use this before releasing the
-/// retained PDF itself.
+/// Supersedes the worker's cached open document without blocking the
+/// caller: bump the cache generation so queued renders are skipped, and
+/// queue a fire-and-forget forget for the worker to drop the cached
+/// document (and the retained-PDF/stream references it holds) on its own
+/// thread. The cached document's `RetainedKey` keeps the retained PDF
+/// (for a file-backed document, its `PreviewFile` and temp file) alive
+/// until that drop runs, so callers may release their own reference
+/// immediately. A no-op send when no worker has started yet: forgetting
+/// must not start the worker just to clear an empty cache. Callers on
+/// project close/hide/replace use this before releasing the retained PDF
+/// itself.
 pub(super) fn forget_cached_documents() {
+    let generation = CACHE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(worker) = PDF_WORKER.get() {
-        forget_worker(worker);
+        forget_worker(worker, generation);
     }
 }
 
-fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>) {
+fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>, generation: u64) {
     let sender = {
         let Ok(guard) = worker.lock() else {
             return;
@@ -148,12 +198,10 @@ fn forget_worker(worker: &Mutex<Option<mpsc::Sender<PdfJob>>>) {
         };
         sender.clone()
     };
-    let (reply, result) = mpsc::channel();
-    // A dead worker dropped its cache while unwinding; the reply is moot.
-    if sender.send(PdfJob::Forget { reply }).is_err() {
-        return;
-    }
-    let _ = result.recv();
+    // Fire-and-forget: the caller (often the UI thread) must not wait
+    // behind renders queued ahead of this forget. A dead worker dropped
+    // its cache while unwinding, so a failed send is moot.
+    let _ = sender.send(PdfJob::Forget { generation });
 }
 
 fn ensure_pdf_worker_started() -> io::Result<mpsc::Sender<PdfJob>> {
@@ -196,7 +244,7 @@ fn spawn_pdf_worker() -> io::Result<mpsc::Sender<PdfJob>> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
         .name("refract-pdf-mta".into())
-        .spawn(move || pdf_worker_loop(receiver))
+        .spawn(move || pdf_worker_loop(receiver, &CACHE_GENERATION, &DOCUMENT_OPEN_COUNT))
         .map_err(io::Error::other)?;
     Ok(sender)
 }
@@ -204,7 +252,11 @@ fn spawn_pdf_worker() -> io::Result<mpsc::Sender<PdfJob>> {
 /// Owns the cached open document. Every `PdfDocument` is opened, used, and
 /// dropped on this one MTA thread, so no WinRT object crosses apartments
 /// and page renders reuse the open document until the retained PDF changes.
-fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
+fn pdf_worker_loop(
+    receiver: mpsc::Receiver<PdfJob>,
+    cache_generation: &AtomicU64,
+    open_count: &AtomicU64,
+) {
     let apartment = match Apartment::initialize() {
         Ok(apartment) => apartment,
         Err(error) => {
@@ -217,7 +269,10 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
                     PdfJob::Render { reply, .. } => {
                         let _ = reply.send(Err(io::Error::other(message)));
                     }
-                    PdfJob::Forget { reply } => {
+                    PdfJob::Forget { .. } => {}
+                    #[cfg(test)]
+                    PdfJob::Gate { started, reply, .. } => {
+                        let _ = started.send(());
                         let _ = reply.send(());
                     }
                 }
@@ -229,27 +284,75 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
     let mut cache: Option<CachedDocument> = None;
     while let Ok(job) = receiver.recv() {
         match job {
-            PdfJob::PageSizes { key, reply } => {
-                let _ = reply.send(with_cached_document(&mut cache, key, page_sizes));
+            PdfJob::PageSizes {
+                key,
+                generation,
+                reply,
+            } => {
+                let _ = reply.send(with_cached_document(
+                    &mut cache,
+                    key,
+                    generation,
+                    cache_generation,
+                    open_count,
+                    page_sizes,
+                ));
             }
             PdfJob::Render {
                 key,
+                generation,
+                abort_if_superseded,
                 request,
                 reply,
             } => {
-                let result = with_cached_document(&mut cache, key, |document| {
-                    render_document(document, request).map_err(|error| {
-                        io::Error::other(format!("Couldn’t render PDF page. {error}"))
-                    })
-                });
+                if abort_if_superseded && generation < cache_generation.load(Ordering::Acquire) {
+                    // Superseded while queued (a forget bumped the
+                    // generation after this job was dispatched): answer
+                    // without invoking WinRT or touching the cache.
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "superseded",
+                    )));
+                    continue;
+                }
+                let result = with_cached_document(
+                    &mut cache,
+                    key,
+                    generation,
+                    cache_generation,
+                    open_count,
+                    |document| {
+                        render_document(document, request).map_err(|error| {
+                            io::Error::other(format!("Couldn’t render PDF page. {error}"))
+                        })
+                    },
+                );
                 let _ = reply.send(result);
             }
-            PdfJob::Forget { reply } => {
-                // Dropping `cache` here releases the PdfDocument, its
-                // source stream, and the retained-PDF reference on the
-                // apartment thread that opened them.
-                cache = None;
+            #[cfg(test)]
+            PdfJob::Gate {
+                started,
+                release,
+                reply,
+            } => {
+                let _ = started.send(());
+                let _ = release.recv();
                 let _ = reply.send(());
+            }
+            PdfJob::Forget { generation } => {
+                // Clear only a document cached before this forget: a
+                // delayed Forget send can arrive after a render at the
+                // new generation already reopened the cache, and that
+                // newer document must survive. Dropping `cache` here
+                // releases the PdfDocument, its source stream, and the
+                // retained-PDF reference on the apartment thread that
+                // opened them.
+                if cache
+                    .as_ref()
+                    .is_some_and(|cached| cached.generation < generation)
+                {
+                    cache = None;
+                }
             }
         }
     }
@@ -260,33 +363,66 @@ fn pdf_worker_loop(receiver: mpsc::Receiver<PdfJob>) {
 fn with_cached_document<T>(
     cache: &mut Option<CachedDocument>,
     key: RetainedKey,
+    generation: u64,
+    cache_generation: &AtomicU64,
+    open_count: &AtomicU64,
     operation: impl FnOnce(&PdfDocument) -> io::Result<T>,
 ) -> io::Result<T> {
+    if generation < cache_generation.load(Ordering::Acquire) {
+        // Superseded while queued: open a scoped document for this job
+        // alone and leave the cache untouched, so a stale job cannot
+        // evict or replace the current document. (Abortable renders
+        // are answered `Interrupted` by the worker loop before
+        // reaching here; uncancellable renders and page-size reads
+        // still need their answer.)
+        let scoped = open_document(key, generation, open_count)?;
+        return operation(&scoped.document);
+    }
+    // A hit needs the same document at this job's generation: a
+    // same-key entry opened before the generation advanced is stale
+    // (the pending Forget would clear it anyway), so reopen at the
+    // job's generation and let the entry survive that Forget.
     if cache
         .as_ref()
-        .is_none_or(|cached| !cached.key.matches(&key))
+        .is_none_or(|cached| !cached.key.matches(&key) || cached.generation != generation)
     {
         // Drop the previous document before opening its replacement, so a
         // failed open never leaves the wrong document cached.
         *cache = None;
-        let opened = match key.retained() {
-            RetainedPdf::Bytes(bytes) => {
-                let (stream, document) = open_stream(&bytes).map_err(io::Error::other)?;
-                CachedDocument {
-                    key,
-                    document,
-                    _stream: Some(stream),
-                }
-            }
-            RetainedPdf::File(file) => CachedDocument {
-                key,
-                document: open_file(file.path())?,
-                _stream: None,
-            },
-        };
-        *cache = Some(opened);
+        *cache = Some(open_document(key, generation, open_count)?);
     }
     operation(&cache.as_ref().expect("cache was just populated").document)
+}
+
+/// Documents opened by the shared worker, incremented per open so
+/// tests can distinguish a cache hit from a reopen. A dedicated test
+/// worker passes its own counter instead (see
+/// `delayed_forget_keeps_the_entry_cached_at_its_generation`).
+static DOCUMENT_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn open_document(
+    key: RetainedKey,
+    generation: u64,
+    open_count: &AtomicU64,
+) -> io::Result<CachedDocument> {
+    open_count.fetch_add(1, Ordering::SeqCst);
+    match key.retained() {
+        RetainedPdf::Bytes(bytes) => {
+            let (stream, document) = open_stream(&bytes).map_err(io::Error::other)?;
+            Ok(CachedDocument {
+                key,
+                generation,
+                document,
+                _stream: Some(stream),
+            })
+        }
+        RetainedPdf::File(file) => Ok(CachedDocument {
+            key,
+            generation,
+            document: open_file(file.path())?,
+            _stream: None,
+        }),
+    }
 }
 
 fn page_sizes(pdf: &PdfDocument) -> io::Result<Vec<PageSize>> {
@@ -540,13 +676,17 @@ struct Apartment;
 
 #[cfg(test)]
 fn with_mta<T: Send>(operation: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
-    // Anchor the worker's MTA apartment for the process lifetime first
-    // (the Forget handshake proves it initialised). Without an anchor, a
-    // short-lived test thread that initialises and tears down its own
-    // apartment can be the last MTA thread out, and a later WinRT
-    // activation on the worker thread crashes in the runtime.
+    // Anchor the worker's MTA apartment for the process lifetime first.
+    // The forget is fire-and-forget, so acknowledge it with a blocking
+    // read queued behind it: its reply proves the worker initialized its
+    // apartment and processed the forget before this thread enters WinRT.
+    // The empty document simply fails to open; the reply is irrelevant.
+    // Without an anchor, a short-lived test thread that initialises and
+    // tears down its own apartment can be the last MTA thread out, and a
+    // later WinRT activation on the worker thread crashes in the runtime.
     if ensure_pdf_worker_started().is_ok() {
         forget_cached_documents();
+        let _ = read_page_sizes(&RetainedPdf::Bytes(Arc::new(Vec::new())));
     }
     match Apartment::initialize() {
         Ok(apartment) => {
@@ -596,6 +736,13 @@ mod tests {
     use super::super::{raster_pdf_bytes, render_asset_page};
     use super::*;
     use std::sync::Arc;
+
+    /// The shared worker test lock (see `pdf_view::pdf_worker_test_lock`):
+    /// every test submitting jobs to this worker takes it, so a forget
+    /// or an open in one cannot race another's assertions.
+    fn forget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        super::super::pdf_worker_test_lock()
+    }
 
     /// A BMP stream whose actual dimensions are `numerator/denominator`
     /// times the requested ones, as a WinRT render on a scaled display
@@ -653,6 +800,7 @@ mod tests {
 
     #[test]
     fn retries_an_oversized_winrt_bitmap_without_opening_a_window() {
+        let _guard = forget_test_lock();
         let width = 1388;
         let height = 1797;
         // Isolated scale cache: the retry under test must start uncached.
@@ -676,6 +824,7 @@ mod tests {
 
     #[test]
     fn caches_the_observed_winrt_dpi_scale_for_the_next_page() {
+        let _guard = forget_test_lock();
         let width = 1388;
         let height = 1797;
         let scale = AtomicU32::new(0);
@@ -708,6 +857,7 @@ mod tests {
 
     #[test]
     fn retries_with_target_times_requested_over_actual_after_prescaling() {
+        let _guard = forget_test_lock();
         // Cached 1.5x pre-scales the first attempt to 800x600, but the
         // display now renders at 2x, so that attempt still overshoots its
         // 1200x900 target. The retry must scale by target*requested/actual
@@ -724,6 +874,7 @@ mod tests {
 
     #[test]
     fn tracks_winrt_dpi_scale_across_monitor_transitions_and_exact_target() {
+        let _guard = forget_test_lock();
         let scale = AtomicU32::new(0);
         let phases = with_mta(|| {
             let mut all = Vec::new();
@@ -777,9 +928,10 @@ mod tests {
 
     #[test]
     fn forget_cached_documents_clears_the_worker_cache() {
+        let _guard = forget_test_lock();
         // Idle state (no worker ever started for this state): forgetting
         // is a no-op and must not block, spawn, or panic.
-        forget_worker(&Mutex::new(None));
+        forget_worker(&Mutex::new(None), CACHE_GENERATION.load(Ordering::Acquire));
         forget_cached_documents();
 
         let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
@@ -813,7 +965,192 @@ mod tests {
     }
 
     #[test]
+    fn forget_does_not_block_and_supersedes_queued_renders() {
+        let _guard = forget_test_lock();
+        use std::time::Duration;
+
+        let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
+        let objects: [String; _] = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << >> /Contents 5 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let pdf = Arc::new(crate::pdf_test_fixture::document(&objects));
+        let retained = RetainedPdf::Bytes(pdf);
+        // Sync with the worker: this blocking read sits behind any earlier
+        // forget, so its reply proves the cache clear has been processed
+        // and the worker is idle.
+        read_page_sizes(&retained).unwrap();
+        forget_cached_documents();
+        read_page_sizes(&retained).unwrap();
+
+        // Gate the worker: it signals `started`, then blocks until
+        // released, so a job queued behind it cannot start and this test
+        // controls the ordering without relying on render durations.
+        let (gate_started_out, gate_started) = mpsc::channel();
+        let (gate_release_out, gate_release) = mpsc::channel();
+        let (gate_reply_out, gate_reply) = mpsc::channel();
+        dispatch(PdfJob::Gate {
+            started: gate_started_out,
+            release: gate_release,
+            reply: gate_reply_out,
+        })
+        .unwrap();
+        gate_started.recv().unwrap();
+
+        // Queue renders dispatched at the current generation behind the
+        // gate; they cannot be dequeued until the gate opens. The
+        // abortable one is a preview render; the uncancellable one
+        // stands in for a thumbnail/asset render.
+        let generation = CACHE_GENERATION.load(Ordering::Acquire);
+        let (stale_reply, stale_result) = mpsc::channel();
+        dispatch(PdfJob::Render {
+            key: RetainedKey::from_retained(&retained),
+            generation,
+            abort_if_superseded: true,
+            request: PageRequest::project_file(1),
+            reply: stale_reply,
+        })
+        .unwrap();
+        let (shared_reply, shared_result) = mpsc::channel();
+        dispatch(PdfJob::Render {
+            key: RetainedKey::from_retained(&retained),
+            generation,
+            abort_if_superseded: false,
+            request: PageRequest::project_file(1),
+            reply: shared_reply,
+        })
+        .unwrap();
+
+        // Forgetting must complete while the worker is still gated; run
+        // it on its own thread and use a timeout only to detect a
+        // blocking forget (the gated worker would hold one forever).
+        let (forgot_out, forgot) = mpsc::channel();
+        thread::spawn(move || {
+            forget_cached_documents();
+            let _ = forgot_out.send(());
+        });
+        forgot
+            .recv_timeout(Duration::from_secs(10))
+            .expect("forget_cached_documents blocked behind the gated PDF worker");
+        // The worker is still gated, so the queued render is still
+        // unanswered; a blocking forget could not have returned yet.
+        assert!(
+            matches!(stale_result.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "forget_cached_documents waited for the queued render"
+        );
+
+        // Open the gate: the gated job completes normally, then the
+        // queued render is seen as superseded.
+        gate_release_out.send(()).unwrap();
+        gate_reply.recv().unwrap();
+        // The queued render was superseded by the forget and skipped
+        // without invoking WinRT.
+        let stale = match stale_result.recv().unwrap() {
+            Ok(_) => panic!("superseded render unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert_eq!(stale.kind(), io::ErrorKind::Interrupted);
+        assert!(stale.to_string().contains("superseded"), "{stale}");
+        // The uncancellable render queued at the same generation is
+        // not aborted by the forget: it renders scoped and succeeds.
+        let shared = shared_result.recv().unwrap().unwrap();
+        assert_eq!(shared.current, 1);
+
+        // A fresh render after the forget reopens the cleared cache.
+        let frame = raster_retained_pdf(&retained, PageRequest::project_file(1)).unwrap();
+        assert_eq!(frame.current, 1);
+        forget_cached_documents();
+    }
+
+    #[test]
+    fn delayed_forget_keeps_the_entry_cached_at_its_generation() {
+        let _guard = forget_test_lock();
+        let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
+        let objects: [String; _] = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << >> /Contents 5 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let retained = RetainedPdf::Bytes(Arc::new(crate::pdf_test_fixture::document(&objects)));
+
+        // Run against a dedicated worker with its own generation and
+        // open counter: jobs other tests submit to the shared worker
+        // (including work deferred past a gpui test's lock release,
+        // during harness teardown) cannot bump this generation, evict
+        // this entry, or increment this counter mid-assertion.
+        let generation = AtomicU64::new(7);
+        let opens = AtomicU64::new(0);
+        // Scoped thread: the channel is created inside the closure so
+        // the sender drops when it returns (including on assertion
+        // panic), closing the channel so the worker exits and the
+        // scope joins it before the borrowed atomics go away. Nothing
+        // is leaked.
+        thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let generation_ref = &generation;
+            let opens_ref = &opens;
+            scope.spawn(move || pdf_worker_loop(receiver, generation_ref, opens_ref));
+            let key = || RetainedKey::from_retained(&retained);
+            let page_sizes_at = |generation: u64| {
+                let (reply, result) = mpsc::channel();
+                sender
+                    .send(PdfJob::PageSizes {
+                        key: key(),
+                        generation,
+                        reply,
+                    })
+                    .unwrap();
+                result.recv().unwrap().unwrap()
+            };
+
+            // Cache the document at generation 7.
+            assert_eq!(page_sizes_at(7).len(), 2);
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+            // Advance the dedicated generation without delivering its
+            // Forget yet (the bump/send race in forget_cached_documents),
+            // then run a same-key render at the new generation. It must
+            // not reuse the older-generation entry; it reopens at 8.
+            generation.store(8, Ordering::SeqCst);
+            let (reply, result) = mpsc::channel();
+            sender
+                .send(PdfJob::Render {
+                    key: key(),
+                    generation: 8,
+                    abort_if_superseded: true,
+                    request: PageRequest::project_file(0),
+                    reply,
+                })
+                .unwrap();
+            let frame = result.recv().unwrap().unwrap();
+            assert_eq!(frame.current, 0);
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                2,
+                "same-key job reused the older-generation cache entry"
+            );
+
+            // Deliver the delayed Forget for generation 8 and sync behind
+            // it with a blocking read: the entry cached at 8 survives, so
+            // the read is a hit and opens nothing.
+            sender.send(PdfJob::Forget { generation: 8 }).unwrap();
+            assert_eq!(page_sizes_at(8).len(), 2);
+            assert_eq!(
+                opens.load(Ordering::SeqCst),
+                2,
+                "delayed Forget cleared the current-generation entry"
+            );
+        });
+    }
+
+    #[test]
     fn renders_and_fits_a_page_without_opening_a_window() {
+        let _guard = forget_test_lock();
         let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
         let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),

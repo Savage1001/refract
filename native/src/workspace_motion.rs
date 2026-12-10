@@ -582,6 +582,8 @@ mod tests {
     fn sidebar_reverses_in_place_and_settles_when_motion_is_disabled(
         cx: &mut gpui::TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use crate::{Library, Root, initialize_app};
         use gpui::{AppContext, Modifiers, px};
 
@@ -634,6 +636,8 @@ mod tests {
     fn switching_preview_keeps_workspace_opaque_and_preserves_editor_focus(
         cx: &mut gpui::TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use crate::{Library, Root, initialize_app};
         use gpui::{AppContext, Focusable, Modifiers};
 

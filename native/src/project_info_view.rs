@@ -475,6 +475,8 @@ mod tests {
 
     #[gpui::test]
     fn project_info_applies_saved_engine_and_draft_mode_to_the_next_build(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

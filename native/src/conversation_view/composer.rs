@@ -545,6 +545,8 @@ mod tests {
 
     #[gpui::test]
     fn pastes_and_removes_a_screenshot_without_losing_draft_text(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

@@ -429,6 +429,8 @@ mod tests {
 
     #[gpui::test]
     fn filters_logs_and_jumps_to_the_reported_source_line(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

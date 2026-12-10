@@ -1899,6 +1899,8 @@ mod tests {
 
     #[gpui::test]
     fn project_folders_slide_when_switching_library_views(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let member = create_project(
@@ -2117,6 +2119,8 @@ mod tests {
 
     #[gpui::test]
     fn dragging_expanded_folder_moves_card_and_marks_saved_order(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let member = create_project(&projects, "Folder member").unwrap();
@@ -2332,6 +2336,8 @@ mod tests {
 
     #[gpui::test]
     fn project_folder_and_project_stay_aligned_during_collapse(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let member = create_project(&projects, "Paper in a folder").unwrap();
@@ -2410,6 +2416,8 @@ mod tests {
 
     #[gpui::test]
     fn project_folder_disclosure_animates_list_and_grid(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let member = create_project(&projects, "Paper in a folder").unwrap();
@@ -2578,6 +2586,8 @@ mod tests {
 
     #[gpui::test]
     fn project_menu_moves_project_out_of_nested_folder(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -2622,6 +2632,8 @@ mod tests {
 
     #[gpui::test]
     fn project_drag_tracks_the_cursor_and_lands_in_a_folder(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Draft").unwrap();
@@ -2785,6 +2797,8 @@ mod tests {
 
     #[gpui::test]
     fn project_hover_reverses_a_closing_folder(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let moving = create_project(&projects, "Draft").unwrap();
@@ -2848,6 +2862,8 @@ mod tests {
     fn grid_project_drop_stays_in_the_previewed_folder_after_the_source_shrinks(
         cx: &mut TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let moving = create_project(&projects, "Draft").unwrap();
@@ -2917,6 +2933,8 @@ mod tests {
 
     #[gpui::test]
     fn project_folders_group_multiple_projects_without_moving_their_files(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let first = create_project(&projects, "First").unwrap();

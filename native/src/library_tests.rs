@@ -24,6 +24,8 @@ fn restores_the_window_state_saved_at_exit() {
 
 #[gpui::test]
 fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     cx.update(initialize_app);
@@ -157,6 +159,8 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 
 #[gpui::test]
 fn project_dates_align_with_the_created_header_in_list_view(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let top_level = "b3b9ffb5-13c0-4d22-b427-545203476841";
@@ -217,6 +221,8 @@ fn project_dates_align_with_the_created_header_in_list_view(cx: &mut TestAppCont
 
 #[gpui::test]
 fn library_exposes_search_and_project_actions_to_accesskit(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     cx.update(initialize_app);
@@ -252,6 +258,8 @@ fn library_exposes_search_and_project_actions_to_accesskit(cx: &mut TestAppConte
 
 #[gpui::test]
 fn closing_waits_for_project_writes(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let marker = profile.path().join("write-completed");
@@ -300,6 +308,8 @@ fn closing_waits_for_project_writes(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn source_can_be_selected_and_copied_during_a_project_write(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let project = refract_native::create_project(&projects, "Paper").unwrap();
@@ -352,6 +362,8 @@ fn source_can_be_selected_and_copied_during_a_project_write(cx: &mut TestAppCont
 
 #[gpui::test]
 fn first_file_tab_starts_at_the_source_pane_left_edge(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let project = refract_native::create_project(&projects, "File tabs").unwrap();
@@ -380,6 +392,8 @@ fn first_file_tab_starts_at_the_source_pane_left_edge(cx: &mut TestAppContext) {
 fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
     cx: &mut TestAppContext,
 ) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     use gpui::{EntityInputHandler, MouseMoveEvent, ScrollDelta, ScrollEvent, point};
     use gpui_component::input::RopeExt;
 
@@ -495,6 +509,8 @@ fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
 
 #[gpui::test]
 fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let projects = tempfile::tempdir().unwrap();
     let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
     let folder = projects.path().join(id);
@@ -583,6 +599,8 @@ fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
@@ -941,6 +959,8 @@ fn pane_fixture_compile(
 /// notifications; the expensive subtrees must not.
 #[gpui::test]
 fn pane_notifications_skip_sibling_renders(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let project = refract_native::create_project(&projects, "Paper").unwrap();
@@ -1075,6 +1095,8 @@ fn pane_notifications_skip_sibling_renders(cx: &mut TestAppContext) {
 /// conversation keep painting the previous theme at the same bounds.
 #[gpui::test]
 fn cached_panes_rerender_on_theme_toggle(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     let project = refract_native::create_project(&projects, "Paper").unwrap();
