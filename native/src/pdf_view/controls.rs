@@ -815,6 +815,8 @@ mod tests {
 
     #[gpui::test]
     fn page_entry_validates_and_restores_keyboard_focus(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

@@ -1949,6 +1949,8 @@ mod tests {
     fn searches_providers_and_selects_antigravity_only_when_a_model_is_chosen(
         cx: &mut gpui::TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use super::super::{AssistantConnection, AssistantPreferences, Model};
         use crate::{Root, initialize_app};
         use gpui::{KeyUpEvent, Keystroke, Modifiers, VisualTestContext};

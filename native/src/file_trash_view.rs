@@ -596,6 +596,8 @@ mod tests {
 
     #[gpui::test]
     fn deletes_a_folder_from_the_tree_and_restores_it_from_deleted_files(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

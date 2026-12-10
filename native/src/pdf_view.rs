@@ -1422,6 +1422,23 @@ use portable_pdf::{
     read_document_metadata,
 };
 
+/// Serializes every in-process test that submits jobs to the Windows
+/// PDF worker (its cache generation, cached document, and — in
+/// `windows_pdf` tests — open count are process-global, so parallel
+/// `cargo test` runs would otherwise supersede each other's renders).
+/// Nextest's process-per-test isolation makes this uncontended there.
+/// Every test that renders through the worker takes this lock;
+/// background executor threads submitting renders never do.
+#[cfg(all(test, windows))]
+pub(super) static PDF_WORKER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(test, windows))]
+pub(super) fn pdf_worker_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    PDF_WORKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Drop the active backend's cached PDF parse (project-close lifecycle;
 /// hide/replace call the backend function directly).
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -1552,6 +1569,8 @@ mod tests {
 
     #[gpui::test]
     fn sidebar_slide_resizes_the_pdf_using_its_cached_bitmap(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
         use crate::workspace_motion::LAYOUT_DURATION;
 
         let profile = tempfile::tempdir().unwrap();
@@ -1616,6 +1635,8 @@ mod tests {
 
     #[gpui::test]
     fn failed_recompile_keeps_the_previous_pdf_interactive(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Retained preview").unwrap();
@@ -1774,6 +1795,8 @@ mod tests {
 
     #[gpui::test]
     fn cold_double_click_and_drag_attach_when_text_lands(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Cold text preview").unwrap();
@@ -2012,6 +2035,8 @@ mod tests {
 
     #[gpui::test]
     fn interrupted_render_is_dropped_without_recording_a_failure(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let cx = cx.add_empty_window();
         cx.update(|window, _| {
             let mut view = PdfViewport {
@@ -2049,6 +2074,8 @@ mod tests {
     fn page_navigation_centers_source_jumps_and_releases_offscreen_bitmaps(
         cx: &mut TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let cx = cx.add_empty_window();
         cx.update(|window, _| {
             let mut view = PdfViewport {

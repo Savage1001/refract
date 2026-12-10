@@ -994,6 +994,8 @@ mod tests {
 
     #[gpui::test]
     fn navigates_and_replaces_without_leaving_the_find_field(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

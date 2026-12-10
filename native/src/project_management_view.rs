@@ -708,6 +708,8 @@ mod tests {
 
     #[gpui::test]
     fn outlines_the_project_actions_button_only_while_hovered(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         create_project(&projects, "Paper").unwrap();
@@ -744,6 +746,8 @@ mod tests {
 
     #[gpui::test]
     fn opens_the_project_menu_above_the_button_at_the_bottom_edge(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         create_project(&projects, "Paper").unwrap();
@@ -773,6 +777,8 @@ mod tests {
 
     #[gpui::test]
     fn dismisses_the_project_menu_when_its_button_scrolls_out_of_view(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         for index in 0..20 {
@@ -809,6 +815,8 @@ mod tests {
 
     #[gpui::test]
     fn moves_a_project_to_deleted_projects_and_restores_it_by_keyboard(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let original = create_project(&projects, "Paper").unwrap();
@@ -862,6 +870,8 @@ mod tests {
 
     #[gpui::test]
     fn opens_the_project_copy_after_confirmation_and_keeps_the_original(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let original = create_project(&projects, "Paper").unwrap();
@@ -921,6 +931,8 @@ mod tests {
 
     #[gpui::test]
     fn renames_the_project_from_its_library_menu(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let original = create_project(&projects, "Paper").unwrap();
@@ -1012,6 +1024,8 @@ mod tests {
 
     #[gpui::test]
     fn creates_once_and_renames_from_the_workspace_keyboard(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         cx.update(initialize_app);

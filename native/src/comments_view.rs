@@ -680,6 +680,8 @@ mod tests {
 
     #[gpui::test]
     fn authors_a_comment_from_the_source_selection_and_updates_its_thread(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let projects = tempfile::tempdir().unwrap();
         let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
         let folder = projects.path().join(id);

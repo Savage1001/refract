@@ -75,6 +75,8 @@ mod tests {
 
     #[gpui::test]
     fn uses_the_refract_source_colors_in_light_and_dark_modes(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         cx.update(|app| {
             crate::initialize_app(app);
             let source = "\\textbf{a} $x$ % comment";

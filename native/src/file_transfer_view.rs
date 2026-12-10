@@ -207,6 +207,8 @@ mod tests {
 
     #[gpui::test]
     fn downloads_binary_files_and_exports_the_zip_through_the_save_picker(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

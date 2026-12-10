@@ -294,6 +294,8 @@ mod tests {
     fn selects_an_archive_root_and_keeps_canceled_projects_out_of_the_library(
         cx: &mut TestAppContext,
     ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let path = profile.path().join("papers.zip");

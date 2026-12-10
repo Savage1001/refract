@@ -457,6 +457,8 @@ mod tests {
 
     #[gpui::test]
     fn searches_saved_files_and_selects_the_match_in_a_new_tab(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

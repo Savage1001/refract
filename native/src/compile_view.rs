@@ -642,6 +642,8 @@ mod tests {
 
     #[gpui::test]
     fn recompiles_saved_changes_and_downloads_the_latest_pdf(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -711,6 +713,8 @@ mod tests {
 
     #[gpui::test]
     fn compile_button_stops_a_running_build(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();

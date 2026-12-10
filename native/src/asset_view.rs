@@ -248,6 +248,8 @@ mod tests {
 
     #[gpui::test]
     fn previews_assets_in_file_tabs_and_restores_the_text_editor(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Assets").unwrap();

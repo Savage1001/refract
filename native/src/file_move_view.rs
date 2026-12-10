@@ -1772,6 +1772,8 @@ mod tests {
 
     #[gpui::test]
     fn moving_a_file_remaps_a_comment_tab_opened_during_the_move(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         use gpui::EntityInputHandler as _;
         use refract_native::comments::{CommentSelection, CommentUpdate, update_comments};
 
@@ -1851,6 +1853,8 @@ mod tests {
 
     #[gpui::test]
     fn dragging_file_tree_entries_moves_them_between_folders_and_root(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -1976,6 +1980,8 @@ mod tests {
 
     #[gpui::test]
     fn dragging_folder_edges_reorders_siblings_and_saves_order(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -2040,6 +2046,8 @@ mod tests {
 
     #[gpui::test]
     fn file_drag_rearms_after_scroll_and_tree_change(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -2153,6 +2161,8 @@ mod tests {
 
     #[gpui::test]
     fn tree_name_cache_follows_set_tree_and_in_place_reorder(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -2232,6 +2242,8 @@ mod tests {
 
     #[gpui::test]
     fn tree_context_menu_restores_focus_and_dispatches_actions(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -2378,6 +2390,8 @@ mod tests {
 
     #[gpui::test]
     fn renames_and_moves_open_files_without_losing_editor_state(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let mut project = create_project(&projects, "Paper").unwrap();

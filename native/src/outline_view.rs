@@ -1039,6 +1039,8 @@ mod tests {
 
     #[gpui::test]
     fn outline_renders_math_and_follows_new_headings(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -1110,6 +1112,8 @@ mod tests {
 
     #[gpui::test]
     fn outline_math_rerenders_in_the_active_theme_after_a_theme_switch(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
@@ -1244,6 +1248,8 @@ mod tests {
 
     #[gpui::test]
     fn outline_divider_resizes_and_remembers_its_height(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
