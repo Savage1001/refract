@@ -218,3 +218,28 @@ fn window_close_discards_untouched_drafts_and_keeps_edited_ones(cx: &mut TestApp
     let saved = refract_native::read_source(&projects, &catalog[0], "main.tex").unwrap();
     assert!(saved.contains("% kept on window close"));
 }
+
+#[gpui::test]
+fn a_stale_library_read_keeps_the_new_name_of_a_published_draft(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let (tabs, cx) = mount(cx, &projects);
+    let published = refract_native::create_project(&projects, "Starter").unwrap();
+    let renamed = refract_native::rename_project(&projects, &published, "Saved draft").unwrap();
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.home.update(cx, |home, cx| {
+                home.record_published_project(published.clone(), window, cx);
+            });
+            tabs.update_project(renamed, cx);
+            tabs.home.update(cx, |home, cx| {
+                home.set_projects(Ok(vec![published]), window, cx);
+                let projects = home.projects.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(projects.len(), 1);
+                assert_eq!(projects[0].name, "Saved draft");
+            });
+        });
+    });
+}

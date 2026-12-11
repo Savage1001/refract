@@ -135,6 +135,12 @@ impl EditorFind {
         self.reset_selection(cx);
     }
 
+    pub(super) fn focus_query(&self, window: &mut Window, cx: &mut App) {
+        if self.visible {
+            self.query.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Library>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
         let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));

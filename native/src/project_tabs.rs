@@ -147,6 +147,7 @@ impl ProjectTabs {
         if !self.can_create_project_tab(cx) || window.has_active_dialog(cx) {
             return;
         }
+        let originating_tab = self.active.clone();
         let projects_dir = self.projects_dir.clone();
         let create = cx
             .background_executor()
@@ -158,7 +159,9 @@ impl ProjectTabs {
                 match result {
                     Ok(project) => {
                         let id = project.id.clone();
-                        let reveal = tabs.can_switch() && !window.has_active_dialog(cx);
+                        let reveal = tabs.active == originating_tab
+                            && tabs.can_switch()
+                            && !window.has_active_dialog(cx);
                         tabs.attach_project(project, true, reveal, window, cx);
                         if let Some(exit) = &mut tabs.exit {
                             exit.remaining.push_back(id);
@@ -212,6 +215,7 @@ impl ProjectTabs {
         if id.is_some() && index.is_none() {
             return;
         }
+        let keyboard_focus = self.active_view().read(cx).keyboard_focus;
         let changed = self.active != id;
         if changed {
             self.active_view()
@@ -226,8 +230,10 @@ impl ProjectTabs {
         };
         window.focus(focus, cx);
         if changed {
-            self.active_view()
-                .update(cx, |view, cx| view.set_tab_active(true, window, cx));
+            self.active_view().update(cx, |view, cx| {
+                view.keyboard_focus = keyboard_focus;
+                view.set_tab_active(true, window, cx);
+            });
         }
         cx.notify();
     }
@@ -331,6 +337,13 @@ impl ProjectTabs {
             if let Some(Ok(projects)) = &mut home.projects
                 && let Some(existing) = projects.iter_mut().find(|item| item.id == project.id)
             {
+                if home.catalog_promotions.contains_key(&project.id)
+                    || home.project_library_task.is_some()
+                    || home.project_rename_task.is_some()
+                {
+                    home.catalog_promotions
+                        .insert(project.id.clone(), project.clone());
+                }
                 *existing = project;
                 home.catalog.projects_revision += 1;
                 cx.notify();
@@ -450,15 +463,7 @@ impl ProjectTabs {
                         });
                         tabs.update_project(project.clone(), cx);
                         tabs.home.update(cx, |home, cx| {
-                            if let Some(Ok(projects)) = &home.projects
-                                && !projects.iter().any(|item| item.id == project.id)
-                            {
-                                let mut projects = projects.clone();
-                                projects.push(project.clone());
-                                home.set_projects(Ok(projects), window, cx);
-                                home.catalog_promotions.insert(project.id.clone(), project);
-                                cx.notify();
-                            }
+                            home.record_published_project(project, window, cx);
                         });
                         if tabs.exit.is_none() {
                             tabs.remove_project_tab(index, window, cx);
@@ -603,6 +608,7 @@ impl Library {
         }
         if active {
             self.request_pdf_frame(window, cx);
+            self.editor_find.focus_query(window, cx);
             self.apply_pending_source_target(window, cx);
         } else {
             self.divider_drag = None;

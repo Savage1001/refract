@@ -184,7 +184,10 @@ fn is_untouched(folder: &Path, project: &Project, original: &[u8]) -> bool {
                     found_source
                 }
                 Some(".refract.json" | ".refract-lock") => info.is_file(),
-                Some(".refract-versions" | ".refract-build") => info.is_dir(),
+                Some(".refract-build") => info.is_dir(),
+                Some(".refract-versions") if info.is_dir() => {
+                    crate::versions::has_only_starter_history(folder, DEFAULT_SOURCE)?
+                }
                 Some(".refract-chat.json") => empty_json(folder, &path, empty_chat)?,
                 Some(".refract-comments.json") => empty_json(folder, &path, empty_array)?,
                 Some(".refract-chats") if info.is_dir() => {
@@ -292,17 +295,11 @@ mod tests {
             DEFAULT_SOURCE
         );
         assert!(list_projects(root.path()).unwrap().is_empty());
-        for directory in [
-            ".refract-build",
-            ".refract-versions",
-            ".refract-chats",
-            ".refract-native-drafts",
-        ] {
+        for directory in [".refract-build", ".refract-chats", ".refract-native-drafts"] {
             fs::create_dir(folder.join(directory)).unwrap();
         }
         for (file, contents) in [
             (".refract-build/main.pdf", "output"),
-            (".refract-versions/snapshot.zip", "snapshot"),
             (".refract-lock", ""),
             (".refract-comments.json", "[]"),
             (".refract-chat.json", r#"{"sessionId":null,"messages":[]}"#),
@@ -317,6 +314,7 @@ mod tests {
         ] {
             fs::write(folder.join(file), contents).unwrap();
         }
+        crate::versions::snapshot_project(root.path(), &project).unwrap();
         assert!(
             finalize_tab_project(root.path(), &project)
                 .unwrap()
@@ -324,6 +322,28 @@ mod tests {
         );
         assert!(!folder.exists());
         assert!(list_deleted_projects(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn closing_a_reverted_draft_keeps_its_edited_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_tab_project(root.path()).unwrap();
+        let source = root.path().join(&project.id).join("main.tex");
+        crate::versions::snapshot_project(root.path(), &project).unwrap();
+        fs::write(&source, "previous edit").unwrap();
+        let edited = crate::versions::snapshot_project(root.path(), &project).unwrap();
+        fs::write(&source, DEFAULT_SOURCE).unwrap();
+        crate::versions::snapshot_project(root.path(), &project).unwrap();
+
+        let saved = finalize_tab_project(root.path(), &project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(list_projects(root.path()).unwrap()[0].id, saved.id);
+        crate::versions::restore_version_file(root.path(), &saved, &edited.id, "main.tex").unwrap();
+        assert_eq!(
+            read_source(root.path(), &saved, "main.tex").unwrap(),
+            "previous edit"
+        );
     }
 
     #[test]

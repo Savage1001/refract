@@ -132,7 +132,10 @@ fn project_tabs_keep_editors_and_background_saves_isolated(cx: &mut TestAppConte
         "ctrl-f"
     });
     cx.update(|_, app| assert!(reopened.read(app).editor_find.visible));
+    click(cx, "project-tabs-home");
+    click(cx, FIRST_TAB);
     cx.simulate_keystrokes("escape");
+    cx.update(|_, app| assert!(!reopened.read(app).editor_find.visible));
     click(cx, "project-tabs-home");
     click(cx, FIRST_ROW);
     cx.update(|_, app| assert_eq!(tabs.read(app).projects.len(), 2));
@@ -256,6 +259,31 @@ fn background_tab_close_keeps_the_active_editor_interactive(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn keyboard_open_keeps_the_project_name_focus_indicator(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        let focus = tabs.read(app).home.read(app).project_focus[FIRST]
+            .open
+            .clone();
+        window.focus(&focus, app);
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    let project = active_view(cx, &tabs, FIRST);
+    cx.update(|window, app| {
+        let project = project.read(app);
+        assert!(project.keyboard_focus);
+        assert!(project.project_name_focus.is_focused(window));
+    });
+}
+
+#[gpui::test]
 fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
@@ -295,11 +323,27 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
     assert!(wide[0] < wide[1], "tab widths should follow their labels");
     cx.update(|_, app| assert_eq!(tabs.read(app).scroll.max_offset().x, px(0.)));
 
+    // A keyboard-focused close button can belong to an inactive tab.
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        assert_ne!(tabs.active.as_deref(), Some(last.as_str()));
+        let close = tabs.projects.last().unwrap().close_focus.clone();
+        window.focus(&close, app);
+    });
+    cx.refresh().unwrap();
     cx.simulate_resize(size(px(540.), px(900.)));
     cx.run_until_parked();
     cx.refresh().unwrap();
     assert_eq!(widths(cx), wide, "overflow must not shrink project tabs");
-    cx.update(|_, app| assert!(tabs.read(app).scroll.max_offset().x > px(0.)));
+    cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        assert!(scroll.max_offset().x > px(0.));
+        let focused_tab = scroll.bounds_for_item(count - 1).unwrap();
+        assert!(
+            focused_tab.right() + scroll.offset().x <= scroll.bounds().right() + px(1.),
+            "resizing should keep the focused close button visible"
+        );
+    });
     let home = cx.debug_bounds("project-tabs-home").unwrap();
     let add = cx.debug_bounds("project-tabs-open").unwrap();
 

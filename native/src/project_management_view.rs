@@ -28,6 +28,15 @@ pub(super) struct ProjectFocus {
     actions: FocusHandle,
 }
 
+impl ProjectFocus {
+    fn new(cx: &gpui::App) -> Self {
+        Self {
+            open: cx.focus_handle().tab_stop(true).tab_index(2),
+            actions: cx.focus_handle().tab_stop(true).tab_index(2),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ProjectAction {
     Duplicate,
@@ -105,29 +114,53 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         if let Ok(projects) = &mut projects {
-            self.catalog_promotions
-                .retain(|id, _| !projects.iter().any(|project| &project.id == id));
-            projects.extend(self.catalog_promotions.values().cloned());
+            // A catalog read may have started before a different tab published or renamed its project.
+            let mut promotions = std::mem::take(&mut self.catalog_promotions);
             for project in projects.iter_mut() {
+                if let Some(promoted) = promotions.remove(&project.id) {
+                    *project = promoted;
+                }
                 if let Some(open) = self.open_projects.get(&project.id) {
                     project.clone_from(open);
                 }
             }
+            projects.extend(promotions.into_values());
             let mut previous = std::mem::take(&mut self.project_focus);
             self.project_focus = projects
                 .iter()
                 .map(|project| {
                     let focus = previous
                         .remove(&project.id)
-                        .unwrap_or_else(|| ProjectFocus {
-                            open: cx.focus_handle().tab_stop(true).tab_index(2),
-                            actions: cx.focus_handle().tab_stop(true).tab_index(2),
-                        });
+                        .unwrap_or_else(|| ProjectFocus::new(cx));
                     (project.id.clone(), focus)
                 })
                 .collect();
         }
         self.projects = Some(projects);
+        self.project_catalog_changed(window, cx);
+    }
+
+    pub(super) fn record_published_project(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Ok(projects)) = &mut self.projects else {
+            return;
+        };
+        if !projects.iter().any(|item| item.id == project.id) {
+            self.project_focus
+                .insert(project.id.clone(), ProjectFocus::new(cx));
+            self.catalog_promotions
+                .insert(project.id.clone(), project.clone());
+            projects.push(project);
+            self.project_catalog_changed(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn project_catalog_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.catalog.projects_revision += 1;
         self.refresh_project_edits(cx);
         self.refresh_project_thumbnails(window, cx);
@@ -719,6 +752,7 @@ impl Library {
                                 tabs.update_project(project, cx);
                             });
                         } else {
+                            library.catalog_promotions.remove(&project.id);
                             library.set_projects(projects, window, cx);
                         }
                     }

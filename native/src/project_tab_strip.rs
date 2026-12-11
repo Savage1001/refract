@@ -28,17 +28,19 @@ pub(super) fn project_tab_strip(
     let scroll = tabs.scroll.clone();
     let projects = div()
         .on_children_prepainted(move |_, window, app| {
+            let viewport = scroll.bounds();
+            let focused_tab = focused_project.and_then(|(index, close_focused)| {
+                Some((scroll.bounds_for_item(index)?, close_focused))
+            });
+            let state = (focused_project, focused_tab, viewport);
             let last_focus =
                 window.use_keyed_state("project-tab-list-focus", app, |_, _| Cell::new(None));
-            if last_focus.read(app).replace(focused_project) == focused_project {
+            if last_focus.read(app).replace(Some(state)) == Some(state) {
                 return;
             }
 
-            // Reveal newly focused controls while allowing the user to scroll away.
-            if let Some((index, close_focused)) = focused_project
-                && let Some(tab) = scroll.bounds_for_item(index)
-            {
-                let viewport = scroll.bounds();
+            // Reveal focus after a focus or layout change. Scrolling alone can move it offscreen.
+            if let Some((tab, close_focused)) = focused_tab {
                 let offset = scroll.offset();
                 let visible_width = tab.size.width.min(viewport.size.width);
                 let left = if close_focused {
@@ -251,6 +253,7 @@ fn tab_control(
         .debug_selector(move || id.to_string())
         .h(px(28.))
         .flex()
+        .track_focus(focus)
         .items_center()
         .justify_center()
         .rounded(px(5.))
@@ -261,7 +264,6 @@ fn tab_control(
             let click = activate.clone();
             let accessible_tabs = cx.entity().downgrade();
             control
-                .track_focus(focus)
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.text)))
                 .active(move |style| style.bg(rgb(palette.selection)))
