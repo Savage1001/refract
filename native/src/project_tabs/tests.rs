@@ -1379,6 +1379,60 @@ fn search_picker_is_ignored_while_a_dialog_is_open(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn middle_click_opens_a_project_tab_in_the_background(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+
+    let middle_click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.refresh().unwrap();
+        let position = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Middle,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            button: MouseButton::Middle,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    };
+
+    // Middle-clicking a home project opens its tab in the background:
+    // attached, but Home stays active.
+    middle_click(cx, FIRST_ROW);
+    assert_eq!(project_order(cx, &tabs), vec![FIRST.to_owned()]);
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+
+    middle_click(cx, SECOND_ROW);
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+
+    // Middle-clicking an already-open project neither duplicates nor
+    // focuses its tab.
+    middle_click(cx, FIRST_ROW);
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+
+    // A normal click still activates the background tab.
+    click(cx, SECOND_ROW);
+    active_view(cx, &tabs, SECOND);
+}
+
+#[gpui::test]
 fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();

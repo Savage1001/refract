@@ -735,6 +735,21 @@ impl ProjectTabs {
         self.attach_project(project, false, reveal, window, cx);
     }
 
+    /// Attach a project as a tab without switching to it (middle-click
+    /// on the home screen), leaving the current view — usually Home —
+    /// active. A project that is already open stays as is.
+    pub(super) fn open_project_in_background(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_switch() || window.has_active_dialog(cx) {
+            return;
+        }
+        self.attach_project(project, false, false, window, cx);
+    }
+
     pub(super) fn attach_project(
         &mut self,
         project: Project,

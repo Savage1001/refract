@@ -1,18 +1,20 @@
 #[path = "settings_title_model.rs"]
 pub(crate) mod title_model;
 
-use super::{Library, Navigation, Palette};
+use super::{Library, Navigation, Palette, monospace_font};
 use crate::account_settings_view::{AccountControls, AccountProfile, AccountSection};
 use crate::conversation_view::models::provider_logo;
+use crate::keybinds_catalog::{catalog as keybind_catalog, filter_catalog};
 use gpui::{
     Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
-    SharedString, Size, Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, point,
-    prelude::*, px, rgb, svg,
+    SharedString, Size, Subscription, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
+    point, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Disableable, Sizable, Theme, WindowExt,
     button::{Button, ButtonCustomVariant, ButtonVariants},
     dialog::{DialogEntrance, DialogTitle},
+    input::{Input, InputEvent, InputState},
     scroll::{Scrollbar, ScrollbarMode},
     select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState},
     tooltip::Tooltip,
@@ -119,6 +121,25 @@ struct AntigravityWork {
     cancel: Arc<AtomicBool>,
 }
 
+/// Which page of the Settings dialog is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Keybinds,
+}
+
+actions!(settings_tabs, [ActivateSettingsTab]);
+
+pub(super) fn init(cx: &mut gpui::App) {
+    // The dialog layer binds Enter to its Confirm action, which
+    // dispatches before key handlers; owning Enter/Space in the tab
+    // switcher's context keeps activation on the focused tab.
+    cx.bind_keys([
+        gpui::KeyBinding::new("enter", ActivateSettingsTab, Some("RefractSettingsTabs")),
+        gpui::KeyBinding::new("space", ActivateSettingsTab, Some("RefractSettingsTabs")),
+    ]);
+}
+
 pub(super) struct SettingsView {
     pub(crate) profile: Profile,
     pub(crate) title_controls: Option<title_model::Controls>,
@@ -143,6 +164,13 @@ pub(super) struct SettingsView {
     close_focus: FocusHandle,
     check_focus: FocusHandle,
     restart_focus: FocusHandle,
+    active_tab: SettingsTab,
+    keybinds_query: Entity<InputState>,
+    _keybinds_subscription: Subscription,
+    general_focus: FocusHandle,
+    keybinds_focus: FocusHandle,
+    scroll_handle: Option<ScrollHandle>,
+    keybinds_escape_keys: Option<Subscription>,
     install_version: String,
     message: String,
     error: Option<String>,
@@ -157,6 +185,10 @@ pub(super) struct SettingsView {
 /// Transient render projection of [`SettingsView`], built fresh from live
 /// state for each dialog render. It is never stored or synced.
 struct SettingsDialog {
+    active_tab: SettingsTab,
+    keybinds_query: Entity<InputState>,
+    general_focus: FocusHandle,
+    keybinds_focus: FocusHandle,
     account: AccountSection,
     antigravity_sign_in_focus: FocusHandle,
     antigravity_action: Option<AntigravityAction>,
@@ -269,7 +301,7 @@ impl SettingsScroll {
             .debug_selector(|| "settings-dialog".into())
             .flex()
             .flex_col()
-            .child(settings.header(library.clone(), palette))
+            .child(settings.header(library.clone(), palette, app))
             .child(
                 div()
                     .relative()
@@ -379,6 +411,15 @@ impl SettingsView {
                 }
             },
         );
+        let keybinds_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter keybinds..."));
+        let keybinds_subscription =
+            cx.subscribe_in(&keybinds_query, window, |library, _, event, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    library.reset_settings_scroll();
+                    cx.notify();
+                }
+            });
         let updater = DesktopUpdater::installed(profile.dir());
         let account = AccountControls::new(profile.dir(), account_profile, window, cx);
         let message = if updater.is_some() {
@@ -412,6 +453,13 @@ impl SettingsView {
             close_focus: cx.focus_handle().tab_stop(true),
             check_focus: cx.focus_handle().tab_stop(true),
             restart_focus: cx.focus_handle().tab_stop(true),
+            active_tab: SettingsTab::General,
+            keybinds_query,
+            _keybinds_subscription: keybinds_subscription,
+            general_focus: cx.focus_handle().tab_stop(true),
+            keybinds_focus: cx.focus_handle().tab_stop(true),
+            scroll_handle: None,
+            keybinds_escape_keys: None,
             install_version: installed_version().to_string(),
             message: message.to_owned(),
             error: None,
@@ -427,6 +475,10 @@ impl SettingsView {
     fn dialog_contents(&self) -> SettingsDialog {
         let busy = self.save.is_some() || self.work.is_some();
         SettingsDialog {
+            active_tab: self.active_tab,
+            keybinds_query: self.keybinds_query.clone(),
+            general_focus: self.general_focus.clone(),
+            keybinds_focus: self.keybinds_focus.clone(),
             account: self.account.section(),
             antigravity_sign_in_focus: self.antigravity_sign_in_focus.clone(),
             antigravity_action: self.antigravity_work.as_ref().map(|work| work.action),
@@ -487,7 +539,167 @@ impl SettingsView {
 }
 
 impl SettingsDialog {
-    fn header(&self, library: WeakEntity<Library>, palette: Palette) -> impl IntoElement {
+    fn tab_switcher(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        app: &gpui::App,
+    ) -> impl IntoElement {
+        let container_bg = if Theme::global(app).mode.is_dark() {
+            palette.canvas
+        } else {
+            palette.sidebar
+        };
+        let key_library = library.clone();
+        let action_library = library.clone();
+        let general_focus = self.general_focus.clone();
+        let keybinds_focus = self.keybinds_focus.clone();
+        let action_general_focus = self.general_focus.clone();
+        let action_keybinds_focus = self.keybinds_focus.clone();
+        div()
+            .id("settings-tabs")
+            .debug_selector(|| "settings-tabs".into())
+            .key_context("RefractSettingsTabs")
+            .role(gpui::Role::TabList)
+            .aria_label("Settings pages")
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(container_bg))
+            // Enter/Space arrive as the ActivateSettingsTab action
+            // (bound in this context in init), which dispatches ahead
+            // of the dialog layer's Confirm action. Arrows have no
+            // competing binding and are handled in capture here.
+            .on_action(move |_: &ActivateSettingsTab, window, cx| {
+                let focused_tab = if action_general_focus.is_focused(window) {
+                    Some(SettingsTab::General)
+                } else if action_keybinds_focus.is_focused(window) {
+                    Some(SettingsTab::Keybinds)
+                } else {
+                    None
+                };
+                if let Some(tab) = focused_tab {
+                    cx.stop_propagation();
+                    let _ = action_library.update(cx, |library, cx| {
+                        library.switch_settings_tab(tab, window, cx);
+                    });
+                }
+            })
+            .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                let focused_tab = if general_focus.is_focused(window) {
+                    Some(SettingsTab::General)
+                } else if keybinds_focus.is_focused(window) {
+                    Some(SettingsTab::Keybinds)
+                } else {
+                    None
+                };
+                let Some(focused_tab) = focused_tab else {
+                    return;
+                };
+                let (target, target_focus) = match event.keystroke.key.as_str() {
+                    "left" | "right" => match focused_tab {
+                        SettingsTab::General => {
+                            (SettingsTab::Keybinds, Some(keybinds_focus.clone()))
+                        }
+                        SettingsTab::Keybinds => {
+                            (SettingsTab::General, Some(general_focus.clone()))
+                        }
+                    },
+                    _ => return,
+                };
+                cx.stop_propagation();
+                window.prevent_default();
+                let _ = key_library.update(cx, |library, cx| {
+                    library.switch_settings_tab(target, window, cx);
+                });
+                if let Some(focus) = &target_focus {
+                    window.focus(focus, cx);
+                }
+            })
+            .child(self.tab_button(
+                SettingsTab::General,
+                "General",
+                "settings-tab-general",
+                &self.general_focus,
+                library.clone(),
+                palette,
+            ))
+            .child(self.tab_button(
+                SettingsTab::Keybinds,
+                "Keybinds",
+                "settings-tab-keybinds",
+                &self.keybinds_focus,
+                library,
+                palette,
+            ))
+    }
+
+    fn tab_button(
+        &self,
+        tab: SettingsTab,
+        label: &'static str,
+        selector: &'static str,
+        focus: &FocusHandle,
+        library: WeakEntity<Library>,
+        palette: Palette,
+    ) -> impl IntoElement {
+        let active = self.active_tab == tab;
+        let click_library = library.clone();
+        let border_color: gpui::Hsla = if active {
+            rgb(palette.input_border).into()
+        } else {
+            gpui::transparent_black()
+        };
+        div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .role(gpui::Role::Tab)
+            .aria_label(label)
+            .aria_selected(active)
+            .track_focus(focus)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(border_color)
+            .bg(gpui::transparent_black())
+            .when(active, |button| {
+                button
+                    .bg(rgb(palette.selection))
+                    .text_color(rgb(palette.text))
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |button| {
+                button
+                    .text_color(rgb(palette.sidebar_muted))
+                    .hover(|style| style.text_color(rgb(palette.text)))
+            })
+            .text_size(px(12.5))
+            .line_height(px(17.))
+            .cursor_pointer()
+            .child(label)
+            .on_click(move |_, window, app| {
+                let _ = click_library.update(app, |library, cx| {
+                    library.switch_settings_tab(tab, window, cx);
+                });
+            })
+    }
+
+    fn header(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        app: &gpui::App,
+    ) -> impl IntoElement {
+        let switcher_library = library.clone();
         let close = move |window: &mut Window, app: &mut gpui::App| {
             let _ = library.update(app, |library, cx| {
                 window.close_dialog(cx);
@@ -508,6 +720,13 @@ impl SettingsDialog {
             .border_b_1()
             .border_color(rgb(palette.border))
             .child(DialogTitle::new().child(crate::dialog_title("Settings")))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_center()
+                    .child(self.tab_switcher(switcher_library, palette, app)),
+            )
             .child(
                 div()
                     .id("close-settings")
@@ -565,6 +784,11 @@ impl SettingsDialog {
             Some(ScrollEdge::AccountAction(focus)) => Some((focus, scroll)),
             _ => None,
         };
+        if self.active_tab == SettingsTab::Keybinds {
+            return self
+                .keybinds_contents(library, palette, app)
+                .into_any_element();
+        }
         div()
             .flex()
             .flex_col()
@@ -646,6 +870,159 @@ impl SettingsDialog {
                     )),
                 palette,
             ))
+            .into_any_element()
+    }
+
+    fn keybinds_contents(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        app: &gpui::App,
+    ) -> impl IntoElement {
+        let dark = Theme::global(app).mode.is_dark();
+        let card_color = if dark {
+            palette.canvas
+        } else {
+            palette.sidebar
+        };
+        let chip_fill: u32 = if dark { 0x18181b } else { 0xf4f4f5 };
+        let query = self.keybinds_query.read(app).value().to_string();
+        let searching = !query.trim().is_empty();
+        let sections = filter_catalog(&keybind_catalog(cfg!(target_os = "macos")), &query);
+        let clear_library = library.clone();
+        let filter_bar = div()
+            .id("settings-keybinds-filter")
+            .debug_selector(|| "settings-keybinds-filter".into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.input_border))
+            .bg(rgb(if dark {
+                palette.canvas
+            } else {
+                palette.surface
+            }))
+            .px(px(10.))
+            .child(
+                svg()
+                    .path("refract/search.svg")
+                    .size(px(14.))
+                    .flex_none()
+                    .text_color(rgb(palette.muted)),
+            )
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    Input::new(&self.keybinds_query)
+                        .aria_label("Filter keybinds")
+                        .appearance(false)
+                        .h_full()
+                        .px(px(0.))
+                        .text_size(px(13.)),
+                ),
+            )
+            .when(searching, |bar| {
+                let clear_library = clear_library.clone();
+                bar.child(
+                    div()
+                        .id("settings-keybinds-clear")
+                        .debug_selector(|| "settings-keybinds-clear".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Clear filter")
+                        .flex_none()
+                        .size(px(22.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(rgb(palette.muted))
+                        .hover(move |style| {
+                            style
+                                .bg(rgb(palette.selection))
+                                .text_color(rgb(palette.text))
+                        })
+                        .child(svg().path("refract/close.svg").size(px(12.)))
+                        .on_click(move |_, window, app| {
+                            let _ = clear_library.update(app, |library, cx| {
+                                library.clear_keybinds_filter(window, cx);
+                            });
+                        }),
+                )
+            });
+        let body = if sections.is_empty() {
+            let clear_library = library.clone();
+            div()
+                .id("settings-keybinds-empty")
+                .debug_selector(|| "settings-keybinds-empty".into())
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .bg(rgb(card_color))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .py(px(28.))
+                .px(px(16.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(palette.muted))
+                        .child(format!("No keybinds matching \"{}\"", query.trim())),
+                )
+                .child(
+                    div()
+                        .id("settings-keybinds-clear-filter")
+                        .debug_selector(|| "settings-keybinds-clear-filter".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Clear filter")
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(palette.input_border))
+                        .px(px(10.))
+                        .py(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.text))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(rgb(palette.selection)))
+                        .child("Clear filter")
+                        .on_click(move |_, window, app| {
+                            let _ = clear_library.update(app, |library, cx| {
+                                library.clear_keybinds_filter(window, cx);
+                            });
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .children(sections.iter().map(|section| {
+                    let mut card = div()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(palette.border))
+                        .bg(rgb(card_color));
+                    for (index, entry) in section.entries.iter().enumerate() {
+                        if index > 0 {
+                            card = card.child(settings_divider(palette));
+                        }
+                        card = card.child(keybind_row(entry, chip_fill, palette));
+                    }
+                    settings_section(section.name, card, palette)
+                }))
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(filter_bar)
+            .child(body)
     }
 
     fn antigravity_row(
@@ -1024,6 +1401,82 @@ pub(super) fn settings_details(
                         .when(provider.is_some(), |subtitle| subtitle.truncate())
                         .child(subtitle.into()),
                 ),
+        )
+}
+
+fn keycap_chip(label: &str, fill: u32, palette: Palette) -> Div {
+    div()
+        .flex_none()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(rgb(palette.input_border))
+        .bg(rgb(fill))
+        .px(px(6.))
+        .py(px(2.))
+        .font_family(monospace_font())
+        .text_size(px(11.5))
+        .line_height(px(15.))
+        .text_color(rgb(palette.text))
+        .child(label.to_owned())
+}
+
+/// Right-aligned cluster of keycap chips for an entry's bindings:
+/// `+` between keys of a chord, `/` between alternate bindings.
+fn keycap_cluster(chords: &[Vec<String>], fill: u32, palette: Palette) -> gpui::AnyElement {
+    let mut items: Vec<gpui::AnyElement> = Vec::new();
+    for (chord_index, chord) in chords.iter().enumerate() {
+        if chord_index > 0 {
+            items.push(
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .text_color(rgb(palette.muted))
+                    .child("/")
+                    .into_any_element(),
+            );
+        }
+        for (key_index, key) in chord.iter().enumerate() {
+            if key_index > 0 {
+                items.push(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(rgb(palette.muted))
+                        .child("+")
+                        .into_any_element(),
+                );
+            }
+            items.push(keycap_chip(key, fill, palette).into_any_element());
+        }
+    }
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .ml_auto()
+        .children(items)
+        .into_any_element()
+}
+
+fn keybind_row(
+    entry: &crate::keybinds_catalog::KeybindEntry,
+    chip_fill: u32,
+    palette: Palette,
+) -> Div {
+    let id = entry.id;
+    settings_row()
+        .debug_selector(move || format!("settings-keybind-{id}"))
+        .child(
+            settings_line()
+                .child(settings_details(
+                    entry.title,
+                    entry.description,
+                    None,
+                    None,
+                    palette,
+                ))
+                .child(keycap_cluster(&entry.chords, chip_fill, palette)),
         )
 }
 
@@ -1421,6 +1874,31 @@ impl Library {
             }))
     }
 
+    fn reset_settings_scroll(&self) {
+        if let Some(scroll) = &self.settings.scroll_handle {
+            scroll.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    fn switch_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.active_tab = tab;
+        self.reset_settings_scroll();
+        cx.notify();
+    }
+
+    fn clear_keybinds_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings
+            .keybinds_query
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.reset_settings_scroll();
+        cx.notify();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_some() || window.has_active_dialog(cx) {
             return;
@@ -1452,9 +1930,41 @@ impl Library {
     ) {
         let owner = cx.weak_entity();
         self.settings.dialog_is_open = true;
+        self.settings.active_tab = SettingsTab::General;
+        self.settings
+            .keybinds_query
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        // While the Keybinds filter is focused and non-empty, Escape
+        // clears it instead of closing the dialog (bound dialog
+        // actions dispatch before element key handlers, so intercept).
+        let escape_owner = owner.clone();
+        self.settings.keybinds_escape_keys =
+            Some(cx.intercept_keystrokes(move |event, window, app| {
+                let _ = escape_owner.update(app, |library, cx| {
+                    if library.settings.active_tab != SettingsTab::Keybinds
+                        || event.keystroke.key != "escape"
+                    {
+                        return;
+                    }
+                    let modifiers = &event.keystroke.modifiers;
+                    if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
+                        return;
+                    }
+                    let query = library.settings.keybinds_query.clone();
+                    let focused = query.read(cx).focus_handle(cx).contains_focused(window, cx);
+                    let non_empty = !query.read(cx).value().trim().is_empty();
+                    if focused && non_empty {
+                        library.clear_keybinds_filter(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                });
+            }));
         let account_focus = self.settings.account.focus_handle(cx);
+        let scroll_handle = ScrollHandle::new();
+        self.settings.scroll_handle = Some(scroll_handle.clone());
         let scroll = Rc::new(SettingsScroll {
-            handle: ScrollHandle::new(),
+            handle: scroll_handle,
             viewport: Cell::new(None),
             focused_edge: Cell::new(None),
             account_focus: account_focus.clone(),
@@ -1507,6 +2017,11 @@ impl Library {
 
     pub(super) fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.dialog_is_open = false;
+        self.settings.active_tab = SettingsTab::General;
+        self.settings.keybinds_escape_keys = None;
+        self.settings
+            .keybinds_query
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.settings.title_controls = None;
         window.focus(&self.settings.open_focus, cx);
         if let Some(tab) = &self.tab {
@@ -2531,5 +3046,145 @@ mod tests {
         assert!(
             refract_native::startup_tabs::StartupTabs::load(&startup_path).restore_tabs_on_startup
         );
+    }
+
+    #[gpui::test]
+    fn settings_keybinds_tab_switches_filters_and_resets(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        use gpui::Focusable as _;
+
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+
+        // General is active by default, with no count badge on Keybinds.
+        assert!(cx.debug_bounds("settings-tabs").is_some());
+        assert!(cx.debug_bounds("settings-tab-keybinds-count").is_none());
+        assert!(cx.debug_bounds("settings-startup").is_some());
+        cx.update(|_, app| {
+            assert_eq!(library.read(app).settings.active_tab, SettingsTab::General);
+        });
+
+        // Switch to Keybinds by click; shortcut rows render.
+        let keybinds_tab = cx.debug_bounds("settings-tab-keybinds").unwrap();
+        cx.simulate_click(keybinds_tab.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-keybind-project.reopen").is_some());
+        assert!(cx.debug_bounds("settings-keybind-project.search").is_some());
+        assert!(cx.debug_bounds("settings-keybind-pdf.synctex").is_some());
+        assert!(cx.debug_bounds("settings-startup").is_none());
+        cx.update(|_, app| {
+            assert_eq!(library.read(app).settings.active_tab, SettingsTab::Keybinds);
+        });
+
+        // Scroll down, then keyboard-switch tabs: the scroll resets.
+        let surface = cx.debug_bounds("dialog-0").unwrap();
+        cx.simulate_event(ScrollEvent {
+            position: surface.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            ..ScrollEvent::default()
+        });
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let (offset_y, general_focus) = {
+                let settings = &library.read(app).settings;
+                (
+                    settings.scroll_handle.as_ref().unwrap().offset().y,
+                    settings.general_focus.clone(),
+                )
+            };
+            assert!(offset_y < px(0.));
+            window.focus(&general_focus, app);
+        });
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("right");
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let settings = &library.read(app).settings;
+            assert_eq!(settings.active_tab, SettingsTab::Keybinds);
+            assert!(settings.keybinds_focus.is_focused(window));
+            assert_eq!(
+                settings.scroll_handle.as_ref().unwrap().offset(),
+                point(px(0.), px(0.))
+            );
+        });
+        cx.simulate_keystrokes("left");
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let settings = &library.read(app).settings;
+            assert_eq!(settings.active_tab, SettingsTab::General);
+            assert!(settings.general_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-startup").is_some());
+        cx.simulate_keystrokes("right");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-keybind-project.reopen").is_some());
+
+        // Filter by the reopen shortcut: only that row remains.
+        let filter = cx.debug_bounds("settings-keybinds-filter").unwrap();
+        cx.simulate_click(filter.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let query = library.read(app).settings.keybinds_query.clone();
+            assert!(query.read(app).focus_handle(app).is_focused(window));
+        });
+        cx.simulate_input("reopen");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-keybind-project.reopen").is_some());
+        assert!(cx.debug_bounds("settings-keybind-project.new").is_none());
+        assert!(cx.debug_bounds("settings-keybind-project.search").is_none());
+
+        // Escape clears the filter instead of closing Settings.
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        assert!(cx.debug_bounds("settings-keybind-project.new").is_some());
+        cx.update(|_, app| {
+            let settings = &library.read(app).settings;
+            assert_eq!(settings.active_tab, SettingsTab::Keybinds);
+            assert!(settings.keybinds_query.read(app).value().is_empty());
+        });
+
+        // An unmatched query shows the empty state; its button clears.
+        cx.simulate_input("zzzz");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-keybinds-empty").is_some());
+        let clear = cx.debug_bounds("settings-keybinds-clear-filter").unwrap();
+        cx.simulate_click(clear.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-keybinds-empty").is_none());
+        assert!(cx.debug_bounds("settings-keybind-project.reopen").is_some());
+
+        // Escape with an empty filter closes Settings as usual, and
+        // reopening resets to General with an empty filter.
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        cx.update(|_, app| assert!(!library.read(app).settings.dialog_open()));
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-startup").is_some());
+        cx.update(|_, app| {
+            let settings = &library.read(app).settings;
+            assert_eq!(settings.active_tab, SettingsTab::General);
+            assert!(settings.keybinds_query.read(app).value().is_empty());
+        });
     }
 }
