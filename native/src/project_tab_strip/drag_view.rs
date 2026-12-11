@@ -104,7 +104,7 @@ impl DragFrame {
         cx: &Context<ProjectTabs>,
     ) -> Option<Self> {
         let scroll = &tabs.scroll;
-        let origin = scroll.bounds().left();
+        let origin = scroll.bounds().left() - scroll.offset().x;
         if let Some(press) = &tabs.tab_drag.press
             && tabs.active.as_deref() == Some(press.id.as_str())
             && tabs.can_switch()
@@ -147,7 +147,7 @@ impl DragFrame {
                 .debug_selector(|| "project-tab-drop-slot".into())
                 .absolute()
                 .bottom_0()
-                .left(slot.left - scroll.bounds().left())
+                .left(slot.left + scroll.offset().x - scroll.bounds().left())
                 .w(slot.width)
                 .border_1()
                 .border_color(rgb(palette.accent).opacity(0.55))
@@ -207,7 +207,12 @@ pub(super) fn tab_shift(
     if previous.is_none() && target == px(0.) {
         return target;
     }
-    let position = CardPosition::retarget(previous, target, now, animate);
+    let from_rest = CardPosition {
+        target: px(0.),
+        from: px(0.),
+        start: now,
+    };
+    let position = CardPosition::retarget(previous.or(Some(from_rest)), target, now, animate);
     let offset = position.offset(now);
     if offset != px(0.) {
         window.request_animation_frame();

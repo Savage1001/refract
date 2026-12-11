@@ -11,9 +11,9 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 use std::cell::Cell;
 
-mod drag;
-pub(super) use drag::TabDrag;
-use drag::{DragFrame, drag_events, tab_shift};
+mod drag_view;
+pub(super) use drag_view::TabDrag;
+use drag_view::{DragFrame, drag_events, tab_shift};
 
 pub(super) const PROJECT_TAB_STRIP_HEIGHT: f32 =
     refract_native::workspace_layout::WORKSPACE_HEADER_HEIGHT;
@@ -214,9 +214,19 @@ pub(super) fn project_tab_strip(
                 );
             // Keep the measured slot in place while the visible tab slides.
             div().flex_none().self_end().max_w(px(224.)).child(content)
-        }))
-        .when_some(drag, |list, drag| {
-            list.child(drag.preview(tabs, palette))
+        }));
+    // Preview and marker follow the viewport but never extend the scrollable
+    // contents, including when a tab is wider than the visible strip.
+    let projects = div()
+        .relative()
+        .flex_initial()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_hidden()
+        .child(projects)
+        .when_some(drag, |viewport, drag| {
+            viewport
+                .child(drag.preview(tabs, palette))
                 .children(drag.slot(&tabs.scroll, palette))
         });
 

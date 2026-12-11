@@ -814,6 +814,26 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
     });
     assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
     assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));
+
+    // A lifted tab can be wider than the viewport. Its preview must not
+    // grow the scroll range when positioned at the far end of the strip.
+    cx.simulate_resize(size(px(325.), px(900.)));
+    cx.refresh().unwrap();
+    let (viewport, max_offset) = cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        let viewport = scroll.bounds();
+        assert!(wide[count - 1] > viewport.size.width);
+        (viewport, scroll.max_offset().x)
+    });
+    cx.simulate_mouse_down(viewport.center(), MouseButton::Left, Modifiers::none());
+    cx.refresh().unwrap();
+    cx.update(|_, app| tabs.read(app).scroll.set_offset(point(-max_offset, px(0.))));
+    let past_edge = point(viewport.right() + px(8.), viewport.center().y);
+    cx.simulate_mouse_move(past_edge, MouseButton::Left, Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds(DRAG_PREVIEW).is_some());
+    cx.update(|_, app| assert_eq!(tabs.read(app).scroll.max_offset().x, max_offset));
+    cx.simulate_mouse_up(past_edge, MouseButton::Left, Modifiers::none());
 }
 
 #[gpui::test]
@@ -848,6 +868,7 @@ fn dragging_an_inactive_project_tab_activates_on_mouse_down_and_reorders_on_rele
     assert_eq!(tab_entity_ids(cx, &tabs, FIRST), first_ids);
     assert_eq!(tab_entity_ids(cx, &tabs, SECOND), second_ids);
     assert_eq!(project_order(cx, &tabs), original_order);
+    cx.update(|_, app| app.set_reduce_motion(false));
 
     // Horizontal movement shows the drag preview and drop slot past the
     // second tab, but the project order only changes on release.
@@ -864,6 +885,15 @@ fn dragging_an_inactive_project_tab_activates_on_mouse_down_and_reorders_on_rele
     assert!(drop_slot.center().x > second_tab.center().x);
     let preview_y = preview.origin.y;
     let drop_slot_y = drop_slot.origin.y;
+    assert_eq!(
+        cx.debug_bounds(SECOND_TAB).unwrap().left(),
+        second_tab.left()
+    );
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.update(|window, app| window.simulate_next_frame(app));
+    cx.refresh().unwrap();
+    let moving_peer = cx.debug_bounds(SECOND_TAB).unwrap().left();
+    assert!(moving_peer < second_tab.left() && moving_peer > first_tab.left());
 
     // Moving diagonally down into the content keeps the preview and drop
     // slot at their fixed strip height, still without reordering.
@@ -885,6 +915,7 @@ fn dragging_an_inactive_project_tab_activates_on_mouse_down_and_reorders_on_rele
 
     // Releasing with the pointer vertically in the content still snaps
     // the tab to the slot chosen by its X position.
+    cx.update(|_, app| app.set_reduce_motion(true));
     cx.simulate_mouse_up(
         point(past_second_x, content_y),
         MouseButton::Left,
