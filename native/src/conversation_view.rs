@@ -22,11 +22,11 @@ use refract_native::conversation::{
 use refract_native::workspace_layout::Divider;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     io,
     rc::{Rc, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 mod assistant;
@@ -60,6 +60,7 @@ pub(super) struct ConversationPane {
     chat_grab_y: Rc<Cell<Pixels>>,
     chat_lift: Weak<ChatLift>,
     load_task: Option<Task<()>>,
+    pending_changes: VecDeque<(Change, Instant)>,
     list_task: Option<Task<()>>,
     title_jobs: HashMap<ConversationId, titles::TitleJob>,
     image_task: Option<Task<()>>,
@@ -143,6 +144,7 @@ impl Default for ConversationPane {
             chat_grab_y: Default::default(),
             chat_lift: Default::default(),
             load_task: Default::default(),
+            pending_changes: VecDeque::new(),
             list_task: Default::default(),
             title_jobs: Default::default(),
             image_task: Default::default(),
@@ -1049,21 +1051,93 @@ impl Library {
             return;
         };
         let pane_entity = selection.conversation.clone();
-        if !writable {
-            pane_entity.update(cx, |pane, cx| {
-                pane.error = Some("Wait for the current project operation to finish.".into());
-                cx.notify();
-            });
+        if !matches!(change, Change::Generated { .. })
+            && (!writable || !pane_entity.read(cx).pending_changes.is_empty())
+        {
+            if !self.preparing_exit() {
+                self.queue_conversation_change(change, window, cx);
+            }
+        } else if writable {
+            self.start_conversation_change(change, window, cx);
+        }
+    }
+
+    fn queue_conversation_change(
+        &mut self,
+        change: Change,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.selection.as_ref().unwrap().conversation.clone();
+        let sequence = self.project_open_sequence;
+        let executor = cx.background_executor().clone();
+        let start_worker = pane.update(cx, |pane, cx| {
+            let was_empty = pane.pending_changes.is_empty();
+            pane.pending_changes
+                .push_back((change, executor.now() + Duration::from_secs(5)));
+            pane.error = Some("Waiting for the current project operation to finish…".into());
             cx.notify();
+            was_empty
+        });
+        if !start_worker {
             return;
         }
+        cx.spawn_in(window, async move |library, cx| {
+            loop {
+                let delay = library
+                    .update_in(cx, |library, window, cx| {
+                        if library.project_open_sequence != sequence {
+                            return None;
+                        }
+                        let pane = library.selection.as_ref()?.conversation.clone();
+                        let (change, deadline) = pane.read(cx).pending_changes.front()?;
+                        let now = executor.now();
+                        let ready = !library.busy(WriteLane::PROJECT_READY)
+                            && !library.has_pending_navigation()
+                            && !library.preparing_exit()
+                            && (!matches!(change, Change::Create)
+                                || pane.read(cx).load_task.is_none());
+                        if now < *deadline && !ready {
+                            return Some((*deadline - now).min(Duration::from_millis(50)));
+                        }
+                        let (change, deadline) =
+                            pane.update(cx, |pane, _| pane.pending_changes.pop_front().unwrap());
+                        if ready && now <= deadline {
+                            library.start_conversation_change(change, window, cx);
+                        } else {
+                            pane.update(cx, |pane, cx| {
+                                pane.error = Some("The project is still busy. Try again.".into());
+                                cx.notify();
+                            });
+                        }
+                        (!pane.read(cx).pending_changes.is_empty()).then_some(Duration::ZERO)
+                    })
+                    .ok()
+                    .flatten();
+                let Some(delay) = delay else { break };
+                executor.timer(delay).await;
+            }
+        })
+        .detach();
+    }
+
+    fn start_conversation_change(
+        &mut self,
+        change: Change,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let pane_entity = selection.conversation.clone();
+        let sequence = self.project_open_sequence;
         let creating = matches!(change, Change::Create);
         if creating && pane_entity.read(cx).load_task.is_some() {
             return;
         }
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
-        let sequence = self.project_open_sequence;
         let renamed = pane_entity.update(cx, |pane, _| {
             pane.error = None;
             pane.list_task = None;
@@ -3086,8 +3160,61 @@ mod tests {
         let quoted_formula = cx.debug_bounds("assistant-formula-0").unwrap();
         assert!(quote.contains(&quoted_formula.center()));
         let create = cx.debug_bounds("new-chat").unwrap().center();
+        let set_project_busy = |cx: &mut gpui::VisualTestContext, busy: bool| {
+            cx.update(|_, app| {
+                library.update(app, |view, _| {
+                    view.entry_write_task = busy.then(|| Task::ready(()));
+                });
+            });
+        };
+        set_project_busy(cx, true);
         cx.simulate_click(create, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(6));
         cx.run_until_parked();
+        set_project_busy(cx, false);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let chat = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app);
+            assert_eq!(chat.active, existing);
+            assert_eq!(
+                chat.error.as_deref(),
+                Some("The project is still busy. Try again.")
+            );
+        });
+
+        set_project_busy(cx, true);
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.change_conversation(
+                    Change::Rename {
+                        id: existing.clone(),
+                        title: "Queued rename".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.simulate_click(create, Modifiers::none());
+        set_project_busy(cx, false);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            load_conversation(&projects, &project, &existing)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Queued rename")
+        );
         cx.refresh().unwrap();
         let created = cx.update(|_, app| {
             let chat = library
