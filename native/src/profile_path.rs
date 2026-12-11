@@ -8,6 +8,7 @@ pub const LIBRARY_PREFERENCES_FILE: &str = ".refract-native-library.json";
 pub const OUTLINE_HEIGHT_FILE: &str = ".refract-native-outline-height";
 pub const PROJECT_FOLDERS_FILE: &str = ".refract-native-project-folders.json";
 pub const PROJECT_THUMBNAILS_FILE: &str = ".refract-native-thumbnails.json";
+pub const STARTUP_TABS_FILE: &str = ".refract-native-startup-tabs.json";
 pub const WINDOW_MAXIMIZED_FILE: &str = "window-maximized";
 pub const WORKSPACE_LAYOUT_FILE: &str = ".refract-native-workspace.json";
 
@@ -83,6 +84,10 @@ impl Profile {
         self.file(PROJECT_THUMBNAILS_FILE)
     }
 
+    pub fn startup_tabs_file(&self) -> PathBuf {
+        self.file(STARTUP_TABS_FILE)
+    }
+
     pub fn window_maximized_file(&self) -> PathBuf {
         self.file(WINDOW_MAXIMIZED_FILE)
     }
@@ -138,6 +143,7 @@ fn contents(profile: &Path) -> ProfileContents {
         "antigravity-preferences.json",
         "update-settings.json",
         ".refract-native-library.json",
+        ".refract-native-startup-tabs.json",
         ".refract-native-workspace.json",
         ".refract-native-outline-height",
     ]

@@ -70,6 +70,26 @@ impl SelectItem for TrackChoice {
     }
 }
 
+#[derive(Clone)]
+struct StartupChoice(bool);
+
+impl SelectItem for StartupChoice {
+    type Value = bool;
+
+    fn title(&self) -> SharedString {
+        if self.0 {
+            "Remember open tabs"
+        } else {
+            "Close all tabs"
+        }
+        .into()
+    }
+
+    fn value(&self) -> &bool {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum AntigravityAction {
     SignIn,
@@ -116,6 +136,9 @@ pub(super) struct SettingsView {
     track: UpdateTrack,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
     _track_subscription: Subscription,
+    restore_tabs_on_startup: bool,
+    startup_select: Entity<SelectState<Vec<StartupChoice>>>,
+    _startup_subscription: Subscription,
     open_focus: FocusHandle,
     close_focus: FocusHandle,
     check_focus: FocusHandle,
@@ -145,6 +168,7 @@ struct SettingsDialog {
     opencode_error: Option<String>,
     titles: Option<title_model::Fields>,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
+    startup_select: Entity<SelectState<Vec<StartupChoice>>>,
     close_focus: FocusHandle,
     check_focus: FocusHandle,
     restart_focus: FocusHandle,
@@ -172,6 +196,7 @@ enum ScrollEdge {
     Antigravity,
     OpenCode,
     TitleModel,
+    Startup,
     Track,
     Updates,
 }
@@ -200,6 +225,13 @@ impl SettingsScroll {
             .is_some_and(|titles| titles.is_focused(window))
         {
             Some(ScrollEdge::TitleModel)
+        } else if settings
+            .startup_select
+            .read(app)
+            .focus_handle(app)
+            .is_focused(window)
+        {
+            Some(ScrollEdge::Startup)
         } else if settings
             .track_select
             .read(app)
@@ -332,6 +364,21 @@ impl SettingsView {
                 library.change_update_track(*track, window, cx);
             }
         });
+        let startup_selector = cx.new(|cx| {
+            let options = vec![StartupChoice(false), StartupChoice(true)];
+            let mut state = SelectState::new(options, None, window, cx);
+            state.set_selected_value(&false, window, cx);
+            state
+        });
+        let startup_subscription = cx.subscribe_in(
+            &startup_selector,
+            window,
+            |library, _, event, window, cx| {
+                if let SelectEvent::Confirm(Some(restore)) = event {
+                    library.change_restore_tabs_on_startup(*restore, window, cx);
+                }
+            },
+        );
         let updater = DesktopUpdater::installed(profile.dir());
         let account = AccountControls::new(profile.dir(), account_profile, window, cx);
         let message = if updater.is_some() {
@@ -356,6 +403,11 @@ impl SettingsView {
             track,
             track_select: selector,
             _track_subscription: subscription,
+            // Synced from the authoritative startup-tabs record on open;
+            // `SettingsView::new` runs before the owning `Library` exists.
+            restore_tabs_on_startup: false,
+            startup_select: startup_selector,
+            _startup_subscription: startup_subscription,
             open_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             close_focus: cx.focus_handle().tab_stop(true),
             check_focus: cx.focus_handle().tab_stop(true),
@@ -389,6 +441,7 @@ impl SettingsView {
                 .as_ref()
                 .map(|controls| controls.fields.clone()),
             track_select: self.track_select.clone(),
+            startup_select: self.startup_select.clone(),
             close_focus: self.close_focus.clone(),
             check_focus: self.check_focus.clone(),
             restart_focus: self.restart_focus.clone(),
@@ -516,6 +569,13 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(20.))
+            .child(settings_section(
+                "STARTUP",
+                card().debug_selector(|| "settings-startup".into()).child(
+                    self.startup_row(palette, reveal_scroll(reveal, ScrollEdge::Startup, scroll)),
+                ),
+                palette,
+            ))
             .child(settings_section(
                 "AI PROVIDERS",
                 card()
@@ -737,6 +797,33 @@ impl SettingsDialog {
                         .child(div().text_color(rgb(palette.warning)).child(error)),
                 )
             })
+    }
+
+    fn startup_row(&self, palette: Palette, scroll: Option<ScrollHandle>) -> impl IntoElement {
+        settings_row().child(
+            settings_line()
+                .child(settings_details(
+                    "On startup",
+                    "Reopen the previous session, or start fresh with no tabs open.",
+                    None,
+                    None,
+                    palette,
+                ))
+                .child(
+                    reveal_control(
+                        settings_select(
+                            "settings-startup-behavior",
+                            "On startup",
+                            &self.startup_select,
+                            palette,
+                            px(180.),
+                            false,
+                        ),
+                        scroll,
+                    )
+                    .ml_auto(),
+                ),
+        )
     }
 
     fn update_version_row(
@@ -1339,6 +1426,11 @@ impl Library {
             return;
         }
         self.dismiss_project_menu(cx);
+        self.settings.restore_tabs_on_startup = self.restore_tabs_on_startup(cx);
+        let selected = self.settings.restore_tabs_on_startup;
+        self.settings.startup_select.update(cx, |state, cx| {
+            state.set_selected_value(&selected, window, cx);
+        });
         self.refresh_account_settings(window, cx);
         self.refresh_antigravity_connection(window, cx);
         self.settings.opencode_installed = discover_opencode_cli().is_ok();
@@ -1418,7 +1510,10 @@ impl Library {
         self.settings.title_controls = None;
         window.focus(&self.settings.open_focus, cx);
         if let Some(tab) = &self.tab {
-            tab.defer(window, cx, |_, _, cx| cx.notify());
+            tab.defer(window, cx, |tabs, window, cx| {
+                tabs.restore_saved_tabs(window, cx);
+                cx.notify();
+            });
         }
         cx.notify();
     }
@@ -1456,6 +1551,24 @@ impl Library {
                 cx.notify();
             });
         }));
+        cx.notify();
+    }
+
+    fn change_restore_tabs_on_startup(
+        &mut self,
+        restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preparing_exit() || restore == self.settings.restore_tabs_on_startup {
+            let selected = self.settings.restore_tabs_on_startup;
+            self.settings.startup_select.update(cx, |state, cx| {
+                state.set_selected_value(&selected, window, cx);
+            });
+            return;
+        }
+        self.settings.restore_tabs_on_startup = restore;
+        self.set_restore_tabs_on_startup(window, cx, restore);
         cx.notify();
     }
 
@@ -2160,6 +2273,14 @@ mod tests {
                 library.open_settings_fixture(SettingsFixture::Ready, window, cx);
             })
         });
+        // Startup sits above Updates, so scroll the updates row into view.
+        let surface = cx.debug_bounds("dialog-0").unwrap();
+        cx.simulate_event(ScrollEvent {
+            position: surface.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+            ..ScrollEvent::default()
+        });
+        cx.refresh().unwrap();
         for theme in [
             gpui_component::ThemeMode::Dark,
             gpui_component::ThemeMode::Light,
@@ -2247,6 +2368,14 @@ mod tests {
                     });
                 });
                 cx.refresh().unwrap();
+                // Startup sits above Updates, so scroll the updates row into view.
+                let surface = cx.debug_bounds("dialog-0").unwrap();
+                cx.simulate_event(ScrollEvent {
+                    position: surface.center(),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+                    ..ScrollEvent::default()
+                });
+                cx.refresh().unwrap();
                 let row = cx.debug_bounds("settings-version-row").unwrap();
                 let status = cx.debug_bounds("settings-update-status").unwrap();
                 let progress = cx.debug_bounds("settings-update-progress").unwrap();
@@ -2309,5 +2438,98 @@ mod tests {
         });
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("reset-title-model").is_some());
+    }
+
+    #[gpui::test]
+    fn settings_startup_behavior_syncs_on_open_and_persists_through_the_picker(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let startup_path =
+            refract_native::profile_path::Profile::new(profile.path()).startup_tabs_file();
+        refract_native::startup_tabs::StartupTabs {
+            restore_tabs_on_startup: true,
+            ..Default::default()
+        }
+        .save(&startup_path)
+        .unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        // Startup is the first section, and opening synced the picker from
+        // the persisted record rather than the construction-time default.
+        let startup = cx.debug_bounds("settings-startup").unwrap();
+        let behavior = cx.debug_bounds("settings-startup-behavior").unwrap();
+        assert!(startup.contains(&behavior.center()));
+        cx.update(|_, app| {
+            let settings = &library.read(app).settings;
+            assert!(settings.restore_tabs_on_startup);
+            let selector = settings.startup_select.read(app);
+            assert_eq!(selector.selected_value(), Some(&true));
+        });
+        // Expand the picker and choose "Close all tabs" (up from Remember).
+        cx.simulate_click(
+            gpui::point(behavior.right() - px(12.), behavior.center().y),
+            Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            use gpui::Focusable;
+            let settings = &library.read(app).settings;
+            assert!(
+                settings
+                    .startup_select
+                    .read(app)
+                    .focus_handle(app)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("up enter");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let settings = &library.read(app).settings;
+            assert!(!settings.restore_tabs_on_startup);
+            let selector = settings.startup_select.read(app);
+            assert_eq!(selector.selected_value(), Some(&false));
+        });
+        assert!(
+            !refract_native::startup_tabs::StartupTabs::load(&startup_path).restore_tabs_on_startup
+        );
+        // Expand again and choose "Remember open tabs" (down from Close).
+        let behavior = cx.debug_bounds("settings-startup-behavior").unwrap();
+        cx.simulate_click(
+            gpui::point(behavior.right() - px(12.), behavior.center().y),
+            Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let settings = &library.read(app).settings;
+            assert!(settings.restore_tabs_on_startup);
+            let selector = settings.startup_select.read(app);
+            assert_eq!(selector.selected_value(), Some(&true));
+        });
+        assert!(
+            refract_native::startup_tabs::StartupTabs::load(&startup_path).restore_tabs_on_startup
+        );
     }
 }
