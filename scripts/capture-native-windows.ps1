@@ -427,15 +427,18 @@ function Find-TabItem([IntPtr] $Window, [string] $AutomationId, [string] $Name, 
     throw "Could not find the tab for '$Name' (AutomationId '$AutomationId')."
 }
 
-function Invoke-UiaElement([System.Windows.Automation.AutomationElement] $Element) {
-    $Element.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+function Click-UiaElement([System.Windows.Automation.AutomationElement] $Element) {
+    $rect = $Element.Current.BoundingRectangle
+    [RefractCaptureWindow]::SetCursorPos([int] ($rect.Left + $rect.Width / 2), [int] ($rect.Top + $rect.Height / 2)) | Out-Null
+    [RefractCaptureWindow]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    [RefractCaptureWindow]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 }
 
 function Open-SeededProjectTab([IntPtr] $Window, [string] $Name) {
     $button = [Windows.Automation.ControlType]::Button
     # Home keeps already-open tabs; the library button then opens (and appends) the next seeded project.
-    Invoke-UiaElement (Find-UiaElement $Window 'Home' $button)
-    Invoke-UiaElement (Find-UiaElement $Window "Open $Name" $button)
+    Click-UiaElement (Find-UiaElement $Window 'Home' $button)
+    Click-UiaElement (Find-UiaElement $Window "Open $Name" $button)
     Start-Sleep -Milliseconds 500
 }
 
