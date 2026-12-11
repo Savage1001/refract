@@ -603,11 +603,14 @@ impl Library {
         })
         .detach();
         if library_view {
-            gpui_component::Theme::sync_system_appearance(Some(window), cx);
+            palette::apply_theme_preference(Some(window), cx);
         }
         cx.observe_window_appearance(window, |view, window, cx| {
             if view.tab.as_ref().is_none_or(TabBinding::is_home) {
-                gpui_component::Theme::sync_system_appearance(Some(window), cx);
+                // Only follows the OS appearance while the preference is
+                // Follow system; explicit Light/Dark overrides win.
+                let system_mode = ThemeMode::from(window.appearance());
+                palette::sync_system_theme(cx, Some(window), system_mode);
             }
             if view.is_active_tab() {
                 let editor_focused = view
@@ -2467,6 +2470,16 @@ impl Render for Library {
             }
         }
         let palette = Palette::for_theme(cx);
+        // Drive any in-flight theme cross-fade; settling re-applies the
+        // editor focus tint for the settled theme.
+        let theme_was_transitioning = palette::theme_transition_active(cx);
+        palette::theme_transition_tick(window, cx);
+        if theme_was_transitioning && !palette::theme_transition_active(cx) {
+            let editor_focused = self
+                .active_editor()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+            source_theme::set_editor_focus(editor_focused, cx);
+        }
         // Pure projection: expired landing/reorder motions are cleared by
         // expiry timers scheduled when they start (see
         // `schedule_landing_expiry`), thumbnails refresh on tree-change
@@ -2546,7 +2559,7 @@ impl Render for Library {
             });
         #[cfg(windows)]
         let root = root.when(self.tab.is_none(), |root| {
-            root.children(window_chrome::overlay(window, self.selection.is_none()))
+            root.children(window_chrome::overlay(window, cx, self.selection.is_none()))
         });
         div().size_full().child(root).children(
             self.settings
@@ -2581,6 +2594,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         quit_when_last_window_closes(cx, instance);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let profile = Profile::from_projects_dir(&projects_dir);
+        // Apply the saved appearance before the first window renders:
+        // explicit Light/Dark switch now; Follow system resolves against
+        // the window when the home tab is created.
+        let preference = refract_native::theme_preference::ThemePreference::load(
+            &profile.theme_preference_file(),
+        );
+        palette::install_theme_preference(cx, preference);
+        if let Some(mode) = palette::explicit_theme_mode(preference) {
+            gpui_component::Theme::change(mode, None, cx);
+        }
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(initial_window_bounds(&profile, bounds)),

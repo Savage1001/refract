@@ -1156,6 +1156,9 @@ impl Render for ProjectTabs {
         }
         self.clamp_search_selection(cx);
         let search_overlay = project_tab_search_overlay(self, window, cx);
+        // Keep an in-flight theme cross-fade animating even while a
+        // project tab (not the home library) is on screen.
+        crate::palette::theme_transition_tick(window, cx);
         let strip = project_tab_strip(self, window, Palette::for_theme(cx), cx);
         let body = div()
             .relative()
@@ -1255,7 +1258,7 @@ impl Render for ProjectTabs {
             })
             .when_some(search_overlay, |root, overlay| root.child(overlay));
         #[cfg(windows)]
-        let root = root.children(crate::window_chrome::overlay(window, false));
+        let root = root.children(crate::window_chrome::overlay(window, cx, false));
         root
     }
 }

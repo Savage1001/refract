@@ -10,6 +10,7 @@ pub const PROJECT_FOLDERS_FILE: &str = ".refract-native-project-folders.json";
 pub const PROJECT_THUMBNAILS_FILE: &str = ".refract-native-thumbnails.json";
 pub const PROJECT_WORKSPACE_LAYOUTS_DIR: &str = ".refract-native-workspaces";
 pub const STARTUP_TABS_FILE: &str = ".refract-native-startup-tabs.json";
+pub const THEME_PREFERENCE_FILE: &str = ".refract-native-theme-preference.json";
 pub const WINDOW_MAXIMIZED_FILE: &str = "window-maximized";
 pub const WORKSPACE_LAYOUT_FILE: &str = ".refract-native-workspace.json";
 
@@ -89,6 +90,10 @@ impl Profile {
         self.file(STARTUP_TABS_FILE)
     }
 
+    pub fn theme_preference_file(&self) -> PathBuf {
+        self.file(THEME_PREFERENCE_FILE)
+    }
+
     pub fn window_maximized_file(&self) -> PathBuf {
         self.file(WINDOW_MAXIMIZED_FILE)
     }
@@ -154,6 +159,7 @@ fn contents(profile: &Path) -> ProfileContents {
         "update-settings.json",
         ".refract-native-library.json",
         ".refract-native-startup-tabs.json",
+        ".refract-native-theme-preference.json",
         ".refract-native-workspace.json",
         ".refract-native-outline-height",
     ]
@@ -218,6 +224,10 @@ mod tests {
         assert_eq!(
             profile.workspace_layout_file(),
             root.path().join(WORKSPACE_LAYOUT_FILE)
+        );
+        assert_eq!(
+            profile.theme_preference_file(),
+            root.path().join(THEME_PREFERENCE_FILE)
         );
         assert_eq!(
             profile.window_maximized_file(),

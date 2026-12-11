@@ -1,9 +1,8 @@
 use gpui::{
     App, Bounds, ContentMask, Hsla, IntoElement, MouseButton, Pixels, TitlebarOptions, Window,
-    WindowAppearance, WindowControlArea, canvas, div, fill, point, prelude::*, px, rgb, size,
-    transparent_black,
+    WindowControlArea, canvas, div, fill, point, prelude::*, px, rgb, size, transparent_black,
 };
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{Theme, tooltip::Tooltip};
 #[cfg(not(test))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use refract_native::workspace_layout::WORKSPACE_HEADER_HEIGHT;
@@ -113,14 +112,13 @@ pub(super) fn controls_width(window: &Window) -> Pixels {
     }
 }
 
-pub(super) fn overlay(window: &Window, library: bool) -> Option<impl IntoElement> {
+pub(super) fn overlay(window: &Window, cx: &App, library: bool) -> Option<impl IntoElement> {
     if window.is_fullscreen() {
         return None;
     }
-    let dark = matches!(
-        window.appearance(),
-        WindowAppearance::Dark | WindowAppearance::VibrantDark
-    );
+    // Follow the resolved app theme, not the OS appearance, so the caption
+    // symbols stay legible when the user overrides the system appearance.
+    let dark = Theme::global(cx).mode.is_dark();
     let symbol = rgb(if dark { 0xf1f3f7 } else { 0x27272a }).into();
     let highlight = rgb(if dark { 0xffffff } else { 0x000000 }).into();
     let toggle = if window.is_maximized() {

@@ -51,6 +51,7 @@ pub mod provider_error;
 pub mod retention;
 pub mod startup_tabs;
 pub mod tex;
+pub mod theme_preference;
 pub mod updates;
 pub mod versions;
 pub mod workspace_layout;
