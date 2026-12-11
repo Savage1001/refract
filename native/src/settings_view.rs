@@ -1504,6 +1504,7 @@ mod tests {
                     Palette::for_theme(app),
                     px(380.),
                     None,
+                    &ScrollHandle::new(),
                 ))
             });
         });
