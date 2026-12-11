@@ -76,6 +76,7 @@ mod project_folders_view;
 mod project_import_view;
 mod project_info_view;
 mod project_management_view;
+mod project_tab_search;
 mod project_tab_strip;
 mod project_tabs;
 mod project_thumbnails;

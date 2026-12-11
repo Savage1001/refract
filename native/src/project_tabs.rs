@@ -2,6 +2,7 @@ use crate::{
     Library, Navigation, Palette,
     async_persistence::AsyncPersistence,
     editor_views::EditorViews,
+    project_tab_search::{ProjectTabSearch, project_tab_search_overlay},
     project_tab_strip::{TabDrag, project_tab_strip},
     vertically_lifted_card::CardPosition,
 };
@@ -46,16 +47,18 @@ actions!(
         JumpToProjectTab8,
         JumpToLastProjectTab,
         MoveProjectTabLeft,
-        MoveProjectTabRight
+        MoveProjectTabRight,
+        SearchOpenProjectTabs
     ]
 );
 
 pub(super) fn init(cx: &mut App) {
-    let (new_tab, close_tab, reopen_tab, jumps) = if cfg!(target_os = "macos") {
+    let (new_tab, close_tab, reopen_tab, search_tabs, jumps) = if cfg!(target_os = "macos") {
         (
             "cmd-t",
             "cmd-w",
             "cmd-shift-t",
+            "cmd-shift-a",
             [
                 "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
             ],
@@ -65,6 +68,7 @@ pub(super) fn init(cx: &mut App) {
             "ctrl-t",
             "ctrl-w",
             "ctrl-shift-t",
+            "ctrl-shift-a",
             [
                 "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
                 "ctrl-9",
@@ -76,6 +80,7 @@ pub(super) fn init(cx: &mut App) {
         KeyBinding::new(new_tab, NewProjectTab, context),
         KeyBinding::new(close_tab, CloseActiveProjectTab, context),
         KeyBinding::new(reopen_tab, ReopenClosedProjectTab, context),
+        KeyBinding::new(search_tabs, SearchOpenProjectTabs, context),
         KeyBinding::new("ctrl-tab", NextProjectTab, context),
         KeyBinding::new("ctrl-pagedown", NextProjectTab, context),
         KeyBinding::new("ctrl-shift-tab", PreviousProjectTab, context),
@@ -129,7 +134,7 @@ pub(super) struct ProjectTab {
     pub(super) focus: FocusHandle,
     pub(super) close_focus: FocusHandle,
     pub(super) drag_shift: Cell<Option<CardPosition>>,
-    view: Entity<Library>,
+    pub(super) view: Entity<Library>,
     is_draft: bool,
 }
 
@@ -155,13 +160,16 @@ pub(super) struct ProjectTabs {
     pub(super) home: Entity<Library>,
     pub(super) home_focus: FocusHandle,
     pub(super) add_focus: FocusHandle,
+    pub(super) search_focus: FocusHandle,
     pub(super) projects: Vec<ProjectTab>,
     closed_tabs: VecDeque<ClosedProjectTab>,
     pub(super) active: Option<String>,
     pub(super) scroll: ScrollHandle,
     pending_layouts: HashMap<String, crate::PaneSettings>,
     pub(super) tab_drag: TabDrag,
+    pub(super) tab_search: Option<ProjectTabSearch>,
     _tab_drag_keys: Subscription,
+    _tab_search_keys: Subscription,
     creation: Option<Task<()>>,
     draft_finalization: Option<Task<()>>,
     closing: Option<String>,
@@ -215,6 +223,26 @@ impl ProjectTabs {
                 });
             }
         });
+        // Navigation keys belong to the search picker while it is open,
+        // even though its text input holds focus (bound input actions
+        // would otherwise dispatch first).
+        let search_owner = cx.weak_entity();
+        let search_window_id = window.window_handle().window_id();
+        let tab_search_keys = cx.intercept_keystrokes(move |event, window, app| {
+            if window.window_handle().window_id() != search_window_id {
+                return;
+            }
+            let _ = search_owner.update(app, |tabs, cx| {
+                let focused = tabs
+                    .tab_search
+                    .as_ref()
+                    .is_some_and(|search| search.focus.contains_focused(window, cx));
+                if focused && tabs.handle_project_search_key(&event.keystroke, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            });
+        });
         cx.observe_window_bounds(window, |tabs, _, cx| {
             if let Some(index) = tabs.active_index() {
                 tabs.scroll.scroll_to_item(index);
@@ -235,12 +263,15 @@ impl ProjectTabs {
             home,
             home_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             add_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            search_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             projects: Vec::new(),
             closed_tabs: VecDeque::new(),
             active: None,
             scroll: ScrollHandle::new(),
             tab_drag: TabDrag::default(),
+            tab_search: None,
             _tab_drag_keys: tab_drag_keys,
+            _tab_search_keys: tab_search_keys,
             creation: None,
             draft_finalization: None,
             closing: None,
@@ -411,7 +442,7 @@ impl ProjectTabs {
         self.closing.is_none() && self.exit.is_none()
     }
 
-    fn blocks_active_input(&self) -> bool {
+    pub(super) fn blocks_active_input(&self) -> bool {
         self.exit.is_some() || self.closing.is_some() && self.closing == self.active
     }
 
@@ -634,7 +665,7 @@ impl ProjectTabs {
             .map_or(&self.home, |index| &self.projects[index].view)
     }
 
-    fn active_index(&self) -> Option<usize> {
+    pub(super) fn active_index(&self) -> Option<usize> {
         let id = self.active.as_ref()?;
         self.projects.iter().position(|tab| &tab.id == id)
     }
@@ -1073,6 +1104,16 @@ impl ProjectTabs {
 impl Render for ProjectTabs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.scroll_tab_drag(window, cx);
+        // The search picker yields to window exit and Settings. A tab
+        // closing from the picker's own row button also marks input as
+        // blocked while it finishes, but must not dismiss the picker.
+        if self.tab_search.is_some()
+            && (self.exit.is_some() || self.home.read(cx).settings.dialog_open())
+        {
+            self.tab_search = None;
+        }
+        self.clamp_search_selection(cx);
+        let search_overlay = project_tab_search_overlay(self, window, cx);
         let strip = project_tab_strip(self, window, Palette::for_theme(cx), cx);
         let body = div()
             .relative()
@@ -1153,6 +1194,9 @@ impl Render for ProjectTabs {
             .on_action(cx.listener(|tabs, _: &MoveProjectTabRight, window, cx| {
                 tabs.move_active_project_tab(true, window, cx);
             }))
+            .on_action(cx.listener(|tabs, _: &SearchOpenProjectTabs, window, cx| {
+                tabs.toggle_project_search(window, cx);
+            }))
             .child(strip)
             .child(body)
             .when(self.home.read(cx).settings.dialog_open(), |root| {
@@ -1163,7 +1207,8 @@ impl Render for ProjectTabs {
                         .inset_0()
                         .bg(rgba(0x00000066)),
                 )
-            });
+            })
+            .when_some(search_overlay, |root, overlay| root.child(overlay));
         #[cfg(windows)]
         let root = root.children(crate::window_chrome::overlay(window, false));
         root

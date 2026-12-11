@@ -362,6 +362,36 @@ pub(super) fn project_tab_strip(
                     .text_color(rgb(palette.text)),
             ),
         )
+        .child(
+            tab_control(
+                "project-tabs-search",
+                tabs.search_focus.clone(),
+                enabled,
+                palette,
+                cx,
+                |tabs, window, cx, _pointer| tabs.toggle_project_search(window, cx),
+            )
+            .role(Role::Button)
+            .aria_label("Search projects")
+            .when(tabs.tab_search.is_some(), |button| {
+                button
+                    .bg(rgb(palette.selection))
+                    .border_color(rgb(palette.input_border))
+            })
+            .flex_none()
+            .w(px(28.))
+            .tooltip(|window, cx| Tooltip::new("Search projects").build(window, cx))
+            .child(
+                svg()
+                    .path("refract/search.svg")
+                    .size(px(14.))
+                    .text_color(rgb(if tabs.tab_search.is_some() {
+                        palette.text
+                    } else {
+                        palette.sidebar_muted
+                    })),
+            ),
+        )
         .child(drag_events(cx));
 
     let spacer = div()

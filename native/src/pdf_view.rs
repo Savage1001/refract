@@ -1145,6 +1145,35 @@ impl PdfViewport {
         !self.layout.pages.is_empty()
     }
 
+    /// The raster for the page currently being viewed, for read-only
+    /// previews (project tab search rows). Falls back to the first
+    /// cached page when the current page has not been rasterized yet.
+    /// Pure cache lookup: never triggers a render.
+    pub(super) fn current_page_image(&self) -> Option<Arc<RenderImage>> {
+        let cached = self
+            .frames
+            .get(&self.page)
+            .or_else(|| self.frames.first_key_value().map(|(_, page)| page));
+        cached.map(|page| page.raster.image.clone())
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn seed_frame_for_test(&mut self, page: u32, image: Arc<RenderImage>) {
+        self.frames.insert(
+            page,
+            CachedPage {
+                generation: 0,
+                raster: RasterizedPage {
+                    current: page,
+                    count: 0,
+                    width: 1.,
+                    height: 1.,
+                    image,
+                },
+            },
+        );
+    }
+
     fn body(
         &self,
         palette: Palette,
@@ -2246,5 +2275,39 @@ mod tests {
             assert!((center_in_page - 360.).abs() < 0.01);
             assert_eq!(view.visible, 7..8);
         });
+    }
+
+    #[test]
+    fn current_page_image_prefers_the_current_page_then_the_first_cached_page() {
+        let frame = |page: u32| CachedPage {
+            generation: 0,
+            raster: RasterizedPage {
+                current: page,
+                count: 3,
+                width: 1.,
+                height: 1.,
+                image: asset_image::frame_image(image::RgbaImage::new(2, 2)),
+            },
+        };
+        let mut view = PdfViewport::default();
+        assert!(view.current_page_image().is_none());
+
+        // Current page (0) is not cached yet: the first cached page wins.
+        let later = frame(2);
+        let later_image = later.raster.image.clone();
+        view.frames.insert(2, later);
+        assert!(Arc::ptr_eq(
+            &view.current_page_image().unwrap(),
+            &later_image
+        ));
+
+        // Once the current page is cached, it takes priority.
+        let current = frame(0);
+        let current_image = current.raster.image.clone();
+        view.frames.insert(0, current);
+        assert!(Arc::ptr_eq(
+            &view.current_page_image().unwrap(),
+            &current_image
+        ));
     }
 }

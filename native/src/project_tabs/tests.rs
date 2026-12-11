@@ -898,6 +898,325 @@ fn reopen_closed_project_tab_restores_tabs_in_reverse_close_order(cx: &mut TestA
     });
 }
 
+fn mount_with_open_projects<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    names: &[&str],
+    open_count: usize,
+) -> (
+    tempfile::TempDir,
+    Entity<ProjectTabs>,
+    &'a mut VisualTestContext,
+    Vec<refract_native::Project>,
+) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects_dir = profile.path().join("projects");
+    let projects: Vec<refract_native::Project> = names
+        .iter()
+        .map(|name| refract_native::create_project(&projects_dir, name).unwrap())
+        .collect();
+    let (tabs, cx) = mount(cx, projects_dir);
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            for project in &projects[..open_count] {
+                tabs.open_project(project.clone(), window, cx);
+            }
+            if let Some(active) = open_count
+                .checked_sub(1)
+                .and_then(|index| projects.get(index))
+            {
+                tabs.activate(Some(active.id.clone()), window, cx);
+            }
+        });
+    });
+    cx.run_until_parked();
+    (profile, tabs, cx, projects)
+}
+
+fn search_row_bounds(
+    cx: &mut VisualTestContext,
+    flat: usize,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    let selector = match flat {
+        0 => "project-tab-search-row-0",
+        1 => "project-tab-search-row-1",
+        2 => "project-tab-search-row-2",
+        3 => "project-tab-search-row-3",
+        _ => return None,
+    };
+    cx.refresh().unwrap();
+    cx.debug_bounds(selector)
+}
+
+fn search_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-shift-a"
+    } else {
+        "ctrl-shift-a"
+    }
+}
+
+#[gpui::test]
+fn search_picker_opens_from_strip_and_shortcut_listing_only_open_tabs(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, tabs, cx, projects) =
+        mount_with_open_projects(cx, &["Alpha", "Beta", "Gamma"], 2);
+    let beta = projects[1].id.clone();
+    let beta_focus = cx.update(|window, app| {
+        let focus = tabs.read(app).projects[1].focus.clone();
+        window.focus(&focus, app);
+        focus
+    });
+
+    click(cx, "project-tabs-search");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    assert!(search_row_bounds(cx, 0).is_some());
+    assert!(search_row_bounds(cx, 1).is_some());
+    assert!(
+        search_row_bounds(cx, 2).is_none(),
+        "closed projects stay hidden until the user types"
+    );
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        let search = tabs.tab_search.as_ref().unwrap();
+        assert!(search.query.read(app).focus_handle(app).is_focused(window));
+        assert_eq!(search.selected, 1, "selection starts on the active tab");
+    });
+
+    // Clicking the button focused it first, so closing returns focus
+    // there; opening from the keyboard restores the tab focus instead.
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    cx.update(|window, app| {
+        assert!(tabs.read(app).search_focus.is_focused(window));
+    });
+    active_view(cx, &tabs, &beta);
+
+    cx.update(|window, _app| window.focus(&beta_focus, _app));
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    cx.update(|window, _app| assert!(beta_focus.is_focused(window)));
+
+    // The shortcut toggles: press once to open, again to close.
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    active_view(cx, &tabs, &beta);
+}
+
+#[gpui::test]
+fn search_picker_filters_both_sections_and_opens_closed_projects(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, tabs, cx, projects) =
+        mount_with_open_projects(cx, &["Alpha", "Beta", "Gamma", "Delta"], 2);
+    let [alpha, beta, gamma, delta] = projects
+        .iter()
+        .map(|project| project.id.clone())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+
+    // "amm" matches only the closed Gamma project.
+    cx.simulate_input("amm");
+    cx.refresh().unwrap();
+    assert!(search_row_bounds(cx, 0).is_some());
+    assert!(search_row_bounds(cx, 1).is_none());
+    assert!(
+        cx.debug_bounds("project-tab-search-header-projects")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("project-tab-search-header-open").is_none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![alpha.clone(), beta.clone(), gamma.clone()]
+    );
+    active_view(cx, &tabs, &gamma);
+
+    // "et" matches only the open Beta tab.
+    cx.simulate_keystrokes(search_shortcut());
+    cx.simulate_input("et");
+    cx.refresh().unwrap();
+    assert!(search_row_bounds(cx, 0).is_some());
+    assert!(search_row_bounds(cx, 1).is_none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    active_view(cx, &tabs, &beta);
+
+    // "a" matches everything: three open tabs, then Delta closed.
+    // Navigation wraps across the section boundary.
+    cx.simulate_keystrokes(search_shortcut());
+    cx.simulate_input("a");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-header-open").is_some());
+    assert!(
+        cx.debug_bounds("project-tab-search-header-projects")
+            .is_some()
+    );
+    for flat in 0..4 {
+        assert!(search_row_bounds(cx, flat).is_some(), "row {flat}");
+    }
+    assert!(search_row_bounds(cx, 4).is_none());
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("down");
+    cx.update(|_, app| {
+        assert_eq!(tabs.read(app).tab_search.as_ref().unwrap().selected, 0);
+    });
+    cx.simulate_keystrokes("up");
+    cx.update(|_, app| {
+        assert_eq!(tabs.read(app).tab_search.as_ref().unwrap().selected, 3);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![alpha.clone(), beta.clone(), gamma.clone(), delta.clone()]
+    );
+    active_view(cx, &tabs, &delta);
+}
+
+#[gpui::test]
+fn search_picker_rows_close_tabs_backdrop_dismisses_and_thumbnails_fall_back(
+    cx: &mut TestAppContext,
+) {
+    use crate::project_tab_search::ProjectSearchRow;
+
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, tabs, cx, projects) =
+        mount_with_open_projects(cx, &["Alpha", "Beta", "Gamma"], 2);
+    let [alpha, beta, gamma] = projects
+        .iter()
+        .map(|project| project.id.clone())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+
+    // Seed Beta's live PDF page and Gamma's cached first-page
+    // thumbnail; Alpha has neither and keeps the placeholder frame.
+    let beta_image = crate::asset_image::frame_image(image::RgbaImage::new(2, 3));
+    let gamma_image = crate::asset_image::frame_image(image::RgbaImage::new(2, 3));
+    let beta_view = active_view(cx, &tabs, &beta);
+    cx.update(|_, app| {
+        let preview = beta_view
+            .read(app)
+            .selection
+            .as_ref()
+            .unwrap()
+            .build
+            .preview
+            .clone();
+        preview.update(app, |preview, _| {
+            preview.seed_frame_for_test(0, beta_image.clone());
+        });
+        let home = tabs.read(app).home.clone();
+        home.update(app, |home, _| {
+            home.thumbnails.insert_for_test(&gamma, gamma_image.clone());
+        });
+    });
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        let beta_row = ProjectSearchRow::Open {
+            id: beta.clone(),
+            name: "Beta".into(),
+        };
+        let gamma_row = ProjectSearchRow::Closed {
+            id: gamma.clone(),
+            name: "Gamma".into(),
+        };
+        let alpha_row = ProjectSearchRow::Open {
+            id: alpha.clone(),
+            name: "Alpha".into(),
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            &tabs.search_thumbnail(&beta_row, app).unwrap(),
+            &beta_image
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &tabs.search_thumbnail(&gamma_row, app).unwrap(),
+            &gamma_image
+        ));
+        assert!(tabs.search_thumbnail(&alpha_row, app).is_none());
+    });
+
+    cx.simulate_keystrokes(search_shortcut());
+    cx.simulate_input("a");
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("project-tab-search-thumb-placeholder-0")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("project-tab-search-thumb-placeholder-1")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("project-tab-search-thumb-placeholder-2")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("project-tab-search-thumb-1").is_some());
+    assert!(cx.debug_bounds("project-tab-search-thumb-2").is_some());
+    // The picker renders project names only: no internal-state badge
+    // element exists for any row.
+    assert!(cx.debug_bounds("project-tab-search-draft-badge").is_none());
+
+    // The row close button closes Alpha without activating it and
+    // keeps the picker open.
+    let close = cx
+        .debug_bounds("project-tab-search-close-0")
+        .expect("Alpha row close button");
+    cx.simulate_click(close.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    assert_eq!(project_order(cx, &tabs), vec![beta.clone()]);
+    active_view(cx, &tabs, &beta);
+
+    // Reopen and narrow to Alpha alone; clicking its closed row
+    // reopens it in a new tab and dismisses the picker.
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(search_shortcut());
+    cx.simulate_input("Alp");
+    cx.refresh().unwrap();
+    let alpha_row = search_row_bounds(cx, 0).expect("closed Alpha row");
+    cx.simulate_click(alpha_row.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    assert_eq!(project_order(cx, &tabs), vec![beta.clone(), alpha.clone()]);
+    active_view(cx, &tabs, &alpha);
+
+    // A backdrop click dismisses without changing tabs.
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    cx.simulate_click(point(px(8.), px(8.)), Modifiers::none());
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    assert_eq!(project_order(cx, &tabs), vec![beta.clone(), alpha.clone()]);
+    active_view(cx, &tabs, &alpha);
+}
+
 #[gpui::test]
 fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
     #[cfg(windows)]
@@ -934,8 +1253,9 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
                 .collect::<Vec<_>>()
         })
     };
-    // Include room for the fixed workspace controls alongside all five tabs.
-    cx.simulate_resize(size(px(1680.), px(900.)));
+    // Include room for the fixed workspace controls and the fixed
+    // search button (28px + gap) alongside all five tabs.
+    cx.simulate_resize(size(px(1714.), px(900.)));
     cx.refresh().unwrap();
     let wide = widths(cx);
     assert!(wide[0] < wide[1], "tab widths should follow their labels");
@@ -949,7 +1269,9 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
         window.focus(&close, app);
     });
     cx.refresh().unwrap();
-    cx.simulate_resize(size(px(720.), px(900.)));
+    // Main's 720px plus the fixed search button (28px + gap) beside
+    // the new-tab button, keeping the same project-viewport width.
+    cx.simulate_resize(size(px(754.), px(900.)));
     cx.run_until_parked();
     cx.refresh().unwrap();
     assert_eq!(widths(cx), wide, "overflow must not shrink project tabs");
@@ -1004,7 +1326,8 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
 
     // A lifted tab can be wider than the viewport. Its preview must not
     // grow the scroll range when positioned at the far end of the strip.
-    cx.simulate_resize(size(px(325.), px(900.)));
+    // (325px plus the fixed search button, as above.)
+    cx.simulate_resize(size(px(359.), px(900.)));
     cx.refresh().unwrap();
     let (viewport, max_offset) = cx.update(|_, app| {
         let scroll = &tabs.read(app).scroll;
