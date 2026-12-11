@@ -23,6 +23,8 @@ const FIRST_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684a";
 const SECOND_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684b";
 const FIRST_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684a";
 const SECOND_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684b";
+const DRAG_PREVIEW: &str = "project-tab-drag-preview";
+const DROP_SLOT: &str = "project-tab-drop-slot";
 
 fn projects_fixture() -> (tempfile::TempDir, PathBuf) {
     let profile = tempfile::tempdir().unwrap();
@@ -94,6 +96,64 @@ fn append_source(cx: &mut VisualTestContext, view: &Entity<Library>, column: u32
         });
     });
     cx.simulate_input(text);
+}
+
+fn project_order(cx: &mut VisualTestContext, tabs: &Entity<ProjectTabs>) -> Vec<String> {
+    cx.update(|_, app| {
+        tabs.read(app)
+            .projects
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect()
+    })
+}
+
+/// The (view, editor) entity IDs backing a project tab, used to prove a
+/// drag reorder moves the existing tabs instead of recreating them.
+fn tab_entity_ids(
+    cx: &mut VisualTestContext,
+    tabs: &Entity<ProjectTabs>,
+    id: &str,
+) -> (gpui::EntityId, gpui::EntityId) {
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        let tab = tabs
+            .projects
+            .iter()
+            .find(|tab| tab.id == id)
+            .expect("open project tab");
+        (
+            tab.view.entity_id(),
+            tab.view
+                .read(app)
+                .active_editor()
+                .expect("project editor")
+                .entity_id(),
+        )
+    })
+}
+
+/// Open both fixture projects, leaving the second active and first in
+/// tab order, and return each tab's (view, editor) entity IDs.
+fn open_fixture_tabs(
+    cx: &mut VisualTestContext,
+    tabs: &Entity<ProjectTabs>,
+) -> (
+    (gpui::EntityId, gpui::EntityId),
+    (gpui::EntityId, gpui::EntityId),
+) {
+    click(cx, FIRST_ROW);
+    active_view(cx, tabs, FIRST);
+    let first = tab_entity_ids(cx, tabs, FIRST);
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    active_view(cx, tabs, SECOND);
+    let second = tab_entity_ids(cx, tabs, SECOND);
+    assert_eq!(
+        project_order(cx, tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    (first, second)
 }
 
 #[gpui::test]
@@ -754,4 +814,152 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
     });
     assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
     assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));
+}
+
+#[gpui::test]
+fn dragging_an_inactive_project_tab_activates_on_mouse_down_and_reorders_on_release(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    let (first_ids, second_ids) = open_fixture_tabs(cx, &tabs);
+
+    cx.refresh().unwrap();
+    let first_tab = cx.debug_bounds(FIRST_TAB).expect(FIRST_TAB);
+    let second_tab = cx.debug_bounds(SECOND_TAB).expect(SECOND_TAB);
+    let second_close = cx.debug_bounds(SECOND_CLOSE).expect(SECOND_CLOSE);
+    let strip = cx
+        .debug_bounds("project-tab-strip")
+        .expect("project-tab-strip");
+    // Past the second tab's centre (over its close button), so a drag
+    // ending here drops the first tab after the second.
+    let past_second_x = second_close.right() - px(4.);
+    assert!(past_second_x > second_tab.center().x);
+    let content_y = strip.bottom() + px(360.);
+    let original_order = vec![FIRST.to_owned(), SECOND.to_owned()];
+
+    // Mouse-down activates the inactive project immediately, before any
+    // mouse-up, and does not reorder anything yet.
+    cx.simulate_mouse_down(first_tab.center(), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(active_view(cx, &tabs, FIRST).entity_id(), first_ids.0);
+    assert_eq!(tab_entity_ids(cx, &tabs, FIRST), first_ids);
+    assert_eq!(tab_entity_ids(cx, &tabs, SECOND), second_ids);
+    assert_eq!(project_order(cx, &tabs), original_order);
+
+    // Horizontal movement shows the drag preview and drop slot past the
+    // second tab, but the project order only changes on release.
+    cx.simulate_mouse_move(
+        point(past_second_x, first_tab.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.refresh().unwrap();
+    assert_eq!(project_order(cx, &tabs), original_order);
+    let preview = cx.debug_bounds(DRAG_PREVIEW).expect(DRAG_PREVIEW);
+    assert!(preview.origin.x > first_tab.origin.x);
+    let drop_slot = cx.debug_bounds(DROP_SLOT).expect(DROP_SLOT);
+    assert!(drop_slot.center().x > second_tab.center().x);
+    let preview_y = preview.origin.y;
+    let drop_slot_y = drop_slot.origin.y;
+
+    // Moving diagonally down into the content keeps the preview and drop
+    // slot at their fixed strip height, still without reordering.
+    cx.simulate_mouse_move(
+        point(past_second_x, content_y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.refresh().unwrap();
+    assert_eq!(project_order(cx, &tabs), original_order);
+    let preview = cx.debug_bounds(DRAG_PREVIEW).expect(DRAG_PREVIEW);
+    assert_eq!(
+        preview.origin.y, preview_y,
+        "drag preview must stay at its strip height when the pointer moves diagonally"
+    );
+    let drop_slot = cx.debug_bounds(DROP_SLOT).expect(DROP_SLOT);
+    assert_eq!(drop_slot.origin.y, drop_slot_y);
+    assert!(drop_slot.center().x > second_tab.center().x);
+
+    // Releasing with the pointer vertically in the content still snaps
+    // the tab to the slot chosen by its X position.
+    cx.simulate_mouse_up(
+        point(past_second_x, content_y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![SECOND.to_owned(), FIRST.to_owned()]
+    );
+    assert_eq!(active_view(cx, &tabs, FIRST).entity_id(), first_ids.0);
+    assert_eq!(tab_entity_ids(cx, &tabs, FIRST), first_ids);
+    assert_eq!(tab_entity_ids(cx, &tabs, SECOND), second_ids);
+    assert!(cx.debug_bounds(DRAG_PREVIEW).is_none());
+    assert!(cx.debug_bounds(DROP_SLOT).is_none());
+    assert!(
+        cx.debug_bounds(FIRST_TAB).expect(FIRST_TAB).center().x
+            > cx.debug_bounds(SECOND_TAB).expect(SECOND_TAB).center().x,
+        "visual tab order should follow the reordered projects"
+    );
+
+    // Close still works through the existing click path after a drag.
+    click(cx, FIRST_CLOSE);
+    assert_eq!(project_order(cx, &tabs), vec![SECOND.to_owned()]);
+    assert_eq!(active_view(cx, &tabs, SECOND).entity_id(), second_ids.0);
+}
+
+#[gpui::test]
+fn escape_cancels_a_project_tab_drag_without_reordering(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    let (first_ids, second_ids) = open_fixture_tabs(cx, &tabs);
+
+    cx.refresh().unwrap();
+    let first_tab = cx.debug_bounds(FIRST_TAB).expect(FIRST_TAB);
+    let second_tab = cx.debug_bounds(SECOND_TAB).expect(SECOND_TAB);
+    let second_close = cx.debug_bounds(SECOND_CLOSE).expect(SECOND_CLOSE);
+    let past_second_x = second_close.right() - px(4.);
+    assert!(past_second_x > second_tab.center().x);
+    let original_order = vec![FIRST.to_owned(), SECOND.to_owned()];
+
+    cx.simulate_mouse_down(first_tab.center(), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(active_view(cx, &tabs, FIRST).entity_id(), first_ids.0);
+    cx.simulate_mouse_move(
+        point(past_second_x, first_tab.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds(DRAG_PREVIEW).is_some());
+    assert_eq!(project_order(cx, &tabs), original_order);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds(DRAG_PREVIEW).is_none());
+    assert!(cx.debug_bounds(DROP_SLOT).is_none());
+    assert_eq!(project_order(cx, &tabs), original_order);
+    assert_eq!(tab_entity_ids(cx, &tabs, FIRST), first_ids);
+    assert_eq!(tab_entity_ids(cx, &tabs, SECOND), second_ids);
+
+    // Releasing after Escape must not apply the cancelled drag, though
+    // the project activated on mouse-down stays active.
+    cx.simulate_mouse_up(
+        point(past_second_x, first_tab.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(project_order(cx, &tabs), original_order);
+    assert_eq!(active_view(cx, &tabs, FIRST).entity_id(), first_ids.0);
+    assert_eq!(tab_entity_ids(cx, &tabs, FIRST), first_ids);
+    assert_eq!(tab_entity_ids(cx, &tabs, SECOND), second_ids);
 }
