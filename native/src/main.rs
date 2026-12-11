@@ -998,6 +998,18 @@ impl Library {
         let Some(editor) = self.active_editor() else {
             return;
         };
+        // A SyncTeX source jump deferred while this tab was inactive still
+        // has to reveal the editor before the deferred selection and focus
+        // land, matching an active jump.
+        let reveal_editor = self.selection.as_ref().is_some_and(|selection| {
+            selection
+                .pending_source_jump
+                .as_ref()
+                .is_some_and(|(target, _)| selection.file.as_deref() == Some(target.file.as_str()))
+        });
+        if reveal_editor {
+            self.reveal_workspace_pane(Pane::Editor, window, cx);
+        }
         let Some(selection) = &mut self.selection else {
             return;
         };

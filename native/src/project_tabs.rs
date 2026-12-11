@@ -6,6 +6,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, ScrollHandle, Task, WeakEntity, Window, div, prelude::*,
 };
 use gpui_component::WindowExt as _;
+use refract_native::workspace_layout::Pane;
 use refract_native::{Project, create_tab_project, finalize_tab_project};
 use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
 
@@ -676,6 +677,13 @@ impl Library {
             }
         }
         if active {
+            if self
+                .selection
+                .as_mut()
+                .is_some_and(|selection| std::mem::take(&mut selection.build.pending_sync_reveal))
+            {
+                self.reveal_workspace_pane(Pane::Preview, window, cx);
+            }
             self.request_pdf_frame(window, cx);
             self.editor_find.focus_query(window, cx);
             self.apply_pending_source_target(window, cx);

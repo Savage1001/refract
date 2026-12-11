@@ -10,7 +10,10 @@ use refract_native::tex::{
     synctex::{PdfPosition, SourcePosition, forward, reverse},
 };
 use refract_native::workspace_layout::Pane;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{
+    io,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 pub(super) struct RunningSync {
     pub(super) cancel: Arc<AtomicBool>,
@@ -22,7 +25,7 @@ enum SyncRequest {
     Reverse(PdfPosition, Option<TextHit>),
 }
 
-enum SyncResult {
+pub(super) enum SyncResult {
     Pdf(PdfPosition),
     Source(SourcePosition, Option<TextHit>),
 }
@@ -154,39 +157,7 @@ impl Library {
             let result = query.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.sync_task = None;
-                let navigation_pending = library.has_pending_navigation();
-                if let Some(selection) = &mut library.selection
-                    && library.project_open_sequence == sequence
-                    && selection.build.pdf().is_some()
-                    && !navigation_pending
-                    && expected_source
-                        .as_ref()
-                        .is_none_or(|file| selection.file.as_ref() == Some(file))
-                {
-                    match result {
-                        Ok(SyncResult::Pdf(position)) => {
-                            selection.build.preview.update(cx, |preview, cx| {
-                                preview.jump_to(position);
-                                cx.notify();
-                            });
-                            library.reveal_workspace_pane(Pane::Preview, window, cx);
-                            library.request_pdf_frame(window, cx);
-                        }
-                        Ok(SyncResult::Source(position, word)) => {
-                            library.jump_to_source(position, word, window, cx)
-                        }
-                        Err(error) if error.kind() != std::io::ErrorKind::Interrupted => {
-                            let action = if expected_source.is_some() {
-                                "find source in PDF"
-                            } else {
-                                "find PDF source"
-                            };
-                            selection.build.sync_error =
-                                Some(format!("Couldn’t {action}. {error}"));
-                        }
-                        Err(_) => {}
-                    }
-                }
+                library.apply_synctex_result(result, sequence, expected_source, window, cx);
                 library.resume_navigation(window, cx);
                 cx.notify();
             });
@@ -196,6 +167,52 @@ impl Library {
             _task: task,
         });
         cx.notify();
+    }
+
+    pub(super) fn apply_synctex_result(
+        &mut self,
+        result: io::Result<SyncResult>,
+        sequence: u64,
+        expected_source: Option<ProjectFilePath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.is_active_tab();
+        let navigation_pending = self.has_pending_navigation();
+        if let Some(selection) = &mut self.selection
+            && self.project_open_sequence == sequence
+            && selection.build.pdf().is_some()
+            && !navigation_pending
+            && expected_source
+                .as_ref()
+                .is_none_or(|file| selection.file.as_ref() == Some(file))
+        {
+            match result {
+                Ok(SyncResult::Pdf(position)) => {
+                    selection.build.preview.update(cx, |preview, cx| {
+                        preview.jump_to(position);
+                        cx.notify();
+                    });
+                    selection.build.pending_sync_reveal = !active;
+                    if active {
+                        self.reveal_workspace_pane(Pane::Preview, window, cx);
+                        self.request_pdf_frame(window, cx);
+                    }
+                }
+                Ok(SyncResult::Source(position, word)) => {
+                    self.jump_to_source(position, word, window, cx)
+                }
+                Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                    let action = if expected_source.is_some() {
+                        "find source in PDF"
+                    } else {
+                        "find PDF source"
+                    };
+                    selection.build.sync_error = Some(format!("Couldn’t {action}. {error}"));
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     pub(super) fn jump_to_source_position(
@@ -214,7 +231,10 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reveal_workspace_pane(Pane::Editor, window, cx);
+        let active = self.is_active_tab();
+        if active {
+            self.reveal_workspace_pane(Pane::Editor, window, cx);
+        }
         let Ok(path) = ProjectFilePath::new(&position.file) else {
             if let Some(selection) = &mut self.selection {
                 selection.pending_source_jump = Some((position, word));
@@ -225,11 +245,12 @@ impl Library {
         let Some(selection) = &mut self.selection else {
             return;
         };
-        if let Some(Ok(editor)) = selection
-            .tabs
-            .iter()
-            .find(|tab| tab.path == path)
-            .and_then(|tab| tab.editor.as_ref())
+        if active
+            && let Some(Ok(editor)) = selection
+                .tabs
+                .iter()
+                .find(|tab| tab.path == path)
+                .and_then(|tab| tab.editor.as_ref())
         {
             Self::select_source_line(&editor.state, position.line, word.as_ref(), window, cx);
         } else {

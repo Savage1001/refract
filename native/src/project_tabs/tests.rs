@@ -1,11 +1,18 @@
 use super::ProjectTabs;
-use crate::{Library, Navigation, initialize_app};
+use crate::{Library, Navigation, initialize_app, synctex_view::SyncResult};
 use gpui::{
-    AppContext as _, Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
-    px, size,
+    AppContext as _, Entity, Focusable as _, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
+    VisualTestContext, px, size,
 };
 use gpui_component::{Root, WindowExt as _, input::Position};
-use std::{fs, path::PathBuf, time::Duration};
+use refract_native::{
+    ProjectFilePath,
+    tex::{
+        BuildResult,
+        synctex::{PdfPosition, SourcePosition},
+    },
+};
+use std::{fs, io, path::PathBuf, time::Duration};
 
 const FIRST: &str = "b3b9ffb5-13c0-4d22-b427-54520347684a";
 const SECOND: &str = "b3b9ffb5-13c0-4d22-b427-54520347684b";
@@ -163,6 +170,207 @@ fn project_tabs_keep_editors_and_background_saves_isolated(cx: &mut TestAppConte
         let tabs = tabs.read(app);
         assert!(tabs.active.is_none());
         assert!(tabs.projects.is_empty());
+    });
+}
+
+#[gpui::test]
+fn synctex_results_for_an_inactive_tab_do_not_steal_focus_or_reveal_panes(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let pdf_path = projects_dir.join(FIRST).join("main.pdf");
+    let (tabs, cx) = mount(cx, projects_dir);
+
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    let first_editor = cx.update(|_, app| first.read(app).active_editor().unwrap());
+    cx.update(|_, app| {
+        first.update(app, |view, _| {
+            let selection = view.selection.as_mut().unwrap();
+            selection.build.set_outcome(Some(Ok(BuildResult {
+                arguments: Vec::new(),
+                exit_code: Some(0),
+                log: String::new(),
+                pdf: Some(pdf_path.clone()),
+                cached: false,
+                cancelled: false,
+            })));
+            view.workspace_layout.panes.editor = false;
+            view.workspace_layout.panes.preview = false;
+        })
+    });
+
+    // The active project keeps its existing behavior: the editor is
+    // revealed and focused immediately.
+    cx.update(|window, app| {
+        first.update(app, |view, cx| {
+            let sequence = view.project_open_sequence;
+            view.apply_synctex_result(
+                Ok(SyncResult::Source(
+                    SourcePosition {
+                        file: "main.tex".into(),
+                        line: 1,
+                    },
+                    None,
+                )),
+                sequence,
+                None,
+                window,
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let view = first.read(app);
+        assert!(view.workspace_layout.panes.editor);
+        assert!(!view.workspace_layout.panes.preview);
+        assert!(
+            view.selection
+                .as_ref()
+                .unwrap()
+                .pending_source_jump
+                .is_none()
+        );
+        assert!(first_editor.read(app).focus_handle(app).is_focused(window));
+        assert_eq!(first_editor.read(app).cursor_position().line, 0);
+    });
+
+    // Hide both panes again, then switch to the second project. SyncTeX
+    // results that now complete for the first (inactive) project must be
+    // preserved there without touching the visible project's focus or panes.
+    cx.update(|_, app| {
+        first.update(app, |view, _| {
+            view.workspace_layout.panes.editor = false;
+            view.workspace_layout.panes.preview = false;
+        })
+    });
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+    let second_editor = cx.update(|_, app| second.read(app).active_editor().unwrap());
+    let (focus_before, second_panes) = cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        let second_tab = tabs.projects.iter().find(|tab| tab.id == SECOND).unwrap();
+        (
+            (
+                second_tab.focus.is_focused(window),
+                second_editor.read(app).focus_handle(app).is_focused(window),
+                second.read(app).project_name_focus.is_focused(window),
+            ),
+            second.read(app).workspace_layout.panes,
+        )
+    });
+
+    cx.update(|window, app| {
+        first.update(app, |view, cx| {
+            let sequence = view.project_open_sequence;
+            view.apply_synctex_result(
+                Ok(SyncResult::Pdf(PdfPosition {
+                    page: 2,
+                    x: 10.,
+                    y: 20.,
+                })),
+                sequence,
+                Some(ProjectFilePath::new("main.tex").unwrap()),
+                window,
+                cx,
+            );
+            view.apply_synctex_result(
+                Ok(SyncResult::Source(
+                    SourcePosition {
+                        file: "main.tex".into(),
+                        line: 2,
+                    },
+                    None,
+                )),
+                sequence,
+                None,
+                window,
+                cx,
+            );
+            view.apply_synctex_result(
+                Err(io::Error::new(io::ErrorKind::NotFound, "no match")),
+                sequence,
+                None,
+                window,
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        let second_tab = tabs.projects.iter().find(|tab| tab.id == SECOND).unwrap();
+        assert_eq!(
+            (
+                second_tab.focus.is_focused(window),
+                second_editor.read(app).focus_handle(app).is_focused(window),
+                second.read(app).project_name_focus.is_focused(window),
+            ),
+            focus_before
+        );
+        assert!(!first_editor.read(app).focus_handle(app).is_focused(window));
+        assert_eq!(second.read(app).workspace_layout.panes, second_panes);
+
+        let view = first.read(app);
+        assert!(!view.workspace_layout.panes.editor);
+        assert!(!view.workspace_layout.panes.preview);
+        let selection = view.selection.as_ref().unwrap();
+        let (target, word) = selection
+            .pending_source_jump
+            .as_ref()
+            .expect("deferred source jump");
+        assert_eq!(
+            target,
+            &SourcePosition {
+                file: "main.tex".into(),
+                line: 2,
+            }
+        );
+        assert!(word.is_none());
+        assert!(selection.build.pending_sync_reveal);
+        assert_eq!(
+            selection.build.preview.read(app).pending_sync_jump(),
+            Some(PdfPosition {
+                page: 2,
+                x: 10.,
+                y: 20.
+            })
+        );
+        assert!(
+            selection
+                .build
+                .sync_error
+                .as_deref()
+                .is_some_and(|error| error.contains("find PDF source"))
+        );
+        assert_eq!(first_editor.read(app).cursor_position().line, 0);
+    });
+
+    // Returning to the first project replays the deferred results there.
+    click(cx, FIRST_TAB);
+    active_view(cx, &tabs, FIRST);
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let view = first.read(app);
+        assert!(view.workspace_layout.panes.editor);
+        assert!(view.workspace_layout.panes.preview);
+        let selection = view.selection.as_ref().unwrap();
+        assert!(selection.pending_source_jump.is_none());
+        assert!(!selection.build.pending_sync_reveal);
+        assert_eq!(
+            selection.build.preview.read(app).pending_sync_jump(),
+            Some(PdfPosition {
+                page: 2,
+                x: 10.,
+                y: 20.
+            })
+        );
+        assert!(selection.build.sync_error.is_some());
+        assert_eq!(second.read(app).workspace_layout.panes, second_panes);
+        assert!(first_editor.read(app).focus_handle(app).is_focused(window));
+        assert_eq!(first_editor.read(app).cursor_position().line, 1);
     });
 }
 

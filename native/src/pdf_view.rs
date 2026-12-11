@@ -1127,6 +1127,11 @@ impl PdfViewport {
         self.center_sync = true;
     }
 
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn pending_sync_jump(&self) -> Option<PdfPosition> {
+        self.last_sync.filter(|_| self.center_sync)
+    }
+
     pub(super) fn clear_sync(&mut self) {
         self.last_sync = None;
         self.center_sync = false;

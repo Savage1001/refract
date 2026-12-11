@@ -59,6 +59,10 @@ pub(super) struct WorkspaceBuild {
     pub(super) outcome_generation: u64,
     show_error_log: bool,
     pub(super) sync_error: Option<String>,
+    /// A forward SyncTeX jump landed while this project’s tab was inactive:
+    /// the jump is stored in the preview, and revealing the preview pane is
+    /// deferred until the tab becomes active again.
+    pub(super) pending_sync_reveal: bool,
     pub(super) preview: Entity<PdfViewport>,
 }
 
@@ -73,6 +77,7 @@ impl WorkspaceBuild {
             outcome_generation: 0,
             show_error_log: false,
             sync_error: None,
+            pending_sync_reveal: false,
             preview: cx.new(move |cx| PdfViewport::new(owner, cx)),
         }
     }
@@ -87,6 +92,7 @@ impl WorkspaceBuild {
         self.set_outcome(None);
         self.show_error_log = false;
         self.sync_error = None;
+        self.pending_sync_reveal = false;
         self.preview.update(cx, |preview, _| preview.clear_sync());
     }
 
