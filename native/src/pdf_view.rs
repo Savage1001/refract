@@ -121,6 +121,8 @@ pub(super) struct PdfViewport {
     /// this entity so they never re-render the whole Library.
     owner: Option<WeakEntity<Library>>,
     document_task: Option<Task<()>>,
+    #[cfg(windows)]
+    links_task: Option<Task<()>>,
     page_tasks: HashMap<u32, PdfPageTask>,
     text_tasks: HashMap<u32, PdfTextTask>,
     /// Pages opacity for the current workspace slide, set by the parent
@@ -404,6 +406,34 @@ impl PdfViewport {
         cx.notify();
     }
 
+    #[cfg(windows)]
+    fn load_links(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        document: Arc<RetainedPdf>,
+        sequence: u64,
+    ) {
+        // WinRT can render independently of the Hayro annotation scan.
+        let document_generation = self.committed_document_generation;
+        let cache_generation = cache_generation();
+        let background = cx.background_executor().spawn(async move {
+            read_cached_links(&document, cache_generation).unwrap_or_default()
+        });
+        self.links_task = Some(cx.spawn_in(window, async move |preview, cx| {
+            let links = background.await;
+            let _ = preview.update_in(cx, |preview, _, cx| {
+                preview.links_task = None;
+                if preview.committed_document_generation == document_generation
+                    && preview.owner_project_sequence(cx) == sequence
+                {
+                    preview.links = links;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn spawn_work(
         &mut self,
         window: &mut Window,
@@ -425,6 +455,9 @@ impl PdfViewport {
         let background = cx.background_executor().spawn(async move {
             match work {
                 PdfWork::ReadDocument(document) => {
+                    #[cfg(windows)]
+                    let (sizes, links) = (read_page_sizes(&document), Vec::new());
+                    #[cfg(not(windows))]
                     let (sizes, links) = read_document_metadata(&document, cache_generation);
                     PdfUpdate::Document(document, sizes, links)
                 }
@@ -471,9 +504,11 @@ impl PdfViewport {
                             if preview.document_generation == document_generation =>
                         {
                             if preview.set_document(sizes, window) {
-                                preview.document = Some(document);
                                 preview.committed_document_generation = document_generation;
                                 preview.links = links;
+                                #[cfg(windows)]
+                                preview.load_links(window, cx, document.clone(), sequence);
+                                preview.document = Some(document);
                                 // Page count (and possibly the clamped current
                                 // page) changed: the toolbar lives in the
                                 // Library tree, so ping it explicitly.
@@ -1269,6 +1304,21 @@ fn render_page_slot(
             blur_radius: px(20.),
             spread_radius: px(0.),
         }])
+        .when(
+            frame.is_none() && !preview.failed_pages.contains_key(&index),
+            |page| {
+                page.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(0x555555))
+                        .child("Rendering PDF"),
+                )
+            },
+        )
         .children(frame.map(|frame| {
             let (width, height) = if frame.generation == preview.generation {
                 (frame.raster.width, frame.raster.height)
@@ -1424,7 +1474,7 @@ mod windows_pdf;
 #[cfg(windows)]
 use windows_pdf::{
     cache_generation, forget_cached_documents, raster_retained_pdf,
-    raster_retained_pdf_uncancellable, read_document_metadata, read_retained_text,
+    raster_retained_pdf_uncancellable, read_cached_links, read_page_sizes, read_retained_text,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
