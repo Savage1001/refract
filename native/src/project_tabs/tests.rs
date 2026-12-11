@@ -125,6 +125,13 @@ fn project_tabs_keep_editors_and_background_saves_isolated(cx: &mut TestAppConte
             first_editor.entity_id()
         );
     });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    });
+    cx.update(|_, app| assert!(reopened.read(app).editor_find.visible));
+    cx.simulate_keystrokes("escape");
     click(cx, "project-tabs-home");
     click(cx, FIRST_ROW);
     cx.update(|_, app| assert_eq!(tabs.read(app).projects.len(), 2));
@@ -180,10 +187,59 @@ fn keeping_edits_after_a_background_save_failure_cancels_window_exit(cx: &mut Te
     cx.update(|window, app| {
         assert!(!window.has_active_dialog(app));
         assert_eq!(tabs.read(app).projects.len(), 2);
+        assert_eq!(tabs.read(app).active.as_deref(), Some(SECOND));
         let draft = first.read(app).active_editor().unwrap();
         assert_eq!(draft.read(app).value().as_str(), "First draft\n");
     });
-    assert_eq!(fs::read_to_string(first_source).unwrap(), "External edit\n");
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "External edit\n"
+    );
+
+    fs::write(&first_source, "First\n").unwrap();
+    click(cx, FIRST_CLOSE);
+    cx.update(|window, app| {
+        assert!(!window.has_active_dialog(app));
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.projects.len(), 1);
+        assert_eq!(tabs.active.as_deref(), Some(SECOND));
+    });
+    assert_eq!(fs::read_to_string(first_source).unwrap(), "First draft\n");
+}
+
+#[gpui::test]
+fn background_tab_close_keeps_the_active_editor_interactive(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+
+    cx.update(|window, app| {
+        first.update(app, |view, cx| {
+            view.save_task = Some(cx.spawn_in(window, async |_, _| {
+                std::future::pending::<()>().await;
+            }));
+        });
+    });
+    click(cx, FIRST_CLOSE);
+    cx.update(|_, app| assert_eq!(tabs.read(app).closing.as_deref(), Some(FIRST)));
+
+    append_source(cx, &second, 6, " still editable");
+    cx.update(|window, app| {
+        let editor = second.read(app).active_editor().unwrap();
+        assert_eq!(editor.read(app).value().as_str(), "Second still editable\n");
+        first.update(app, |view, cx| {
+            view.save_task = None;
+            view.resume_navigation(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    active_view(cx, &tabs, SECOND);
 }
 
 #[gpui::test]

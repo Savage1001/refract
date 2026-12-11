@@ -98,8 +98,11 @@ class ScopeTests(unittest.TestCase):
                 self.assertTrue(selected["latex"])
                 self.assertFalse(selected["parser"])
 
-    def test_palette_and_project_transitions_enable_captures(self):
-        for file in ("palette.rs", "project_view_transition.rs"):
+    def test_palette_and_project_navigation_enable_captures(self):
+        for file in (
+            "palette.rs", "project_view_transition.rs", "project_tab_strip.rs",
+            "project_tabs.rs", "project_tabs/draft_tests.rs",
+        ):
             with self.subTest(file=file):
                 self.assertTrue(scope([f"native/src/{file}"])["visual"])
 

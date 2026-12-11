@@ -177,7 +177,7 @@ impl Library {
         Some(tab.editor.as_ref()?.as_ref().ok()?.state.clone())
     }
 
-    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_editor() else {
             return;
         };
@@ -515,7 +515,12 @@ impl Library {
         self.update_find_status(editor, results, Some(edge), cx);
     }
 
-    fn navigate_find(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate_find(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // F3 / Shift+F3 resolve against the cached ranges: on a cache hit
         // this allocates no editor text and runs no regex. On a miss (an
         // edit debounce is still pending) the step is queued against the

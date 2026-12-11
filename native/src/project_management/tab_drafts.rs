@@ -9,6 +9,7 @@ use std::{fs, io, path::Path};
 
 const DRAFT: &str = "tabDraft";
 const DISCARD_PREFIX: &str = ".refract-tab-discard-";
+const CLEANUP_PREFIX: &str = ".refract-tab-cleanup-";
 
 /// Create a working project that stays out of the library until it has edits.
 pub fn create_tab_project(projects_dir: &Path) -> io::Result<Project> {
@@ -38,9 +39,14 @@ pub fn finalize_tab_project(projects_dir: &Path, project: &Project) -> io::Resul
     let staged = folder.with_file_name(format!("{DISCARD_PREFIX}{}", current.id));
     move_project(&folder, &staged, &current.id)?;
     if is_untouched(&staged, &current, &original) {
-        if let Err(error) = fs::remove_dir_all(staged) {
-            // The project is already detached. Startup can retry cleaning
-            // the staged directory without keeping a broken tab open.
+        // Record the decision before deleting any contents. A partial delete
+        // must be resumed at startup without reclassifying the draft as edited.
+        let cleanup = folder.with_file_name(format!("{CLEANUP_PREFIX}{}", current.id));
+        if let Err(error) = move_project(&staged, &cleanup, &current.id) {
+            move_project(&staged, &folder, &current.id)?;
+            return Err(error);
+        }
+        if let Err(error) = fs::remove_dir_all(cleanup) {
             eprintln!("Couldn’t finish cleaning up an unused project tab: {error}");
         }
         return Ok(None);
@@ -76,6 +82,25 @@ pub fn recover_tab_projects(projects_dir: &Path) -> io::Result<Vec<String>> {
         };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        if let Some(id) = name
+            .strip_prefix(CLEANUP_PREFIX)
+            .filter(|id| is_project_id(id))
+        {
+            let path = entry.path();
+            let cleanup = path.symlink_metadata().and_then(|info| {
+                if info.is_dir() && !is_link(&info) {
+                    fs::remove_dir_all(path)
+                } else {
+                    Err(invalid_metadata())
+                }
+            });
+            if let Err(error) = cleanup {
+                warnings.push(format!(
+                    "Couldn't clean up unused tab project {id}: {error}"
+                ));
+            }
+            continue;
+        }
         let id = name.strip_prefix(DISCARD_PREFIX).unwrap_or(name);
         if !is_project_id(id) {
             continue;
@@ -360,5 +385,20 @@ mod tests {
         let projects = list_projects(root.path()).unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].id, changed.id);
+    }
+
+    #[test]
+    fn startup_finishes_a_confirmed_discard_after_its_source_is_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let draft = create_tab_project(root.path()).unwrap();
+        let folder = checked_project_directory(root.path(), &draft).unwrap();
+        let cleanup = folder.with_file_name(format!("{CLEANUP_PREFIX}{}", draft.id));
+        move_project(&folder, &cleanup, &draft.id).unwrap();
+        fs::remove_file(cleanup.join("main.tex")).unwrap();
+
+        assert!(recover_tab_projects(root.path()).unwrap().is_empty());
+        assert!(!cleanup.exists());
+        assert!(list_projects(root.path()).unwrap().is_empty());
+        assert!(list_deleted_projects(root.path()).unwrap().is_empty());
     }
 }

@@ -1,4 +1,8 @@
-use crate::{Palette, REFRACT_LOGO, project_tabs::ProjectTabs};
+use crate::{
+    Palette, REFRACT_LOGO,
+    editor_find_view::{FindNext, FindPrevious, OpenFind},
+    project_tabs::ProjectTabs,
+};
 use gpui::{
     AccessibleAction, BoxShadow, Context, Div, FocusHandle, FontWeight, IntoElement, Role,
     SharedString, Stateful, Window, div, img, point, prelude::*, px, rgb, svg, transparent_black,
@@ -144,6 +148,18 @@ pub(super) fn project_tab_strip(
         .bg(rgb(palette.sidebar))
         .text_color(rgb(palette.text))
         .text_size(px(12.))
+        .on_action(cx.listener(|tabs, _: &OpenFind, window, cx| {
+            tabs.active_view()
+                .update(cx, |view, cx| view.open_find(window, cx));
+        }))
+        .on_action(cx.listener(|tabs, _: &FindNext, window, cx| {
+            tabs.active_view()
+                .update(cx, |view, cx| view.navigate_find(false, window, cx));
+        }))
+        .on_action(cx.listener(|tabs, _: &FindPrevious, window, cx| {
+            tabs.active_view()
+                .update(cx, |view, cx| view.navigate_find(true, window, cx));
+        }))
         .child(
             tab_control(
                 "project-tabs-home",

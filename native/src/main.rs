@@ -578,8 +578,10 @@ impl Library {
             });
         });
         cx.observe_window_bounds(window, |view, window, cx| {
-            view.sync_pdf_visibility(window, cx);
-            cx.notify();
+            if view.is_active_tab() {
+                view.sync_pdf_visibility(window, cx);
+                cx.notify();
+            }
         })
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
@@ -2042,6 +2044,25 @@ impl Library {
             self.queue_navigation(navigation);
             return;
         }
+        if matches!(navigation, Navigation::CloseProjectTab)
+            && let Some(selection) = &self.selection
+        {
+            // Retry each failed write once per close request. Resuming a
+            // queued close after a failed write must reach the discard prompt.
+            for tab in &selection.tabs {
+                let save_failed = tab
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| editor.as_ref().ok())
+                    .is_some_and(|editor| editor.save_error.is_some() && !editor.matches_saved(cx));
+                if save_failed && !self.save_queue.iter().any(|queued| queued.file == tab.path) {
+                    self.save_queue.push_back(SourceSave {
+                        file: tab.path.clone(),
+                        explicit: false,
+                    });
+                }
+            }
+        }
         match self.dispatch_navigation(navigation, window, cx) {
             DispatchOutcome::Done => {}
             DispatchOutcome::Blocked(Navigation::CloseProjectTab) => {
@@ -2508,16 +2529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window_chrome::watch_motion_preference(window, cx);
                 let tabs = cx.new(|cx| ProjectTabs::new(projects_dir, window, cx));
                 tabs.update(cx, |tabs, cx| tabs.start_update_checks(window, cx));
-                let close_guard = tabs.downgrade();
-                window.on_window_should_close(cx, move |window, cx| {
-                    let guard = close_guard.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = guard.update(cx, |tabs, cx| {
-                            tabs.request_exit(Navigation::CloseWindow, window, cx);
-                        });
-                    });
-                    false
-                });
+                ProjectTabs::guard_window_close(&tabs, window, cx);
                 cx.new(|cx| Root::new(tabs, window, cx))
             },
         );

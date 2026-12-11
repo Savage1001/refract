@@ -118,8 +118,25 @@ impl ProjectTabs {
             .update(cx, |home, cx| home.start_update_checks(window, cx));
     }
 
+    pub(super) fn guard_window_close(tabs: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let guard = tabs.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let guard = guard.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = guard.update(cx, |tabs, cx| {
+                    tabs.request_exit(Navigation::CloseWindow, window, cx);
+                });
+            });
+            false
+        });
+    }
+
     pub(super) fn can_switch(&self) -> bool {
         self.closing.is_none() && self.exit.is_none()
+    }
+
+    fn blocks_active_input(&self) -> bool {
+        self.exit.is_some() || self.closing.is_some() && self.closing == self.active
     }
 
     pub(super) fn can_create_project_tab(&self, cx: &App) -> bool {
@@ -352,7 +369,6 @@ impl ProjectTabs {
         if !proceed {
             self.closing = None;
             self.exit = None;
-            self.set_active(Some(id), window, cx);
         } else if self.exit.is_some() {
             self.closing = None;
             self.advance_exit(window, cx);
@@ -538,7 +554,7 @@ impl Render for ProjectTabs {
             .flex_1()
             .min_h_0()
             .child(self.active_view().clone())
-            .when(!self.can_switch(), |body| {
+            .when(self.blocks_active_input(), |body| {
                 body.child(div().absolute().inset_0().occlude())
             });
         let root = div()
@@ -548,14 +564,16 @@ impl Render for ProjectTabs {
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(|tabs, _: &gpui::KeyDownEvent, window, cx| {
-                if !tabs.can_switch() {
+                if tabs.blocks_active_input() {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|tabs, _: &crate::SaveSource, window, cx| {
                 let view = tabs.active_view();
-                if tabs.can_switch() && !view.read(cx).focus_handle.contains_focused(window, cx) {
+                if !tabs.blocks_active_input()
+                    && !view.read(cx).focus_handle.contains_focused(window, cx)
+                {
                     view.update(cx, |view, cx| view.save_active_file(window, cx));
                 }
             }))

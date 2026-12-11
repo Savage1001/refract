@@ -11,6 +11,7 @@ fn mount<'a>(
     let mut tabs = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| ProjectTabs::new(projects.to_path_buf(), window, cx));
+        ProjectTabs::guard_window_close(&view, window, cx);
         tabs = Some(view.clone());
         Root::new(view, window, cx)
     });
@@ -195,6 +196,7 @@ fn window_close_discards_untouched_drafts_and_keeps_edited_ones(cx: &mut TestApp
     let _guard = crate::pdf_view::pdf_worker_test_lock();
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
+    let app = cx.clone();
     let (tabs, cx) = mount(cx, &projects);
     click_add(cx);
     let untouched = cx.update(|_, app| tabs.read(app).active.clone().unwrap());
@@ -205,13 +207,11 @@ fn window_close_discards_untouched_drafts_and_keeps_edited_ones(cx: &mut TestApp
         editor.update(app, |editor, cx| editor.focus(window, cx));
     });
     cx.simulate_input("% kept on window close");
-    cx.update(|window, app| {
-        tabs.update(app, |tabs, cx| {
-            tabs.request_exit(Navigation::CloseWindow, window, cx);
-        });
-    });
+    cx.update(|_, app| assert!(edited.read(app).save_debounce_timer.is_some()));
+    assert!(!cx.simulate_close());
     cx.run_until_parked();
 
+    assert!(app.update(|app| app.windows().is_empty()));
     assert!(!projects.join(untouched).exists());
     let catalog = refract_native::list_projects(&projects).unwrap();
     assert_eq!(catalog.len(), 1);
