@@ -1,15 +1,17 @@
 #[path = "settings_title_model.rs"]
 pub(crate) mod title_model;
 
-use super::{Library, Navigation, Palette, deleted_projects_view::recovery_button};
+use super::{Library, Navigation, Palette};
 use crate::account_settings_view::{AccountControls, AccountSection};
+use crate::conversation_view::models::provider_logo;
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
+    Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
     SharedString, Size, Subscription, Task, TestSupportExt as _, WeakEntity, Window, div, point,
     prelude::*, px, rgb, svg,
 };
 use gpui_component::{
-    WindowExt,
+    Disableable, Sizable, Theme, WindowExt,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     dialog::{DialogEntrance, DialogTitle},
     scroll::{Scrollbar, ScrollbarMode},
     select::{Select, SelectDelegate, SelectEvent, SelectItem, SelectState},
@@ -23,11 +25,13 @@ use refract_native::{
         discover_antigravity_cli, discover_opencode_cli, install_antigravity_cli,
         install_opencode_cli, opencode_install_supported,
     },
+    conversation::Provider,
     profile_path::Profile,
     provider_error::ProviderError,
 };
 use std::{
     cell::Cell,
+    io,
     path::Path,
     rc::Rc,
     sync::{
@@ -43,8 +47,8 @@ const INSTALL_UPDATE: &str = if cfg!(target_os = "macos") {
 } else {
     "Restart to update"
 };
-const TRACK_DESCRIPTION: &str = "Stable receives stable releases. Pre-release receives the newest pre-release or stable version. Updates are checked every 10 minutes and download automatically.";
-const DIALOG_PADDING: Pixels = px(28.);
+const DIALOG_PADDING: Pixels = px(20.);
+const HEADER_HEIGHT: Pixels = px(56.);
 const SCROLLBAR_GUTTER: Pixels = px(10.);
 
 #[derive(Clone)]
@@ -72,15 +76,38 @@ enum AntigravityAction {
     SignOut,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AntigravityConnection {
+    Unknown,
+    NotInstalled,
+    SignedOut,
+    SignedIn,
+}
+
+impl AntigravityConnection {
+    fn from_sign_in(signed_in: bool) -> Self {
+        if signed_in {
+            Self::SignedIn
+        } else {
+            Self::SignedOut
+        }
+    }
+}
+
+struct AntigravityWork {
+    action: AntigravityAction,
+    cancel: Arc<AtomicBool>,
+}
+
 pub(super) struct SettingsView {
     pub(crate) profile: Profile,
     pub(crate) title_controls: Option<title_model::Controls>,
     pub(super) account: AccountControls,
     antigravity_sign_in_focus: FocusHandle,
-    antigravity_work: Option<Arc<AtomicBool>>,
+    antigravity_work: Option<AntigravityWork>,
     antigravity_refresh: Option<Arc<AtomicBool>>,
     antigravity_refresh_pending: bool,
-    antigravity_signed_in: Option<bool>,
+    antigravity_connection: AntigravityConnection,
     antigravity_status: Option<String>,
     opencode_install_focus: FocusHandle,
     opencode_work: Option<Arc<AtomicBool>>,
@@ -109,8 +136,8 @@ pub(super) struct SettingsView {
 struct SettingsDialog {
     account: AccountSection,
     antigravity_sign_in_focus: FocusHandle,
-    antigravity_busy: bool,
-    antigravity_signed_in: Option<bool>,
+    antigravity_action: Option<AntigravityAction>,
+    antigravity_connection: AntigravityConnection,
     antigravity_status: Option<String>,
     opencode_install_focus: FocusHandle,
     opencode_busy: bool,
@@ -121,6 +148,7 @@ struct SettingsDialog {
     close_focus: FocusHandle,
     check_focus: FocusHandle,
     restart_focus: FocusHandle,
+    install_version: String,
     status: String,
     error: Option<String>,
     downloading: Option<u8>,
@@ -137,12 +165,15 @@ struct SettingsScroll {
     account_focus: FocusHandle,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum ScrollEdge {
     Top,
+    AccountAction(FocusHandle),
     Antigravity,
     OpenCode,
-    Bottom,
+    TitleModel,
+    Track,
+    Updates,
 }
 
 impl SettingsScroll {
@@ -153,36 +184,46 @@ impl SettingsScroll {
         width: Pixels,
         palette: Palette,
         window: &Window,
-    ) -> AnyElement {
+        app: &gpui::App,
+    ) -> impl IntoElement {
         let focused_edge = if self.account_focus.is_focused(window) {
             Some(ScrollEdge::Top)
+        } else if let Some(focus) = settings.account.focused_action(window) {
+            Some(ScrollEdge::AccountAction(focus.clone()))
         } else if settings.antigravity_sign_in_focus.is_focused(window) {
             Some(ScrollEdge::Antigravity)
         } else if settings.opencode_install_focus.is_focused(window) {
             Some(ScrollEdge::OpenCode)
-        } else if [
-            &settings.close_focus,
-            &settings.check_focus,
-            &settings.restart_focus,
-        ]
-        .into_iter()
-        .any(|focus| focus.is_focused(window))
+        } else if settings
+            .titles
+            .as_ref()
+            .is_some_and(|titles| titles.is_focused(window))
         {
-            Some(ScrollEdge::Bottom)
+            Some(ScrollEdge::TitleModel)
+        } else if settings
+            .track_select
+            .read(app)
+            .focus_handle(app)
+            .is_focused(window)
+        {
+            Some(ScrollEdge::Track)
+        } else if [&settings.check_focus, &settings.restart_focus]
+            .into_iter()
+            .any(|focus| focus.is_focused(window))
+        {
+            Some(ScrollEdge::Updates)
         } else {
             None
         };
-        let focus_changed = self.focused_edge.replace(focused_edge) != focused_edge;
-        if focus_changed {
-            match focused_edge {
-                Some(ScrollEdge::Top) => self.handle.set_offset(point(px(0.), px(0.))),
-                Some(ScrollEdge::Bottom) => self.handle.scroll_to_bottom(),
-                Some(ScrollEdge::Antigravity | ScrollEdge::OpenCode) | None => {}
-            }
-        }
-
+        let focus_changed = self.focused_edge.replace(focused_edge.clone()) != focused_edge;
         let viewport = window.viewport_size();
         let unchanged_viewport = self.viewport.replace(Some(viewport)) == Some(viewport);
+        let reveal = (focus_changed || !unchanged_viewport)
+            .then_some(focused_edge)
+            .flatten();
+        if reveal == Some(ScrollEdge::Top) {
+            self.handle.set_offset(point(px(0.), px(0.)));
+        }
         let reserve_gutter =
             !cfg!(target_os = "macos") && unchanged_viewport && self.handle.max_offset().y > px(0.);
         let gutter = if reserve_gutter {
@@ -190,66 +231,70 @@ impl SettingsScroll {
         } else {
             px(0.)
         };
-        let content_width = (width - DIALOG_PADDING * 2. - px(2.) - gutter).max(px(0.));
-        // Apply the height limit below the dialog surface, which owns its own maximum size.
-        let max_height = (viewport.height * 0.85 - px(2.)).max(px(0.));
+        let max_height = (viewport.height * 0.85 - HEADER_HEIGHT - px(2.)).max(px(0.));
         let measured = self.handle.clone();
         div()
-            .relative()
+            .debug_selector(|| "settings-dialog".into())
+            .flex()
+            .flex_col()
+            .child(settings.header(library.clone(), palette))
             .child(
                 div()
-                    .on_children_prepainted(move |_, window, app| {
-                        let needs_gutter =
-                            !cfg!(target_os = "macos") && measured.max_offset().y > px(0.);
-                        if needs_gutter != reserve_gutter {
-                            window.defer(app, |window, _| window.refresh());
-                        }
-                    })
-                    .id("settings-scroll")
-                    .test_support()
-                    .w_full()
-                    .max_h(max_height)
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.handle)
+                    .relative()
                     .child(
                         div()
+                            .on_children_prepainted(move |_, window, app| {
+                                let needs_gutter =
+                                    !cfg!(target_os = "macos") && measured.max_offset().y > px(0.);
+                                if needs_gutter != reserve_gutter {
+                                    window.defer(app, |window, _| window.refresh());
+                                }
+                            })
+                            .id("settings-scroll")
+                            .test_support()
+                            .debug_selector(|| "settings-scroll".into())
+                            .w_full()
+                            .max_h(max_height)
                             .flex()
                             .flex_col()
-                            .flex_none()
-                            .gap(px(24.))
-                            .p(DIALOG_PADDING)
-                            .pr(DIALOG_PADDING + gutter)
-                            .child(DialogTitle::new().child(crate::dialog_title("Settings")))
-                            .child(settings.contents(
-                                library,
-                                palette,
-                                content_width,
-                                focus_changed.then_some(focused_edge).flatten(),
-                                &self.handle,
-                            )),
+                            .overflow_y_scroll()
+                            .track_scroll(&self.handle)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .p(DIALOG_PADDING)
+                                    .pr(DIALOG_PADDING + gutter)
+                                    .child(settings.contents(
+                                        library,
+                                        palette,
+                                        app,
+                                        width,
+                                        reveal,
+                                        &self.handle,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.handle)
+                                .mode(ScrollbarMode::Always)
+                                .styles(|styles| {
+                                    styles
+                                        .track(|track| {
+                                            track
+                                                .width(SCROLLBAR_GUTTER)
+                                                .bg(gpui::transparent_black())
+                                        })
+                                        .thumb(|thumb| {
+                                            thumb
+                                                .width(px(6.))
+                                                .radius(px(3.))
+                                                .bg(rgb(palette.input_border))
+                                        })
+                                }),
+                        ),
                     ),
             )
-            .child(
-                div().absolute().inset_0().child(
-                    Scrollbar::vertical(&self.handle)
-                        .mode(ScrollbarMode::Always)
-                        .styles(|styles| {
-                            styles
-                                .track(|track| {
-                                    track.width(SCROLLBAR_GUTTER).bg(gpui::transparent_black())
-                                })
-                                .thumb(|thumb| {
-                                    thumb
-                                        .width(px(6.))
-                                        .radius(px(3.))
-                                        .bg(rgb(palette.input_border))
-                                })
-                        }),
-                ),
-            )
-            .into_any_element()
     }
 }
 
@@ -285,7 +330,7 @@ impl SettingsView {
         let updater = DesktopUpdater::installed(profile.dir());
         let account = AccountControls::new(profile.dir(), window, cx);
         let message = if updater.is_some() {
-            "Updates are checked every 10 minutes."
+            "Checked automatically every 10 min"
         } else {
             DISABLED
         };
@@ -297,7 +342,7 @@ impl SettingsView {
             antigravity_work: None,
             antigravity_refresh: None,
             antigravity_refresh_pending: false,
-            antigravity_signed_in: None,
+            antigravity_connection: AntigravityConnection::Unknown,
             antigravity_status: None,
             opencode_install_focus: cx.focus_handle().tab_stop(true),
             opencode_work: None,
@@ -327,8 +372,8 @@ impl SettingsView {
         SettingsDialog {
             account: self.account.section(),
             antigravity_sign_in_focus: self.antigravity_sign_in_focus.clone(),
-            antigravity_busy: self.antigravity_work.is_some(),
-            antigravity_signed_in: self.antigravity_signed_in,
+            antigravity_action: self.antigravity_work.as_ref().map(|work| work.action),
+            antigravity_connection: self.antigravity_connection,
             antigravity_status: self.antigravity_status.clone(),
             opencode_install_focus: self.opencode_install_focus.clone(),
             opencode_busy: self.opencode_work.is_some(),
@@ -342,11 +387,12 @@ impl SettingsView {
             close_focus: self.close_focus.clone(),
             check_focus: self.check_focus.clone(),
             restart_focus: self.restart_focus.clone(),
-            status: format!("Installed: {}. {}", self.install_version, self.message),
+            install_version: self.install_version.clone(),
+            status: self.message.clone(),
             error: self.error.clone(),
             downloading: self.downloading,
             track_saving: self.save.is_some(),
-            check_available: !busy,
+            check_available: self.updater.is_some() && !busy,
             restart_visible: self.prepared.is_some(),
             restart_available: self.prepared.is_some() && !busy,
         }
@@ -361,8 +407,8 @@ impl SettingsView {
         if let Some(cancel) = &self.opencode_work {
             cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(cancel) = &self.antigravity_work {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(work) = &self.antigravity_work {
+            work.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(cancel) = &self.antigravity_refresh {
             cancel.store(true, Ordering::Relaxed);
@@ -383,207 +429,582 @@ impl SettingsView {
 }
 
 impl SettingsDialog {
+    fn header(&self, library: WeakEntity<Library>, palette: Palette) -> impl IntoElement {
+        let close = move |window: &mut Window, app: &mut gpui::App| {
+            let _ = library.update(app, |library, cx| {
+                window.close_dialog(cx);
+                library.settings_closed(window, cx);
+            });
+        };
+        let keyboard_close = close.clone();
+        div()
+            .id("settings-header")
+            .test_support()
+            .debug_selector(|| "settings-header".into())
+            .flex_none()
+            .h(HEADER_HEIGHT)
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(DIALOG_PADDING)
+            .border_b_1()
+            .border_color(rgb(palette.border))
+            .child(DialogTitle::new().child(crate::dialog_title("Settings")))
+            .child(
+                div()
+                    .id("close-settings")
+                    .debug_selector(|| "close-settings".into())
+                    .role(gpui::Role::Button)
+                    .aria_label("Close settings")
+                    .track_focus(&self.close_focus)
+                    .size(px(30.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(21.))
+                    .line_height(px(24.))
+                    .text_color(rgb(palette.muted))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.text)))
+                    .focus_visible(move |style| style.border_color(rgb(palette.focus)))
+                    .child("×")
+                    .on_click(move |_, window, app| close(window, app))
+                    .on_key_down(move |event: &KeyDownEvent, window, app| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            app.stop_propagation();
+                            keyboard_close(window, app);
+                        }
+                    }),
+            )
+    }
+
     fn contents(
         &self,
         library: WeakEntity<Library>,
         palette: Palette,
+        app: &gpui::App,
         width: Pixels,
         reveal: Option<ScrollEdge>,
         scroll: &ScrollHandle,
-    ) -> AnyElement {
-        let antigravity = library.clone();
-        let antigravity_connected = self.antigravity_signed_in == Some(true);
-        let antigravity_action = (!self.antigravity_busy).then(|| {
-            let (id, label) = if antigravity_connected {
-                ("settings-antigravity-sign-out", "Sign out")
-            } else {
-                ("settings-antigravity-sign-in", "Sign in with Google")
-            };
-            let action = settings_action(
-                id,
-                label,
-                &self.antigravity_sign_in_focus,
-                palette,
-                false,
-                true,
-                move |window, app| {
-                    let _ = antigravity.update(app, |library, cx| {
-                        let action = if antigravity_connected {
-                            AntigravityAction::SignOut
-                        } else {
-                            AntigravityAction::SignIn
-                        };
-                        library.update_antigravity_connection(action, window, cx);
-                    });
-                },
-            );
-            settings_action_row(
-                action,
-                (reveal == Some(ScrollEdge::Antigravity)).then(|| scroll.clone()),
-            )
-        });
-        let check = library.clone();
-        let restart = library.clone();
+    ) -> impl IntoElement {
+        let card_color = if Theme::global(app).mode.is_dark() {
+            palette.canvas
+        } else {
+            palette.sidebar
+        };
+        let card = || {
+            div()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .bg(rgb(card_color))
+        };
+        let reveal = reveal.as_ref();
+        let account_reveal = match reveal {
+            Some(ScrollEdge::AccountAction(focus)) => Some((focus, scroll)),
+            _ => None,
+        };
         div()
-            .w(width)
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .debug_selector(|| "settings-dialog".into())
-            .child(self.account.contents(library.clone(), palette, width))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
+            .gap(px(20.))
+            .child(settings_section(
+                "AI PROVIDERS",
+                card()
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Antigravity connection"),
+                        self.account
+                            .contents(library.clone(), palette, account_reveal),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .min_h(px(36.))
-                            .child(match self.antigravity_signed_in {
-                                Some(true) => "Connected through the installed Antigravity CLI. Signing out disconnects the shared Antigravity account.",
-                                Some(false) => {
-                                    "Sign in with Google or use the Antigravity CLI to connect."
-                                }
-                                None => "Refract connects through the installed Antigravity CLI.",
-                            }),
-                    )
-                    .child(div().min_h(px(36.)).children(antigravity_action))
-                    .children(
-                        self.antigravity_status
-                            .clone()
-                            .map(|status| div().text_size(px(12.)).child(status)),
-                    ),
-            )
-            .child(self.opencode_section(
-                library.clone(),
+                    .child(settings_divider(palette))
+                    .child(self.antigravity_row(
+                        library.clone(),
+                        palette,
+                        reveal_scroll(reveal, ScrollEdge::Antigravity, scroll),
+                    ))
+                    .child(settings_divider(palette))
+                    .child(self.opencode_row(
+                        library.clone(),
+                        palette,
+                        reveal_scroll(reveal, ScrollEdge::OpenCode, scroll),
+                    )),
                 palette,
-                (reveal == Some(ScrollEdge::OpenCode)).then(|| scroll.clone()),
             ))
-            .children(
-                self.titles
-                    .clone()
-                    .map(|fields| fields.contents(library.clone(), palette, width)),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Update track"),
-            )
-            .child(settings_select(
-                "settings-update-track",
-                "Update track",
-                &self.track_select,
-                palette,
-                width,
-                self.track_saving,
-            ))
-            .child(
-                div()
-                    .mt(px(4.))
-                    .text_size(px(13.))
-                    .line_height(px(20.8))
-                    .text_color(rgb(palette.muted))
-                    .child(TRACK_DESCRIPTION),
-            )
-            .child(
-                div()
-                    .mt(px(5.))
-                    .text_size(px(13.))
-                    .line_height(px(20.8))
-                    .text_color(rgb(palette.muted))
-                    .child(self.status.clone()),
-            )
-            .when_some(self.error.clone(), |view, error| {
-                view.child(div().text_color(rgb(palette.warning)).child(error))
+            .when_some(self.titles.clone(), |body, fields| {
+                body.child(settings_section(
+                    "ASSISTANT",
+                    card().child(reveal_control(
+                        fields.contents(library.clone(), palette, width),
+                        reveal_scroll(reveal, ScrollEdge::TitleModel, scroll),
+                    )),
+                    palette,
+                ))
             })
-            .when_some(self.downloading, |view, percent| {
-                view.child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(6.))
-                                .rounded_md()
-                                .bg(rgb(palette.selection))
+            .child(settings_section(
+                "UPDATES",
+                card()
+                    .debug_selector(|| "settings-updates".into())
+                    .child(
+                        settings_row().child(
+                            settings_line()
+                                .child(settings_details(
+                                    "Update track",
+                                    "Pre-release gets early builds; Stable gets tested releases.",
+                                    None,
+                                    None,
+                                    palette,
+                                ))
                                 .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui::relative(f32::from(percent) / 100.))
-                                        .rounded_md()
-                                        .bg(rgb(palette.focus)),
+                                    reveal_control(
+                                        settings_select(
+                                            "settings-update-track",
+                                            "Update track",
+                                            &self.track_select,
+                                            palette,
+                                            px(150.),
+                                            self.track_saving,
+                                        ),
+                                        reveal_scroll(reveal, ScrollEdge::Track, scroll),
+                                    )
+                                    .ml_auto(),
                                 ),
-                        )
-                        .child(div().text_size(px(13.)).child(format!("{percent}%"))),
+                        ),
+                    )
+                    .child(settings_divider(palette))
+                    .child(self.update_version_row(
+                        library,
+                        palette,
+                        app,
+                        reveal_scroll(reveal, ScrollEdge::Updates, scroll),
+                    )),
+                palette,
+            ))
+    }
+
+    fn antigravity_row(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        scroll: Option<ScrollHandle>,
+    ) -> impl IntoElement {
+        use AntigravityConnection::{NotInstalled, SignedIn, SignedOut, Unknown};
+
+        let connection = self.antigravity_connection;
+        let (status, subtitle) = match connection {
+            SignedIn => (Some("Connected"), "Connected via shared Antigravity CLI"),
+            SignedOut => (Some("Not connected"), "Sign in with Google to connect"),
+            NotInstalled => (
+                Some("Not installed"),
+                "Sign in to download and install the Antigravity CLI",
+            ),
+            Unknown => (None, "Connects through the installed Antigravity CLI"),
+        };
+        let action = self
+            .antigravity_action
+            .unwrap_or(if connection == SignedIn {
+                AntigravityAction::SignOut
+            } else {
+                AntigravityAction::SignIn
+            });
+        let busy = self.antigravity_action.is_some();
+        let (id, label) = match (action, busy) {
+            (AntigravityAction::SignOut, true) => ("settings-antigravity-sign-out", "Signing out…"),
+            (AntigravityAction::SignOut, false) => ("settings-antigravity-sign-out", "Sign out"),
+            (AntigravityAction::SignIn, true) => ("settings-antigravity-sign-in", "Signing in…"),
+            (AntigravityAction::SignIn, false) => {
+                ("settings-antigravity-sign-in", "Sign in with Google")
+            }
+        };
+        let button = settings_button(id, palette)
+            .label(label)
+            .track_focus(&self.antigravity_sign_in_focus)
+            .disabled(busy)
+            .when(busy, |button| button.opacity(0.55).cursor_default())
+            .when(action == AntigravityAction::SignOut, |button| {
+                button.tooltip("Signing out disconnects the shared Antigravity account")
+            })
+            .on_click(move |_, window, app| {
+                let _ = library.update(app, |library, cx| {
+                    library.update_antigravity_connection(action, window, cx);
+                });
+            });
+        settings_row()
+            .child(
+                settings_line()
+                    .child(settings_details(
+                        "Antigravity",
+                        subtitle,
+                        Some(Provider::Antigravity),
+                        status.map(|status| {
+                            settings_connection_pill(status, connection == SignedIn, palette)
+                        }),
+                        palette,
+                    ))
+                    .child(reveal_control(button, scroll).ml_auto()),
+            )
+            .when_some(self.antigravity_status.clone(), |row, status| {
+                row.child(
+                    settings_feedback(palette).child(
+                        div()
+                            .debug_selector(|| "settings-antigravity-feedback".into())
+                            .when(!busy, |message| message.text_color(rgb(palette.warning)))
+                            .child(status),
+                    ),
                 )
             })
-            .child(
-                div()
-                    .debug_selector(|| "settings-actions".into())
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap(px(6.))
-                    .mt(px(16.))
-                    .pt(px(16.))
-                    .border_t_1()
-                    .border_color(rgb(palette.border))
-                    .when(self.restart_visible, |actions| {
-                        actions.child(settings_action(
-                            "restart-update",
-                            INSTALL_UPDATE,
-                            &self.restart_focus,
-                            palette,
-                            true,
-                            self.restart_available,
-                            move |window, app| {
-                                let _ = restart.update(app, |library, cx| {
-                                    library.restart_for_update(window, cx)
-                                });
-                            },
-                        ))
-                    })
-                    .child(settings_action(
-                        "check-updates",
-                        "Check for updates",
-                        &self.check_focus,
-                        palette,
-                        false,
-                        self.check_available,
-                        move |window, app| {
-                            let _ =
-                                check.update(app, |library, cx| library.check_updates(window, cx));
-                        },
-                    ))
-                    .child(settings_action(
-                        "close-settings",
-                        "Close",
-                        &self.close_focus,
-                        palette,
-                        false,
-                        true,
-                        move |window, app| {
-                            let _ = library.update(app, |library, cx| {
-                                window.close_dialog(cx);
-                                library.settings_closed(window, cx);
-                            });
-                        },
-                    )),
-            )
-            .into_any_element()
     }
+
+    fn opencode_row(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        scroll: Option<ScrollHandle>,
+    ) -> impl IntoElement {
+        let supported = opencode_install_supported();
+        let (status, subtitle) = match (self.opencode_installed, supported) {
+            (true, _) => ("Installed", "CLI detected on this device"),
+            (false, true) => ("Not installed", "Install the OpenCode CLI to enable models"),
+            (false, false) => (
+                "Unavailable",
+                "Automatic installation is unavailable on this platform.",
+            ),
+        };
+        settings_row()
+            .child(
+                settings_line()
+                    .child(settings_details(
+                        "OpenCode",
+                        subtitle,
+                        Some(Provider::OpenCode),
+                        Some(settings_connection_pill(
+                            status,
+                            self.opencode_installed,
+                            palette,
+                        )),
+                        palette,
+                    ))
+                    .when(self.opencode_installed, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .ml_auto()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.muted))
+                                .child("Active"),
+                        )
+                    })
+                    .when(supported && !self.opencode_installed, |row| {
+                        let label = if self.opencode_busy {
+                            "Installing…"
+                        } else {
+                            "Install"
+                        };
+                        row.child(
+                            reveal_control(
+                                settings_button("settings-opencode-install", palette)
+                                    .label(label)
+                                    .accessibility_label(if self.opencode_busy {
+                                        "Installing OpenCode…"
+                                    } else {
+                                        "Install OpenCode"
+                                    })
+                                    .track_focus(&self.opencode_install_focus)
+                                    .disabled(self.opencode_busy)
+                                    .when(self.opencode_busy, |button| {
+                                        button.cursor_default().opacity(0.55)
+                                    })
+                                    .on_click(move |_, window, app| {
+                                        let _ = library.update(app, |library, cx| {
+                                            library.install_opencode(window, cx);
+                                        });
+                                    }),
+                                scroll,
+                            )
+                            .ml_auto(),
+                        )
+                    }),
+            )
+            .when_some(self.opencode_error.clone(), |row, error| {
+                row.child(
+                    settings_feedback(palette)
+                        .child(div().text_color(rgb(palette.warning)).child(error)),
+                )
+            })
+    }
+
+    fn update_version_row(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        app: &gpui::App,
+        scroll: Option<ScrollHandle>,
+    ) -> impl IntoElement {
+        let status = if self.downloading.is_some() {
+            Some("Downloading")
+        } else {
+            self.restart_visible.then_some("Update ready")
+        };
+        let version = settings_details(
+            format!("Version {}", self.install_version),
+            self.status.clone(),
+            None,
+            status.map(|label| {
+                settings_pill(label, palette.focus, rgb(palette.focus).opacity(0.13))
+                    .debug_selector(|| "settings-update-status".into())
+            }),
+            palette,
+        )
+        .debug_selector(|| "settings-installed-version".into());
+        let check = library.clone();
+        let check_button = settings_button("check-updates", palette)
+            .label("Check for updates")
+            .track_focus(&self.check_focus)
+            .disabled(!self.check_available)
+            .when(!self.check_available, |button| {
+                button.opacity(0.55).cursor_default()
+            })
+            .on_click(move |_, window, app| {
+                let _ = check.update(app, |library, cx| library.check_updates(window, cx));
+            });
+        let row = settings_row().debug_selector(|| "settings-version-row".into());
+        let row = if self.restart_visible {
+            let accent = rgb(palette.accent);
+            let hover = rgb(palette.accent_hover);
+            let foreground = rgb(0xffffff);
+            let restart_button = settings_button("restart-update", palette)
+                .label(INSTALL_UPDATE)
+                .custom(
+                    ButtonCustomVariant::new(app)
+                        .color(accent.into())
+                        .foreground(foreground.into())
+                        .hover(hover.into())
+                        .active(hover.into()),
+                )
+                .track_focus(&self.restart_focus)
+                .bg(accent)
+                .border_color(accent)
+                .text_color(foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+                .disabled(!self.restart_available)
+                .when(!self.restart_available, |button| {
+                    button.opacity(0.45).cursor_default()
+                })
+                .on_click(move |_, window, app| {
+                    let _ =
+                        library.update(app, |library, cx| library.restart_for_update(window, cx));
+                });
+            row.child(version).child(reveal_control(
+                settings_controls()
+                    .debug_selector(|| "settings-update-actions".into())
+                    .w_full()
+                    .mt(px(10.))
+                    .child(check_button)
+                    .child(restart_button),
+                scroll,
+            ))
+        } else {
+            row.child(
+                settings_line()
+                    .child(version)
+                    .child(reveal_control(check_button, scroll).ml_auto()),
+            )
+        };
+        row.when(self.downloading.is_some() || self.error.is_some(), |row| {
+            row.child(
+                settings_feedback(palette)
+                    .when_some(self.downloading, |feedback, percent| {
+                        feedback.child(
+                            settings_progress(percent, palette)
+                                .debug_selector(|| "settings-update-progress".into()),
+                        )
+                    })
+                    .when_some(self.error.clone(), |feedback, error| {
+                        feedback.child(div().text_color(rgb(palette.warning)).child(error))
+                    }),
+            )
+        })
+    }
+}
+
+fn settings_section(label: &'static str, card: Div, palette: Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .child(
+            div()
+                .px(px(2.))
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.muted))
+                .child(label),
+        )
+        .child(card)
+}
+
+fn settings_divider(palette: Palette) -> Div {
+    div().h(px(1.)).bg(rgb(palette.border))
+}
+
+pub(super) fn settings_row() -> Div {
+    div().px(px(16.)).py(px(12.))
+}
+
+pub(super) fn settings_line() -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x(px(16.))
+        .gap_y(px(8.))
+}
+
+pub(super) fn settings_controls() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.))
+        .max_w_full()
+        .ml_auto()
+}
+
+pub(super) fn settings_details(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    provider: Option<Provider>,
+    pill: Option<Div>,
+    palette: Palette,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(154.))
+        .max_w_full()
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .when_some(provider, |details, provider| {
+            details.child(
+                div()
+                    .flex_none()
+                    .size(px(28.))
+                    .rounded_md()
+                    .bg(rgb(palette.hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(provider_logo(provider, 18., palette)),
+            )
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title.into()),
+                        )
+                        .children(pill),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(palette.muted))
+                        .when(provider.is_some(), |subtitle| subtitle.truncate())
+                        .child(subtitle.into()),
+                ),
+        )
+}
+
+fn settings_pill(label: &'static str, text: u32, surface: gpui::Rgba) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded_full()
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .text_color(rgb(text))
+        .bg(surface)
+        .child(label)
+}
+
+pub(super) fn settings_connection_pill(
+    label: &'static str,
+    connected: bool,
+    palette: Palette,
+) -> Div {
+    let (text, surface) = if connected {
+        (palette.success, palette.success_surface)
+    } else {
+        (palette.muted, palette.selection)
+    };
+    settings_pill(label, text, rgb(surface))
+}
+
+pub(super) fn settings_feedback(palette: Palette) -> Div {
+    div()
+        .mt(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(rgb(palette.muted))
+}
+
+pub(super) fn settings_progress(percent: u8, palette: Palette) -> Div {
+    let percent = percent.min(100);
+    div()
+        .flex()
+        .gap(px(8.))
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .h(px(6.))
+                .rounded_full()
+                .bg(rgb(palette.input_border))
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(f32::from(percent) / 100.))
+                        .rounded_full()
+                        .bg(rgb(palette.focus)),
+                ),
+        )
+        .child(format!("{percent}%"))
+}
+
+pub(super) fn settings_button(id: &'static str, palette: Palette) -> Button {
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .outline()
+        .small()
+        .h(px(30.))
+        .px(px(10.))
+        .bg(rgb(palette.surface))
+        .border_color(rgb(palette.input_border).blend(rgb(palette.form_border).opacity(0.55)))
+        .cursor_pointer()
 }
 
 pub(super) fn settings_select<D: SelectDelegate + 'static>(
@@ -597,17 +1018,19 @@ pub(super) fn settings_select<D: SelectDelegate + 'static>(
     div()
         .debug_selector(move || id.into())
         .w(width)
-        .h(px(36.))
+        .max_w_full()
+        .h(px(32.))
         .flex_none()
+        .ml_auto()
         .child(
             Select::new(state)
                 .when(!disabled, |select| select.cursor_pointer())
                 .accessibility_label(label)
-                .w(width)
-                .h(px(36.))
-                .pl(px(14.))
+                .w_full()
+                .h(px(32.))
+                .pl(px(10.))
                 .pr(px(3.))
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .text_color(rgb(palette.text))
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.form_border))
@@ -615,104 +1038,38 @@ pub(super) fn settings_select<D: SelectDelegate + 'static>(
         )
 }
 
-fn settings_action(
-    id: &'static str,
-    label: &'static str,
-    focus: &FocusHandle,
-    palette: Palette,
-    primary: bool,
-    enabled: bool,
-    activate: impl Fn(&mut Window, &mut gpui::App) + Clone + 'static,
-) -> impl IntoElement {
-    recovery_button(id, label, focus, palette, enabled, activate)
-        .debug_selector(move || id.into())
-        .flex()
-        .items_center()
-        .justify_center()
-        .min_w(px(76.))
-        .h(px(36.))
-        .text_size(px(12.))
-        .line_height(px(18.))
-        .border_color(rgb(palette.input_border))
-        .when(primary, |button| {
-            button
-                .bg(rgb(palette.accent))
-                .border_color(rgb(palette.accent))
-                .text_color(rgb(0xffffff))
-                .font_weight(FontWeight::SEMIBOLD)
-                .focus(move |style| style.border_color(rgb(palette.text)))
-                .when(!enabled, |button| button.opacity(0.45))
-                .when(enabled, |button| {
-                    button.hover(move |style| style.bg(rgb(palette.accent_hover)))
-                })
-        })
+fn reveal_scroll(
+    reveal: Option<&ScrollEdge>,
+    target: ScrollEdge,
+    scroll: &ScrollHandle,
+) -> Option<ScrollHandle> {
+    (reveal == Some(&target)).then(|| scroll.clone())
 }
 
-fn settings_action_row(action: impl IntoElement, scroll: Option<ScrollHandle>) -> impl IntoElement {
-    div().child(action).when_some(scroll, |row, scroll| {
-        row.on_children_prepainted(move |children, window, app| {
-            let Some(bounds) = children.first() else {
-                return;
-            };
-            let viewport = scroll.bounds();
-            let delta = if bounds.bottom() > viewport.bottom() {
-                viewport.bottom() - bounds.bottom()
-            } else {
-                (viewport.top() - bounds.top()).max(px(0.))
-            };
-            if delta != px(0.) {
+pub(super) fn reveal_control(control: impl IntoElement, scroll: Option<ScrollHandle>) -> Div {
+    div()
+        .flex_none()
+        .max_w_full()
+        .child(control)
+        .when_some(scroll, |row, scroll| {
+            row.on_children_prepainted(move |children, window, app| {
+                let Some(bounds) = children.first() else {
+                    return;
+                };
+                let viewport = scroll.bounds();
+                let delta = if bounds.bottom() > viewport.bottom() {
+                    viewport.bottom() - bounds.bottom()
+                } else {
+                    (viewport.top() - bounds.top()).max(px(0.))
+                };
                 let offset = scroll.offset();
                 let y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
-                scroll.set_offset(point(offset.x, y));
-                window.defer(app, |window, _| window.refresh());
-            }
-        })
-    })
-}
-
-impl SettingsDialog {
-    fn opencode_section(
-        &self,
-        library: WeakEntity<Library>,
-        palette: Palette,
-        scroll: Option<ScrollHandle>,
-    ) -> impl IntoElement {
-        let supported = opencode_install_supported();
-        let status = if self.opencode_installed {
-            Some("OpenCode is installed.")
-        } else if !supported {
-            Some("Automatic installation is unavailable on this platform.")
-        } else {
-            self.opencode_error.as_deref()
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(div().font_weight(FontWeight::MEDIUM).child("OpenCode CLI"))
-            .text_size(px(12.))
-            .children(status.map(|status| div().child(status.to_owned())))
-            .when(supported && !self.opencode_installed, |section| {
-                let action = settings_action(
-                    "settings-opencode-install",
-                    if self.opencode_busy {
-                        "Installing OpenCode…"
-                    } else {
-                        "Install OpenCode"
-                    },
-                    &self.opencode_install_focus,
-                    palette,
-                    false,
-                    !self.opencode_busy,
-                    move |window, app| {
-                        let _ = library.update(app, |library, cx| {
-                            library.install_opencode(window, cx);
-                        });
-                    },
-                );
-                section.child(settings_action_row(action, scroll))
+                if y != offset.y {
+                    scroll.set_offset(point(offset.x, y));
+                    window.defer(app, |window, _| window.refresh());
+                }
             })
-    }
+        })
 }
 
 impl Library {
@@ -758,29 +1115,34 @@ impl Library {
         self.settings.antigravity_refresh = Some(cancel.clone());
         let job_cancel = cancel.clone();
         let probe = cx.background_executor().spawn(async move {
-            match discover_antigravity_cli() {
-                Ok(cli) => cli.is_signed_in(&cwd, &job_cancel),
-                Err(_) => Err(ProviderError::other(
-                    "Sign in to download and install the Antigravity CLI.",
-                )),
+            let connection = match discover_antigravity_cli() {
+                Ok(cli) => cli
+                    .is_signed_in(&cwd, &job_cancel)
+                    .map(AntigravityConnection::from_sign_in),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok(AntigravityConnection::NotInstalled)
+                }
+                Err(error) => Err(ProviderError::other(error.to_string())),
+            };
+            match connection {
+                Ok(connection) => (connection, None),
+                Err(error) => (
+                    AntigravityConnection::Unknown,
+                    Some(error.message().to_owned()),
+                ),
             }
         });
         cx.spawn_in(window, async move |library, cx| {
-            let result = probe.await;
+            let (connection, status) = probe.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.settings.antigravity_refresh = None;
-                if !cancel.load(Ordering::Relaxed) {
-                    let (signed_in, status) = match result {
-                        Ok(signed_in) => (Some(signed_in), None),
-                        Err(error) => (None, Some(error.message().to_owned())),
-                    };
-                    if library.settings.antigravity_signed_in != signed_in
-                        || library.settings.antigravity_status != status
-                    {
-                        library.settings.antigravity_signed_in = signed_in;
-                        library.settings.antigravity_status = status;
-                        cx.notify();
-                    }
+                if !cancel.load(Ordering::Relaxed)
+                    && (library.settings.antigravity_connection != connection
+                        || library.settings.antigravity_status != status)
+                {
+                    library.settings.antigravity_connection = connection;
+                    library.settings.antigravity_status = status;
+                    cx.notify();
                 }
                 if library.settings.antigravity_refresh_pending {
                     library.refresh_antigravity_connection(window, cx);
@@ -803,19 +1165,28 @@ impl Library {
         if let Some(cancel) = &self.settings.antigravity_refresh {
             cancel.store(true, Ordering::Relaxed);
         }
-        let cli = discover_antigravity_cli().ok();
-        if cli.is_none() && action != AntigravityAction::SignIn {
-            self.settings.antigravity_signed_in = None;
-            self.settings.antigravity_status =
-                Some("Sign in to download and install the Antigravity CLI.".into());
-            cx.notify();
-            return;
-        }
+        let cli = match discover_antigravity_cli() {
+            Ok(cli) => Some(cli),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.settings.antigravity_connection = AntigravityConnection::NotInstalled;
+                if action == AntigravityAction::SignOut {
+                    self.settings.antigravity_status = None;
+                    cx.notify();
+                    return;
+                }
+                None
+            }
+            Err(error) => {
+                self.settings.antigravity_status = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let previous = self.settings.antigravity_connection;
         let cwd = self.settings.profile.dir().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
-        self.settings.antigravity_signed_in = None;
-        self.settings.antigravity_work = Some(cancel);
+        self.settings.antigravity_work = Some(AntigravityWork { action, cancel });
         self.settings.antigravity_status = match action {
             AntigravityAction::SignIn if cli.is_none() => {
                 Some("Downloading Antigravity CLI...".into())
@@ -832,12 +1203,12 @@ impl Library {
                 }) {
                     Ok(cli) => cli,
                     Err(error) => {
-                        return (
-                            Err(ProviderError::other(format!(
+                        return Err((
+                            AntigravityConnection::NotInstalled,
+                            ProviderError::other(format!(
                                 "Could not install Antigravity CLI. {error}"
-                            ))),
-                            None,
-                        );
+                            )),
+                        ));
                     }
                 },
             };
@@ -849,13 +1220,14 @@ impl Library {
                 AntigravityAction::SignIn => cli.sign_in_with_google(&cwd, &job_cancel),
                 AntigravityAction::SignOut => cli.sign_out(&cwd, &job_cancel),
             };
-            match action_result {
-                Ok(()) => (cli.is_signed_in(&cwd, &job_cancel), None),
-                Err(error) => (
-                    Err(error),
-                    (action == AntigravityAction::SignOut).then_some(true),
-                ),
-            }
+            let fallback = if previous == AntigravityConnection::NotInstalled {
+                AntigravityConnection::SignedOut
+            } else {
+                previous
+            };
+            action_result.map_err(|error| (fallback, error))?;
+            cli.is_signed_in(&cwd, &job_cancel)
+                .map_err(|error| (AntigravityConnection::Unknown, error))
         });
         cx.spawn_in(window, async move |library, cx| {
             while let Ok(status) = updates.recv().await {
@@ -864,18 +1236,19 @@ impl Library {
                     cx.notify();
                 });
             }
-            let (result, previous_connection) = operation.await;
+            let result = operation.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.settings.antigravity_work = None;
                 match result {
                     Ok(signed_in) => {
-                        library.settings.antigravity_signed_in = Some(signed_in);
+                        library.settings.antigravity_connection =
+                            AntigravityConnection::from_sign_in(signed_in);
                         library.settings.antigravity_status = (signed_in
                             && action == AntigravityAction::SignOut)
                             .then(|| "The Antigravity CLI still reports a connection.".into());
                     }
-                    Err(error) => {
-                        library.settings.antigravity_signed_in = previous_connection;
+                    Err((connection, error)) => {
+                        library.settings.antigravity_connection = connection;
                         library.settings.antigravity_status = Some(error.message().to_owned());
                     }
                 }
@@ -937,6 +1310,15 @@ impl Library {
             window,
             cx,
         ));
+        self.show_settings_dialog(window, cx, |_| {});
+    }
+
+    fn show_settings_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        configure: impl Fn(&mut SettingsDialog) + Clone + 'static,
+    ) {
         let owner = cx.weak_entity();
         self.settings.dialog_is_open = true;
         let account_focus = self.settings.account.focus_handle(cx);
@@ -949,10 +1331,11 @@ impl Library {
         window.open_dialog(cx, move |dialog, window, app| {
             let close = owner.clone();
             let viewport = window.viewport_size();
-            let width = (viewport.width - px(48.)).max(px(0.)).min(px(440.));
+            let width = (viewport.width - px(48.)).max(px(0.)).min(px(560.));
             let palette = Palette::for_theme(app);
             let scroll = scroll.clone();
             let body_owner = owner.clone();
+            let configure = configure.clone();
             dialog
                 .w(width)
                 .centered()
@@ -965,18 +1348,20 @@ impl Library {
                 .content(move |content, window, app| {
                     // Build the dialog projection from the live settings on
                     // every render; there is no stored copy to resync.
-                    let dialog = body_owner
+                    let mut dialog = body_owner
                         .upgrade()
                         .expect("the settings dialog owner is alive")
                         .read(app)
                         .settings
                         .dialog_contents();
+                    configure(&mut dialog);
                     content.gap_0().child(scroll.contents(
                         &dialog,
                         body_owner.clone(),
                         width,
                         palette,
                         window,
+                        app,
                     ))
                 })
                 .on_close(move |_, window, app| {
@@ -1108,9 +1493,9 @@ impl Library {
                         Ok(Some(update)) => {
                             let version = update.candidate().version().to_string();
                             settings.prepared = Some(update);
-                            format!("{version} is ready. Click {INSTALL_UPDATE} to install it.")
+                            format!("{version} is ready to install.")
                         }
-                        Ok(None) => "You are up to date. Checking every 10 minutes.".into(),
+                        Ok(None) => "Up to date · Checked automatically every 10 min".into(),
                         Err(error) => format!("{error}. Updates will retry in 10 minutes."),
                     };
                     library.resume_navigation(window, cx);
@@ -1142,10 +1527,59 @@ impl Library {
     }
 }
 
+#[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+#[derive(Clone, Copy)]
+pub(super) enum SettingsFixture {
+    Connected,
+    Unavailable,
+    Downloading(u8),
+    Ready,
+}
+
+#[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+impl Library {
+    pub(super) fn open_settings_fixture(
+        &mut self,
+        fixture: SettingsFixture,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = !matches!(fixture, SettingsFixture::Unavailable);
+        let titles = title_model::Fields::fixture(connected, cx);
+        self.show_settings_dialog(window, cx, move |dialog| {
+            dialog.account.set_fixture_runtime(connected, connected);
+            dialog.antigravity_connection = if connected {
+                AntigravityConnection::SignedIn
+            } else {
+                AntigravityConnection::NotInstalled
+            };
+            dialog.antigravity_status = None;
+            dialog.opencode_installed = connected;
+            dialog.titles = Some(titles.clone());
+            dialog.check_available =
+                matches!(fixture, SettingsFixture::Connected | SettingsFixture::Ready);
+            dialog.status = match fixture {
+                SettingsFixture::Connected => "Up to date · Checked automatically every 10 min",
+                SettingsFixture::Unavailable => DISABLED,
+                SettingsFixture::Downloading(percent) => {
+                    dialog.downloading = Some(percent);
+                    "Downloading the update…"
+                }
+                SettingsFixture::Ready => {
+                    dialog.restart_visible = true;
+                    dialog.restart_available = true;
+                    "An update is ready to install."
+                }
+            }
+            .into();
+        });
+    }
+}
+
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext};
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, test::TestWindowExt};
     use gpui_component::Root;
     use refract_native::codex_connection::CodexMode;
 
@@ -1218,12 +1652,15 @@ mod tests {
             cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone()),
             serde_json::json!(gpui::CursorStyle::PointingHand),
         );
-        let check = cx.debug_bounds("check-updates").unwrap();
-        cx.update(|window, app| window.simulate_mouse_move(check.center(), app));
+        let picker = cx.debug_bounds("settings-chat-title-model").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(picker.center(), app));
         assert_eq!(
             cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone()),
             serde_json::json!(gpui::CursorStyle::PointingHand),
         );
+        cx.update(|window, _| {
+            assert_eq!(window.find("check-updates").disabled(), Some(true));
+        });
         let close = cx.debug_bounds("close-settings").unwrap();
         cx.update(|window, app| window.simulate_mouse_move(close.center(), app));
         cx.simulate_click(close.center(), Modifiers::none());
@@ -1242,6 +1679,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_tabs_from_codex_connection_to_a_clipped_account_action(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(900.), px(200.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| library.open_settings(window, cx))
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let viewport = cx.debug_bounds("settings-scroll").unwrap();
+        let action = cx.debug_bounds("continue-with-chatgpt").unwrap();
+        assert!(
+            action.bottom() > viewport.bottom(),
+            "{action:?} {viewport:?}"
+        );
+        cx.simulate_keystrokes("tab");
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let revealed = cx.debug_bounds("continue-with-chatgpt").unwrap();
+        cx.update(|window, app| {
+            assert!(
+                library
+                    .read(app)
+                    .settings
+                    .account
+                    .section()
+                    .focused_action(window)
+                    .is_some()
+            );
+        });
+        assert!(
+            revealed.top() >= viewport.top() && revealed.bottom() <= viewport.bottom(),
+            "{revealed:?} {viewport:?}"
+        );
+    }
+
+    #[gpui::test]
     fn settings_keeps_sign_out_visible_during_antigravity_refresh(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
@@ -1257,16 +1743,103 @@ mod tests {
 
         cx.update(|window, app| {
             library.update(app, |library, cx| {
-                library.settings.antigravity_signed_in = Some(true);
+                library.settings.antigravity_connection = AntigravityConnection::SignedIn;
                 library.open_settings(window, cx);
 
                 // Inspect the dialog before the background result can be applied.
                 let dialog = library.settings.dialog_contents();
-                assert_eq!(dialog.antigravity_signed_in, Some(true));
-                assert!(!dialog.antigravity_busy);
+                assert_eq!(
+                    dialog.antigravity_connection,
+                    AntigravityConnection::SignedIn
+                );
+                assert!(dialog.antigravity_action.is_none());
                 assert!(dialog.antigravity_status.is_none());
             });
         });
+    }
+
+    #[gpui::test]
+    fn settings_antigravity_install_and_busy_states(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Unavailable, window, cx);
+            })
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-antigravity-feedback").is_none());
+        cx.update(|window, _| {
+            let button = window.find("settings-antigravity-sign-in");
+            assert_eq!(button.label(), Some("Sign in with Google"));
+            assert_ne!(button.disabled(), Some(true));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.show_settings_dialog(window, cx, |_| {});
+            })
+        });
+        for (connection, action, id, busy_label) in [
+            (
+                AntigravityConnection::NotInstalled,
+                AntigravityAction::SignIn,
+                "settings-antigravity-sign-in",
+                "Signing in…",
+            ),
+            (
+                AntigravityConnection::SignedIn,
+                AntigravityAction::SignOut,
+                "settings-antigravity-sign-out",
+                "Signing out…",
+            ),
+        ] {
+            cx.update(|_, app| {
+                library.update(app, |library, cx| {
+                    library.settings.antigravity_connection = connection;
+                    library.settings.antigravity_work = None;
+                    cx.notify();
+                })
+            });
+            cx.refresh().unwrap();
+            cx.update(|window, app| {
+                library.update(app, |library, cx| {
+                    window.focus(&library.settings.antigravity_sign_in_focus, cx);
+                    library.settings.antigravity_work = Some(AntigravityWork {
+                        action,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    });
+                    cx.notify();
+                })
+            });
+            cx.refresh().unwrap();
+            cx.update(|window, app| {
+                let button = window.find(id);
+                assert_eq!(button.label(), Some(busy_label));
+                assert_eq!(button.disabled(), Some(true));
+                assert!(
+                    library
+                        .read(app)
+                        .settings
+                        .antigravity_sign_in_focus
+                        .is_focused(window)
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -1342,6 +1915,7 @@ mod tests {
             assert_eq!(selector.selected_value(), Some(&UpdateTrack::Beta));
             assert!(settings.account.focus_handle(app).is_focused(window));
             assert!(settings.updater.is_none());
+            assert!(!settings.dialog_contents().check_available);
         });
         cx.run_until_parked();
         cx.update(|_, app| {
@@ -1366,6 +1940,7 @@ mod tests {
             });
         });
         cx.refresh().unwrap();
+        assert!(cx.debug_bounds("reset-title-model").is_none());
         let title_model = cx.debug_bounds("settings-chat-title-model").unwrap();
         cx.simulate_click(title_model.center(), Modifiers::none());
         cx.refresh().unwrap();
@@ -1404,16 +1979,32 @@ mod tests {
         assert_eq!(selected.provider, "antigravity");
         assert_eq!(selected.model, "gemini-title");
         assert_eq!(selected.effort.as_deref(), Some("low"));
-        cx.update(|_, app| {
-            library.update(app, |library, cx| library.save_title_settings(None, cx))
-        });
         cx.simulate_keystrokes("escape");
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("model-menu").is_none());
         assert!(cx.debug_bounds("settings-dialog").is_some());
+        let title_model = cx.debug_bounds("settings-chat-title-model").unwrap();
+        let reset = cx.debug_bounds("reset-title-model").unwrap();
+        assert_eq!(title_model.center().y, reset.center().y);
+        assert!(title_model.right() < reset.left());
+        cx.simulate_click(reset.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("reset-title-model").is_none());
+        assert!(crate::conversation_view::titles::TitleSettings::load(profile.path()).is_none());
+        cx.update(|window, app| {
+            let settings = &library.read(app).settings;
+            assert!(
+                settings
+                    .title_controls
+                    .as_ref()
+                    .unwrap()
+                    .focus()
+                    .is_focused(window)
+            );
+        });
         let track = cx.debug_bounds("settings-update-track").unwrap();
-        let dialog = cx.debug_bounds("settings-dialog").unwrap();
-        assert_eq!(track.size.width, dialog.size.width);
+        assert_eq!(track.size.width, px(150.));
+        assert_eq!(surface.size.width, px(560.));
 
         cx.simulate_resize(gpui::size(px(900.), px(650.)));
         cx.refresh().unwrap();
@@ -1421,16 +2012,34 @@ mod tests {
         let compact = cx.debug_bounds("dialog-0").unwrap();
         assert!((compact.center().y - px(325.)).abs() <= px(1.));
         assert!((compact.size.height - px(552.5)).abs() <= px(1.));
-        let actions = cx.debug_bounds("settings-actions").unwrap();
+        let header = cx.debug_bounds("settings-header").unwrap();
+        let body = cx.debug_bounds("settings-scroll").unwrap();
+        cx.update(|window, _| {
+            assert_eq!(window.find("settings-header").bounds(), header);
+        });
+        let close = cx.debug_bounds("close-settings").unwrap();
+        let initial_check = cx.debug_bounds("check-updates").unwrap();
+        assert!(header.bottom() <= body.top());
+        assert!(header.contains(&close.center()));
+        assert!(initial_check.bottom() > body.bottom());
         cx.simulate_event(ScrollEvent {
-            position: compact.center(),
-            delta: ScrollDelta::Pixels(point(px(0.), -compact.size.height)),
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), -body.size.height)),
             ..ScrollEvent::default()
         });
         cx.refresh().unwrap();
-        let scrolled = cx.debug_bounds("settings-actions").unwrap();
-        assert!(scrolled.top() < actions.top() - px(5.));
-        assert!(scrolled.bottom() < compact.bottom() - px(20.));
+        let scrolled = cx.debug_bounds("check-updates").unwrap();
+        assert!(scrolled.top() < initial_check.top());
+        assert!(scrolled.bottom() <= body.bottom());
+        assert_eq!(cx.debug_bounds("settings-header"), Some(header));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                window.focus(&library.settings.close_focus, cx)
+            });
+        });
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("close-settings"), Some(close));
+        assert_eq!(cx.debug_bounds("check-updates"), Some(scrolled));
 
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
         cx.refresh().unwrap();
@@ -1476,7 +2085,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn ready_update_action_paints_the_primary_color(cx: &mut TestAppContext) {
+    fn settings_ready_update_actions_are_grouped_and_paint_in_both_themes(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
@@ -1493,33 +2102,159 @@ mod tests {
         let library = library.unwrap();
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
         cx.refresh().unwrap();
-        // Render the ready state without creating or launching an installer.
         cx.update(|window, app| {
-            let mut settings = library.read(app).settings.dialog_contents();
-            settings.restart_visible = true;
-            settings.restart_available = true;
-            window.open_dialog(app, move |dialog, _, app| {
-                dialog.child(settings.contents(
-                    library.downgrade(),
-                    Palette::for_theme(app),
-                    px(380.),
-                    None,
-                    &ScrollHandle::new(),
-                ))
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Ready, window, cx);
+            })
+        });
+        for theme in [
+            gpui_component::ThemeMode::Dark,
+            gpui_component::ThemeMode::Light,
+        ] {
+            cx.update(|window, app| Theme::change(theme, Some(window), app));
+            cx.refresh().unwrap();
+            cx.refresh().unwrap();
+            let updates = cx.debug_bounds("settings-updates").unwrap();
+            let row = cx.debug_bounds("settings-version-row").unwrap();
+            let version = cx.debug_bounds("settings-installed-version").unwrap();
+            let status = cx.debug_bounds("settings-update-status").unwrap();
+            let actions = cx.debug_bounds("settings-update-actions").unwrap();
+            let check = cx.debug_bounds("check-updates").unwrap();
+            let restart = cx.debug_bounds("restart-update").unwrap();
+            assert!(updates.contains(&row.center()));
+            assert!(row.contains(&check.center()) && row.contains(&restart.center()));
+            assert!(version.contains(&status.center()));
+            assert!(actions.top() >= version.bottom() + px(10.));
+            assert_eq!(check.center().y, restart.center().y);
+            assert!(check.right() < restart.left() && restart.right() == actions.right());
+            cx.update(|window, app| {
+                let palette = Palette::for_theme(app);
+                let sample =
+                    point(restart.left() + px(6.), restart.center().y).scale(window.scale_factor());
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.bounds.contains(&sample)
+                        && quad.content_mask.bounds.contains(&sample)
+                        && quad.background.as_solid() == Some(rgb(palette.accent).into())
+                }));
+            });
+        }
+        cx.simulate_resize(gpui::size(px(900.), px(510.)));
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let header = cx.debug_bounds("settings-header").unwrap();
+        let body = cx.debug_bounds("settings-scroll").unwrap();
+        let initial_check = cx.debug_bounds("check-updates").unwrap();
+        assert!(initial_check.bottom() > body.bottom());
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                window.focus(&library.settings.track_select.read(cx).focus_handle(cx), cx);
+            })
+        });
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("tab");
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            assert!(library.read(app).settings.check_focus.is_focused(window));
+        });
+        assert!(cx.debug_bounds("check-updates").unwrap().bottom() <= body.bottom());
+        assert_eq!(cx.debug_bounds("settings-header"), Some(header));
+    }
+
+    #[gpui::test]
+    fn settings_downloading_progress_is_contained_in_both_themes(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        for theme in [
+            gpui_component::ThemeMode::Dark,
+            gpui_component::ThemeMode::Light,
+        ] {
+            for percent in [64, 150] {
+                cx.update(|window, app| {
+                    Theme::change(theme, Some(window), app);
+                    library.update(app, |library, cx| {
+                        library.open_settings_fixture(
+                            SettingsFixture::Downloading(percent),
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                cx.refresh().unwrap();
+                let row = cx.debug_bounds("settings-version-row").unwrap();
+                let status = cx.debug_bounds("settings-update-status").unwrap();
+                let progress = cx.debug_bounds("settings-update-progress").unwrap();
+                assert!(row.contains(&status.center()));
+                assert_eq!(progress.intersect(&row), progress);
+                cx.update(|window, app| {
+                    assert_eq!(window.find("check-updates").disabled(), Some(true));
+                    let palette = Palette::for_theme(app);
+                    let progress = progress.scale(window.scale_factor());
+                    let quads = window.painted_quads();
+                    let bar = |color| {
+                        quads
+                            .iter()
+                            .find(|quad| {
+                                quad.background.as_solid() == Some(rgb(color).into())
+                                    && progress.contains(&quad.bounds.center())
+                            })
+                            .unwrap()
+                            .bounds
+                    };
+                    let track = bar(palette.input_border);
+                    let fill = bar(palette.focus);
+                    let expected_width = track.size.width.0 * f32::from(percent.min(100)) / 100.;
+                    assert_eq!(fill.left(), track.left());
+                    assert!(fill.right() <= track.right());
+                    assert!((fill.size.width.0 - expected_width).abs() < 1.1);
+                });
+                cx.simulate_keystrokes("escape");
+                cx.refresh().unwrap();
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn settings_codex_session_without_runtime_needs_setup(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Connected, window, cx);
+                let mut account = library.settings.account.section();
+                account.set_fixture_runtime(false, true);
+                let (status, _, connected) = account.connection_status();
+                assert_eq!(status, "Setup needed");
+                assert!(!connected);
             });
         });
         cx.refresh().unwrap();
-        cx.refresh().unwrap();
-        let restart = cx.debug_bounds("restart-update").unwrap();
-        cx.update(|window, app| {
-            let palette = Palette::for_theme(app);
-            let sample =
-                point(restart.left() + px(6.), restart.center().y).scale(window.scale_factor());
-            assert!(window.painted_quads().iter().any(|quad| {
-                quad.bounds.contains(&sample)
-                    && quad.content_mask.bounds.contains(&sample)
-                    && quad.background.as_solid() == Some(rgb(palette.accent).into())
-            }));
-        });
+        assert!(cx.debug_bounds("reset-title-model").is_some());
     }
 }

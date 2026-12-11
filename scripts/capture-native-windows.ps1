@@ -200,9 +200,9 @@ function Measure-Library([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark
 }
 
 function Measure-Settings([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark) {
-    # The 440px dialog is centered in the 900px client area.
-    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((255 * $Scale), (70 * $Scale), (145 * $Scale), (51 * $Scale))) $Dark
-    $fields = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((256 * $Scale), (122 * $Scale), (350 * $Scale), (325 * $Scale))) $Dark
+    # The 560px dialog is centered in the 900px client area.
+    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((186 * $Scale), (58 * $Scale), (145 * $Scale), (72 * $Scale))) $Dark
+    $fields = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((190 * $Scale), (130 * $Scale), (520 * $Scale), (320 * $Scale))) $Dark
     if ($title.pixels -lt 35 -or $fields.pixels -lt 100) { return }
     return @{ title = $title; fields = $fields }
 }

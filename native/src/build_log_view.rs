@@ -862,6 +862,8 @@ mod cache_tests {
             error_surface: 0,
             warning,
             warning_surface: 0,
+            success: 0,
+            success_surface: 0,
         }
     }
 
