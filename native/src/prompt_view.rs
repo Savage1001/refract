@@ -2,7 +2,10 @@ use crate::Palette;
 use gpui::{
     App, BoxShadow, FocusHandle, FontWeight, SharedString, Window, div, point, prelude::*, px, rgb,
 };
-use gpui_component::{WindowExt, dialog::DialogTitle};
+use gpui_component::{
+    WindowExt,
+    dialog::{DialogEntrance, DialogTitle},
+};
 
 pub(super) fn open(
     window: &mut Window,
@@ -27,6 +30,7 @@ pub(super) fn open(
         dialog
             .width(width)
             .centered()
+            .entrance(DialogEntrance::Fade)
             .min_h(px(0.))
             .p_0()
             .rounded(px(12.))
@@ -180,4 +184,61 @@ pub(super) fn answer(cx: &mut gpui::VisualTestContext, accepted: bool) {
     }
     cx.update(|window, app| assert!(!window.has_active_dialog(app)));
     cx.refresh().unwrap();
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+    use gpui_component::Root;
+    use std::time::Duration;
+
+    struct EmptyView;
+
+    impl Render for EmptyView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// Like Settings, the prompt should fade in at its resting position
+    /// instead of sliding down from the top as the default dialog entrance
+    /// does.
+    #[gpui::test]
+    fn prompt_enters_at_its_resting_position(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        cx.update(|app| app.set_reduce_motion(false));
+        let (_, cx) = cx.add_window_view(|window, cx| Root::new(cx.new(|_| EmptyView), window, cx));
+        cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+        cx.update(|window, app| {
+            let _answer = open(
+                window,
+                app,
+                "Move Paper to Deleted projects?",
+                None,
+                "Delete project",
+                Some("Cancel"),
+            );
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        // Part-way through the entrance the surface is already mounted but
+        // still travelling under the default slide-down entrance.
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.refresh().unwrap();
+        let entering = cx
+            .debug_bounds("dialog-0")
+            .expect("prompt surface is painted during its entrance");
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.refresh().unwrap();
+        let resting = cx
+            .debug_bounds("dialog-0")
+            .expect("prompt surface stays painted after its entrance");
+
+        assert_eq!(
+            entering, resting,
+            "the prompt should fade in place like Settings, not drop in from the top"
+        );
+    }
 }
