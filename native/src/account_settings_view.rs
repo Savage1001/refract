@@ -308,10 +308,44 @@ impl AccountControls {
 }
 
 impl AccountSection {
+    #[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+    pub(super) fn set_fixture_runtime(&mut self, installed: bool, signed_in: bool) {
+        self.display = AccountDisplay {
+            installed,
+            signed_in,
+            ..AccountDisplay::empty(CodexMode::Account)
+        };
+    }
+
     pub(super) fn focused_action(&self, window: &Window) -> Option<&FocusHandle> {
         self.action_focus
             .iter()
             .find(|focus| focus.is_focused(window))
+    }
+
+    pub(super) fn connection_status(&self) -> (&'static str, String, bool) {
+        let display = &self.display;
+        match (display.mode, display.installed, display.signed_in) {
+            (CodexMode::Cli, _, _) => ("CLI", "Using local Codex CLI".into(), true),
+            (_, false, _) => (
+                "Setup needed",
+                "Download the Codex runtime to continue.".into(),
+                false,
+            ),
+            (_, true, true) => (
+                "Connected",
+                display.email.as_ref().map_or_else(
+                    || "Signed in to ChatGPT.".into(),
+                    |email| format!("Signed in as {email}"),
+                ),
+                true,
+            ),
+            (_, true, false) => (
+                "Not signed in",
+                "Connect your ChatGPT account to use Codex.".into(),
+                false,
+            ),
+        }
     }
 
     pub(super) fn contents(
@@ -321,28 +355,7 @@ impl AccountSection {
         reveal: Option<(&FocusHandle, &ScrollHandle)>,
     ) -> impl IntoElement {
         let display = &self.display;
-        let (status, subtitle, connected): (_, String, _) =
-            match (display.mode, display.installed, display.signed_in) {
-                (CodexMode::Cli, _, _) => ("CLI", "Using local Codex CLI".into(), true),
-                (_, _, true) => (
-                    "Connected",
-                    display.email.as_ref().map_or_else(
-                        || "Signed in to ChatGPT.".into(),
-                        |email| format!("Signed in as {email}"),
-                    ),
-                    true,
-                ),
-                (_, false, false) => (
-                    "Setup needed",
-                    "Download the Codex runtime to continue.".into(),
-                    false,
-                ),
-                (_, true, false) => (
-                    "Not signed in",
-                    "Connect your ChatGPT account to use Codex.".into(),
-                    false,
-                ),
-            };
+        let (status, subtitle, connected) = self.connection_status();
         let account_button = |id, label: String, action| {
             let owner = library.clone();
             settings_button(id, palette)

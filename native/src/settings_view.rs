@@ -31,6 +31,7 @@ use refract_native::{
 };
 use std::{
     cell::Cell,
+    io,
     path::Path,
     rc::Rc,
     sync::{
@@ -75,15 +76,38 @@ enum AntigravityAction {
     SignOut,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AntigravityConnection {
+    Unknown,
+    NotInstalled,
+    SignedOut,
+    SignedIn,
+}
+
+impl AntigravityConnection {
+    fn from_sign_in(signed_in: bool) -> Self {
+        if signed_in {
+            Self::SignedIn
+        } else {
+            Self::SignedOut
+        }
+    }
+}
+
+struct AntigravityWork {
+    action: AntigravityAction,
+    cancel: Arc<AtomicBool>,
+}
+
 pub(super) struct SettingsView {
     pub(crate) profile: Profile,
     pub(crate) title_controls: Option<title_model::Controls>,
     pub(super) account: AccountControls,
     antigravity_sign_in_focus: FocusHandle,
-    antigravity_work: Option<Arc<AtomicBool>>,
+    antigravity_work: Option<AntigravityWork>,
     antigravity_refresh: Option<Arc<AtomicBool>>,
     antigravity_refresh_pending: bool,
-    antigravity_signed_in: Option<bool>,
+    antigravity_connection: AntigravityConnection,
     antigravity_status: Option<String>,
     opencode_install_focus: FocusHandle,
     opencode_work: Option<Arc<AtomicBool>>,
@@ -112,8 +136,8 @@ pub(super) struct SettingsView {
 struct SettingsDialog {
     account: AccountSection,
     antigravity_sign_in_focus: FocusHandle,
-    antigravity_busy: bool,
-    antigravity_signed_in: Option<bool>,
+    antigravity_action: Option<AntigravityAction>,
+    antigravity_connection: AntigravityConnection,
     antigravity_status: Option<String>,
     opencode_install_focus: FocusHandle,
     opencode_busy: bool,
@@ -318,7 +342,7 @@ impl SettingsView {
             antigravity_work: None,
             antigravity_refresh: None,
             antigravity_refresh_pending: false,
-            antigravity_signed_in: None,
+            antigravity_connection: AntigravityConnection::Unknown,
             antigravity_status: None,
             opencode_install_focus: cx.focus_handle().tab_stop(true),
             opencode_work: None,
@@ -348,8 +372,8 @@ impl SettingsView {
         SettingsDialog {
             account: self.account.section(),
             antigravity_sign_in_focus: self.antigravity_sign_in_focus.clone(),
-            antigravity_busy: self.antigravity_work.is_some(),
-            antigravity_signed_in: self.antigravity_signed_in,
+            antigravity_action: self.antigravity_work.as_ref().map(|work| work.action),
+            antigravity_connection: self.antigravity_connection,
             antigravity_status: self.antigravity_status.clone(),
             opencode_install_focus: self.opencode_install_focus.clone(),
             opencode_busy: self.opencode_work.is_some(),
@@ -368,7 +392,7 @@ impl SettingsView {
             error: self.error.clone(),
             downloading: self.downloading,
             track_saving: self.save.is_some(),
-            check_available: !busy,
+            check_available: self.updater.is_some() && !busy,
             restart_visible: self.prepared.is_some(),
             restart_available: self.prepared.is_some() && !busy,
         }
@@ -383,8 +407,8 @@ impl SettingsView {
         if let Some(cancel) = &self.opencode_work {
             cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(cancel) = &self.antigravity_work {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(work) = &self.antigravity_work {
+            work.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(cancel) = &self.antigravity_refresh {
             cancel.store(true, Ordering::Relaxed);
@@ -565,12 +589,47 @@ impl SettingsDialog {
         palette: Palette,
         scroll: Option<ScrollHandle>,
     ) -> impl IntoElement {
-        let connected = self.antigravity_signed_in == Some(true);
-        let (status, subtitle) = match self.antigravity_signed_in {
-            Some(true) => (Some("Connected"), "Connected via shared Antigravity CLI"),
-            Some(false) => (Some("Not connected"), "Sign in with Google to connect"),
-            None => (None, "Connects through the installed Antigravity CLI"),
+        use AntigravityConnection::{NotInstalled, SignedIn, SignedOut, Unknown};
+
+        let connection = self.antigravity_connection;
+        let (status, subtitle) = match connection {
+            SignedIn => (Some("Connected"), "Connected via shared Antigravity CLI"),
+            SignedOut => (Some("Not connected"), "Sign in with Google to connect"),
+            NotInstalled => (
+                Some("Not installed"),
+                "Sign in to download and install the Antigravity CLI",
+            ),
+            Unknown => (None, "Connects through the installed Antigravity CLI"),
         };
+        let action = self
+            .antigravity_action
+            .unwrap_or(if connection == SignedIn {
+                AntigravityAction::SignOut
+            } else {
+                AntigravityAction::SignIn
+            });
+        let busy = self.antigravity_action.is_some();
+        let (id, label) = match (action, busy) {
+            (AntigravityAction::SignOut, true) => ("settings-antigravity-sign-out", "Signing out…"),
+            (AntigravityAction::SignOut, false) => ("settings-antigravity-sign-out", "Sign out"),
+            (AntigravityAction::SignIn, true) => ("settings-antigravity-sign-in", "Signing in…"),
+            (AntigravityAction::SignIn, false) => {
+                ("settings-antigravity-sign-in", "Sign in with Google")
+            }
+        };
+        let button = settings_button(id, palette)
+            .label(label)
+            .track_focus(&self.antigravity_sign_in_focus)
+            .disabled(busy)
+            .when(busy, |button| button.opacity(0.55).cursor_default())
+            .when(action == AntigravityAction::SignOut, |button| {
+                button.tooltip("Signing out disconnects the shared Antigravity account")
+            })
+            .on_click(move |_, window, app| {
+                let _ = library.update(app, |library, cx| {
+                    library.update_antigravity_connection(action, window, cx);
+                });
+            });
         settings_row()
             .child(
                 settings_line()
@@ -578,53 +637,21 @@ impl SettingsDialog {
                         "Antigravity",
                         subtitle,
                         Some(Provider::Antigravity),
-                        status.map(|status| settings_connection_pill(status, connected, palette)),
+                        status.map(|status| {
+                            settings_connection_pill(status, connection == SignedIn, palette)
+                        }),
                         palette,
                     ))
-                    .when(!self.antigravity_busy, |row| {
-                        let (id, label, action) = if connected {
-                            (
-                                "settings-antigravity-sign-out",
-                                "Sign out",
-                                AntigravityAction::SignOut,
-                            )
-                        } else {
-                            (
-                                "settings-antigravity-sign-in",
-                                "Sign in with Google",
-                                AntigravityAction::SignIn,
-                            )
-                        };
-                        row.child(
-                            reveal_control(
-                                settings_button(id, palette)
-                                    .label(label)
-                                    .track_focus(&self.antigravity_sign_in_focus)
-                                    .when(connected, |button| {
-                                        button.tooltip(
-                                        "Signing out disconnects the shared Antigravity account",
-                                    )
-                                    })
-                                    .on_click(move |_, window, app| {
-                                        let _ = library.update(app, |library, cx| {
-                                            library
-                                                .update_antigravity_connection(action, window, cx);
-                                        });
-                                    }),
-                                scroll,
-                            )
-                            .ml_auto(),
-                        )
-                    }),
+                    .child(reveal_control(button, scroll).ml_auto()),
             )
             .when_some(self.antigravity_status.clone(), |row, status| {
-                let color = if self.antigravity_busy {
-                    palette.muted
-                } else {
-                    palette.warning
-                };
                 row.child(
-                    settings_feedback(palette).child(div().text_color(rgb(color)).child(status)),
+                    settings_feedback(palette).child(
+                        div()
+                            .debug_selector(|| "settings-antigravity-feedback".into())
+                            .when(!busy, |message| message.text_color(rgb(palette.warning)))
+                            .child(status),
+                    ),
                 )
             })
     }
@@ -788,7 +815,10 @@ impl SettingsDialog {
             row.child(
                 settings_feedback(palette)
                     .when_some(self.downloading, |feedback, percent| {
-                        feedback.child(settings_progress(percent, palette))
+                        feedback.child(
+                            settings_progress(percent, palette)
+                                .debug_selector(|| "settings-update-progress".into()),
+                        )
                     })
                     .when_some(self.error.clone(), |feedback, error| {
                         feedback.child(div().text_color(rgb(palette.warning)).child(error))
@@ -943,6 +973,7 @@ pub(super) fn settings_feedback(palette: Palette) -> Div {
 }
 
 pub(super) fn settings_progress(percent: u8, palette: Palette) -> Div {
+    let percent = percent.min(100);
     div()
         .flex()
         .gap(px(8.))
@@ -952,7 +983,7 @@ pub(super) fn settings_progress(percent: u8, palette: Palette) -> Div {
                 .flex_1()
                 .h(px(6.))
                 .rounded_full()
-                .bg(rgb(palette.selection))
+                .bg(rgb(palette.input_border))
                 .child(
                     div()
                         .h_full()
@@ -972,7 +1003,7 @@ pub(super) fn settings_button(id: &'static str, palette: Palette) -> Button {
         .h(px(30.))
         .px(px(10.))
         .bg(rgb(palette.surface))
-        .border_color(rgb(palette.form_border))
+        .border_color(rgb(palette.input_border).blend(rgb(palette.form_border).opacity(0.55)))
         .cursor_pointer()
 }
 
@@ -1084,29 +1115,34 @@ impl Library {
         self.settings.antigravity_refresh = Some(cancel.clone());
         let job_cancel = cancel.clone();
         let probe = cx.background_executor().spawn(async move {
-            match discover_antigravity_cli() {
-                Ok(cli) => cli.is_signed_in(&cwd, &job_cancel),
-                Err(_) => Err(ProviderError::other(
-                    "Sign in to download and install the Antigravity CLI.",
-                )),
+            let connection = match discover_antigravity_cli() {
+                Ok(cli) => cli
+                    .is_signed_in(&cwd, &job_cancel)
+                    .map(AntigravityConnection::from_sign_in),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    Ok(AntigravityConnection::NotInstalled)
+                }
+                Err(error) => Err(ProviderError::other(error.to_string())),
+            };
+            match connection {
+                Ok(connection) => (connection, None),
+                Err(error) => (
+                    AntigravityConnection::Unknown,
+                    Some(error.message().to_owned()),
+                ),
             }
         });
         cx.spawn_in(window, async move |library, cx| {
-            let result = probe.await;
+            let (connection, status) = probe.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.settings.antigravity_refresh = None;
-                if !cancel.load(Ordering::Relaxed) {
-                    let (signed_in, status) = match result {
-                        Ok(signed_in) => (Some(signed_in), None),
-                        Err(error) => (None, Some(error.message().to_owned())),
-                    };
-                    if library.settings.antigravity_signed_in != signed_in
-                        || library.settings.antigravity_status != status
-                    {
-                        library.settings.antigravity_signed_in = signed_in;
-                        library.settings.antigravity_status = status;
-                        cx.notify();
-                    }
+                if !cancel.load(Ordering::Relaxed)
+                    && (library.settings.antigravity_connection != connection
+                        || library.settings.antigravity_status != status)
+                {
+                    library.settings.antigravity_connection = connection;
+                    library.settings.antigravity_status = status;
+                    cx.notify();
                 }
                 if library.settings.antigravity_refresh_pending {
                     library.refresh_antigravity_connection(window, cx);
@@ -1129,19 +1165,28 @@ impl Library {
         if let Some(cancel) = &self.settings.antigravity_refresh {
             cancel.store(true, Ordering::Relaxed);
         }
-        let cli = discover_antigravity_cli().ok();
-        if cli.is_none() && action != AntigravityAction::SignIn {
-            self.settings.antigravity_signed_in = None;
-            self.settings.antigravity_status =
-                Some("Sign in to download and install the Antigravity CLI.".into());
-            cx.notify();
-            return;
-        }
+        let cli = match discover_antigravity_cli() {
+            Ok(cli) => Some(cli),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.settings.antigravity_connection = AntigravityConnection::NotInstalled;
+                if action == AntigravityAction::SignOut {
+                    self.settings.antigravity_status = None;
+                    cx.notify();
+                    return;
+                }
+                None
+            }
+            Err(error) => {
+                self.settings.antigravity_status = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let previous = self.settings.antigravity_connection;
         let cwd = self.settings.profile.dir().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
-        self.settings.antigravity_signed_in = None;
-        self.settings.antigravity_work = Some(cancel);
+        self.settings.antigravity_work = Some(AntigravityWork { action, cancel });
         self.settings.antigravity_status = match action {
             AntigravityAction::SignIn if cli.is_none() => {
                 Some("Downloading Antigravity CLI...".into())
@@ -1158,12 +1203,12 @@ impl Library {
                 }) {
                     Ok(cli) => cli,
                     Err(error) => {
-                        return (
-                            Err(ProviderError::other(format!(
+                        return Err((
+                            AntigravityConnection::NotInstalled,
+                            ProviderError::other(format!(
                                 "Could not install Antigravity CLI. {error}"
-                            ))),
-                            None,
-                        );
+                            )),
+                        ));
                     }
                 },
             };
@@ -1175,13 +1220,14 @@ impl Library {
                 AntigravityAction::SignIn => cli.sign_in_with_google(&cwd, &job_cancel),
                 AntigravityAction::SignOut => cli.sign_out(&cwd, &job_cancel),
             };
-            match action_result {
-                Ok(()) => (cli.is_signed_in(&cwd, &job_cancel), None),
-                Err(error) => (
-                    Err(error),
-                    (action == AntigravityAction::SignOut).then_some(true),
-                ),
-            }
+            let fallback = if previous == AntigravityConnection::NotInstalled {
+                AntigravityConnection::SignedOut
+            } else {
+                previous
+            };
+            action_result.map_err(|error| (fallback, error))?;
+            cli.is_signed_in(&cwd, &job_cancel)
+                .map_err(|error| (AntigravityConnection::Unknown, error))
         });
         cx.spawn_in(window, async move |library, cx| {
             while let Ok(status) = updates.recv().await {
@@ -1190,18 +1236,19 @@ impl Library {
                     cx.notify();
                 });
             }
-            let (result, previous_connection) = operation.await;
+            let result = operation.await;
             let _ = library.update_in(cx, |library, window, cx| {
                 library.settings.antigravity_work = None;
                 match result {
                     Ok(signed_in) => {
-                        library.settings.antigravity_signed_in = Some(signed_in);
+                        library.settings.antigravity_connection =
+                            AntigravityConnection::from_sign_in(signed_in);
                         library.settings.antigravity_status = (signed_in
                             && action == AntigravityAction::SignOut)
                             .then(|| "The Antigravity CLI still reports a connection.".into());
                     }
-                    Err(error) => {
-                        library.settings.antigravity_signed_in = previous_connection;
+                    Err((connection, error)) => {
+                        library.settings.antigravity_connection = connection;
                         library.settings.antigravity_status = Some(error.message().to_owned());
                     }
                 }
@@ -1263,6 +1310,15 @@ impl Library {
             window,
             cx,
         ));
+        self.show_settings_dialog(window, cx, |_| {});
+    }
+
+    fn show_settings_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        configure: impl Fn(&mut SettingsDialog) + Clone + 'static,
+    ) {
         let owner = cx.weak_entity();
         self.settings.dialog_is_open = true;
         let account_focus = self.settings.account.focus_handle(cx);
@@ -1279,6 +1335,7 @@ impl Library {
             let palette = Palette::for_theme(app);
             let scroll = scroll.clone();
             let body_owner = owner.clone();
+            let configure = configure.clone();
             dialog
                 .w(width)
                 .centered()
@@ -1291,12 +1348,13 @@ impl Library {
                 .content(move |content, window, app| {
                     // Build the dialog projection from the live settings on
                     // every render; there is no stored copy to resync.
-                    let dialog = body_owner
+                    let mut dialog = body_owner
                         .upgrade()
                         .expect("the settings dialog owner is alive")
                         .read(app)
                         .settings
                         .dialog_contents();
+                    configure(&mut dialog);
                     content.gap_0().child(scroll.contents(
                         &dialog,
                         body_owner.clone(),
@@ -1469,10 +1527,59 @@ impl Library {
     }
 }
 
+#[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+#[derive(Clone, Copy)]
+pub(super) enum SettingsFixture {
+    Connected,
+    Unavailable,
+    Downloading(u8),
+    Ready,
+}
+
+#[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+impl Library {
+    pub(super) fn open_settings_fixture(
+        &mut self,
+        fixture: SettingsFixture,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = !matches!(fixture, SettingsFixture::Unavailable);
+        let titles = title_model::Fields::fixture(connected, cx);
+        self.show_settings_dialog(window, cx, move |dialog| {
+            dialog.account.set_fixture_runtime(connected, connected);
+            dialog.antigravity_connection = if connected {
+                AntigravityConnection::SignedIn
+            } else {
+                AntigravityConnection::NotInstalled
+            };
+            dialog.antigravity_status = None;
+            dialog.opencode_installed = connected;
+            dialog.titles = Some(titles.clone());
+            dialog.check_available =
+                matches!(fixture, SettingsFixture::Connected | SettingsFixture::Ready);
+            dialog.status = match fixture {
+                SettingsFixture::Connected => "Up to date · Checked automatically every 10 min",
+                SettingsFixture::Unavailable => DISABLED,
+                SettingsFixture::Downloading(percent) => {
+                    dialog.downloading = Some(percent);
+                    "Downloading the update…"
+                }
+                SettingsFixture::Ready => {
+                    dialog.restart_visible = true;
+                    dialog.restart_available = true;
+                    "An update is ready to install."
+                }
+            }
+            .into();
+        });
+    }
+}
+
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext};
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext, test::TestWindowExt};
     use gpui_component::Root;
     use refract_native::codex_connection::CodexMode;
 
@@ -1545,12 +1652,15 @@ mod tests {
             cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone()),
             serde_json::json!(gpui::CursorStyle::PointingHand),
         );
-        let check = cx.debug_bounds("check-updates").unwrap();
-        cx.update(|window, app| window.simulate_mouse_move(check.center(), app));
+        let picker = cx.debug_bounds("settings-chat-title-model").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(picker.center(), app));
         assert_eq!(
             cx.read(|app| app.debug_state()["windows"][0]["cursor_style"].clone()),
             serde_json::json!(gpui::CursorStyle::PointingHand),
         );
+        cx.update(|window, _| {
+            assert_eq!(window.find("check-updates").disabled(), Some(true));
+        });
         let close = cx.debug_bounds("close-settings").unwrap();
         cx.update(|window, app| window.simulate_mouse_move(close.center(), app));
         cx.simulate_click(close.center(), Modifiers::none());
@@ -1633,16 +1743,103 @@ mod tests {
 
         cx.update(|window, app| {
             library.update(app, |library, cx| {
-                library.settings.antigravity_signed_in = Some(true);
+                library.settings.antigravity_connection = AntigravityConnection::SignedIn;
                 library.open_settings(window, cx);
 
                 // Inspect the dialog before the background result can be applied.
                 let dialog = library.settings.dialog_contents();
-                assert_eq!(dialog.antigravity_signed_in, Some(true));
-                assert!(!dialog.antigravity_busy);
+                assert_eq!(
+                    dialog.antigravity_connection,
+                    AntigravityConnection::SignedIn
+                );
+                assert!(dialog.antigravity_action.is_none());
                 assert!(dialog.antigravity_status.is_none());
             });
         });
+    }
+
+    #[gpui::test]
+    fn settings_antigravity_install_and_busy_states(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Unavailable, window, cx);
+            })
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-antigravity-feedback").is_none());
+        cx.update(|window, _| {
+            let button = window.find("settings-antigravity-sign-in");
+            assert_eq!(button.label(), Some("Sign in with Google"));
+            assert_ne!(button.disabled(), Some(true));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.show_settings_dialog(window, cx, |_| {});
+            })
+        });
+        for (connection, action, id, busy_label) in [
+            (
+                AntigravityConnection::NotInstalled,
+                AntigravityAction::SignIn,
+                "settings-antigravity-sign-in",
+                "Signing in…",
+            ),
+            (
+                AntigravityConnection::SignedIn,
+                AntigravityAction::SignOut,
+                "settings-antigravity-sign-out",
+                "Signing out…",
+            ),
+        ] {
+            cx.update(|_, app| {
+                library.update(app, |library, cx| {
+                    library.settings.antigravity_connection = connection;
+                    library.settings.antigravity_work = None;
+                    cx.notify();
+                })
+            });
+            cx.refresh().unwrap();
+            cx.update(|window, app| {
+                library.update(app, |library, cx| {
+                    window.focus(&library.settings.antigravity_sign_in_focus, cx);
+                    library.settings.antigravity_work = Some(AntigravityWork {
+                        action,
+                        cancel: Arc::new(AtomicBool::new(false)),
+                    });
+                    cx.notify();
+                })
+            });
+            cx.refresh().unwrap();
+            cx.update(|window, app| {
+                let button = window.find(id);
+                assert_eq!(button.label(), Some(busy_label));
+                assert_eq!(button.disabled(), Some(true));
+                assert!(
+                    library
+                        .read(app)
+                        .settings
+                        .antigravity_sign_in_focus
+                        .is_focused(window)
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -1718,6 +1915,7 @@ mod tests {
             assert_eq!(selector.selected_value(), Some(&UpdateTrack::Beta));
             assert!(settings.account.focus_handle(app).is_focused(window));
             assert!(settings.updater.is_none());
+            assert!(!settings.dialog_contents().check_available);
         });
         cx.run_until_parked();
         cx.update(|_, app| {
@@ -1817,7 +2015,6 @@ mod tests {
         let header = cx.debug_bounds("settings-header").unwrap();
         let body = cx.debug_bounds("settings-scroll").unwrap();
         cx.update(|window, _| {
-            use gpui::test::TestWindowExt;
             assert_eq!(window.find("settings-header").bounds(), header);
         });
         let close = cx.debug_bounds("close-settings").unwrap();
@@ -1825,18 +2022,12 @@ mod tests {
         assert!(header.bottom() <= body.top());
         assert!(header.contains(&close.center()));
         assert!(initial_check.bottom() > body.bottom());
-        cx.update(|window, app| {
-            library.update(app, |library, cx| {
-                window.focus(&library.settings.track_select.read(cx).focus_handle(cx), cx);
-            });
+        cx.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), -body.size.height)),
+            ..ScrollEvent::default()
         });
         cx.refresh().unwrap();
-        cx.simulate_keystrokes("tab");
-        cx.refresh().unwrap();
-        cx.refresh().unwrap();
-        cx.update(|window, app| {
-            assert!(library.read(app).settings.check_focus.is_focused(window));
-        });
         let scrolled = cx.debug_bounds("check-updates").unwrap();
         assert!(scrolled.top() < initial_check.top());
         assert!(scrolled.bottom() <= body.bottom());
@@ -1911,35 +2102,10 @@ mod tests {
         let library = library.unwrap();
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
         cx.refresh().unwrap();
-        // Render the ready state without creating or launching an installer.
         cx.update(|window, app| {
-            let mut settings = library.read(app).settings.dialog_contents();
-            settings.restart_visible = true;
-            settings.restart_available = true;
-            let scroll = SettingsScroll {
-                handle: ScrollHandle::new(),
-                viewport: Cell::new(None),
-                focused_edge: Cell::new(None),
-                account_focus: library.read(app).settings.account.focus_handle(app),
-            };
-            let fixture = Rc::new((settings, scroll, library.downgrade()));
-            window.open_dialog(app, move |dialog, _, _| {
-                let fixture = fixture.clone();
-                dialog
-                    .w(px(560.))
-                    .p_0()
-                    .content(move |content, window, app| {
-                        let (settings, scroll, owner) = &*fixture;
-                        content.child(scroll.contents(
-                            settings,
-                            owner.clone(),
-                            px(560.),
-                            Palette::for_theme(app),
-                            window,
-                            app,
-                        ))
-                    })
-            });
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Ready, window, cx);
+            })
         });
         for theme in [
             gpui_component::ThemeMode::Dark,
@@ -1972,5 +2138,123 @@ mod tests {
                 }));
             });
         }
+        cx.simulate_resize(gpui::size(px(900.), px(510.)));
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let header = cx.debug_bounds("settings-header").unwrap();
+        let body = cx.debug_bounds("settings-scroll").unwrap();
+        let initial_check = cx.debug_bounds("check-updates").unwrap();
+        assert!(initial_check.bottom() > body.bottom());
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                window.focus(&library.settings.track_select.read(cx).focus_handle(cx), cx);
+            })
+        });
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("tab");
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            assert!(library.read(app).settings.check_focus.is_focused(window));
+        });
+        assert!(cx.debug_bounds("check-updates").unwrap().bottom() <= body.bottom());
+        assert_eq!(cx.debug_bounds("settings-header"), Some(header));
+    }
+
+    #[gpui::test]
+    fn settings_downloading_progress_is_contained_in_both_themes(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        for theme in [
+            gpui_component::ThemeMode::Dark,
+            gpui_component::ThemeMode::Light,
+        ] {
+            for percent in [64, 150] {
+                cx.update(|window, app| {
+                    Theme::change(theme, Some(window), app);
+                    library.update(app, |library, cx| {
+                        library.open_settings_fixture(
+                            SettingsFixture::Downloading(percent),
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                cx.refresh().unwrap();
+                let row = cx.debug_bounds("settings-version-row").unwrap();
+                let status = cx.debug_bounds("settings-update-status").unwrap();
+                let progress = cx.debug_bounds("settings-update-progress").unwrap();
+                assert!(row.contains(&status.center()));
+                assert_eq!(progress.intersect(&row), progress);
+                cx.update(|window, app| {
+                    assert_eq!(window.find("check-updates").disabled(), Some(true));
+                    let palette = Palette::for_theme(app);
+                    let progress = progress.scale(window.scale_factor());
+                    let quads = window.painted_quads();
+                    let bar = |color| {
+                        quads
+                            .iter()
+                            .find(|quad| {
+                                quad.background.as_solid() == Some(rgb(color).into())
+                                    && progress.contains(&quad.bounds.center())
+                            })
+                            .unwrap()
+                            .bounds
+                    };
+                    let track = bar(palette.input_border);
+                    let fill = bar(palette.focus);
+                    let expected_width = track.size.width.0 * f32::from(percent.min(100)) / 100.;
+                    assert_eq!(fill.left(), track.left());
+                    assert!(fill.right() <= track.right());
+                    assert!((fill.size.width.0 - expected_width).abs() < 1.1);
+                });
+                cx.simulate_keystrokes("escape");
+                cx.refresh().unwrap();
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn settings_codex_session_without_runtime_needs_setup(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Connected, window, cx);
+                let mut account = library.settings.account.section();
+                account.set_fixture_runtime(false, true);
+                let (status, _, connected) = account.connection_status();
+                assert_eq!(status, "Setup needed");
+                assert!(!connected);
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("reset-title-model").is_some());
     }
 }

@@ -167,6 +167,25 @@ impl Controls {
 }
 
 impl Fields {
+    #[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+    pub(super) fn fixture(configured: bool, cx: &Context<Library>) -> Self {
+        Self {
+            anchor: Rc::default(),
+            focus: cx.focus_handle(),
+            reset_focus: cx.focus_handle(),
+            label: if configured {
+                "Gemini 3 Flash"
+            } else {
+                "Use chat model"
+            }
+            .into(),
+            provider: configured.then_some(Provider::Antigravity),
+            effort: configured.then(|| "High".into()),
+            message: None,
+            configured,
+        }
+    }
+
     pub(super) fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window) || self.reset_focus.is_focused(window)
     }

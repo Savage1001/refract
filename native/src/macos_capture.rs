@@ -1,4 +1,4 @@
-use super::{Library, RefractAssets, Root, initialize_app};
+use super::{Library, RefractAssets, Root, initialize_app, settings_view::SettingsFixture};
 use gpui::{
     AnyWindowHandle, App, AppContext, ElementId, HeadlessAppContext, Window,
     platform::{current_headless_renderer, current_platform},
@@ -84,6 +84,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             }),
         );
     }
+    capture_settings_fixtures(&mut cx, &projects, output, screenshots)?;
     fs::write(
         output.join("native-layout.json"),
         serde_json::to_vec_pretty(&json!({
@@ -93,6 +94,65 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             "themes": layouts,
         }))?,
     )?;
+    Ok(())
+}
+
+fn capture_settings_fixtures(
+    cx: &mut HeadlessAppContext,
+    projects: &Path,
+    output: &Path,
+    screenshots: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut library = None;
+    let handle = cx
+        .open_window(size(px(900.), px(900.)), |window, app| {
+            let view = app.new(|cx| Library::new(projects.to_path_buf(), window, cx));
+            library = Some(view.clone());
+            app.new(|cx| Root::new(view, window, cx))
+        })?
+        .into();
+    let library = library.expect("opening the offscreen window built the library");
+    cx.simulate_window_scale_factor_change(handle, 2.);
+    cx.run_until_parked();
+    for (theme, fixture, scene) in [
+        (
+            ThemeMode::Dark,
+            SettingsFixture::Connected,
+            "settings-redesign",
+        ),
+        (
+            ThemeMode::Light,
+            SettingsFixture::Unavailable,
+            "settings-redesign",
+        ),
+        (
+            ThemeMode::Dark,
+            SettingsFixture::Downloading(64),
+            "settings-updates-downloading",
+        ),
+        (
+            ThemeMode::Dark,
+            SettingsFixture::Ready,
+            "settings-updates-ready",
+        ),
+    ] {
+        cx.update_window(handle, |_, window, app| {
+            Theme::change(theme, Some(window), app);
+            library.update(app, |view, cx| {
+                view.open_settings_fixture(fixture, window, cx)
+            });
+        })?;
+        capture(
+            cx,
+            handle,
+            output,
+            scene,
+            theme,
+            screenshots,
+            &["settings-header".into(), "check-updates".into()],
+        )?;
+        cx.update_window(handle, |_, window, app| window.press("escape", app))?;
+    }
     Ok(())
 }
 
