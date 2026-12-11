@@ -102,6 +102,7 @@ pub(super) struct ProjectTabs {
     pub(super) projects: Vec<ProjectTab>,
     pub(super) active: Option<String>,
     pub(super) scroll: ScrollHandle,
+    pending_layouts: HashMap<String, crate::PaneSettings>,
     pub(super) tab_drag: TabDrag,
     _tab_drag_keys: Subscription,
     creation: Option<Task<()>>,
@@ -172,6 +173,7 @@ impl ProjectTabs {
         Self {
             projects_dir,
             persistence,
+            pending_layouts: HashMap::new(),
             editor_views,
             home,
             home_focus: cx.focus_handle().tab_stop(true).tab_index(0),
@@ -553,16 +555,22 @@ impl ProjectTabs {
         self.projects.push(ProjectTab {
             id: id.clone(),
             name: project.name.clone(),
-            focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            focus: view.read(cx).project_name_focus.clone(),
             close_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             drag_shift: Cell::default(),
             view: view.clone(),
             is_draft,
         });
+        let pending = self.pending_layouts.remove(&id);
         if reveal {
             self.set_active(Some(id), window, cx);
         }
-        view.update(cx, |view, cx| view.open_project(project, window, cx));
+        view.update(cx, |view, cx| {
+            view.open_project(project, window, cx);
+            if let Some(settings) = pending {
+                view.workspace_layout = crate::WorkspaceLayout::from_settings(settings);
+            }
+        });
         self.persist_startup_tabs(cx);
         cx.notify();
     }
@@ -669,6 +677,15 @@ impl ProjectTabs {
 
     fn remove_project_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.projects.remove(index);
+        // A quick reopen can race the last asynchronous pane write.
+        let view = tab.view.read(cx);
+        if self
+            .persistence
+            .is_pending(&view.profile.project_workspace_layout_file(&tab.id))
+        {
+            self.pending_layouts
+                .insert(tab.id.clone(), view.workspace_layout.settings());
+        }
         let had_focus = tab.close_focus.is_focused(window) || tab.focus.is_focused(window);
         let project = tab.view.update(cx, |view, cx| {
             view.warm_pool.shutdown();

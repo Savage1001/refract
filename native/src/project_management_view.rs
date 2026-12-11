@@ -1,13 +1,12 @@
 use super::{Library, Palette};
 use gpui::{
     Anchor, AnchoredPositionMode, Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
-    Keystroke, Role, TestSupportExt as _, Window, anchored, canvas, deferred, div, outline, point,
-    prelude::*, px, rgb, size, svg,
+    Keystroke, Role, TestSupportExt as _, Window, anchored, deferred, div, point, prelude::*, px,
+    rgb, size, svg,
 };
 use gpui_component::{
     WindowExt,
     input::{Input, InputState},
-    tooltip::Tooltip,
 };
 use refract_native::{
     Project, create_project, duplicate_project, list_projects, project_catalog::matches_query,
@@ -569,74 +568,6 @@ impl Library {
             })
     }
 
-    pub(super) fn project_name_control(
-        &self,
-        project: &Project,
-        window: &Window,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let focus_visible = self.keyboard_focus && self.project_name_focus.is_focused(window);
-        div()
-            .id("project-name")
-            .test_support()
-            .track_focus(&self.project_name_focus)
-            .min_w(px(0.))
-            .relative()
-            .py(px(2.))
-            .pr(px(8.))
-            .text_size(px(16.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(div().truncate().child(project.name.clone()))
-            .when(self.can_rename_project(), |button| {
-                let label = format!("Rename project: {}", project.name);
-                button
-                    .role(Role::Button)
-                    .aria_label(project.name.clone())
-                    .cursor_pointer()
-                    .hover(move |style| style.text_color(rgb(palette.text)).underline())
-                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-                    .when(focus_visible, |button| {
-                        button.underline().child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, (), window, _| {
-                                    let ring = outline(
-                                        bounds.dilate(px(4.)),
-                                        rgb(palette.accent),
-                                        gpui::BorderStyle::default(),
-                                    )
-                                    .border_widths(px(2.))
-                                    .corner_radii(gpui::Corners::all(px(10.)));
-                                    window.paint_quad(ring);
-                                },
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
-                    })
-                    .on_click(cx.listener(|library, _, window, cx| {
-                        library.rename_current_project(window, cx)
-                    }))
-                    .on_key_down(cx.listener(|library, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                            library.rename_current_project(window, cx);
-                        }
-                    }))
-            })
-    }
-
-    fn rename_current_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selection) = &self.selection {
-            self.open_rename_dialog(
-                selection.project.clone(),
-                self.project_name_focus.clone(),
-                window,
-                cx,
-            );
-        }
-    }
-
     pub(super) fn open_rename_dialog(
         &mut self,
         project: Project,
@@ -1176,7 +1107,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn creates_once_and_renames_from_the_workspace_keyboard(cx: &mut TestAppContext) {
+    fn creates_once_and_submits_the_rename_dialog(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
@@ -1209,14 +1140,12 @@ mod tests {
             assert!(view.project_name_focus.is_focused(window));
         });
 
-        cx.simulate_keystrokes("enter");
-        cx.update(|window, app| assert!(window.has_active_dialog(app)));
-        cx.simulate_keystrokes("escape");
         cx.update(|window, app| {
-            assert!(!window.has_active_dialog(app));
-            assert!(library.read(app).project_name_focus.is_focused(window));
+            library.update(app, |view, cx| {
+                let project = view.selection.as_ref().unwrap().project.clone();
+                view.open_rename_dialog(project, view.project_name_focus.clone(), window, cx);
+            });
         });
-        cx.simulate_keystrokes("enter");
         cx.simulate_input("  Spectral methods  ");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();

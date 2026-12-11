@@ -2,7 +2,7 @@
 
 Use the Refract **Home** button to return to the project library while keeping your projects open. Each project opens in its own tab. The row scrolls when the tabs outgrow the window. The **+** button beside the project tabs opens a new project. Closing it untouched leaves the library as it was. If you make changes, Refract keeps the project when you close it.
 
-Use **New project** in the library to create a project immediately, or select its name in the workspace to rename it. The workspace opens the root LaTeX document first and lets you browse nested folders and edit UTF-8 text files up to 32 MiB in separate file tabs. Edits save automatically and update existing comment anchors. Use Save or Ctrl+S (Cmd+S on macOS) to retry a failed save. Closing a tab waits for pending saves and asks before discarding edits that could not be saved.
+Use **New project** in the library to create a project immediately. To rename a project, double-click its project tab or right-click the tab and choose **Rename**. You can also press `F2` while the tab has focus. The workspace opens the root LaTeX document first and lets you browse nested folders and edit UTF-8 text files up to 32 MiB in separate file tabs. Edits save automatically and update existing comment anchors. Use Save or Ctrl+S (Cmd+S on macOS) to retry a failed save. Closing a tab waits for pending saves and asks before discarding edits that could not be saved.
 
 Use **Search** to filter project names in either library view. **Sort** offers newest first, oldest first, name, and recently edited. Refract remembers the selected order and library view across native launches. Use **Duplicate** in a project’s library menu to open a copy with its files, comments, version history, and LaTeX settings. **Delete** moves the project to **Deleted projects**, where it can be restored for up to 30 days.
 
@@ -53,7 +53,7 @@ The workspace builds LaTeX from saved project files using the installed TeX tool
 
 Open **Tools** for **Project Info**, **Versions**, **Comments**, and **Logs**. Use **Expand panel** for more room or **Tools** to return to the PDF. In Project Info, select the root file to open it, choose the LaTeX engine, or turn on draft mode to compile with image placeholders.
 
-Use **Agent**, **Editor**, and **Preview** in the workspace header to switch panes. At widths up to 1,200 pixels, the PDF and writing panes share the same space. On wider windows, drag the divider between them or focus it and press the arrow keys. The sidebar has its own divider and collapse control.
+While working in a project, use **Agent**, **Editor**, and **Preview** in the tab row to switch panes. Refract remembers the choice for each project. At widths up to 1,200 pixels, the PDF and writing panes share the same space. On wider windows, drag the divider between them or focus it and press the arrow keys. The sidebar has its own divider and collapse control.
 
 Logs shows build errors and warnings and links file diagnostics to the reported source line. Open **Full build output** to filter the compiler messages or change line wrapping.
 

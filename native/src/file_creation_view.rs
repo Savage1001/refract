@@ -538,7 +538,11 @@ mod tests {
         cx.run_until_parked();
         let (cancel, release) =
             cx.update(|_, app| library.update(app, |view, cx| view.hold_test_build(cx)));
-        // From the project name, Tab reaches Files, Chats, then Add.
+        // From the sidebar toggle, Tab reaches Files, Chats, then Add.
+        cx.update(|window, app| {
+            let focus = library.read(app).sidebar_collapse_focus.clone();
+            window.focus(&focus, app);
+        });
         cx.simulate_keystrokes("tab tab tab enter");
         cx.update(|window, app| assert!(window.has_active_dialog(app)));
         cx.simulate_keystrokes("enter");

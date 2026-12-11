@@ -1,10 +1,12 @@
 use super::{Library, Palette, Selection, workspace_motion::Surface};
 use gpui::{
-    Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render, Window, div,
-    prelude::*, px, rgb, svg,
+    Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render,
+    TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::tooltip::Tooltip;
-use refract_native::workspace_layout::{Divider, Pane, PaneVisibility, WorkspaceLayout};
+use refract_native::workspace_layout::{
+    Divider, Pane, PaneSettings, PaneVisibility, WorkspaceLayout,
+};
 
 pub(super) struct DividerDrag {
     divider: Divider,
@@ -41,10 +43,14 @@ impl Library {
             })
     }
 
-    fn save_panes(&mut self, previous: PaneVisibility, cx: &mut Context<Self>) {
-        let current = self.workspace_layout.panes;
-        if current != previous {
-            let path = self.profile.workspace_layout_file();
+    fn save_panes(&mut self, previous: PaneSettings, cx: &mut Context<Self>) {
+        let current = self.workspace_layout.settings();
+        if current != previous
+            && let Some(selection) = &self.selection
+        {
+            let path = self
+                .profile
+                .project_workspace_layout_file(&selection.project.id);
             self.persistence.enqueue(
                 cx,
                 path.clone(),
@@ -62,7 +68,7 @@ impl Library {
         };
         let width = f32::from(window.viewport_size().width);
         let displayed = self.displayed_panes(selection, width);
-        let previous = self.workspace_layout.panes;
+        let previous = self.workspace_layout.settings();
         self.close_workspace_tools(cx);
         self.workspace_layout.toggle(pane, width, displayed);
         self.save_panes(previous, cx);
@@ -82,7 +88,7 @@ impl Library {
         let width = f32::from(window.viewport_size().width);
         let displayed = self.displayed_panes(selection, width);
         if !displayed.contains(pane) {
-            let previous = self.workspace_layout.panes;
+            let previous = self.workspace_layout.settings();
             self.close_workspace_tools(cx);
             self.workspace_layout.reveal(pane, width);
             self.save_panes(previous, cx);
@@ -105,7 +111,7 @@ impl Library {
                 .workspace_motion
                 .request_layout(Some(Surface::ChatMessages));
         }
-        let previous = self.workspace_layout.panes;
+        let previous = self.workspace_layout.settings();
         self.close_workspace_tools(cx);
         self.workspace_layout.expand_chat(expanded);
         self.save_panes(previous, cx);
@@ -113,7 +119,31 @@ impl Library {
         cx.notify();
     }
 
-    pub(super) fn workspace_pane_buttons(
+    pub(super) fn workspace_actions(
+        &self,
+        width: f32,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let Some(selection) = &self.selection else {
+            return div();
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .child(self.workspace_tools_button(selection, palette, cx))
+            .child(self.export_project_button(palette, cx))
+            .child(self.workspace_pane_buttons(
+                self.displayed_panes(selection, width),
+                WorkspaceLayout::compact(width),
+                palette,
+                cx,
+            ))
+    }
+
+    fn workspace_pane_buttons(
         &self,
         visible: PaneVisibility,
         compact: bool,
@@ -165,6 +195,7 @@ impl Library {
                     };
                     div()
                         .id(id)
+                        .test_support()
                         .role(gpui::Role::Button)
                         .aria_label(tip)
                         .aria_toggled(if active {
@@ -482,6 +513,8 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
+        let layout_file = refract_native::profile_path::Profile::new(profile.path())
+            .project_workspace_layout_file(&project.id);
         cx.update(initialize_app);
         let mut library = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -549,9 +582,7 @@ mod tests {
         let preview = cx.debug_bounds("pane-preview").unwrap().center();
         cx.simulate_click(preview, Modifiers::none());
         cx.update(|window, app| assert!(!library.read(app).pdf_is_visible(window)));
-        assert!(
-            !PaneVisibility::read(&profile.path().join(".refract-native-workspace.json")).preview
-        );
+        assert!(!PaneVisibility::read(&layout_file).preview);
         cx.simulate_keystrokes("enter");
         cx.refresh().unwrap();
         cx.simulate_event(KeyUpEvent {

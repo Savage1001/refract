@@ -8,6 +8,7 @@ pub const LIBRARY_PREFERENCES_FILE: &str = ".refract-native-library.json";
 pub const OUTLINE_HEIGHT_FILE: &str = ".refract-native-outline-height";
 pub const PROJECT_FOLDERS_FILE: &str = ".refract-native-project-folders.json";
 pub const PROJECT_THUMBNAILS_FILE: &str = ".refract-native-thumbnails.json";
+pub const PROJECT_WORKSPACE_LAYOUTS_DIR: &str = ".refract-native-workspaces";
 pub const STARTUP_TABS_FILE: &str = ".refract-native-startup-tabs.json";
 pub const WINDOW_MAXIMIZED_FILE: &str = "window-maximized";
 pub const WORKSPACE_LAYOUT_FILE: &str = ".refract-native-workspace.json";
@@ -94,6 +95,15 @@ impl Profile {
 
     pub fn workspace_layout_file(&self) -> PathBuf {
         self.file(WORKSPACE_LAYOUT_FILE)
+    }
+
+    /// Project-specific workspace layout under
+    /// `.refract-native-workspaces/<project_id>.json`. `project_id` comes
+    /// from the validated project store.
+    pub fn project_workspace_layout_file(&self, project_id: &str) -> PathBuf {
+        self.dir
+            .join(PROJECT_WORKSPACE_LAYOUTS_DIR)
+            .join(format!("{project_id}.json"))
     }
 }
 

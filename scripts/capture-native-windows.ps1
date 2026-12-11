@@ -209,8 +209,12 @@ function Measure-Settings([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dar
 
 function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark) {
     $tabStripHeight = 42 # PROJECT_TAB_STRIP_HEIGHT in the native window
-    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((220 * $Scale), (($tabStripHeight + 8) * $Scale), (300 * $Scale), (29 * $Scale))) $Dark
-    $source = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((230 * $Scale), (($tabStripHeight + 140) * $Scale), (520 * $Scale), (144 * $Scale))) $Dark
+    # The project name moved from the removed header button into the
+    # focused tab in the tab strip (the title row).
+    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((84 * $Scale), (8 * $Scale), (200 * $Scale), (28 * $Scale))) $Dark
+    # The editor starts 42px higher without the header row; the sidebar
+    # keeps its vertical offsets below its own header bar.
+    $source = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((230 * $Scale), (140 * $Scale), (520 * $Scale), (144 * $Scale))) $Dark
     if ($title.pixels -lt 35 -or $source.pixels -lt 100) { return }
     $thumbnailPixels = 0
     for ($y = [int] (($tabStripHeight + 218) * $Scale); $y -lt [int] (($tabStripHeight + 383) * $Scale); $y++) {
@@ -224,17 +228,20 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
         }
     }
     if ($thumbnailPixels -lt 180 * $Scale * $Scale) { return }
+    # Focused-tab indicator uses Palette.focus: 0x79a8ff dark, 0x1b4ed8 light.
+    $focusColor = if ($Dark) { @(121, 168, 255) } else { @(27, 78, 216) }
     $focusRingPixels = 0
-    for ($y = [int] (($tabStripHeight + 2) * $Scale); $y -lt [int] (($tabStripHeight + 41) * $Scale); $y++) {
-        if ($y -ge ($tabStripHeight + 12) * $Scale -and $y -lt ($tabStripHeight + 31) * $Scale) { continue }
-        for ($x = [int] (218 * $Scale); $x -lt [int] (520 * $Scale); $x++) {
+    for ($y = [int] (2 * $Scale); $y -lt [int] (($tabStripHeight - 2) * $Scale); $y++) {
+        if ($y -ge 12 * $Scale -and $y -lt 36 * $Scale) { continue }
+        for ($x = [int] (84 * $Scale); $x -lt [int] (284 * $Scale); $x++) {
             $color = $Bitmap.GetPixel($x, $y)
-            if (([int] $color.B - [int] $color.R) -ge 80 -and
-                ([int] $color.B - [int] $color.G) -ge 45) { $focusRingPixels++ }
+            if ([Math]::Abs($color.R - $focusColor[0]) -le 5 -and
+                [Math]::Abs($color.G - $focusColor[1]) -le 5 -and
+                [Math]::Abs($color.B - $focusColor[2]) -le 5) { $focusRingPixels++ }
         }
     }
-    if ($focusRingPixels -lt 500 * $Scale * $Scale) { return }
-    $scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark ($tabStripHeight + 138) ($tabStripHeight + 380)
+    if ($focusRingPixels -lt 250 * $Scale * $Scale) { return }
+    $scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark 138 380
     return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels; scrollbarPixels = $scrollbarPixels; focusRingPixels = $focusRingPixels }
 }
 
