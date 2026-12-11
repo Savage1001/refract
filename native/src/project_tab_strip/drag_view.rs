@@ -358,6 +358,7 @@ impl ProjectTabs {
                 }
                 let tab = self.projects.remove(slot.from);
                 self.projects.insert(slot.to, tab);
+                self.persist_startup_tabs(cx);
             }
             let to = if reordering {
                 slot.left

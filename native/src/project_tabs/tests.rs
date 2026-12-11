@@ -8,12 +8,18 @@ use gpui::{
 use gpui_component::{Root, WindowExt as _, input::Position};
 use refract_native::{
     ProjectFilePath,
+    profile_path::Profile,
+    startup_tabs::StartupTabs,
     tex::{
         BuildResult,
         synctex::{PdfPosition, SourcePosition},
     },
 };
-use std::{fs, io, path::PathBuf, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const FIRST: &str = "b3b9ffb5-13c0-4d22-b427-54520347684a";
 const SECOND: &str = "b3b9ffb5-13c0-4d22-b427-54520347684b";
@@ -41,6 +47,15 @@ fn projects_fixture() -> (tempfile::TempDir, PathBuf) {
         fs::write(project_dir.join("main.tex"), format!("{name}\n")).unwrap();
     }
     (profile, projects_dir)
+}
+
+fn write_startup_tabs(projects_dir: &Path, tabs: StartupTabs) {
+    tabs.save(&Profile::from_projects_dir(projects_dir).startup_tabs_file())
+        .unwrap();
+}
+
+fn read_startup_tabs(projects_dir: &Path) -> StartupTabs {
+    StartupTabs::load(&Profile::from_projects_dir(projects_dir).startup_tabs_file())
 }
 
 fn mount(
@@ -993,4 +1008,203 @@ fn escape_cancels_a_project_tab_drag_without_reordering(cx: &mut TestAppContext)
     assert_eq!(active_view(cx, &tabs, FIRST).entity_id(), first_ids.0);
     assert_eq!(tab_entity_ids(cx, &tabs, FIRST), first_ids);
     assert_eq!(tab_entity_ids(cx, &tabs, SECOND), second_ids);
+}
+
+#[gpui::test]
+fn startup_closes_all_tabs_by_default(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir.clone());
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert!(tabs.projects.is_empty());
+        assert!(tabs.active.is_none());
+        assert!(!tabs.restore_tabs_on_startup());
+    });
+    assert_eq!(read_startup_tabs(&projects_dir), StartupTabs::default());
+}
+
+#[gpui::test]
+fn startup_ignores_saved_tabs_when_remembering_is_off(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    write_startup_tabs(
+        &projects_dir,
+        StartupTabs {
+            restore_tabs_on_startup: false,
+            open_tab_ids: vec![FIRST.to_owned(), SECOND.to_owned()],
+            active_tab_id: Some(SECOND.to_owned()),
+        },
+    );
+    let (tabs, cx) = mount(cx, projects_dir);
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert!(tabs.projects.is_empty());
+        assert!(tabs.active.is_none());
+    });
+}
+
+#[gpui::test]
+fn startup_reopens_remembered_tabs_in_order_with_the_saved_selection(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    write_startup_tabs(
+        &projects_dir,
+        StartupTabs {
+            restore_tabs_on_startup: true,
+            open_tab_ids: vec![SECOND.to_owned(), FIRST.to_owned()],
+            active_tab_id: Some(FIRST.to_owned()),
+        },
+    );
+    let (tabs, cx) = mount(cx, projects_dir.clone());
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![SECOND.to_owned(), FIRST.to_owned()]
+    );
+    let first = active_view(cx, &tabs, FIRST);
+    cx.update(|_, app| {
+        assert_eq!(
+            first.read(app).selection.as_ref().unwrap().project.id,
+            FIRST
+        );
+        assert!(tabs.read(app).restore_tabs_on_startup());
+    });
+    // The restored session replaces the saved record with the canonical
+    // list of tabs that actually reopened.
+    let saved = read_startup_tabs(&projects_dir);
+    assert!(saved.restore_tabs_on_startup);
+    assert_eq!(saved.open_tab_ids, [SECOND, FIRST]);
+    assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
+}
+
+#[gpui::test]
+fn startup_restore_skips_missing_projects_and_falls_back_to_home(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    const MISSING: &str = "b3b9ffb5-13c0-4d22-b427-54520347684d";
+    write_startup_tabs(
+        &projects_dir,
+        StartupTabs {
+            restore_tabs_on_startup: true,
+            open_tab_ids: vec![FIRST.to_owned(), MISSING.to_owned(), SECOND.to_owned()],
+            active_tab_id: Some(MISSING.to_owned()),
+        },
+    );
+    let (tabs, cx) = mount(cx, projects_dir.clone());
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+    // The missing project is forgotten rather than retried every launch.
+    let saved = read_startup_tabs(&projects_dir);
+    assert_eq!(saved.open_tab_ids, [FIRST, SECOND]);
+    assert_eq!(saved.active_tab_id, None);
+}
+
+#[gpui::test]
+fn tabs_are_not_recorded_while_remembering_is_off(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir.clone());
+
+    click(cx, FIRST_ROW);
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    click(cx, FIRST_TAB);
+    active_view(cx, &tabs, FIRST);
+    cx.run_until_parked();
+
+    // While the policy is off, no session snapshot is kept.
+    let saved = read_startup_tabs(&projects_dir);
+    assert!(!saved.restore_tabs_on_startup);
+    assert!(saved.open_tab_ids.is_empty());
+    assert_eq!(saved.active_tab_id, None);
+
+    // Enabling captures the tabs open at that moment, and later changes
+    // are remembered from then on.
+    cx.update(|_, app| {
+        tabs.update(app, |tabs, cx| tabs.set_restore_tabs_on_startup(true, cx));
+    });
+    cx.run_until_parked();
+    let saved = read_startup_tabs(&projects_dir);
+    assert!(saved.restore_tabs_on_startup);
+    assert_eq!(saved.open_tab_ids, [FIRST, SECOND]);
+    assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
+
+    click(cx, SECOND_CLOSE);
+    cx.run_until_parked();
+    let saved = read_startup_tabs(&projects_dir);
+    assert_eq!(saved.open_tab_ids, [FIRST]);
+    assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
+}
+
+#[gpui::test]
+fn remembered_order_follows_tab_reorders(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir.clone());
+    open_fixture_tabs(cx, &tabs);
+    cx.update(|_, app| {
+        tabs.update(app, |tabs, cx| tabs.set_restore_tabs_on_startup(true, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        read_startup_tabs(&projects_dir).open_tab_ids,
+        [FIRST, SECOND]
+    );
+
+    cx.refresh().unwrap();
+    let first_tab = cx.debug_bounds(FIRST_TAB).expect(FIRST_TAB);
+    let second_close = cx.debug_bounds(SECOND_CLOSE).expect(SECOND_CLOSE);
+    let past_second_x = second_close.right() - px(4.);
+    cx.simulate_mouse_down(first_tab.center(), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(
+        point(past_second_x, first_tab.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.refresh().unwrap();
+    cx.simulate_mouse_up(
+        point(past_second_x, first_tab.center().y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![SECOND.to_owned(), FIRST.to_owned()]
+    );
+
+    let saved = read_startup_tabs(&projects_dir);
+    assert_eq!(saved.open_tab_ids, [SECOND, FIRST]);
+    assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
+}
+
+#[gpui::test]
+fn enabling_remembering_persists_the_current_tabs(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir.clone());
+    click(cx, FIRST_ROW);
+    active_view(cx, &tabs, FIRST);
+
+    cx.update(|_, app| {
+        tabs.update(app, |tabs, cx| tabs.set_restore_tabs_on_startup(true, cx));
+    });
+    cx.run_until_parked();
+
+    let saved = read_startup_tabs(&projects_dir);
+    assert!(saved.restore_tabs_on_startup);
+    assert_eq!(saved.open_tab_ids, [FIRST]);
+    assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
+    cx.update(|_, app| assert!(tabs.read(app).restore_tabs_on_startup()));
 }

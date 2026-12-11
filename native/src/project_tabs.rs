@@ -12,11 +12,13 @@ use gpui::{
 use gpui_component::{WindowExt as _, notification::Notification};
 use refract_native::assistant_preferences::{AssistantConnection, AssistantPreferences};
 use refract_native::conversation::Provider;
+use refract_native::profile_path::Profile;
+use refract_native::startup_tabs::StartupTabs;
 use refract_native::workspace_layout::Pane;
 use refract_native::{Project, create_tab_project, finalize_tab_project};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
 };
@@ -106,6 +108,14 @@ pub(super) struct ProjectTabs {
     draft_finalization: Option<Task<()>>,
     closing: Option<String>,
     exit: Option<WindowExit>,
+    /// Last startup-tabs record known to be persisted; its
+    /// `restore_tabs_on_startup` flag decides whether the next launch
+    /// reopens the tabs recorded here.
+    startup_tabs: StartupTabs,
+    startup_tabs_path: PathBuf,
+    /// True while startup restoration attaches the saved tabs, so the
+    /// partial lists along the way are not persisted over the record.
+    restoring_tabs: bool,
 }
 
 impl ProjectTabs {
@@ -154,6 +164,11 @@ impl ProjectTabs {
             cx.notify();
         })
         .detach();
+        let startup_tabs_path = Profile::from_projects_dir(&projects_dir).startup_tabs_file();
+        // Restoration itself happens when the home tab finishes its
+        // initial load (`restore_saved_tabs`), after legacy migration
+        // and project recovery have settled the project list.
+        let startup_tabs = StartupTabs::load(&startup_tabs_path);
         Self {
             projects_dir,
             persistence,
@@ -170,7 +185,110 @@ impl ProjectTabs {
             draft_finalization: None,
             closing: None,
             exit: None,
+            startup_tabs,
+            startup_tabs_path,
+            restoring_tabs: false,
         }
+    }
+
+    /// Whether the next launch should reopen this session's tabs
+    /// instead of closing them all.
+    pub(super) fn restore_tabs_on_startup(&self) -> bool {
+        self.startup_tabs.restore_tabs_on_startup
+    }
+
+    /// Change the startup tab policy and persist it together with the
+    /// tabs that are currently open, so enabling "remember" captures
+    /// this session rather than an older one. Takes effect at the next
+    /// launch; the current tabs are untouched.
+    pub(super) fn set_restore_tabs_on_startup(&mut self, restore: bool, cx: &mut Context<Self>) {
+        if self.startup_tabs.restore_tabs_on_startup != restore {
+            self.startup_tabs.restore_tabs_on_startup = restore;
+            self.persist_startup_tabs(cx);
+            cx.notify();
+        }
+    }
+
+    /// Reopen the previous session's tabs from the home tab's loaded
+    /// project list, in their saved order with the saved selection.
+    /// Called when the initial load completes, after legacy
+    /// migration, draft recovery, and interrupted-restore recovery have
+    /// settled the list, so restored tabs use exactly the projects the
+    /// library shows. A failed load leaves the saved record untouched
+    /// for the next launch instead of erasing it.
+    pub(super) fn restore_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.startup_tabs.restore_tabs_on_startup
+            || self.startup_tabs.open_tab_ids.is_empty()
+            || self.restoring_tabs
+            || !self.projects.is_empty()
+            || self.exit.is_some()
+            || self.home.read(cx).settings.dialog_open()
+        {
+            return;
+        }
+        let Some(Ok(projects)) = &self.home.read(cx).projects else {
+            return;
+        };
+        let projects = projects.clone();
+        let by_id: HashMap<&str, &Project> = projects
+            .iter()
+            .map(|project| (project.id.as_str(), project))
+            .collect();
+        let available: Vec<String> = projects.iter().map(|project| project.id.clone()).collect();
+        let plan = self.startup_tabs.plan(&available);
+        self.restoring_tabs = true;
+        for id in &plan.open {
+            if let Some(project) = by_id.get(id.as_str()) {
+                self.attach_project((*project).clone(), false, false, window, cx);
+            }
+        }
+        if let Some(active) = &plan.active {
+            self.set_active(Some(active.clone()), window, cx);
+        }
+        self.restoring_tabs = false;
+        // Persist the canonical list: tabs that no longer exist are
+        // forgotten instead of retried on every launch.
+        self.persist_startup_tabs(cx);
+        cx.notify();
+    }
+
+    /// Queue the current non-draft tabs, in order, and the current
+    /// selection to the startup-tabs record. Draft tabs are excluded:
+    /// startup recovery already settles them into (or out of) the
+    /// library. While remembering is off, only the off switch itself is
+    /// recorded; enabling it captures the tabs open at that moment.
+    /// Writes are suppressed while restoring at launch and while the
+    /// window is exiting, so teardown closing every tab cannot erase
+    /// the session being remembered. Failures are logged only: this
+    /// best-effort record must not block window exit.
+    pub(super) fn persist_startup_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.restoring_tabs || self.exit.is_some() {
+            return;
+        }
+        if self.startup_tabs.restore_tabs_on_startup {
+            let open: Vec<String> = self
+                .projects
+                .iter()
+                .filter(|tab| !tab.is_draft)
+                .map(|tab| tab.id.clone())
+                .collect();
+            self.startup_tabs.active_tab_id =
+                self.active.as_ref().filter(|id| open.contains(id)).cloned();
+            self.startup_tabs.open_tab_ids = open;
+        } else {
+            self.startup_tabs.open_tab_ids = Vec::new();
+            self.startup_tabs.active_tab_id = None;
+        }
+        let snapshot = self.startup_tabs.clone();
+        let path = self.startup_tabs_path.clone();
+        self.persistence.enqueue(
+            cx,
+            path.clone(),
+            "Couldn’t save the open project tabs.",
+            move || snapshot.save(&path),
+            |_, _| {},
+            |_, _, message| eprintln!("{message}"),
+        );
     }
 
     pub(super) fn start_update_checks(&self, window: &Window, cx: &mut Context<Self>) {
@@ -378,6 +496,7 @@ impl ProjectTabs {
                 view.keyboard_focus = keyboard_focus;
                 view.set_tab_active(true, window, cx);
             });
+            self.persist_startup_tabs(cx);
         }
         cx.notify();
     }
@@ -444,6 +563,7 @@ impl ProjectTabs {
             self.set_active(Some(id), window, cx);
         }
         view.update(cx, |view, cx| view.open_project(project, window, cx));
+        self.persist_startup_tabs(cx);
         cx.notify();
     }
 
@@ -528,7 +648,9 @@ impl ProjectTabs {
         }
         if !proceed {
             self.closing = None;
-            self.exit = None;
+            if self.exit.take().is_some() {
+                self.persist_startup_tabs(cx);
+            }
         } else if self.exit.is_some() {
             self.closing = None;
             self.advance_exit(window, cx);
@@ -579,6 +701,7 @@ impl ProjectTabs {
         } else if had_focus {
             self.set_active(self.active.clone(), window, cx);
         }
+        self.persist_startup_tabs(cx);
     }
 
     fn finalize_draft(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -637,6 +760,9 @@ impl ProjectTabs {
                         {
                             tabs.remove_project_tab(index, window, cx);
                         }
+                        // A promoted draft becomes a remembered tab;
+                        // persist_startup_tabs stays quiet during exit.
+                        tabs.persist_startup_tabs(cx);
                     }
                     Ok(None) => {
                         if let Some(index) = index {
@@ -730,6 +856,10 @@ impl ProjectTabs {
 
     pub(super) fn abort_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.exit = None;
+        if self.active.is_none() && !self.projects.is_empty() {
+            // An edited draft may have become a project during the exit.
+            self.persist_startup_tabs(cx);
+        }
         self.set_active(None, window, cx);
     }
 }
@@ -801,6 +931,49 @@ impl Render for ProjectTabs {
 impl Library {
     pub(super) fn is_active_tab(&self) -> bool {
         self.tab.as_ref().is_none_or(|tab| tab.active)
+    }
+
+    /// Whether the next launch reopens the current session's project
+    /// tabs. Settings reads this for its initial state; in a tabbed
+    /// window the owning [`ProjectTabs`] is authoritative, and a
+    /// standalone library falls back to the persisted record.
+    pub(super) fn restore_tabs_on_startup(&self, cx: &App) -> bool {
+        if let Some(tab) = &self.tab
+            && let Some(tabs) = tab.tabs.upgrade()
+        {
+            return tabs.read(cx).restore_tabs_on_startup();
+        }
+        StartupTabs::load(&self.profile.startup_tabs_file()).restore_tabs_on_startup
+    }
+
+    /// Change the startup tab policy through the owning
+    /// [`ProjectTabs`], which persists it with the currently open tabs.
+    /// Settings must use this rather than writing the record itself, or
+    /// the next tab change would overwrite the setting.
+    pub(super) fn set_restore_tabs_on_startup(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        restore: bool,
+    ) {
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, move |tabs, _, cx| {
+                tabs.set_restore_tabs_on_startup(restore, cx)
+            });
+        } else {
+            let path = self.profile.startup_tabs_file();
+            let mut recorded = StartupTabs::load(&path);
+            recorded.restore_tabs_on_startup = restore;
+            self.persistence.enqueue(
+                cx,
+                path.clone(),
+                "Couldn’t save the open project tabs.",
+                move || recorded.save(&path),
+                |_, _| {},
+                // Best effort, like the tabbed writer: never block exit.
+                |_, _, message| eprintln!("{message}"),
+            );
+        }
     }
 
     pub(super) fn sync_open_tabs_model_preferences(

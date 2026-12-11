@@ -49,6 +49,7 @@ pub mod project_search;
 mod project_store;
 pub mod provider_error;
 pub mod retention;
+pub mod startup_tabs;
 pub mod tex;
 pub mod updates;
 pub mod versions;

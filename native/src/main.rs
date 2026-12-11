@@ -517,7 +517,15 @@ impl Library {
                 }
                 library.set_projects(projects, window, cx);
                 if let Some(tab) = &library.tab {
-                    tab.defer(window, cx, |_, _, cx| cx.notify());
+                    // Deferred because this library is mid-update. The
+                    // tab strip reopens the previous session's tabs from
+                    // the project list settled above (post-migration and
+                    // post-recovery); a failed load leaves them saved
+                    // for the next launch.
+                    tab.defer(window, cx, |tabs, window, cx| {
+                        tabs.restore_saved_tabs(window, cx);
+                        cx.notify();
+                    });
                 }
                 if !recovery_warnings.is_empty() {
                     for warning in &recovery_warnings {
