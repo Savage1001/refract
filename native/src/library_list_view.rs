@@ -793,6 +793,7 @@ impl Library {
 
         let keyboard_project = project.clone();
         let click_project = project.clone();
+        let middle_project = project.clone();
         let accessible_project = project.clone();
         let accessible_library = cx.weak_entity();
         let drag_library = cx.weak_entity();
@@ -821,6 +822,19 @@ impl Library {
             row.focus(move |style| style.border_color(rgb(palette.focus)))
         })
         .hover(move |style| style.bg(rgb(palette.selection)))
+        // Middle-click opens the project in a background tab without
+        // switching (like a browser link). Bubble phase on the middle
+        // button only: GPUI clicks activate on the left button, so a
+        // middle press cannot also become a normal activating click,
+        // and descendants (the `...` actions button) can stop it.
+        .on_mouse_down(
+            gpui::MouseButton::Middle,
+            cx.listener(move |library, _event: &gpui::MouseDownEvent, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                library.open_project_in_background(middle_project.clone(), window, cx);
+            }),
+        )
         .on_click(
             cx.listener(move |library, event: &gpui::ClickEvent, window, cx| {
                 library.keyboard_focus = event.is_keyboard();

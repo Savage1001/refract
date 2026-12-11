@@ -303,10 +303,13 @@ fn capture(
             (f32::from(viewport.height) * scale).round() as u32,
         );
         let settings_probe = (scene == "settings-compact").then(|| {
-            let center = window.find("settings-header").bounds().center();
+            // Probe the header's left padding rather than its center:
+            // the center now carries the General | Keybinds switcher,
+            // whose text pixels are not the dialog surface.
+            let header = window.find("settings-header").bounds();
             (
-                (f32::from(center.x) * scale).round() as u32,
-                (f32::from(center.y) * scale).round() as u32,
+                (f32::from(header.left() + px(5.)) * scale).round() as u32,
+                (f32::from(header.center().y) * scale).round() as u32,
             )
         });
         (bounds, dimensions, settings_probe)

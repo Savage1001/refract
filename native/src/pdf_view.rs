@@ -1145,6 +1145,34 @@ impl PdfViewport {
         !self.layout.pages.is_empty()
     }
 
+    /// The raster for the page currently being viewed, for read-only
+    /// previews (project tab search rows). Falls back to the actual
+    /// first page (index 0) when the current page has not been
+    /// rasterized yet, and to nothing otherwise, so callers can fall
+    /// back to their own first-page thumbnail. Pure cache lookup:
+    /// never triggers a render.
+    pub(super) fn current_page_image(&self) -> Option<Arc<RenderImage>> {
+        let cached = self.frames.get(&self.page).or_else(|| self.frames.get(&0));
+        cached.map(|page| page.raster.image.clone())
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn seed_frame_for_test(&mut self, page: u32, image: Arc<RenderImage>) {
+        self.frames.insert(
+            page,
+            CachedPage {
+                generation: 0,
+                raster: RasterizedPage {
+                    current: page,
+                    count: 0,
+                    width: 1.,
+                    height: 1.,
+                    image,
+                },
+            },
+        );
+    }
+
     fn body(
         &self,
         palette: Palette,
@@ -2246,5 +2274,49 @@ mod tests {
             assert!((center_in_page - 360.).abs() < 0.01);
             assert_eq!(view.visible, 7..8);
         });
+    }
+
+    #[test]
+    fn current_page_image_prefers_the_current_page_then_page_zero() {
+        let frame = |page: u32| CachedPage {
+            generation: 0,
+            raster: RasterizedPage {
+                current: page,
+                count: 3,
+                width: 1.,
+                height: 1.,
+                image: asset_image::frame_image(image::RgbaImage::new(2, 2)),
+            },
+        };
+        let mut view = PdfViewport::default();
+        assert!(view.current_page_image().is_none());
+
+        // Only a later page is cached: not a preview of this document's
+        // first page, so the caller falls back to its own thumbnail.
+        view.frames.insert(2, frame(2));
+        assert!(view.current_page_image().is_none());
+
+        // Once the current page (0) is cached, it is returned.
+        let first = frame(0);
+        let first_image = first.raster.image.clone();
+        view.frames.insert(0, first);
+        assert!(Arc::ptr_eq(
+            &view.current_page_image().unwrap(),
+            &first_image
+        ));
+
+        // Away from page 0 with page 0 uncached, a cached middle page
+        // is still not a first-page preview.
+        view.page = 5;
+        view.frames.remove(&0);
+        assert!(view.current_page_image().is_none());
+
+        // With page 0 cached again, it is the fallback from page 5.
+        view.frames.insert(0, frame(0));
+        let first_image = view.frames[&0].raster.image.clone();
+        assert!(Arc::ptr_eq(
+            &view.current_page_image().unwrap(),
+            &first_image
+        ));
     }
 }

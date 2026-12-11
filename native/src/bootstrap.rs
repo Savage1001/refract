@@ -15,6 +15,7 @@ pub(crate) fn initialize_app(cx: &mut App) {
     comments_view::init(cx);
     deleted_projects_view::init(cx);
     file_creation_view::init(cx);
+    settings_view::init(cx);
     project_tabs::init(cx);
     cx.bind_keys([KeyBinding::new(
         if cfg!(target_os = "macos") {

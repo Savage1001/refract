@@ -61,6 +61,7 @@ mod file_transfer_view;
 mod file_trash_view;
 mod file_tree_view;
 mod instance;
+mod keybinds_catalog;
 mod library_list_view;
 #[cfg(all(target_os = "macos", feature = "ui-tests", not(test)))]
 mod macos_capture;
@@ -76,6 +77,7 @@ mod project_folders_view;
 mod project_import_view;
 mod project_info_view;
 mod project_management_view;
+mod project_tab_search;
 mod project_tab_strip;
 mod project_tabs;
 mod project_thumbnails;
@@ -869,6 +871,42 @@ impl Library {
         if self.is_active_tab() {
             window.focus(&self.project_name_focus, cx);
         }
+    }
+
+    /// Open a project as a new tab without switching to it
+    /// (middle-click on the home screen). In the tabbed window this
+    /// attaches the tab in the background and stays on Home; a
+    /// standalone library has no tabs to background into, so it
+    /// falls back to a normal open.
+    fn open_project_in_background(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_action_prompt.is_some()
+            || self.deleted_projects_dialog.is_some()
+            || self.project_action_source.as_deref() == Some(project.id.as_str())
+            || self.tab.as_ref().is_some_and(TabBinding::is_home)
+                && self.project_rename_task.is_some()
+        {
+            return;
+        }
+        // A background open must not leave another project's menu
+        // (or an entry menu) stuck open over the home screen.
+        let menus_open = self.project_menu.is_some() || self.entry_menu.is_some();
+        self.project_menu = None;
+        self.entry_menu = None;
+        if menus_open {
+            cx.notify();
+        }
+        if let Some(tab) = self.tab.as_ref().filter(|tab| tab.is_home()) {
+            tab.defer(window, cx, move |tabs, window, cx| {
+                tabs.open_project_in_background(project, window, cx);
+            });
+            return;
+        }
+        self.open_project(project, window, cx);
     }
 
     fn open_file(&mut self, file: ProjectFilePath, window: &mut Window, cx: &mut Context<Self>) {

@@ -258,6 +258,25 @@ impl ProjectThumbnails {
             .map(|thumbnail| thumbnail.image.clone())
     }
 
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn insert_for_test(&mut self, id: &str, image: Arc<RenderImage>) {
+        self.entries.insert(
+            id.to_owned(),
+            Thumbnail {
+                record: Arc::new(ThumbnailRecord {
+                    id: id.to_owned(),
+                    digest: [0; 32],
+                    mtime_secs: 0,
+                    mtime_nanos: 0,
+                    byte_len: 0,
+                    png_digest: [0; 32],
+                }),
+                image,
+                png: Arc::from([]),
+            },
+        );
+    }
+
     pub(super) fn image(
         &self,
         id: &str,
