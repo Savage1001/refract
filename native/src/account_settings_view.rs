@@ -67,14 +67,14 @@ impl AccountDisplay {
     }
 
     fn status(&self) -> String {
-        if !self.installed {
-            return "Download the Codex runtime to continue.".into();
-        }
         if self.signed_in {
             return self.email.as_ref().map_or_else(
                 || "Signed in to ChatGPT.".into(),
                 |email| format!("Signed in as {email}"),
             );
+        }
+        if !self.installed {
+            return "Sign in to download and install the Codex runtime.".into();
         }
         "Connect your ChatGPT account to use Codex.".into()
     }
@@ -83,11 +83,7 @@ impl AccountDisplay {
 #[derive(Clone, Copy)]
 pub(super) enum AccountAction {
     Select(CodexMode),
-    Download,
-    SignIn {
-        new_registration: bool,
-        install_first: bool,
-    },
+    SignIn { new_registration: bool },
     SignOut,
 }
 
@@ -154,7 +150,7 @@ impl AccountProfile {
         match action {
             AccountAction::Select(mode) => {
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                self.service.select(mode, cancelled, progress)?;
+                self.service.select(mode)?;
                 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 {
                     mode.save(&self.path)?;
@@ -166,41 +162,25 @@ impl AccountProfile {
                     }
                 }
             }
-            AccountAction::Download => {
+            AccountAction::SignIn { new_registration } => {
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                self.service.install(cancelled, progress)?;
-                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    UNSUPPORTED_PLATFORM,
-                ));
-            }
-            AccountAction::SignIn {
-                new_registration,
-                install_first,
-            } => {
-                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                {
-                    if install_first {
-                        self.service.install(cancelled, progress)?;
-                    }
-                    let _ = updates.try_send(AccountEvent::Status(
-                        "Finish signing in in your browser.",
-                        None,
-                    ));
-                    self.service.sign_in(
-                        new_registration,
-                        |url| {
-                            updates
-                                .try_send(AccountEvent::OpenBrowser(url.to_owned()))
-                                .map_err(|_| io::Error::other("Could not open ChatGPT sign-in."))
-                        },
-                        cancelled,
-                    )?;
-                }
+                self.service.sign_in(
+                    new_registration,
+                    |url| {
+                        let _ = updates.try_send(AccountEvent::Status(
+                            "Finish signing in in your browser.",
+                            None,
+                        ));
+                        updates
+                            .try_send(AccountEvent::OpenBrowser(url.to_owned()))
+                            .map_err(|_| io::Error::other("Could not open ChatGPT sign-in."))
+                    },
+                    cancelled,
+                    progress,
+                )?;
                 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                 {
-                    let _ = (new_registration, install_first);
+                    let _ = (new_registration, progress);
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         UNSUPPORTED_PLATFORM,
@@ -426,38 +406,37 @@ impl AccountSection {
                                         }),
                                 )
                             })
-                            .when(!self.busy && !self.display.installed, |actions| {
-                                actions.child(account_button(
-                                    "download-codex",
-                                    "Download Codex".into(),
-                                    AccountAction::Download,
-                                ))
-                            })
                             .when(
-                                !self.busy && self.display.installed && !self.display.signed_in,
+                                !self.busy && (!self.display.installed || !self.display.signed_in),
                                 |actions| {
                                     actions
                                         .child(account_button(
                                             "continue-with-chatgpt",
-                                            self.display.remembered.as_ref().map_or_else(
-                                                || "Continue with ChatGPT".into(),
-                                                |email| format!("Reconnect {email}"),
-                                            ),
+                                            if self.display.signed_in {
+                                                "Restore Codex runtime".into()
+                                            } else {
+                                                self.display.remembered.as_ref().map_or_else(
+                                                    || "Sign in with ChatGPT".into(),
+                                                    |email| format!("Reconnect {email}"),
+                                                )
+                                            },
                                             AccountAction::SignIn {
                                                 new_registration: false,
-                                                install_first: false,
                                             },
                                         ))
-                                        .when(self.display.has_registration, |actions| {
-                                            actions.child(account_button(
-                                                "another-chatgpt-account",
-                                                "Use another account".into(),
-                                                AccountAction::SignIn {
-                                                    new_registration: true,
-                                                    install_first: false,
-                                                },
-                                            ))
-                                        })
+                                        .when(
+                                            self.display.has_registration
+                                                && !self.display.signed_in,
+                                            |actions| {
+                                                actions.child(account_button(
+                                                    "another-chatgpt-account",
+                                                    "Use another account".into(),
+                                                    AccountAction::SignIn {
+                                                        new_registration: true,
+                                                    },
+                                                ))
+                                            },
+                                        )
                                 },
                             )
                             .when(!self.busy && self.display.signed_in, |actions| {
@@ -521,15 +500,7 @@ impl Library {
         // A warm Codex process is bound to the connection mode and account
         // identity it was spawned with; changing either (or signing out)
         // tears it down now instead of at the next turn or idle expiry.
-        if matches!(
-            action,
-            AccountAction::SignOut
-                | AccountAction::SignIn { .. }
-                | AccountAction::Select(_)
-                | AccountAction::Download
-        ) {
-            self.invalidate_warm_process();
-        }
+        self.invalidate_warm_process();
         let account = &mut self.settings.account;
         if account.work.is_some() {
             return;
@@ -538,17 +509,11 @@ impl Library {
         if let AccountAction::Select(mode) = action {
             account.display.mode = mode;
         }
-        account.can_cancel = !matches!(
-            action,
-            AccountAction::SignOut | AccountAction::Select(CodexMode::Cli)
-        );
+        account.can_cancel = !matches!(action, AccountAction::SignOut | AccountAction::Select(_));
         account.message = Some(
             match action {
                 AccountAction::SignOut => "Signing out of ChatGPT…",
-                AccountAction::SignIn {
-                    install_first: false,
-                    ..
-                } => "Preparing ChatGPT sign-in…",
+                AccountAction::SignIn { .. } => "Preparing ChatGPT sign-in…",
                 _ => "Updating Codex settings…",
             }
             .into(),

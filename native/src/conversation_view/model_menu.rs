@@ -698,22 +698,25 @@ impl ModelMenu {
                 let busy = owner
                     .read_with(cx, |library, _| library.settings.account.busy())
                     .unwrap_or(false);
-                status("Codex requires sign-in", error.message().to_owned(), colors).child(
+                let (heading, action) = match error {
+                    super::DiscoveryError::Connection(error)
+                        if error.io_kind() == Some(std::io::ErrorKind::NotFound) =>
+                    {
+                        ("Codex runtime required", "Set up Codex")
+                    }
+                    _ => ("Codex requires sign-in", "Sign in with ChatGPT"),
+                };
+                status(heading, error.message().to_owned(), colors).child(
                     Button::new("model-picker-sign-in")
                         .when(!busy, |button| button.cursor_pointer())
                         .small()
-                        .label(if busy {
-                            "Connecting…"
-                        } else {
-                            "Sign in with ChatGPT"
-                        })
+                        .label(if busy { "Connecting…" } else { action })
                         .disabled(busy)
                         .on_click(move |_, window, app| {
                             let _ = owner.update(app, |library, cx| {
                                 library.account_action(
                                     AccountAction::SignIn {
                                         new_registration: false,
-                                        install_first: true,
                                     },
                                     window,
                                     cx,
