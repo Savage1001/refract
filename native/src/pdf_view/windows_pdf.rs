@@ -243,7 +243,10 @@ pub(super) fn read_retained_text(
 }
 
 /// Links from the hayro worker's cached parse (see `read_retained_text`).
-fn read_cached_links(document: &RetainedPdf, generation: u64) -> io::Result<Vec<Vec<PdfLink>>> {
+pub(super) fn read_cached_links(
+    document: &RetainedPdf,
+    generation: u64,
+) -> io::Result<Vec<Vec<PdfLink>>> {
     let (reply, result) = mpsc::channel();
     dispatch_hayro(HayroJob::Links {
         key: RetainedKey::from_retained(document),
@@ -712,23 +715,6 @@ fn page_sizes(pdf: &PdfDocument) -> io::Result<Vec<PageSize>> {
     read().map_err(io::Error::other)
 }
 
-/// Page sizes and links for a newly retained document. WinRT owns page
-/// geometry on Windows and cannot share its parsed document with the
-/// hayro parser, so the sizes come from the PDF worker (reusing its
-/// cached document) and the links from the hayro worker's cached parse,
-/// which the per-page text reads below then reuse.
-pub(super) fn read_document_metadata(
-    document: &RetainedPdf,
-    generation: u64,
-) -> (io::Result<Vec<PageSize>>, Vec<Vec<PdfLink>>) {
-    let sizes = read_page_sizes(document);
-    let links = if sizes.is_ok() {
-        read_cached_links(document, generation).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    (sizes, links)
-}
 fn open_file(path: &Path) -> io::Result<PdfDocument> {
     // WinRT requires an absolute Windows path with backslashes.
     let path = dunce::canonicalize(path)?;
@@ -1508,7 +1494,8 @@ mod tests {
         assert_eq!(parses(), baseline + 1);
 
         // Links share that parse instead of opening the PDF again.
-        let (sizes, links) = read_document_metadata(&retained, cache_generation());
+        let sizes = read_page_sizes(&retained);
+        let links = read_cached_links(&retained, cache_generation()).unwrap();
         assert_eq!(sizes.unwrap().len(), 2);
         assert_eq!(links[0].len(), 1);
         assert_eq!(parses(), baseline + 1);
