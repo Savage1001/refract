@@ -463,6 +463,7 @@ impl Library {
             AsyncPersistence::default(),
             Rc::default(),
             None,
+            None,
             window,
             cx,
         )
@@ -545,6 +546,7 @@ impl Library {
         persistence: AsyncPersistence,
         editor_views: Rc<RefCell<EditorViews>>,
         tab: Option<TabBinding>,
+        account_profile: Option<account_settings_view::AccountProfile>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -634,7 +636,7 @@ impl Library {
         });
         let catalog = ProjectCatalogView::new(&projects_dir, window, cx);
         let last_persisted_project_folders = catalog.folders.clone();
-        let settings = SettingsView::new(&projects_dir, window, cx);
+        let settings = SettingsView::new(&projects_dir, account_profile, window, cx);
         let profile = Profile::from_projects_dir(&projects_dir);
         let workspace_layout =
             WorkspaceLayout::new(PaneVisibility::read(&profile.workspace_layout_file()));

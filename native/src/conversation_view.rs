@@ -821,13 +821,14 @@ impl Library {
         let image_task = cx.spawn_in(window, async move |library, cx| {
             let result = load.await;
             let _ = library.update_in(cx, |library, window, cx| {
-                if library.project_open_sequence != sequence {
-                    return;
-                }
-                if library.selection.is_none() {
-                    return;
-                }
                 pane_for_task.update(cx, |pane, _| pane.image_task = None);
+                if library.project_open_sequence != sequence
+                    || library.selection.is_none()
+                    || !library.is_active_tab()
+                    || window.has_active_dialog(cx)
+                {
+                    return;
+                }
                 match result {
                     Ok(bitmap) => {
                         let close_focus = cx.focus_handle().tab_stop(true);
@@ -2969,7 +2970,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn home_provider_changes_refresh_open_tabs(cx: &mut TestAppContext) {
+    fn provider_changes_refresh_open_tabs(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
@@ -3017,6 +3018,13 @@ mod tests {
             tabs.update(app, |tabs, cx| tabs.activate(None, window, cx));
         });
         let home = cx.update(|_, app| tabs.read(app).home.clone());
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        cx.update(|_, app| {
+            assert!(std::sync::Arc::ptr_eq(
+                &home.read(app).settings.account.service(),
+                &tab_view.read(app).settings.account.service(),
+            ));
+        });
         cx.update(|window, app| {
             home.update(app, |view, cx| {
                 view.account_action(
@@ -3087,6 +3095,41 @@ mod tests {
             assert_eq!(pane.entity_id(), pane_id);
             assert!(pane.read(app).providers_loaded);
             assert!(pane.read(app).providers_generation > opencode_generation);
+        });
+
+        // A sign-in from a project picker must reach the other tabs even
+        // if the user closes its project while model discovery is pending.
+        let second = create_project(&projects, "Appendix").unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(second.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let (pane, previous, signed_in) = cx.update(|window, app| {
+            let view = tabs.read(app).active_view().read(app);
+            let pane = view.selection.as_ref().unwrap().conversation.clone();
+            let previous = pane.read(app).providers_generation;
+            let signed_in = tab_view
+                .read(app)
+                .refresh_tabs_on_provider_sign_in(
+                    Provider::Antigravity,
+                    window.window_handle(),
+                    app,
+                )
+                .unwrap();
+            tabs.update(app, |tabs, cx| tabs.close_project(&project.id, window, cx));
+            (pane, previous, signed_in)
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| assert!(tab_view.read(app).selection.is_none()));
+        drop(tab_view);
+        signed_in.try_send(()).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let pane = pane.read(app);
+            assert!(pane.providers_loaded);
+            assert!(pane.providers_generation > previous);
         });
     }
 
@@ -4164,6 +4207,64 @@ mod tests {
         assert_eq!(top, 118);
         let prompt = cx.debug_bounds("chat-message-118").unwrap();
         assert_eq!(prompt.top() - viewport_top, px(12.));
+    }
+
+    #[gpui::test]
+    fn image_preview_finishing_in_a_background_tab_keeps_settings_in_front(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let mut screenshot = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut screenshot, image::ImageFormat::Png)
+            .unwrap();
+        let attachment = refract_native::conversation::attach_conversation_image(
+            &projects,
+            &project,
+            screenshot.get_ref(),
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects, window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        let workspace = cx.update(|window, app| {
+            let workspace = tabs.read(app).active_view().clone();
+            workspace.update(app, |view, cx| {
+                view.preview_conversation_image(attachment, window, cx);
+            });
+            tabs.update(app, |tabs, cx| tabs.activate(None, window, cx));
+            let home = tabs.read(app).home.clone();
+            home.update(app, |view, cx| {
+                view.open_settings_fixture(
+                    crate::settings_view::SettingsFixture::Unavailable,
+                    window,
+                    cx,
+                );
+            });
+            workspace
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-header").is_some());
+        assert!(cx.debug_bounds("chat-image-full").is_none());
+        cx.update(|_, app| {
+            let selection = workspace.read(app).selection.as_ref().unwrap();
+            assert!(selection.conversation.read(app).image_task.is_none());
+        });
     }
 
     #[gpui::test]

@@ -1,5 +1,5 @@
 use super::{Library, assistant::InstalledProvider};
-use gpui::{AppContext, Context, Task, WeakEntity, Window};
+use gpui::{AnyWindowHandle, AppContext, Context, Task, WeakEntity, Window};
 use icu_collator::{
     Collator, CollatorBorrowed, CollatorPreferences,
     options::{CollatorOptions, Strength},
@@ -32,7 +32,8 @@ mod menu;
 pub(crate) use menu::ModelMenu;
 pub(crate) use menu::provider_logo;
 
-const ANTIGRAVITY_SETUP: &str = "Return to the project library, then choose Sign in with Google under Antigravity connection in Settings. Reopen the project after signing in.";
+const ANTIGRAVITY_SETUP: &str =
+    "In Home Settings, choose Sign in with Google under Antigravity connection.";
 
 pub(super) const CHECKING_MODELS: &str = "Checking model availability…";
 
@@ -221,10 +222,12 @@ pub(super) struct ModelSelection {
 struct SaveFailure {
     message: String,
     affects_selection: bool,
+    previous: AssistantPreferences,
 }
 
 struct ModelLoad {
     signing_in: bool,
+    saved_preferences: Option<AssistantPreferences>,
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
 }
@@ -307,13 +310,20 @@ impl ModelPicker {
     }
 
     pub(super) fn load(&mut self, cx: &mut Context<Self>) {
-        self.load_catalog(false, cx);
+        self.load_catalog(None, cx);
     }
 
-    fn load_catalog(&mut self, sign_in_with_google: bool, cx: &mut Context<Self>) {
+    fn load_catalog(&mut self, sign_in_window: Option<AnyWindowHandle>, cx: &mut Context<Self>) {
         if self.loading.is_some() {
             return;
         }
+        let sign_in_with_google = sign_in_window.is_some();
+        let signed_in = sign_in_window.and_then(|window| {
+            self.parent
+                .upgrade()?
+                .read(cx)
+                .refresh_tabs_on_provider_sign_in(Provider::Antigravity, window, cx)
+        });
         let provider = self.provider.clone();
         let mode = self.mode;
         let project = self.project.clone();
@@ -340,6 +350,9 @@ impl ModelPicker {
                     if sign_in_with_google && let InstalledProvider::Antigravity(cli) = provider {
                         cli.sign_in_with_google(&project, &job_cancel)
                             .map_err(DiscoveryError::Connection)?;
+                        if let Some(signed_in) = &signed_in {
+                            let _ = signed_in.try_send(());
+                        }
                     }
                     load_models(provider, &project, &job_cancel)
                 },
@@ -355,8 +368,14 @@ impl ModelPicker {
             })
         });
         let task = cx.spawn(async move |picker, cx| {
-            let result = checkout.await;
+            let mut result = checkout.await;
             let _ = picker.update(cx, |picker, cx| {
+                if let Some(load) = picker.loading.as_mut()
+                    && let Some(saved) = load.saved_preferences.take()
+                    && let Ok(catalog) = &mut result
+                {
+                    catalog.preferences = saved;
+                }
                 picker.loading = None;
                 picker.catalog = Some(result);
                 if let Some((preferences, affects_selection)) =
@@ -369,6 +388,7 @@ impl ModelPicker {
         });
         self.loading = Some(ModelLoad {
             signing_in: sign_in_with_google,
+            saved_preferences: None,
             cancel,
             _task: task,
         });
@@ -381,25 +401,9 @@ impl ModelPicker {
 
     fn update_parent(&self, cx: &mut Context<Self>) {
         cx.notify();
-        let _ = self.parent.update(cx, |library, cx| {
-            let menu_id = library.selection.as_ref().and_then(|selection| {
-                selection
-                    .conversation
-                    .read(cx)
-                    .model_menu
-                    .as_ref()
-                    .map(|menu| menu.entity_id())
-            });
-            if let Some(menu_id) = menu_id {
-                gpui::App::notify(cx, menu_id);
-            }
-            if let Some(selection) = &library.selection {
-                // The picker trigger label lives in the cached conversation
-                // pane; bust its cache so the new selection paints.
-                gpui::App::notify(cx, selection.conversation.entity_id());
-            }
-            cx.notify();
-        });
+        let _ = self
+            .parent
+            .update(cx, |library, cx| library.notify_model_picker_changed(cx));
     }
 
     fn choose(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
@@ -492,19 +496,36 @@ impl ModelPicker {
         let Some(Ok(catalog)) = &mut self.catalog else {
             return;
         };
-        catalog.preferences = preferences;
+        let previous = self.save_error.as_ref().map_or_else(
+            || catalog.preferences.clone(),
+            |error| error.previous.clone(),
+        );
         let affects_selection = affects_selection
             || self
                 .save_error
                 .as_ref()
                 .is_some_and(|error| error.affects_selection);
-        self.save_error =
-            save_assistant_preferences(&self.profile, self.mode, &catalog.preferences)
-                .err()
-                .map(|error| SaveFailure {
+        match load_assistant_preferences(&self.profile, self.mode).and_then(|mut current| {
+            apply_preference_changes(&mut current, &previous, &preferences);
+            save_assistant_preferences(&self.profile, self.mode, &current)?;
+            Ok(current)
+        }) {
+            Ok(saved) => {
+                catalog.preferences = saved.clone();
+                self.save_error = None;
+                let _ = self.parent.update(cx, |library, cx| {
+                    library.sync_open_tabs_model_preferences(self.mode, saved, cx);
+                });
+            }
+            Err(error) => {
+                catalog.preferences = preferences;
+                self.save_error = Some(SaveFailure {
                     message: format!("Couldn’t save model preferences. {error}"),
                     affects_selection,
+                    previous,
                 });
+            }
+        }
         self.update_parent(cx);
     }
 
@@ -564,6 +585,40 @@ impl ModelPicker {
             return None;
         }
         self.catalog()?.selection(self.kind)
+    }
+}
+
+fn apply_preference_changes(
+    current: &mut AssistantPreferences,
+    previous: &AssistantPreferences,
+    edited: &AssistantPreferences,
+) {
+    if previous.model != edited.model {
+        current.model.clone_from(&edited.model);
+        current
+            .reasoning_effort
+            .clone_from(&edited.reasoning_effort);
+    } else if previous.reasoning_effort != edited.reasoning_effort
+        && current.model == previous.model
+    {
+        current
+            .reasoning_effort
+            .clone_from(&edited.reasoning_effort);
+    }
+    if previous.fast_mode != edited.fast_mode {
+        current.fast_mode = edited.fast_mode;
+    }
+    current
+        .favorites
+        .retain(|id| !previous.favorites.contains(id) || edited.favorites.contains(id));
+    for id in edited
+        .favorites
+        .iter()
+        .filter(|id| !previous.favorites.contains(id))
+    {
+        if !current.favorites.contains(id) {
+            current.favorites.push(id.clone());
+        }
     }
 }
 
@@ -751,6 +806,51 @@ fn preferred_effort(efforts: &[String], default: Option<&str>) -> Option<String>
 }
 
 impl Library {
+    fn notify_model_picker_changed(&self, cx: &mut Context<Self>) {
+        if let Some(selection) = &self.selection {
+            let pane = &selection.conversation;
+            let menu = pane
+                .read(cx)
+                .model_menu
+                .as_ref()
+                .map(|menu| menu.entity_id());
+            if let Some(menu) = menu {
+                gpui::App::notify(cx, menu);
+            }
+            gpui::App::notify(cx, pane.entity_id());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn sync_model_preferences(
+        &self,
+        mode: AssistantConnection,
+        saved: &AssistantPreferences,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.selection.as_ref().and_then(|selection| {
+            selection
+                .conversation
+                .read(cx)
+                .models
+                .values()
+                .find(|picker| picker.read(cx).mode == mode && picker.read(cx).save_error.is_none())
+                .cloned()
+        }) else {
+            return;
+        };
+        picker.update(cx, |picker, cx| {
+            if let Some(load) = &mut picker.loading {
+                load.saved_preferences = Some(saved.clone());
+            }
+            if let Some(Ok(catalog)) = &mut picker.catalog {
+                catalog.preferences.clone_from(saved);
+                cx.notify();
+            }
+        });
+        self.notify_model_picker_changed(cx);
+    }
+
     pub(crate) fn refresh_provider_models(
         &mut self,
         changed: Provider,
@@ -877,6 +977,31 @@ pub(crate) fn title_case(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_stale_model_picker_preserves_other_tabs_preferences() {
+        let previous = AssistantPreferences {
+            model: Some("first".into()),
+            reasoning_effort: Some("low".into()),
+            favorites: vec!["old-favorite".into()],
+            ..Default::default()
+        };
+        let mut current = AssistantPreferences {
+            model: Some("second".into()),
+            reasoning_effort: Some("high".into()),
+            favorites: vec!["old-favorite".into(), "other-tab".into()],
+            ..previous.clone()
+        };
+        let edited = AssistantPreferences {
+            reasoning_effort: Some("medium".into()),
+            favorites: vec!["this-tab".into()],
+            ..previous.clone()
+        };
+        apply_preference_changes(&mut current, &previous, &edited);
+        assert_eq!(current.model.as_deref(), Some("second"));
+        assert_eq!(current.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(current.favorites, ["other-tab", "this-tab"]);
+    }
 
     fn catalog(model: Option<&str>, effort: Option<&str>) -> Catalog {
         Catalog {

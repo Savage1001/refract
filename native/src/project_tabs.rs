@@ -3,10 +3,11 @@ use crate::{
     project_tab_strip::project_tab_strip,
 };
 use gpui::{
-    App, Context, Entity, FocusHandle, KeyBinding, ScrollHandle, Task, WeakEntity, Window, actions,
-    div, prelude::*, rgba,
+    AnyWindowHandle, App, Context, Entity, FocusHandle, KeyBinding, ScrollHandle, Task, WeakEntity,
+    Window, actions, div, prelude::*, rgba,
 };
 use gpui_component::{WindowExt as _, notification::Notification};
+use refract_native::assistant_preferences::{AssistantConnection, AssistantPreferences};
 use refract_native::conversation::Provider;
 use refract_native::workspace_layout::Pane;
 use refract_native::{Project, create_tab_project, finalize_tab_project};
@@ -111,6 +112,7 @@ impl ProjectTabs {
                     project_id: None,
                     active: true,
                 }),
+                None,
                 window,
                 cx,
             )
@@ -383,6 +385,7 @@ impl ProjectTabs {
             cx.notify();
         });
         let tabs = cx.weak_entity();
+        let account_profile = self.home.read(cx).settings.account.profile();
         let view = cx.new(|cx| {
             Library::new_view(
                 self.projects_dir.clone(),
@@ -393,6 +396,7 @@ impl ProjectTabs {
                     project_id: Some(id.clone()),
                     active: false,
                 }),
+                Some(account_profile),
                 window,
                 cx,
             )
@@ -767,6 +771,28 @@ impl Library {
         self.tab.as_ref().is_none_or(|tab| tab.active)
     }
 
+    pub(super) fn sync_open_tabs_model_preferences(
+        &self,
+        mode: AssistantConnection,
+        preferences: AssistantPreferences,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = &self.tab else { return };
+        let except = tab.project_id.clone();
+        let tabs = tab.tabs.clone();
+        cx.defer(move |app| {
+            let _ = tabs.update(app, |tabs, cx| {
+                for tab in &tabs.projects {
+                    if except.as_ref() != Some(&tab.id) {
+                        tab.view.update(cx, |view, cx| {
+                            view.sync_model_preferences(mode, &preferences, cx);
+                        });
+                    }
+                }
+            });
+        });
+    }
+
     /// Propagate an account change to the other open tabs: Home Settings
     /// is the only place the connection can change, but every project
     /// tab owns its provider list and warm pool, so without this the
@@ -797,6 +823,35 @@ impl Library {
                 tabs.refresh_open_tabs_provider_models(changed, except.as_deref(), window, cx)
             });
         }
+    }
+
+    pub(super) fn refresh_tabs_on_provider_sign_in(
+        &self,
+        provider: Provider,
+        window: AnyWindowHandle,
+        app: &App,
+    ) -> Option<async_channel::Sender<()>> {
+        let tab = self.tab.as_ref()?;
+        let except = tab.project_id.clone();
+        let tabs = tab.tabs.clone();
+        let (signed_in, completed) = async_channel::bounded(1);
+        // The originating picker may close before model discovery ends.
+        app.spawn(async move |cx| {
+            if completed.recv().await.is_ok() {
+                let _ = window.update(cx, |_, window, app| {
+                    let _ = tabs.update(app, |tabs, cx| {
+                        tabs.refresh_open_tabs_provider_models(
+                            provider,
+                            except.as_deref(),
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+        })
+        .detach();
+        Some(signed_in)
     }
 
     fn set_tab_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {

@@ -2,7 +2,7 @@
 pub(crate) mod title_model;
 
 use super::{Library, Navigation, Palette};
-use crate::account_settings_view::{AccountControls, AccountSection};
+use crate::account_settings_view::{AccountControls, AccountProfile, AccountSection};
 use crate::conversation_view::models::provider_logo;
 use gpui::{
     Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
@@ -310,7 +310,12 @@ impl Drop for UpdateWork {
 }
 
 impl SettingsView {
-    pub(super) fn new(projects_dir: &Path, window: &mut Window, cx: &mut Context<Library>) -> Self {
+    pub(super) fn new(
+        projects_dir: &Path,
+        account_profile: Option<AccountProfile>,
+        window: &mut Window,
+        cx: &mut Context<Library>,
+    ) -> Self {
         let profile = Profile::from_projects_dir(projects_dir);
         let track = UpdateTrack::load(profile.dir());
         let selector = cx.new(|cx| {
@@ -328,7 +333,7 @@ impl SettingsView {
             }
         });
         let updater = DesktopUpdater::installed(profile.dir());
-        let account = AccountControls::new(profile.dir(), window, cx);
+        let account = AccountControls::new(profile.dir(), account_profile, window, cx);
         let message = if updater.is_some() {
             "Checked automatically every 10 min"
         } else {
