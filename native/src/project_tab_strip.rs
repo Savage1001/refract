@@ -11,8 +11,13 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 use std::cell::Cell;
 
+mod drag_view;
+pub(super) use drag_view::TabDrag;
+use drag_view::{DragFrame, drag_events, tab_shift};
+
 pub(super) const PROJECT_TAB_STRIP_HEIGHT: f32 =
     refract_native::workspace_layout::WORKSPACE_HEADER_HEIGHT;
+const TAB_GAP: gpui::Pixels = px(2.);
 
 pub(super) fn project_tab_strip(
     tabs: &ProjectTabs,
@@ -21,6 +26,10 @@ pub(super) fn project_tab_strip(
     cx: &Context<ProjectTabs>,
 ) -> impl IntoElement {
     let enabled = tabs.can_switch();
+    let drag = DragFrame::new(tabs, window, cx);
+    let dragging = drag.as_ref().is_some_and(DragFrame::dragging);
+    let animate = !cx.reduce_motion() && window.is_visible();
+    let now = cx.background_executor().now();
     let home_selected = tabs.active.is_none();
     let focused_project = tabs.projects.iter().enumerate().find_map(|(index, tab)| {
         let close_focused = tab.close_focus.is_focused(window);
@@ -38,6 +47,9 @@ pub(super) fn project_tab_strip(
     let scroll = tabs.scroll.clone();
     let projects = div()
         .on_children_prepainted(move |_, window, app| {
+            if dragging {
+                return;
+            }
             let viewport = scroll.bounds();
             let focused_tab = focused_project.and_then(|(index, close_focused)| {
                 Some((scroll.bounds_for_item(index)?, close_focused))
@@ -74,7 +86,7 @@ pub(super) fn project_tab_strip(
         .flex_initial()
         .min_w(px(0.))
         .h_full()
-        .gap(px(2.))
+        .gap(TAB_GAP)
         .overflow_x_scroll()
         .track_scroll(&tabs.scroll)
         // Restricting to the gesture axis stops GPUI remapping vertical
@@ -112,27 +124,22 @@ pub(super) fn project_tab_strip(
                 tabs.cycle_project_tab(forward, window, cx);
             }
         }))
-        .children(tabs.projects.iter().map(|tab| {
+        .children(tabs.projects.iter().enumerate().map(|(index, tab)| {
             let selected = tabs.active.as_deref() == Some(tab.id.as_str());
             let is_roving_stop = roving_tab_id.as_deref() == Some(tab.id.as_str());
             let open_id = tab.id.clone();
+            let press_id = tab.id.clone();
             let close_id = tab.id.clone();
             let middle_close_id = tab.id.clone();
             let name = tab.name.clone();
             let close_label = format!("Close {name}");
 
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .self_end()
-                .h(px(36.))
-                .max_w(px(224.))
-                .px(px(3.))
-                .gap(px(2.))
-                .rounded_t(px(6.))
-                .border_b_2()
-                .border_color(transparent_black())
+            let shift = tab_shift(tab, drag.as_ref(), index, now, animate, window);
+            let lifted = drag.as_ref().is_some_and(|drag| drag.lifted == index);
+            let content = tab_frame()
+                .relative()
+                .left(shift)
+                .when(lifted, |tab| tab.opacity(0.))
                 .when(selected, |tab| {
                     tab.bg(rgb(palette.selection))
                         .border_color(rgb(palette.accent))
@@ -155,14 +162,22 @@ pub(super) fn project_tab_strip(
                         enabled,
                         palette,
                         cx,
-                        move |tabs, window, cx, pointer| {
-                            if pointer {
+                        move |tabs, window, cx, event| match event {
+                            Some(ClickEvent::Mouse(_)) => {}
+                            Some(ClickEvent::Touch(_)) => {
                                 tabs.activate_from_pointer(Some(open_id.clone()), window, cx)
-                            } else {
-                                tabs.activate(Some(open_id.clone()), window, cx)
                             }
+                            _ => tabs.activate(Some(open_id.clone()), window, cx),
                         },
                     )
+                    .when(enabled, |control| {
+                        control.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |tabs, event, window, cx| {
+                                tabs.press_project_tab(&press_id, event, window, cx);
+                            }),
+                        )
+                    })
                     .role(Role::Tab)
                     .aria_label(name.clone())
                     .aria_selected(selected)
@@ -196,8 +211,24 @@ pub(super) fn project_tab_strip(
                             .size(px(14.))
                             .text_color(rgb(palette.sidebar_muted)),
                     ),
-                )
+                );
+            // Keep the measured slot in place while the visible tab slides.
+            div().flex_none().self_end().max_w(px(224.)).child(content)
         }));
+    // Preview and marker follow the viewport but never extend the scrollable
+    // contents, including when a tab is wider than the visible strip.
+    let projects = div()
+        .relative()
+        .flex_initial()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_hidden()
+        .child(projects)
+        .when_some(drag, |viewport, drag| {
+            viewport
+                .child(drag.preview(tabs, palette))
+                .children(drag.slot(&tabs.scroll, palette))
+        });
 
     let strip = div()
         .id("project-tab-strip")
@@ -233,8 +264,8 @@ pub(super) fn project_tab_strip(
                 enabled,
                 palette,
                 cx,
-                |tabs, window, cx, pointer| {
-                    if pointer {
+                |tabs, window, cx, event| {
+                    if matches!(event, Some(ClickEvent::Mouse(_) | ClickEvent::Touch(_))) {
                         tabs.activate_from_pointer(None, window, cx)
                     } else {
                         tabs.activate(None, window, cx)
@@ -288,7 +319,8 @@ pub(super) fn project_tab_strip(
                     .size(px(16.))
                     .text_color(rgb(palette.text)),
             ),
-        );
+        )
+        .child(drag_events(cx));
 
     #[cfg(windows)]
     let strip = strip.when(!window.is_fullscreen(), |strip| {
@@ -310,13 +342,28 @@ pub(super) fn project_tab_strip(
     strip
 }
 
+fn tab_frame() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(36.))
+        .max_w(px(224.))
+        .px(px(3.))
+        .gap(TAB_GAP)
+        .rounded_t(px(6.))
+        .border_b_2()
+        .border_color(transparent_black())
+}
+
 fn tab_control(
     id: impl Into<SharedString>,
     focus: FocusHandle,
     enabled: bool,
     palette: Palette,
     cx: &Context<ProjectTabs>,
-    activate: impl Fn(&mut ProjectTabs, &mut Window, &mut Context<ProjectTabs>, bool) + Clone + 'static,
+    activate: impl Fn(&mut ProjectTabs, &mut Window, &mut Context<ProjectTabs>, Option<&ClickEvent>)
+    + Clone
+    + 'static,
 ) -> Stateful<Div> {
     let id = id.into();
     div()
@@ -357,12 +404,11 @@ fn tab_control(
                 // create treat both the same.
                 .on_click(cx.listener(move |tabs, event: &ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    let pointer = matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_));
-                    click(tabs, window, cx, pointer);
+                    click(tabs, window, cx, Some(event));
                 }))
                 .on_a11y_action(AccessibleAction::Click, move |_, window, app| {
                     let _ =
-                        accessible_tabs.update(app, |tabs, cx| activate(tabs, window, cx, false));
+                        accessible_tabs.update(app, |tabs, cx| activate(tabs, window, cx, None));
                 })
         })
 }

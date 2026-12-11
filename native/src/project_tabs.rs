@@ -1,17 +1,25 @@
 use crate::{
-    Library, Navigation, Palette, async_persistence::AsyncPersistence, editor_views::EditorViews,
-    project_tab_strip::project_tab_strip,
+    Library, Navigation, Palette,
+    async_persistence::AsyncPersistence,
+    editor_views::EditorViews,
+    project_tab_strip::{TabDrag, project_tab_strip},
+    vertically_lifted_card::CardPosition,
 };
 use gpui::{
-    AnyWindowHandle, App, Context, Entity, FocusHandle, KeyBinding, ScrollHandle, Task, WeakEntity,
-    Window, actions, div, prelude::*, rgba,
+    AnyWindowHandle, App, Context, Entity, FocusHandle, KeyBinding, ScrollHandle, Subscription,
+    Task, WeakEntity, Window, actions, div, prelude::*, rgba,
 };
 use gpui_component::{WindowExt as _, notification::Notification};
 use refract_native::assistant_preferences::{AssistantConnection, AssistantPreferences};
 use refract_native::conversation::Provider;
 use refract_native::workspace_layout::Pane;
 use refract_native::{Project, create_tab_project, finalize_tab_project};
-use std::{cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    path::PathBuf,
+    rc::Rc,
+};
 
 #[cfg(all(test, feature = "ui-tests"))]
 mod draft_tests;
@@ -72,6 +80,7 @@ pub(super) struct ProjectTab {
     pub(super) name: String,
     pub(super) focus: FocusHandle,
     pub(super) close_focus: FocusHandle,
+    pub(super) drag_shift: Cell<Option<CardPosition>>,
     view: Entity<Library>,
     is_draft: bool,
 }
@@ -91,6 +100,8 @@ pub(super) struct ProjectTabs {
     pub(super) projects: Vec<ProjectTab>,
     pub(super) active: Option<String>,
     pub(super) scroll: ScrollHandle,
+    pub(super) tab_drag: TabDrag,
+    _tab_drag_keys: Subscription,
     creation: Option<Task<()>>,
     draft_finalization: Option<Task<()>>,
     closing: Option<String>,
@@ -119,6 +130,23 @@ impl ProjectTabs {
         });
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_activation(window, |tabs, window, cx| {
+            if !window.is_window_active() {
+                tabs.cancel_tab_drag(window, cx);
+            }
+        })
+        .detach();
+        let owner = cx.weak_entity();
+        let window_id = window.window_handle().window_id();
+        let tab_drag_keys = cx.intercept_keystrokes(move |event, window, app| {
+            if event.keystroke.key == "escape" && window.window_handle().window_id() == window_id {
+                let _ = owner.update(app, |tabs, cx| {
+                    if tabs.cancel_tab_drag(window, cx) {
+                        cx.stop_propagation();
+                    }
+                });
+            }
+        });
         cx.observe_window_bounds(window, |tabs, _, cx| {
             if let Some(index) = tabs.active_index() {
                 tabs.scroll.scroll_to_item(index);
@@ -136,6 +164,8 @@ impl ProjectTabs {
             projects: Vec::new(),
             active: None,
             scroll: ScrollHandle::new(),
+            tab_drag: TabDrag::default(),
+            _tab_drag_keys: tab_drag_keys,
             creation: None,
             draft_finalization: None,
             closing: None,
@@ -406,6 +436,7 @@ impl ProjectTabs {
             name: project.name.clone(),
             focus: cx.focus_handle().tab_stop(true).tab_index(0),
             close_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            drag_shift: Cell::default(),
             view: view.clone(),
             is_draft,
         });
@@ -705,6 +736,7 @@ impl ProjectTabs {
 
 impl Render for ProjectTabs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scroll_tab_drag(window, cx);
         let strip = project_tab_strip(self, window, Palette::for_theme(cx), cx);
         let body = div()
             .relative()
