@@ -308,7 +308,7 @@ fn capture(
             // whose text pixels are not the dialog surface.
             let header = window.find("settings-header").bounds();
             (
-                (f32::from(header.left + px(5.)) * scale).round() as u32,
+                (f32::from(header.left() + px(5.)) * scale).round() as u32,
                 (f32::from(header.center().y) * scale).round() as u32,
             )
         });
