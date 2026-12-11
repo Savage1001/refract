@@ -732,6 +732,173 @@ fn keyboard_switches_project_tabs_and_pointer_activation_clears_keyboard_mode(
 }
 
 #[gpui::test]
+fn keyboard_aliases_jump_and_move_project_tabs(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir.clone());
+    let (first_ids, second_ids) = open_fixture_tabs(cx, &tabs);
+    let second = active_view(cx, &tabs, SECOND);
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| tabs.set_restore_tabs_on_startup(true, cx));
+        let editor = second.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.run_until_parked();
+
+    let (jump_first, jump_second, jump_third, jump_last) = if cfg!(target_os = "macos") {
+        ("cmd-1", "cmd-2", "cmd-3", "cmd-9")
+    } else {
+        ("ctrl-1", "ctrl-2", "ctrl-3", "ctrl-9")
+    };
+
+    // The PageUp/PageDown aliases cycle like Ctrl+Tab, even from the editor.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-pagedown");
+    cx.update(|_, app| assert_eq!(tabs.read(app).active.as_deref(), Some(FIRST)));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-pageup");
+    cx.update(|_, app| assert_eq!(tabs.read(app).active.as_deref(), Some(SECOND)));
+
+    // Number keys jump to project tabs (Home is not numbered), the last
+    // key goes to the rightmost tab, and unused numbers are no-ops.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(jump_first);
+    active_view(cx, &tabs, FIRST);
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(jump_third);
+    active_view(cx, &tabs, FIRST);
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(jump_last);
+    active_view(cx, &tabs, SECOND);
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(jump_second);
+    active_view(cx, &tabs, SECOND);
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(jump_first);
+    active_view(cx, &tabs, FIRST);
+
+    // Moving swaps neighbours without recreating either tab, persists
+    // the new order, and stops at the ends.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-shift-pagedown");
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![SECOND.to_owned(), FIRST.to_owned()]
+    );
+    active_view(cx, &tabs, FIRST);
+    assert_eq!(tab_entity_ids(cx, &tabs, FIRST), first_ids);
+    assert_eq!(tab_entity_ids(cx, &tabs, SECOND), second_ids);
+    assert_eq!(
+        read_startup_tabs(&projects_dir).open_tab_ids,
+        [SECOND, FIRST]
+    );
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-shift-pagedown");
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![SECOND.to_owned(), FIRST.to_owned()]
+    );
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-shift-pageup");
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-shift-pageup");
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    active_view(cx, &tabs, FIRST);
+}
+
+#[gpui::test]
+fn reopen_closed_project_tab_restores_tabs_in_reverse_close_order(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    open_fixture_tabs(cx, &tabs);
+
+    let (new_tab, close_tab, reopen_tab) = if cfg!(target_os = "macos") {
+        ("cmd-t", "cmd-w", "cmd-shift-t")
+    } else {
+        ("ctrl-t", "ctrl-w", "ctrl-shift-t")
+    };
+
+    // Close Second, then First.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert_eq!(project_order(cx, &tabs), vec![FIRST.to_owned()]);
+    active_view(cx, &tabs, FIRST);
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert!(project_order(cx, &tabs).is_empty());
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+
+    // Reopening walks back through the closures, most recent first,
+    // restoring each tab at its original position and activating it.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(reopen_tab);
+    cx.run_until_parked();
+    assert_eq!(project_order(cx, &tabs), vec![FIRST.to_owned()]);
+    active_view(cx, &tabs, FIRST);
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(reopen_tab);
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    active_view(cx, &tabs, SECOND);
+
+    // With the stack drained, reopening is a no-op.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(reopen_tab);
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    active_view(cx, &tabs, SECOND);
+
+    // A discarded untouched draft is not reopenable.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(new_tab);
+    cx.run_until_parked();
+    let draft = cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        let tab = tabs.projects.last().unwrap();
+        assert!(tab.is_draft);
+        tab.id.clone()
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(reopen_tab);
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert!(tabs.projects.iter().all(|tab| tab.id != draft));
+        assert!(tabs.closed_tabs.is_empty());
+    });
+}
+
+#[gpui::test]
 fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();

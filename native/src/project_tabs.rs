@@ -33,24 +33,70 @@ actions!(
     [
         NewProjectTab,
         CloseActiveProjectTab,
+        ReopenClosedProjectTab,
         NextProjectTab,
-        PreviousProjectTab
+        PreviousProjectTab,
+        JumpToProjectTab1,
+        JumpToProjectTab2,
+        JumpToProjectTab3,
+        JumpToProjectTab4,
+        JumpToProjectTab5,
+        JumpToProjectTab6,
+        JumpToProjectTab7,
+        JumpToProjectTab8,
+        JumpToLastProjectTab,
+        MoveProjectTabLeft,
+        MoveProjectTabRight
     ]
 );
 
 pub(super) fn init(cx: &mut App) {
-    let (new_tab, close_tab) = if cfg!(target_os = "macos") {
-        ("cmd-t", "cmd-w")
+    let (new_tab, close_tab, reopen_tab, jumps) = if cfg!(target_os = "macos") {
+        (
+            "cmd-t",
+            "cmd-w",
+            "cmd-shift-t",
+            [
+                "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+            ],
+        )
     } else {
-        ("ctrl-t", "ctrl-w")
+        (
+            "ctrl-t",
+            "ctrl-w",
+            "ctrl-shift-t",
+            [
+                "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+                "ctrl-9",
+            ],
+        )
     };
     let context = Some("RefractProjectTabs");
-    cx.bind_keys([
+    let mut bindings = vec![
         KeyBinding::new(new_tab, NewProjectTab, context),
         KeyBinding::new(close_tab, CloseActiveProjectTab, context),
+        KeyBinding::new(reopen_tab, ReopenClosedProjectTab, context),
         KeyBinding::new("ctrl-tab", NextProjectTab, context),
+        KeyBinding::new("ctrl-pagedown", NextProjectTab, context),
         KeyBinding::new("ctrl-shift-tab", PreviousProjectTab, context),
-    ]);
+        KeyBinding::new("ctrl-pageup", PreviousProjectTab, context),
+        KeyBinding::new("ctrl-shift-pageup", MoveProjectTabLeft, context),
+        KeyBinding::new("ctrl-shift-pagedown", MoveProjectTabRight, context),
+        KeyBinding::new(jumps[0], JumpToProjectTab1, context),
+        KeyBinding::new(jumps[1], JumpToProjectTab2, context),
+        KeyBinding::new(jumps[2], JumpToProjectTab3, context),
+        KeyBinding::new(jumps[3], JumpToProjectTab4, context),
+        KeyBinding::new(jumps[4], JumpToProjectTab5, context),
+        KeyBinding::new(jumps[5], JumpToProjectTab6, context),
+        KeyBinding::new(jumps[6], JumpToProjectTab7, context),
+        KeyBinding::new(jumps[7], JumpToProjectTab8, context),
+        KeyBinding::new(jumps[8], JumpToLastProjectTab, context),
+    ];
+    if cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new("cmd-alt-right", NextProjectTab, context));
+        bindings.push(KeyBinding::new("cmd-alt-left", PreviousProjectTab, context));
+    }
+    cx.bind_keys(bindings);
 }
 
 pub(super) struct TabBinding {
@@ -87,6 +133,16 @@ pub(super) struct ProjectTab {
     is_draft: bool,
 }
 
+/// A project tab closed during this session, kept so the most recently
+/// closed tabs can be reopened in order. Only projects that survived
+/// tab removal as library projects are recorded: discarded drafts are
+/// gone for good, while an edited draft promoted on close reopens as
+/// the ordinary project it became.
+struct ClosedProjectTab {
+    project: Project,
+    index: usize,
+}
+
 struct WindowExit {
     navigation: Navigation,
     remaining: VecDeque<String>,
@@ -100,6 +156,7 @@ pub(super) struct ProjectTabs {
     pub(super) home_focus: FocusHandle,
     pub(super) add_focus: FocusHandle,
     pub(super) projects: Vec<ProjectTab>,
+    closed_tabs: VecDeque<ClosedProjectTab>,
     pub(super) active: Option<String>,
     pub(super) scroll: ScrollHandle,
     pending_layouts: HashMap<String, crate::PaneSettings>,
@@ -179,6 +236,7 @@ impl ProjectTabs {
             home_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             add_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             projects: Vec::new(),
+            closed_tabs: VecDeque::new(),
             active: None,
             scroll: ScrollHandle::new(),
             tab_drag: TabDrag::default(),
@@ -462,6 +520,115 @@ impl ProjectTabs {
         self.set_active(Some(self.projects[index].id.clone()), window, cx);
     }
 
+    /// Activate the project tab at `index` for a number-key jump. Home
+    /// is not numbered, so index zero is the first project tab. Jumping
+    /// past the open tabs leaves the selection unchanged.
+    pub(super) fn jump_project_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_switch() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(tab) = self.projects.get(index) else {
+            return;
+        };
+        let id = tab.id.clone();
+        self.active_view().update(cx, |view, cx| {
+            view.keyboard_focus = true;
+            cx.notify();
+        });
+        self.set_active(Some(id), window, cx);
+    }
+
+    pub(super) fn jump_last_project_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.projects.len().checked_sub(1) {
+            self.jump_project_tab(index, window, cx);
+        }
+    }
+
+    /// Swap the active project tab with its neighbour. The tab itself
+    /// (focus handles, view, editor state) moves with the entry, and
+    /// the saved tab order follows immediately.
+    pub(super) fn move_active_project_tab(
+        &mut self,
+        right: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_switch() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let target = if right {
+            index + 1
+        } else if let Some(index) = index.checked_sub(1) {
+            index
+        } else {
+            return;
+        };
+        if target >= self.projects.len() {
+            return;
+        }
+        self.projects.swap(index, target);
+        self.scroll.scroll_to_item(target);
+        self.persist_startup_tabs(cx);
+        cx.notify();
+    }
+
+    /// Reopen the most recently closed project tab, activating it at
+    /// its original position. Repeated presses walk the stack towards
+    /// older closures; entries whose project no longer exists in the
+    /// library are dropped and skipped.
+    pub(super) fn reopen_closed_project_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_switch() || window.has_active_dialog(cx) {
+            return;
+        }
+        loop {
+            let Some((id, index)) = self
+                .closed_tabs
+                .back()
+                .map(|closed| (closed.project.id.clone(), closed.index))
+            else {
+                return;
+            };
+            if self.projects.iter().any(|tab| tab.id == id) {
+                self.closed_tabs.pop_back();
+                self.active_view().update(cx, |view, cx| {
+                    view.keyboard_focus = true;
+                    cx.notify();
+                });
+                self.set_active(Some(id), window, cx);
+                return;
+            }
+            // Reopen from the library's current copy of the project so
+            // renames survive. Until that list has loaded, keep the
+            // entry queued instead of guessing.
+            let project = match &self.home.read(cx).projects {
+                Some(Ok(projects)) => projects.iter().find(|project| project.id == id).cloned(),
+                _ => return,
+            };
+            self.closed_tabs.pop_back();
+            let Some(project) = project else {
+                continue;
+            };
+            self.active_view().update(cx, |view, cx| {
+                view.keyboard_focus = true;
+                cx.notify();
+            });
+            self.attach_project_at(project, false, true, Some(index), window, cx);
+            return;
+        }
+    }
+
     pub(super) fn active_view(&self) -> &Entity<Library> {
         self.active_index()
             .map_or(&self.home, |index| &self.projects[index].view)
@@ -524,6 +691,18 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.attach_project_at(project, is_draft, reveal, None, window, cx);
+    }
+
+    fn attach_project_at(
+        &mut self,
+        project: Project,
+        is_draft: bool,
+        reveal: bool,
+        insert_at: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = project.id.clone();
         if self.projects.iter().any(|tab| tab.id == id) {
             if reveal {
@@ -552,7 +731,7 @@ impl ProjectTabs {
                 cx,
             )
         });
-        self.projects.push(ProjectTab {
+        let tab = ProjectTab {
             id: id.clone(),
             name: project.name.clone(),
             focus: view.read(cx).project_name_focus.clone(),
@@ -560,8 +739,12 @@ impl ProjectTabs {
             drag_shift: Cell::default(),
             view: view.clone(),
             is_draft,
-        });
+<        };
         let pending = self.pending_layouts.remove(&id);
+        match insert_at {
+            Some(index) => self.projects.insert(index.min(self.projects.len()), tab),
+            None => self.projects.push(tab),
+        }
         if reveal {
             self.set_active(Some(id), window, cx);
         }
@@ -691,9 +874,11 @@ impl ProjectTabs {
             view.warm_pool.shutdown();
             view.release_project(window, cx)
         });
+        let mut closed_project = None;
         if !tab.is_draft
             && let Some(project) = project
         {
+            closed_project = Some(project.clone());
             self.update_project(project, cx);
         }
         self.home.update(cx, |home, cx| {
@@ -717,6 +902,10 @@ impl ProjectTabs {
             self.set_active(next, window, cx);
         } else if had_focus {
             self.set_active(self.active.clone(), window, cx);
+        }
+        if let Some(project) = closed_project {
+            self.closed_tabs
+                .push_back(ClosedProjectTab { project, index });
         }
         self.persist_startup_tabs(cx);
     }
@@ -927,6 +1116,42 @@ impl Render for ProjectTabs {
             }))
             .on_action(cx.listener(|tabs, _: &PreviousProjectTab, window, cx| {
                 tabs.cycle_project_tab(false, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &ReopenClosedProjectTab, window, cx| {
+                tabs.reopen_closed_project_tab(window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab1, window, cx| {
+                tabs.jump_project_tab(0, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab2, window, cx| {
+                tabs.jump_project_tab(1, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab3, window, cx| {
+                tabs.jump_project_tab(2, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab4, window, cx| {
+                tabs.jump_project_tab(3, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab5, window, cx| {
+                tabs.jump_project_tab(4, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab6, window, cx| {
+                tabs.jump_project_tab(5, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab7, window, cx| {
+                tabs.jump_project_tab(6, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToProjectTab8, window, cx| {
+                tabs.jump_project_tab(7, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &JumpToLastProjectTab, window, cx| {
+                tabs.jump_last_project_tab(window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &MoveProjectTabLeft, window, cx| {
+                tabs.move_active_project_tab(false, window, cx);
+            }))
+            .on_action(cx.listener(|tabs, _: &MoveProjectTabRight, window, cx| {
+                tabs.move_active_project_tab(true, window, cx);
             }))
             .child(strip)
             .child(body)
