@@ -1,19 +1,23 @@
 use super::{Library, Palette};
-use crate::settings_view::settings_select;
+use crate::settings_view::{
+    reveal_control, settings_button, settings_connection_pill, settings_controls, settings_details,
+    settings_feedback, settings_line, settings_progress, settings_row, settings_select,
+};
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, SharedString,
-    Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgb,
+    App, Context, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Subscription, Task,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    Sizable, Size,
-    button::{Button, ButtonVariants},
+    button::Button,
     select::{SelectEvent, SelectItem, SelectState},
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use refract_native::codex_account::CodexAccount;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use refract_native::managed_codex::UNSUPPORTED_PLATFORM;
-use refract_native::{codex_connection::CodexMode, managed_codex::RuntimeProgress};
+use refract_native::{
+    codex_connection::CodexMode, conversation::Provider, managed_codex::RuntimeProgress,
+};
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use std::path::PathBuf;
 use std::{
@@ -64,19 +68,6 @@ impl AccountDisplay {
             has_registration: false,
             remembered: None,
         }
-    }
-
-    fn status(&self) -> String {
-        if self.signed_in {
-            return self.email.as_ref().map_or_else(
-                || "Signed in to ChatGPT.".into(),
-                |email| format!("Signed in as {email}"),
-            );
-        }
-        if !self.installed {
-            return "Sign in to download and install the Codex runtime.".into();
-        }
-        "Connect your ChatGPT account to use Codex.".into()
     }
 }
 
@@ -207,6 +198,7 @@ pub(super) struct AccountControls {
     profile: AccountProfile,
     selector: Entity<SelectState<Vec<ModeChoice>>>,
     _select: Subscription,
+    action_focus: [FocusHandle; 4],
     display: AccountDisplay,
     refresh: Option<Task<()>>,
     work: Option<AccountWork>,
@@ -217,6 +209,7 @@ pub(super) struct AccountControls {
 
 pub(super) struct AccountSection {
     selector: Entity<SelectState<Vec<ModeChoice>>>,
+    action_focus: [FocusHandle; 4],
     display: AccountDisplay,
     message: Option<String>,
     percent: Option<u8>,
@@ -249,6 +242,7 @@ impl AccountControls {
             },
             selector,
             _select: select,
+            action_focus: std::array::from_fn(|_| cx.focus_handle()),
             display: AccountDisplay::empty(mode),
             refresh: None,
             work: None,
@@ -282,6 +276,7 @@ impl AccountControls {
     pub(super) fn section(&self) -> AccountSection {
         AccountSection {
             selector: self.selector.clone(),
+            action_focus: self.action_focus.clone(),
             display: self.display.clone(),
             message: self.message.clone(),
             percent: self.percent,
@@ -313,159 +308,152 @@ impl AccountControls {
 }
 
 impl AccountSection {
+    pub(super) fn focused_action(&self, window: &Window) -> Option<&FocusHandle> {
+        self.action_focus
+            .iter()
+            .find(|focus| focus.is_focused(window))
+    }
+
     pub(super) fn contents(
         &self,
         library: WeakEntity<Library>,
         palette: Palette,
-        width: gpui::Pixels,
-    ) -> AnyElement {
-        let account_button = |id: &'static str, label: String, action: AccountAction| {
+        reveal: Option<(&FocusHandle, &ScrollHandle)>,
+    ) -> impl IntoElement {
+        let display = &self.display;
+        let (status, subtitle, connected): (_, String, _) =
+            match (display.mode, display.installed, display.signed_in) {
+                (CodexMode::Cli, _, _) => ("CLI", "Using local Codex CLI".into(), true),
+                (_, _, true) => (
+                    "Connected",
+                    display.email.as_ref().map_or_else(
+                        || "Signed in to ChatGPT.".into(),
+                        |email| format!("Signed in as {email}"),
+                    ),
+                    true,
+                ),
+                (_, false, false) => (
+                    "Setup needed",
+                    "Download the Codex runtime to continue.".into(),
+                    false,
+                ),
+                (_, true, false) => (
+                    "Not signed in",
+                    "Connect your ChatGPT account to use Codex.".into(),
+                    false,
+                ),
+            };
+        let account_button = |id, label: String, action| {
             let owner = library.clone();
-            account_action_button(id, label, palette).on_click(move |_, window, cx| {
-                let _ = owner.update(cx, |library, cx| library.account_action(action, window, cx));
-            })
+            settings_button(id, palette)
+                .label(label)
+                .max_w_full()
+                .on_click(move |_, window, cx| {
+                    let _ =
+                        owner.update(cx, |library, cx| library.account_action(action, window, cx));
+                })
+        };
+        let [connect_focus, another_focus, sign_out_focus, cancel_focus] = &self.action_focus;
+        let reveal_action = |button: Button, focus: &FocusHandle| {
+            let scroll = reveal
+                .filter(|(focused, _)| *focused == focus)
+                .map(|(_, scroll)| scroll.clone());
+            reveal_control(button.track_focus(focus), scroll)
         };
         let cancel = library.clone();
-        let message = self
-            .message
-            .clone()
-            .unwrap_or_else(|| self.display.status());
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .pb(px(14.))
-            .mb(px(6.))
-            .border_b_1()
-            .border_color(rgb(palette.border))
+        settings_row()
             .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Codex connection"),
+                settings_line()
+                    .child(settings_details(
+                        "Codex",
+                        subtitle,
+                        Some(Provider::Codex),
+                        Some(settings_connection_pill(status, connected, palette)),
+                        palette,
+                    ))
+                    .child(settings_select(
+                        "settings-codex-connection",
+                        "Codex connection",
+                        &self.selector,
+                        palette,
+                        px(172.),
+                        self.busy,
+                    )),
             )
-            .child(settings_select(
-                "settings-codex-connection",
-                "Codex connection",
-                &self.selector,
-                palette,
-                width,
-                self.busy,
-            ))
-            .when(self.display.mode == CodexMode::Account, |section| {
-                section
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(px(13.))
-                            .line_height(px(20.8))
-                            .text_color(rgb(palette.muted))
-                            .child(message),
-                    )
-                    .when_some(self.percent, |section, percent| {
-                        section.child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(px(6.))
-                                        .rounded_md()
-                                        .bg(rgb(palette.selection))
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(gpui::relative(f32::from(percent) / 100.))
-                                                .rounded_md()
-                                                .bg(rgb(palette.focus)),
-                                        ),
-                                )
-                                .child(div().text_size(px(13.)).child(format!("{percent}%"))),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .mt(px(5.))
-                            .when(self.busy && self.can_cancel, |actions| {
-                                actions.child(
-                                    account_action_button("cancel-codex", "Cancel".into(), palette)
-                                        .on_click(move |_, _, app| {
-                                            let _ = cancel.update(app, |library, cx| {
-                                                if let Some(work) = &library.settings.account.work {
-                                                    work.cancel.store(true, Ordering::Release);
-                                                    library.settings.account.can_cancel = false;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }),
-                                )
-                            })
-                            .when(
-                                !self.busy && (!self.display.installed || !self.display.signed_in),
-                                |actions| {
-                                    actions
-                                        .child(account_button(
-                                            "continue-with-chatgpt",
-                                            if self.display.signed_in {
-                                                "Restore Codex runtime".into()
+            .when(display.mode == CodexMode::Account, |row| {
+                row.child(
+                    settings_feedback(palette)
+                        .when_some(self.percent, |feedback, percent| {
+                            feedback.child(settings_progress(percent, palette))
+                        })
+                        .when_some(self.message.clone(), |feedback, message| {
+                            feedback.child(div().child(message))
+                        })
+                        .when(!self.busy || self.can_cancel, |feedback| {
+                            feedback.child(
+                                settings_controls()
+                                    .w_full()
+                                    .when(self.busy, |actions| {
+                                        actions.child(reveal_action(
+                                            settings_button("cancel-codex", palette)
+                                                .label("Cancel")
+                                                .on_click(move |_, _, app| {
+                                                    let _ = cancel.update(app, |library, cx| {
+                                                        library.settings.account.cancel_setup();
+                                                        library.settings.account.can_cancel = false;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            cancel_focus,
+                                        ))
+                                    })
+                                    .when(
+                                        !self.busy && (!display.installed || !display.signed_in),
+                                        |actions| {
+                                            let label = if !display.installed {
+                                                "Download Codex".into()
                                             } else {
-                                                self.display.remembered.as_ref().map_or_else(
-                                                    || "Sign in with ChatGPT".into(),
+                                                display.remembered.as_ref().map_or_else(
+                                                    || "Continue with ChatGPT".into(),
                                                     |email| format!("Reconnect {email}"),
                                                 )
-                                            },
-                                            AccountAction::SignIn {
-                                                new_registration: false,
-                                            },
-                                        ))
-                                        .when(
-                                            self.display.has_registration
-                                                && !self.display.signed_in,
-                                            |actions| {
-                                                actions.child(account_button(
+                                            };
+                                            actions.child(reveal_action(
+                                                account_button(
+                                                    "continue-with-chatgpt",
+                                                    label,
+                                                    AccountAction::SignIn {
+                                                        new_registration: false,
+                                                    },
+                                                )
+                                                .when(!display.installed && !display.signed_in, |button| {
+                                                    button.tooltip("Download Codex and continue to ChatGPT sign-in")
+                                                }),
+                                                connect_focus,
+                                            ))
+                                            .when(display.has_registration && !display.signed_in, |actions| {
+                                                actions.child(reveal_action(account_button(
                                                     "another-chatgpt-account",
                                                     "Use another account".into(),
                                                     AccountAction::SignIn {
                                                         new_registration: true,
                                                     },
-                                                ))
-                                            },
-                                        )
-                                },
+                                                ), another_focus))
+                                            })
+                                        },
+                                    )
+                                    .when(!self.busy && display.signed_in, |actions| {
+                                        actions.child(reveal_action(account_button(
+                                            "sign-out-chatgpt",
+                                            "Sign out".into(),
+                                            AccountAction::SignOut,
+                                        ), sign_out_focus))
+                                    }),
                             )
-                            .when(!self.busy && self.display.signed_in, |actions| {
-                                actions.child(account_button(
-                                    "sign-out-chatgpt",
-                                    "Sign out".into(),
-                                    AccountAction::SignOut,
-                                ))
-                            }),
-                    )
+                        }),
+                )
             })
-            .into_any_element()
     }
-}
-
-fn account_action_button(id: &'static str, label: String, palette: Palette) -> Button {
-    Button::new(id)
-        .cursor_pointer()
-        .ghost()
-        .with_size(Size::Size(px(33.5)))
-        .h(px(33.5))
-        .px(px(10.))
-        .child(
-            div()
-                .text_size(px(13.))
-                .line_height(px(19.5))
-                .text_color(rgb(palette.text))
-                .child(label),
-        )
 }
 
 impl Library {

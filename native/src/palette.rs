@@ -27,6 +27,8 @@ pub(super) struct Palette {
     pub(super) error_surface: u32,
     pub(super) warning: u32,
     pub(super) warning_surface: u32,
+    pub(super) success: u32,
+    pub(super) success_surface: u32,
 }
 
 pub(super) fn project_tile_height(grid: bool) -> gpui::Pixels {
@@ -83,6 +85,8 @@ impl Palette {
                 error_surface: 0x301214,
                 warning: 0xffb900,
                 warning_surface: 0x312108,
+                success: 0x86dda7,
+                success_surface: 0x163222,
             },
             ThemeMode::Light => Self {
                 canvas: 0xfcfcfc,
@@ -106,6 +110,8 @@ impl Palette {
                 error_surface: 0xfcebec,
                 warning: 0xbb4d00,
                 warning_surface: 0xfcf4e8,
+                success: 0x17683c,
+                success_surface: 0xe4f4ea,
             },
         }
     }

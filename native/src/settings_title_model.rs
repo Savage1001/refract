@@ -1,13 +1,15 @@
-use super::{Library, Palette, settings_action};
+use super::{
+    Library, Palette, settings_button, settings_controls, settings_details, settings_feedback,
+    settings_line, settings_row,
+};
 use crate::conversation_view::{
     models::{ModelMenu, ModelPicker, provider_logo, title_case},
     titles::{self, TitleSettings},
 };
 use gpui::{
-    Bounds, Context, Entity, FocusHandle, FontWeight, Pixels, Task, WeakEntity, Window, canvas,
-    div, prelude::*, px, rgb,
+    Bounds, Context, Entity, FocusHandle, Pixels, Task, WeakEntity, Window, canvas, div,
+    prelude::*, px, rgb,
 };
-use gpui_component::button::Button;
 use refract_native::conversation::Provider;
 use std::{
     cell::Cell,
@@ -165,6 +167,10 @@ impl Controls {
 }
 
 impl Fields {
+    pub(super) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) || self.reset_focus.is_focused(window)
+    }
+
     pub(super) fn contents(
         self,
         owner: WeakEntity<Library>,
@@ -180,113 +186,98 @@ impl Fields {
             .chain(self.effort.as_deref())
             .collect::<Vec<_>>()
             .join(", ");
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+        let max_width = if self.configured { px(230.) } else { px(150.) };
+        let picker_width = (width - px(270.)).clamp(px(94.), max_width);
+        let picker = div()
+            .id("settings-chat-title-model-anchor")
+            .flex_none()
+            .max_w_full()
+            .relative()
             .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Chat title model"),
+                canvas(
+                    move |bounds, window, app| {
+                        if anchor.replace(Some(bounds)) != Some(bounds) {
+                            let owner = position_owner.clone();
+                            window.defer(app, move |_, app| {
+                                if let Ok(Some(menu)) = owner.read_with(app, |library, _| {
+                                    library.settings.title_controls.as_ref()?.menu.clone()
+                                }) {
+                                    app.notify(menu.entity_id());
+                                }
+                            });
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
             )
             .child(
-                div()
-                    .id("settings-chat-title-model-anchor")
-                    .debug_selector(|| "settings-chat-title-model".into())
-                    .relative()
+                settings_button("settings-chat-title-model", palette)
+                    .track_focus(&self.focus)
+                    .w(picker_width)
+                    .max_w_full()
+                    .dropdown_caret(true)
+                    .accessibility_label(accessible_label)
                     .child(
-                        canvas(
-                            move |bounds, window, app| {
-                                if anchor.replace(Some(bounds)) != Some(bounds) {
-                                    let owner = position_owner.clone();
-                                    window.defer(app, move |_, app| {
-                                        if let Ok(Some(menu)) =
-                                            owner.read_with(app, |library, _| {
-                                                library
-                                                    .settings
-                                                    .title_controls
-                                                    .as_ref()?
-                                                    .menu
-                                                    .clone()
-                                            })
-                                        {
-                                            app.notify(menu.entity_id());
-                                        }
-                                    });
-                                }
-                            },
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(
-                        Button::new("settings-chat-title-model")
-                            .cursor_pointer()
-                            .track_focus(&self.focus)
-                            .outline()
-                            .w(width)
-                            .accessibility_label(accessible_label)
-                            .child(
-                                div()
-                                    .flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .min_w(px(0.))
-                                    .text_size(px(12.))
-                                    .children(
-                                        self.provider
-                                            .map(|provider| provider_logo(provider, 16., palette)),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .when(self.configured, |label| {
-                                                label.font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .child(self.label),
-                                    )
-                                    .when_some(self.effort, |row, effort| {
-                                        row.child(
-                                            div()
-                                                .truncate()
-                                                .text_color(rgb(palette.muted))
-                                                .child(effort),
-                                        )
-                                    }),
+                        div()
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap(px(7.))
+                            .min_w(px(0.))
+                            .text_size(px(12.))
+                            .children(
+                                self.provider
+                                    .map(|provider| provider_logo(provider, 16., palette)),
                             )
-                            .on_click(move |_, window, app| {
-                                let _ = owner.update(app, |library, cx| {
-                                    library.open_title_model_menu(window, cx)
-                                });
+                            .child(div().min_w(px(0.)).truncate().child(self.label))
+                            .when_some(self.effort, |row, effort| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(palette.muted))
+                                        .child(effort),
+                                )
+                            }),
+                    )
+                    .on_click(move |_, window, app| {
+                        let _ = owner
+                            .update(app, |library, cx| library.open_title_model_menu(window, cx));
+                    }),
+            );
+        settings_row()
+            .child(
+                settings_line()
+                    .child(settings_details(
+                        "Chat title model",
+                        "Model used to automatically name new chats",
+                        None,
+                        None,
+                        palette,
+                    ))
+                    .child(
+                        settings_controls()
+                            .child(picker)
+                            .when(self.configured, |controls| {
+                                controls.child(
+                                    settings_button("reset-title-model", palette)
+                                        .label("Reset")
+                                        .accessibility_label("Use chat model")
+                                        .tooltip("Use active chat model")
+                                        .track_focus(&self.reset_focus)
+                                        .on_click(move |_, window, app| {
+                                            let _ = reset.update(app, |library, cx| {
+                                                library.save_title_settings(None, cx);
+                                                window.focus(&picker_focus, cx);
+                                            });
+                                        }),
+                                )
                             }),
                     ),
             )
-            .when(self.configured, |view| {
-                view.child(div().flex().child(settings_action(
-                    "reset-title-model",
-                    "Use chat model",
-                    &self.reset_focus,
-                    palette,
-                    false,
-                    true,
-                    move |window, app| {
-                        let _ = reset.update(app, |library, cx| {
-                            library.save_title_settings(None, cx);
-                            window.focus(&picker_focus, cx);
-                        });
-                    },
-                )))
-            })
             .when_some(self.message, |view, message| {
-                view.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.muted))
-                        .child(message),
-                )
+                view.child(settings_feedback(palette).child(div().child(message)))
             })
     }
 }
