@@ -79,9 +79,30 @@ pub(super) struct CardPosition {
 }
 
 impl CardPosition {
-    fn offset(self, now: Instant) -> Pixels {
+    pub(super) fn offset(self, now: Instant) -> Pixels {
         let progress = super::workspace_motion::layout_progress(self.start, now).unwrap_or(1.);
         (self.from - self.target) * (1. - progress)
+    }
+
+    pub(super) fn retarget(
+        previous: Option<Self>,
+        target: Pixels,
+        now: Instant,
+        animate: bool,
+    ) -> Self {
+        match previous {
+            Some(previous) if animate && previous.target == target => previous,
+            Some(previous) if animate => Self {
+                target,
+                from: previous.target + previous.offset(now),
+                start: now,
+            },
+            _ => Self {
+                target,
+                from: target,
+                start: now,
+            },
+        }
     }
 }
 
@@ -132,20 +153,7 @@ impl gpui::Element for SlidingCard {
             });
             return;
         }
-        let previous = self.position.get();
-        let position = match previous {
-            Some(previous) if self.animate && previous.target == target => previous,
-            Some(previous) if self.animate => CardPosition {
-                target,
-                from: previous.target + previous.offset(now),
-                start: now,
-            },
-            _ => CardPosition {
-                target,
-                from: target,
-                start: now,
-            },
-        };
+        let position = CardPosition::retarget(self.position.get(), target, now, self.animate);
         self.position.set(Some(position));
         let offset = position.offset(now);
         if offset != px(0.) {
