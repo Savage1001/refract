@@ -561,9 +561,6 @@ jobs:
             xdotool mousemove --window "$client" "$1" "$2" click 1
             xdotool mousemove --sync 0 0
           }
-          click_workspace() {
-            click "$1" "$((tab_strip_height + $2))"
-          }
           require_redraw() {
             local before=$1 after=$2 metric status=0
             metric=$(compare -metric AE "$output/$theme-$before.png" "$output/$theme-$after.png" null: 2>&1) || status=$?
@@ -609,14 +606,14 @@ jobs:
             sleep 0.25
           done
           capture workspace 1440 900
-          click_workspace 171 143 # Add to project
+          click 171 "$((tab_strip_height + 143))" # Add to project
           sleep 0.4
           capture add-to-project 1440 900
           require_redraw workspace add-to-project
           xdotool key Escape
           sleep 0.4
           if [[ $theme == dark ]]; then
-            luminance=$(convert "$output/$theme-workspace.png" -crop "80x40+445+$((tab_strip_height + 440))" -colorspace Gray -format '%[fx:mean]' info:)
+            luminance=$(convert "$output/$theme-workspace.png" -crop "80x40+445+440" -colorspace Gray -format '%[fx:mean]' info:)
             if ! awk -v luminance="$luminance" 'BEGIN { exit !(luminance < 0.12) }'; then
               echo 'The source editor did not use the dark theme' >&2
               exit 1
@@ -626,17 +623,17 @@ jobs:
             echo 'The native workspace did not load the shared screenshot PDF' >&2
             exit 1
           fi
-          click_workspace 1190 71 # Zoom in
+          click 1190 71 # Zoom in
           pdf_scrollbar='#d4d4d8'
           if [[ $theme == dark ]]; then pdf_scrollbar='#1e1e1e'; fi
           for attempt in {1..24}; do
             capture workspace-zoomed-pdf 1440 900
             zoomed="$output/$theme-workspace-zoomed-pdf.png"
-            vertical=$(convert "$zoomed" -crop "12x650+1428+$((tab_strip_height + 130))" +repage -alpha off \
+            vertical=$(convert "$zoomed" -crop "12x650+1428+130" +repage -alpha off \
               -fill black +opaque "$pdf_scrollbar" -fill white -opaque "$pdf_scrollbar" -format '%[fx:round(mean*w*h)]' info:)
             horizontal=$(convert "$zoomed" -crop '550x12+846+888' +repage -alpha off \
               -fill black +opaque "$pdf_scrollbar" -fill white -opaque "$pdf_scrollbar" -format '%[fx:round(mean*w*h)]' info:)
-            page_ink=$(convert "$zoomed" -crop "300x158+860+$((tab_strip_height + 115))" +repage \
+            page_ink=$(convert "$zoomed" -crop "300x158+860+115" +repage \
               -colorspace Gray -threshold 50% -negate -format '%[fx:round(mean*w*h)]' info:)
             if (( vertical >= 250 && horizontal >= 250 && page_ink >= 120 && page_ink <= 6000 )); then break; fi
             sleep 0.2
@@ -647,7 +644,7 @@ jobs:
           fi
           pdf_gutter='#f4f4f5'
           if [[ $theme == dark ]]; then pdf_gutter='#1a1b1b'; fi
-          for gutter in "2x50+1430+$((tab_strip_height + 300))" '50x2+1120+890'; do
+          for gutter in "2x50+1430+300" '50x2+1120+890'; do
             gutter_pixels=$(convert "$zoomed" -crop "$gutter" +repage -alpha off \
               -fill black +opaque "$pdf_gutter" -fill white -opaque "$pdf_gutter" -format '%[fx:round(mean*w*h)]' info:)
             if (( gutter_pixels < 90 )); then
@@ -655,9 +652,9 @@ jobs:
               exit 1
             fi
           done
-          click_workspace 1300 71 # Fit width after zooming in
-          click_workspace 1382 21
-          click_workspace 1044 67
+          click 1300 71 # Fit width after zooming in
+          click 1173 21 # Tools in the tab strip
+          click 1044 67
           comment_button='#1b4ed8'
           comment_link="$comment_button"
           if [[ $theme == dark ]]; then
@@ -667,9 +664,9 @@ jobs:
           for attempt in {1..24}; do
             capture workspace-comments 1440 900
             comments="$output/$theme-workspace-comments.png"
-            submit=$(convert "$comments" -crop "120x58+851+$((tab_strip_height + 293))" +repage -alpha off \
+            submit=$(convert "$comments" -crop "120x58+851+293" +repage -alpha off \
               -fill black +opaque "$comment_button" -fill white -opaque "$comment_button" -format '%[fx:round(mean*w*h)]' info:)
-            reference=$(convert "$comments" -crop "200x44+871+$((tab_strip_height + 396))" +repage -alpha off \
+            reference=$(convert "$comments" -crop "200x44+871+396" +repage -alpha off \
               -fill black +opaque "$comment_link" -fill white -opaque "$comment_link" -format '%[fx:round(mean*w*h)]' info:)
             if (( submit >= 1800 && reference >= 15 )); then break; fi
             sleep 0.2
@@ -678,18 +675,18 @@ jobs:
             echo "The $theme Comments panel did not paint its submit control and reference ($submit and $reference pixels)" >&2
             exit 1
           fi
-          click_workspace 890 67
+          click 890 67
           capture workspace-project-info 1440 900
           require_redraw workspace-comments workspace-project-info
-          click_workspace 967 67
+          click 967 67
           version_button_border='#d4d4d8'
           if [[ $theme == dark ]]; then version_button_border='#1e1e1e'; fi
           for attempt in {1..24}; do
             capture workspace-versions 1440 900
             versions="$output/$theme-workspace-versions.png"
-            first=$(convert "$versions" -crop "220x66+1186+$((tab_strip_height + 166))" +repage -alpha off \
+            first=$(convert "$versions" -crop "220x66+1186+166" +repage -alpha off \
               -fill black +opaque "$version_button_border" -fill white -opaque "$version_button_border" -format '%[fx:round(mean*w*h)]' info:)
-            second=$(convert "$versions" -crop "220x66+1186+$((tab_strip_height + 279))" +repage -alpha off \
+            second=$(convert "$versions" -crop "220x66+1186+279" +repage -alpha off \
               -fill black +opaque "$version_button_border" -fill white -opaque "$version_button_border" -format '%[fx:round(mean*w*h)]' info:)
             if (( first >= 120 && second >= 120 )); then break; fi
             sleep 0.2
@@ -699,7 +696,7 @@ jobs:
             exit 1
           fi
           require_redraw workspace-project-info workspace-versions
-          click_workspace 1350 322
+          click 1350 322
           restore_accent='#1b4ed8'
           if [[ $theme == dark ]]; then restore_accent='#346bf1'; fi
           for attempt in {1..24}; do
@@ -716,13 +713,13 @@ jobs:
           fi
           require_redraw workspace-versions workspace-version-restore
           xdotool key --clearmodifiers Escape
-          click_workspace 1115 67
+          click 1115 67
           capture workspace-logs 1440 900
           require_redraw workspace-versions workspace-logs
-          click_workspace 917 214
+          click 917 214
           capture workspace-logs-expanded 1440 900
           require_redraw workspace-logs workspace-logs-expanded
-          click_workspace 1382 21
+          click 1173 21 # Tools in the tab strip
           timeout 10s xdotool windowsize --sync "$client" 900 650
           capture workspace-compact 900 650
 
