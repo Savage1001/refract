@@ -7,8 +7,8 @@ use crate::{
     vertically_lifted_card::CardPosition,
 };
 use gpui::{
-    AnyWindowHandle, App, Context, Entity, FocusHandle, KeyBinding, ScrollHandle, Subscription,
-    Task, WeakEntity, Window, actions, div, prelude::*, rgba,
+    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable as _, KeyBinding, ScrollHandle,
+    Subscription, Task, WeakEntity, Window, actions, div, prelude::*, rgba,
 };
 use gpui_component::{WindowExt as _, notification::Notification};
 use refract_native::assistant_preferences::{AssistantConnection, AssistantPreferences};
@@ -142,11 +142,16 @@ pub(super) struct ProjectTab {
 /// closed tabs can be reopened in order. Only projects that survived
 /// tab removal as library projects are recorded: discarded drafts are
 /// gone for good, while an edited draft promoted on close reopens as
-/// the ordinary project it became.
+/// the ordinary project it became. The library's current copy of the
+/// project is looked up by id on reopen, so only the id (and the
+/// original position) need to be kept here.
 struct ClosedProjectTab {
-    project: Project,
+    id: String,
     index: usize,
 }
+
+/// Bound on the reopen stack; the oldest closures are forgotten first.
+const MAX_CLOSED_TABS: usize = 32;
 
 struct WindowExit {
     navigation: Navigation,
@@ -448,6 +453,7 @@ impl ProjectTabs {
 
     pub(super) fn can_create_project_tab(&self, cx: &App) -> bool {
         self.can_switch()
+            && self.tab_search.is_none()
             && self.creation.is_none()
             && matches!(&self.home.read(cx).projects, Some(Ok(_)))
     }
@@ -529,7 +535,11 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.projects.is_empty() || !self.can_switch() || window.has_active_dialog(cx) {
+        if self.projects.is_empty()
+            || !self.can_switch()
+            || self.tab_search.is_some()
+            || window.has_active_dialog(cx)
+        {
             return;
         }
         let last = self.projects.len() - 1;
@@ -560,7 +570,8 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_switch() || window.has_active_dialog(cx) {
+        self.cancel_tab_drag(window, cx);
+        if !self.can_switch() || self.tab_search.is_some() || window.has_active_dialog(cx) {
             return;
         }
         let Some(tab) = self.projects.get(index) else {
@@ -589,7 +600,8 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_switch() || window.has_active_dialog(cx) {
+        self.cancel_tab_drag(window, cx);
+        if !self.can_switch() || self.tab_search.is_some() || window.has_active_dialog(cx) {
             return;
         }
         let Some(index) = self.active_index() else {
@@ -620,14 +632,15 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_switch() || window.has_active_dialog(cx) {
+        self.cancel_tab_drag(window, cx);
+        if !self.can_switch() || self.tab_search.is_some() || window.has_active_dialog(cx) {
             return;
         }
         loop {
             let Some((id, index)) = self
                 .closed_tabs
                 .back()
-                .map(|closed| (closed.project.id.clone(), closed.index))
+                .map(|closed| (closed.id.clone(), closed.index))
             else {
                 return;
             };
@@ -690,7 +703,15 @@ impl ProjectTabs {
         } else {
             &self.home_focus
         };
-        window.focus(focus, cx);
+        // While the search picker is open, switching tabs (for
+        // example, the next tab becoming active when the picker
+        // closes the active one) must not steal focus from its input.
+        if let Some(search) = &self.tab_search {
+            let input_focus = search.query.read(cx).focus_handle(cx);
+            window.focus(&input_focus, cx);
+        } else {
+            window.focus(focus, cx);
+        }
         if changed {
             self.active_view().update(cx, |view, cx| {
                 view.keyboard_focus = keyboard_focus;
@@ -714,7 +735,7 @@ impl ProjectTabs {
         self.attach_project(project, false, reveal, window, cx);
     }
 
-    fn attach_project(
+    pub(super) fn attach_project(
         &mut self,
         project: Project,
         is_draft: bool,
@@ -770,7 +791,7 @@ impl ProjectTabs {
             drag_shift: Cell::default(),
             view: view.clone(),
             is_draft,
-<        };
+        };
         let pending = self.pending_layouts.remove(&id);
         match insert_at {
             Some(index) => self.projects.insert(index.min(self.projects.len()), tab),
@@ -905,11 +926,11 @@ impl ProjectTabs {
             view.warm_pool.shutdown();
             view.release_project(window, cx)
         });
-        let mut closed_project = None;
+        let mut closed_id = None;
         if !tab.is_draft
             && let Some(project) = project
         {
-            closed_project = Some(project.clone());
+            closed_id = Some(tab.id.clone());
             self.update_project(project, cx);
         }
         self.home.update(cx, |home, cx| {
@@ -934,9 +955,11 @@ impl ProjectTabs {
         } else if had_focus {
             self.set_active(self.active.clone(), window, cx);
         }
-        if let Some(project) = closed_project {
-            self.closed_tabs
-                .push_back(ClosedProjectTab { project, index });
+        if let Some(id) = closed_id {
+            self.closed_tabs.push_back(ClosedProjectTab { id, index });
+            while self.closed_tabs.len() > MAX_CLOSED_TABS {
+                self.closed_tabs.pop_front();
+            }
         }
         self.persist_startup_tabs(cx);
     }
@@ -1104,11 +1127,14 @@ impl ProjectTabs {
 impl Render for ProjectTabs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.scroll_tab_drag(window, cx);
-        // The search picker yields to window exit and Settings. A tab
-        // closing from the picker's own row button also marks input as
-        // blocked while it finishes, but must not dismiss the picker.
+        // The search picker yields to window exit, Settings, and any
+        // dialog (such as a close confirmation). A tab closing from
+        // the picker's own row button also marks input as blocked
+        // while it finishes, but must not dismiss the picker.
         if self.tab_search.is_some()
-            && (self.exit.is_some() || self.home.read(cx).settings.dialog_open())
+            && (self.exit.is_some()
+                || self.home.read(cx).settings.dialog_open()
+                || window.has_active_dialog(cx))
         {
             self.tab_search = None;
         }
@@ -1148,6 +1174,9 @@ impl Render for ProjectTabs {
                 tabs.create_project_tab(window, cx);
             }))
             .on_action(cx.listener(|tabs, _: &CloseActiveProjectTab, window, cx| {
+                if tabs.tab_search.is_some() {
+                    return;
+                }
                 if let Some(id) = tabs.active.clone() {
                     tabs.close_project(&id, window, cx);
                 }

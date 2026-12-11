@@ -955,6 +955,18 @@ fn search_shortcut() -> &'static str {
     }
 }
 
+fn assert_search_picker_blocks_tabs(
+    cx: &mut VisualTestContext,
+    tabs: &Entity<ProjectTabs>,
+    order: &[String],
+    active: &str,
+) {
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    assert_eq!(project_order(cx, tabs), order);
+    active_view(cx, tabs, active);
+}
+
 #[gpui::test]
 fn search_picker_opens_from_strip_and_shortcut_listing_only_open_tabs(cx: &mut TestAppContext) {
     #[cfg(windows)]
@@ -1215,6 +1227,155 @@ fn search_picker_rows_close_tabs_backdrop_dismisses_and_thumbnails_fall_back(
     assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
     assert_eq!(project_order(cx, &tabs), vec![beta.clone(), alpha.clone()]);
     active_view(cx, &tabs, &alpha);
+}
+
+#[gpui::test]
+fn search_picker_closing_the_active_tab_keeps_input_focus_and_keys_working(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, tabs, cx, projects) =
+        mount_with_open_projects(cx, &["Alpha", "Beta", "Gamma"], 2);
+    let alpha = projects[0].id.clone();
+
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    // Navigation works before the close (selection starts on Beta).
+    cx.simulate_keystrokes("down");
+    cx.update(|_, app| {
+        assert_eq!(tabs.read(app).tab_search.as_ref().unwrap().selected, 0);
+    });
+    cx.simulate_keystrokes("up");
+    cx.update(|_, app| {
+        assert_eq!(tabs.read(app).tab_search.as_ref().unwrap().selected, 1);
+    });
+
+    // Close the active tab (Beta, flat row 1) from inside the picker.
+    let close = cx
+        .debug_bounds("project-tab-search-close-1")
+        .expect("Beta row close button");
+    cx.simulate_click(close.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    assert_eq!(project_order(cx, &tabs), vec![alpha.clone()]);
+    active_view(cx, &tabs, &alpha);
+    // Focus stayed in the picker input instead of moving to Alpha's
+    // tab handle when the active tab switched underneath.
+    cx.update(|window, app| {
+        let search = tabs.read(app).tab_search.as_ref().unwrap();
+        assert!(search.query.read(app).focus_handle(app).is_focused(window));
+    });
+
+    // Navigation, typing, and Enter still work with the one row left.
+    cx.simulate_keystrokes("down");
+    cx.update(|_, app| {
+        assert_eq!(tabs.read(app).tab_search.as_ref().unwrap().selected, 0);
+    });
+    cx.simulate_input("Alp");
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    active_view(cx, &tabs, &alpha);
+
+    // Escape still dismisses a freshly opened picker.
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    active_view(cx, &tabs, &alpha);
+}
+
+#[gpui::test]
+fn search_picker_blocks_tab_actions_behind_the_overlay(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, tabs, cx, projects) =
+        mount_with_open_projects(cx, &["Alpha", "Beta", "Gamma"], 3);
+    let alpha = projects[0].id.clone();
+    let beta = projects[1].id.clone();
+    let gamma = projects[2].id.clone();
+    let order_ab = vec![alpha.clone(), beta.clone()];
+
+    let (new_tab, close_tab, reopen_tab, jump_first) = if cfg!(target_os = "macos") {
+        ("cmd-t", "cmd-w", "cmd-shift-t", "cmd-1")
+    } else {
+        ("ctrl-t", "ctrl-w", "ctrl-shift-t", "ctrl-1")
+    };
+
+    // Close Gamma for real so the reopen stack has an entry to tempt.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert_eq!(project_order(cx, &tabs), order_ab);
+    active_view(cx, &tabs, &beta);
+
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert_search_picker_blocks_tabs(cx, &tabs, &order_ab, &beta);
+
+    cx.simulate_keystrokes(new_tab);
+    cx.run_until_parked();
+    assert_search_picker_blocks_tabs(cx, &tabs, &order_ab, &beta);
+
+    cx.simulate_keystrokes(jump_first);
+    assert_search_picker_blocks_tabs(cx, &tabs, &order_ab, &beta);
+
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_search_picker_blocks_tabs(cx, &tabs, &order_ab, &beta);
+
+    cx.simulate_keystrokes("ctrl-shift-pagedown");
+    assert_search_picker_blocks_tabs(cx, &tabs, &order_ab, &beta);
+    cx.simulate_keystrokes("ctrl-shift-pageup");
+    assert_search_picker_blocks_tabs(cx, &tabs, &order_ab, &beta);
+
+    cx.simulate_keystrokes(reopen_tab);
+    cx.run_until_parked();
+    assert_search_picker_blocks_tabs(cx, &tabs, &order_ab, &beta);
+
+    // With the picker dismissed, the same reopen shortcut works again.
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    cx.simulate_keystrokes(reopen_tab);
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![alpha.clone(), beta.clone(), gamma.clone()]
+    );
+    active_view(cx, &tabs, &gamma);
+}
+
+#[gpui::test]
+fn search_picker_is_ignored_while_a_dialog_is_open(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, FIRST_ROW);
+    active_view(cx, &tabs, FIRST);
+    click(cx, "project-tabs-home");
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.rename_open_project(FIRST.into(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| assert!(window.has_active_dialog(app)));
+
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    cx.update(|_, app| assert!(tabs.read(app).tab_search.is_none()));
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
 }
 
 #[gpui::test]

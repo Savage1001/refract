@@ -9,7 +9,7 @@ use gpui::{
     Window, div, img, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
-    Theme, ThemeMode,
+    Theme, ThemeMode, WindowExt as _,
     input::{Input, InputEvent, InputState},
     scroll::ScrollbarAxis,
 };
@@ -239,6 +239,7 @@ impl ProjectTabs {
             || self.blocks_active_input()
             || !self.can_switch()
             || self.home.read(cx).settings.dialog_open()
+            || window.has_active_dialog(cx)
         {
             return;
         }
@@ -301,6 +302,12 @@ impl ProjectTabs {
         if composing {
             return false;
         }
+        // Only plain (unmodified) navigation/confirm/dismiss keys are
+        // the picker's; modified shortcuts pass through untouched.
+        let modifiers = &keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
+            return false;
+        }
         match keystroke.key.as_str() {
             "escape" => {
                 self.close_project_search(window, cx);
@@ -359,9 +366,16 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Confirming a row dismisses the picker without restoring
+        // the pre-picker focus first: activation below moves focus
+        // straight to the selected tab, with no churn in between.
+        self.active_view().update(cx, |view, cx| {
+            view.keyboard_focus = !pointer;
+            cx.notify();
+        });
         match row {
             ProjectSearchRow::Open { id, .. } => {
-                self.close_project_search(window, cx);
+                self.tab_search = None;
                 if pointer {
                     self.activate_from_pointer(Some(id), window, cx);
                 } else {
@@ -373,12 +387,9 @@ impl ProjectTabs {
                     Some(Ok(projects)) => projects.iter().find(|project| project.id == id).cloned(),
                     _ => None,
                 };
-                self.close_project_search(window, cx);
+                self.tab_search = None;
                 if let Some(project) = project {
-                    // open_project only reveals from Home; the picker
-                    // promises a switch, so activate explicitly.
-                    self.open_project(project, window, cx);
-                    self.activate(Some(id), window, cx);
+                    self.attach_project(project, false, true, window, cx);
                 }
             }
         }
@@ -618,7 +629,7 @@ pub(super) fn project_tab_search_overlay(
                 .py(px(24.))
                 .text_size(px(12.5))
                 .text_color(rgb(palette.muted))
-                .child(format!("No projects matching \"{query}\""))
+                .child(format!("No projects matching \"{}\"", query.trim()))
                 .into_any_element(),
         );
     } else if !searching && rows.is_empty() {
@@ -689,6 +700,7 @@ pub(super) fn project_tab_search_overlay(
     let dialog = div()
         .id("project-tab-search-dialog")
         .debug_selector(|| "project-tab-search-dialog".into())
+        .role(gpui::Role::Dialog)
         .track_focus(&search.focus)
         .w(width)
         .flex()
@@ -812,6 +824,20 @@ pub(super) fn project_tab_search_overlay(
                 MouseButton::Left,
                 cx.listener(|tabs, _event: &MouseDownEvent, window, cx| {
                     tabs.close_project_search(window, cx);
+                }),
+            )
+            // Non-left presses must not leak through the scrim to the
+            // tab strip or workspace underneath.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_tabs, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|_tabs, _event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
                 }),
             )
             .child(div().flex().justify_center().w_full().pt(top).child(dialog))
