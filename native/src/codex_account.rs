@@ -127,28 +127,9 @@ impl CodexAccount {
         })
     }
 
-    pub fn select(
-        &self,
-        mode: CodexMode,
-        cancel: &AtomicBool,
-        progress: impl FnMut(RuntimeProgress),
-    ) -> io::Result<()> {
+    pub fn select(&self, mode: CodexMode) -> io::Result<()> {
         let _operation = self.setup_operation()?;
-        mode.save(&self.profile)?;
-        if mode == CodexMode::Account {
-            managed_codex::install(&self.directory, cancel, progress)?;
-        }
-        Ok(())
-    }
-
-    pub fn install(
-        &self,
-        cancel: &AtomicBool,
-        progress: impl FnMut(RuntimeProgress),
-    ) -> io::Result<()> {
-        let _operation = self.setup_operation()?;
-        managed_codex::install(&self.directory, cancel, progress)?;
-        Ok(())
+        mode.save(&self.profile)
     }
 
     pub fn sign_in(
@@ -156,11 +137,17 @@ impl CodexAccount {
         new_registration: bool,
         open_browser: impl FnOnce(&str) -> io::Result<()>,
         cancel: &AtomicBool,
+        progress: impl FnMut(RuntimeProgress),
     ) -> io::Result<()> {
         let _operation = self.setup_operation()?;
-        if self.mode() != CodexMode::Account || managed_codex::executable(&self.directory).is_none()
-        {
-            return Err(io::Error::other("Install the Codex runtime first."));
+        if self.mode() != CodexMode::Account {
+            return Err(io::Error::other(
+                "Select ChatGPT account in Refract Settings first.",
+            ));
+        }
+        let runtime_missing = managed_codex::executable(&self.directory).is_none();
+        if runtime_missing {
+            managed_codex::install(&self.directory, cancel, progress)?;
         }
         let mut data = match AccountData::load(&self.profile)? {
             Some(data) => data,
@@ -175,6 +162,9 @@ impl CodexAccount {
             }
         };
         if data.session.is_some() {
+            if runtime_missing && !new_registration {
+                return Ok(());
+            }
             return Err(io::Error::other(
                 "Sign out before connecting another account.",
             ));
@@ -213,7 +203,7 @@ impl CodexAccount {
         let executable = managed_codex::executable(&self.directory).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "Download the Codex runtime in Refract Settings.",
+                "Set up the Codex runtime under Codex connection in Refract Settings.",
             )
         })?;
         let mut data = AccountData::load(&self.profile)
@@ -321,6 +311,33 @@ fn auth_error(error: oauth::Error) -> io::Error {
 mod tests {
     use super::warm_discriminator_for;
     use std::path::Path;
+
+    #[test]
+    #[cfg(all(
+        feature = "codex-account",
+        any(windows, target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn cancelled_sign_in_stops_runtime_setup_before_opening_the_browser() {
+        use super::{CodexAccount, CodexMode};
+        use std::{io, sync::atomic::AtomicBool};
+
+        let profile = tempfile::tempdir().unwrap();
+        let account = CodexAccount::new(profile.path().to_path_buf());
+        account.select(CodexMode::Account).unwrap();
+        assert!(!account.status().unwrap().installed);
+
+        let error = account
+            .sign_in(
+                false,
+                |_| panic!("cancelled setup opened the browser"),
+                &AtomicBool::new(true),
+                |_| panic!("cancelled setup started downloading"),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!account.status().unwrap().signed_in);
+    }
 
     #[test]
     fn warm_discriminator_rotates_with_the_access_token_without_leaking_it() {
