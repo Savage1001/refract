@@ -492,20 +492,16 @@ impl Library {
     pub(super) fn account_action(
         &mut self,
         action: AccountAction,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preparing_exit() {
+        if self.preparing_exit() || self.settings.account.work.is_some() {
             return;
         }
-        // A warm Codex process is bound to the connection mode and account
-        // identity it was spawned with; changing either (or signing out)
-        // tears it down now instead of at the next turn or idle expiry.
+        // Warm Codex sessions retain the connection that started them.
         self.invalidate_warm_process();
+        self.invalidate_open_tabs_warm_processes(window, cx);
         let account = &mut self.settings.account;
-        if account.work.is_some() {
-            return;
-        }
         account.refresh = None;
         if let AccountAction::Select(mode) = action {
             account.display.mode = mode;
@@ -567,6 +563,7 @@ impl Library {
                         account.apply_status(status, window, cx);
                         if !library.preparing_exit() {
                             library.refresh_account_models(window, cx);
+                            library.refresh_open_tabs_account_models(window, cx);
                         }
                         library.resume_navigation(window, cx);
                         cx.notify();

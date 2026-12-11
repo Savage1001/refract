@@ -752,12 +752,63 @@ fn preferred_effort(efforts: &[String], default: Option<&str>) -> Option<String>
 
 impl Library {
     pub(crate) fn refresh_account_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(selection) = &self.selection {
-            selection
-                .conversation
-                .update(cx, |pane, _| pane.models.remove(&Provider::Codex));
-            self.prepare_model_picker(window, cx);
-        }
+        // A warm Codex process is bound to the mode and account identity
+        // it was spawned with, and this pane's provider list and Codex
+        // model picker were built from the previous ones: drop all three
+        // now, then reload the providers for the connection now on disk.
+        self.invalidate_warm_process();
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let pane_entity = selection.conversation.clone();
+        let sequence = self.project_open_sequence;
+        let generation = pane_entity.update(cx, |pane, cx| {
+            pane.providers_generation = pane.providers_generation.wrapping_add(1);
+            let generation = pane.providers_generation;
+            pane.providers_loaded = false;
+            pane.providers
+                .retain(|provider| provider.kind() != Provider::Codex);
+            pane.models.remove(&Provider::Codex);
+            cx.notify();
+            generation
+        });
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let account = self.settings.account.service();
+        let profile = self.profile.dir().to_path_buf();
+        let load = cx.background_executor().spawn(async move {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            let providers = super::installed_providers(&profile, account);
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            let providers = super::installed_providers(&profile);
+            providers
+        });
+        cx.spawn_in(window, async move |library, cx| {
+            let providers = load.await;
+            let _ = library.update_in(cx, |library, window, cx| {
+                if library.project_open_sequence != sequence {
+                    return;
+                }
+                let applied = pane_entity.update(cx, |pane, cx| {
+                    if pane.providers_generation != generation {
+                        return false;
+                    }
+                    pane.providers = providers;
+                    pane.providers_loaded = true;
+                    pane.models.remove(&Provider::Codex);
+                    cx.notify();
+                    true
+                });
+                if applied {
+                    library.invalidate_warm_process();
+                    if cfg!(not(all(test, feature = "ui-tests"))) {
+                        library.prepare_model_picker(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn prepare_model_picker(&mut self, _: &mut Window, cx: &mut Context<Self>) {

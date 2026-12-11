@@ -95,6 +95,9 @@ pub(super) struct ConversationPane {
     composer: Option<Composer>,
     providers: Vec<InstalledProvider>,
     providers_loaded: bool,
+    /// Bumped by every account-driven provider refresh, so a slower
+    /// earlier reload cannot overwrite a newer one.
+    providers_generation: u64,
     provider: Option<Provider>,
     model_menu: Option<Entity<models::ModelMenu>>,
     model_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -159,6 +162,7 @@ impl Default for ConversationPane {
             composer: Default::default(),
             providers: Default::default(),
             providers_loaded: Default::default(),
+            providers_generation: Default::default(),
             provider: Default::default(),
             model_menu: Default::default(),
             model_anchor: Default::default(),
@@ -931,7 +935,9 @@ impl Library {
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         pane_entity.update(cx, |pane, _| pane.error = None);
-        let needs_providers = !pane_entity.read(cx).providers_loaded;
+        let pane = pane_entity.read(cx);
+        let needs_providers = !pane.providers_loaded;
+        let providers_generation = pane.providers_generation;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let account = self.settings.account.service();
         let profile = self.profile.clone();
@@ -960,7 +966,9 @@ impl Library {
                     let pane_entity = selection.conversation.clone();
                     let (opened, provider_changed) = pane_entity.update(cx, |pane, cx| {
                         pane.load_task = None;
-                        if let Some(providers) = providers {
+                        if let Some(providers) = providers
+                            && pane.providers_generation == providers_generation
+                        {
                             pane.providers = providers;
                             pane.providers_loaded = true;
                         }
@@ -2944,6 +2952,97 @@ mod tests {
             });
             assert_eq!(std::fs::read(&history_path).unwrap(), contents);
         }
+    }
+
+    #[gpui::test]
+    fn home_codex_mode_change_refreshes_open_tab_providers(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        // Seed the open tab with the stale account-bound provider a turn
+        // would have used before the settings change.
+        let tab_view = cx.update(|_, app| tabs.read(app).active_view().clone());
+        let (pane_id, generation) = cx.update(|_, app| {
+            tab_view.update(app, |view, cx| {
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                let codex = InstalledProvider::CodexAccount(view.settings.account.service());
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                let codex = InstalledProvider::CodexAccount;
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                let pane_id = pane_entity.entity_id();
+                let generation = pane_entity.update(cx, |pane, _| {
+                    pane.providers = vec![codex];
+                    pane.providers_loaded = true;
+                    pane.provider = Some(Provider::Codex);
+                    pane.providers_generation
+                });
+                (pane_id, generation)
+            })
+        });
+
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.activate(None, window, cx));
+        });
+        let home = cx.update(|_, app| tabs.read(app).home.clone());
+        cx.update(|window, app| {
+            home.update(app, |view, cx| {
+                view.account_action(
+                    crate::account_settings_view::AccountAction::Select(
+                        refract_native::codex_connection::CodexMode::Cli,
+                    ),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            refract_native::codex_connection::CodexMode::load(profile.path()),
+            refract_native::codex_connection::CodexMode::Cli
+        );
+
+        cx.update(|_, app| {
+            tab_view.update(app, |view, cx| {
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                // The retained pane (not a recreated one) carries the
+                // refreshed providers, so normal tab switching still
+                // keeps the tab's work.
+                assert_eq!(pane_entity.entity_id(), pane_id);
+                let pane = pane_entity.read(cx);
+                assert!(pane.providers_loaded);
+                assert!(pane.providers_generation > generation);
+                assert!(
+                    pane.providers
+                        .iter()
+                        .all(|provider| provider.mode()
+                            != refract_native::assistant_preferences::AssistantConnection::CodexAccount)
+                );
+                assert!(
+                    pane.selected_provider()
+                        .is_none_or(|provider| provider.mode()
+                            != refract_native::assistant_preferences::AssistantConnection::CodexAccount)
+                );
+            });
+        });
     }
 
     #[gpui::test]

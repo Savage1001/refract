@@ -131,6 +131,44 @@ impl ProjectTabs {
         });
     }
 
+    /// Tear down every open tab's warm provider process except the tab
+    /// that dispatched the account change (it already tore its own down).
+    /// Normal tab switching still retains each tab's warm process; only
+    /// an account change, which rebinds the connection every tab would
+    /// spawn with, discards them.
+    pub(super) fn invalidate_open_tabs_warm_processes(
+        &mut self,
+        except: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in &self.projects {
+            if except == Some(tab.id.as_str()) {
+                continue;
+            }
+            tab.view
+                .update(cx, |view, _| view.invalidate_warm_process());
+        }
+    }
+
+    /// Reload the provider list and Codex catalog of every open tab
+    /// except the one that dispatched the account change (it refreshes
+    /// itself). Each tab keeps its pane, history, and drafts; only the
+    /// connection-bound options are rebuilt.
+    pub(super) fn refresh_open_tabs_account_models(
+        &mut self,
+        except: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in &self.projects {
+            if except == Some(tab.id.as_str()) {
+                continue;
+            }
+            let view = tab.view.clone();
+            view.update(cx, |view, cx| view.refresh_account_models(window, cx));
+        }
+    }
+
     pub(super) fn can_switch(&self) -> bool {
         self.closing.is_none() && self.exit.is_none()
     }
@@ -596,6 +634,37 @@ impl Render for ProjectTabs {
 impl Library {
     pub(super) fn is_active_tab(&self) -> bool {
         self.tab.as_ref().is_none_or(|tab| tab.active)
+    }
+
+    /// Propagate an account change to the other open tabs: Home Settings
+    /// is the only place the connection can change, but every project
+    /// tab owns its provider list and warm pool, so without this the
+    /// tabs would keep sending turns through the previous mode. Deferred
+    /// through the tab binding because this Library is mid-update.
+    pub(super) fn invalidate_open_tabs_warm_processes(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = &self.tab {
+            let except = tab.project_id.clone();
+            tab.defer(window, cx, move |tabs, _, cx| {
+                tabs.invalidate_open_tabs_warm_processes(except.as_deref(), cx)
+            });
+        }
+    }
+
+    pub(super) fn refresh_open_tabs_account_models(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = &self.tab {
+            let except = tab.project_id.clone();
+            tab.defer(window, cx, move |tabs, window, cx| {
+                tabs.refresh_open_tabs_account_models(except.as_deref(), window, cx)
+            });
+        }
     }
 
     fn set_tab_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
