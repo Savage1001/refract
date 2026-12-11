@@ -18,8 +18,6 @@ impl Library {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
-        #[cfg(windows)]
-        let window_chrome_here = self.tab.is_none() && !window.is_fullscreen();
         let collapsed = self.workspace_layout.sidebar_collapsed;
         let sidebar = self.workspace_layout.sidebar_width(width);
         let slide = selection.sidebar_slide.get().and_then(|slide| {
@@ -67,8 +65,7 @@ impl Library {
         let left = visible.editor || visible.agent;
         let split = left && (visible.preview || selection.tool.is_some());
         let content_width = (width - sidebar_edge).max(0.);
-        let content_height =
-            (f32::from(self.workspace_viewport_height(window)) - WORKSPACE_HEADER_HEIGHT).max(0.);
+        let content_height = f32::from(self.workspace_viewport_height(window)).max(0.);
         let margin = if width <= 800. { 10. } else { 16. };
         let agent_height = if !visible.agent {
             0.
@@ -297,13 +294,40 @@ impl Library {
                     }
                 }),
             );
+        // Standalone Library fixtures don't have a ProjectTabs parent to host the controls.
+        #[cfg(test)]
+        let shell = if self.tab.is_none() {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .items_center()
+                        .h(px(WORKSPACE_HEADER_HEIGHT))
+                        .map(|bar| {
+                            #[cfg(windows)]
+                            let bar = bar.pr(window_chrome::controls_width(window));
+                            bar
+                        })
+                        .child(self.workspace_actions(width, palette, cx)),
+                )
+                .child(shell)
+                .into_any_element()
+        } else {
+            shell.into_any_element()
+        };
         div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
             // The branding row sits 11 px lower than the title bar. Paint the
-            // sidebar behind both rows so the body can't cover its controls.
+            // sidebar behind it so the body can't cover its controls.
             .child(
                 div()
                     .absolute()
@@ -312,93 +336,6 @@ impl Library {
                     .left_0()
                     .w(px(sidebar_edge))
                     .bg(rgb(palette.sidebar)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .h(px(WORKSPACE_HEADER_HEIGHT))
-                    .flex_none()
-                    .items_center()
-                    .bg(rgb(palette.sidebar))
-                    .child(
-                        div()
-                            .w(px(sidebar_edge))
-                            .flex_none()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .relative()
-                            .top(px(11.))
-                            .px(px(14. + 4. * sidebar_openness))
-                            .when(collapsed, |bar| bar.justify_center())
-                            .when(!collapsed, |bar| bar.justify_between().child(home))
-                            .when(slide.is_some(), |bar| bar.justify_end())
-                            .map(|bar| {
-                                #[cfg(windows)]
-                                let bar = bar.when(!collapsed && window_chrome_here, |bar| {
-                                    bar.child(window_chrome::drag_space(
-                                        px(WORKSPACE_HEADER_HEIGHT - 11.),
-                                        px(0.),
-                                    ))
-                                });
-                                bar
-                            })
-                            .child(self.sidebar_collapse_button(sidebar_openness, palette, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .pl_3()
-                            .overflow_hidden()
-                            .border_b_1()
-                            .border_color(rgb(palette.border))
-                            .child(self.project_name_control(
-                                &selection.project,
-                                window,
-                                palette,
-                                cx,
-                            ))
-                            .map(|title| {
-                                #[cfg(windows)]
-                                let title = title.when(window_chrome_here, |title| {
-                                    title.child(window_chrome::drag_space(
-                                        px(WORKSPACE_HEADER_HEIGHT),
-                                        window_chrome::resize_strip(window),
-                                    ))
-                                });
-                                title
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .gap(px(6.))
-                            .pr_3()
-                            .map(|actions| {
-                                #[cfg(windows)]
-                                let actions = actions.when(window_chrome_here, |actions| {
-                                    actions.pr(px(12.) + window_chrome::controls_width(window))
-                                });
-                                actions
-                            })
-                            .flex_none()
-                            .border_b_1()
-                            .border_color(rgb(palette.border))
-                            .child(self.workspace_pane_buttons(
-                                visible,
-                                WorkspaceLayout::compact(width),
-                                palette,
-                                cx,
-                            ))
-                            .child(self.workspace_tools_button(selection, palette, cx))
-                            .child(self.export_project_button(palette, cx)),
-                    ),
             )
             .when(!visible.preview, |workspace| {
                 workspace.children(selection.build.sync_error.clone().map(|error| {
@@ -426,6 +363,25 @@ impl Library {
                             .border_r_1()
                             .border_color(rgb(palette.border))
                             .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(sidebar_edge))
+                                    .flex_none()
+                                    .h(px(WORKSPACE_HEADER_HEIGHT))
+                                    .flex()
+                                    .items_center()
+                                    .relative()
+                                    .top(px(11.))
+                                    .px(px(14. + 4. * sidebar_openness))
+                                    .when(collapsed, |bar| bar.justify_center())
+                                    .when(!collapsed, |bar| bar.justify_between().child(home))
+                                    .when(slide.is_some(), |bar| bar.justify_end())
+                                    .child(self.sidebar_collapse_button(
+                                        sidebar_openness,
+                                        palette,
+                                        cx,
+                                    )),
+                            )
                             .when(!collapsed, |panel| {
                                 let palette = Palette {
                                     muted: palette.sidebar_muted,

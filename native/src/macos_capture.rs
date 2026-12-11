@@ -242,7 +242,7 @@ fn capture_viewport(
         Ok(())
     })?;
     let mut workspace_ids = vec![
-        "project-name".into(),
+        "pane-editor".into(),
         "document-editor".into(),
         "chat-composer".into(),
     ];

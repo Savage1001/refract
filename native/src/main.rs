@@ -21,7 +21,7 @@ use refract_native::versions::{
     restore_version_file, retry_retained_restore_stages, snapshot_project_with_retention,
 };
 use refract_native::workspace_layout::{
-    Divider, Pane, PaneVisibility, WORKSPACE_HEADER_HEIGHT, WorkspaceLayout,
+    Divider, Pane, PaneSettings, WORKSPACE_HEADER_HEIGHT, WorkspaceLayout,
 };
 use refract_native::{
     Project, ProjectEntry, ProjectFilePath, list_projects, project_tree, recover_tab_projects,
@@ -508,13 +508,6 @@ impl Library {
                 library
                     .outline
                     .update(cx, |outline, _| outline.reload_height());
-                // A queued pane-visibility write is newer than the file
-                // on disk; reloading would regress it (see
-                // `AsyncPersistence::is_pending`).
-                let layout_path = library.profile.workspace_layout_file();
-                if !library.persistence.is_pending(&layout_path) {
-                    library.workspace_layout.panes = PaneVisibility::read(&layout_path);
-                }
                 library.set_projects(projects, window, cx);
                 if let Some(tab) = &library.tab {
                     // Deferred because this library is mid-update. The
@@ -646,8 +639,7 @@ impl Library {
         let last_persisted_project_folders = catalog.folders.clone();
         let settings = SettingsView::new(&projects_dir, account_profile, window, cx);
         let profile = Profile::from_projects_dir(&projects_dir);
-        let workspace_layout =
-            WorkspaceLayout::new(PaneVisibility::read(&profile.workspace_layout_file()));
+        let workspace_layout = WorkspaceLayout::default();
         let warm_pool = std::sync::Arc::new(WarmAssistantPool::default());
         // GPUI quit paths may exit without dropping entities, which would
         // orphan a warm provider process in its own process group. Tear
@@ -687,7 +679,7 @@ impl Library {
             deleted_projects_dialog: None,
             project_rename_task: None,
 
-            project_name_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+            project_name_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             keyboard_focus: false,
             rename_draft: None,
             selection: None,
@@ -772,6 +764,14 @@ impl Library {
             });
             return;
         }
+        // The old profile-wide setting seeds projects without their own saved layout.
+        let path = self.profile.project_workspace_layout_file(&project.id);
+        let settings = if path.exists() {
+            PaneSettings::read(&path)
+        } else {
+            PaneSettings::read(&self.profile.workspace_layout_file())
+        };
+        self.workspace_layout = WorkspaceLayout::from_settings(settings);
         self.discard_warm_assistant();
         let file = project
             .root_path()

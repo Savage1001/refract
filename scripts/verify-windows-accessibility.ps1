@@ -48,11 +48,14 @@ $roles = switch ($Action) {
         $project = Wait-ForControl 'Open Spectral methods for fluid dynamics' $button
         Invoke-Control $project
         $editor = Wait-ForControl 'Editor content' $edit
-        $projectName = Wait-ForControl 'Spectral methods for fluid dynamics' $button
+        $projectTab = Wait-ForControl 'Spectral methods for fluid dynamics' `
+            ([System.Windows.Automation.ControlType]::TabItem)
+        $paneEditor = Wait-ForControl 'Hide editor' $button
         @{
             editor = $editor.Current.ControlType.ProgrammaticName
-            projectName = $projectName.Current.ControlType.ProgrammaticName
-            projectNameFocused = $projectName.Current.HasKeyboardFocus
+            projectTab = $projectTab.Current.ControlType.ProgrammaticName
+            projectTabFocused = $projectTab.Current.HasKeyboardFocus
+            paneEditor = $paneEditor.Current.ControlType.ProgrammaticName
         }
     }
     'create' {
@@ -71,7 +74,7 @@ $roles = switch ($Action) {
     }
 }
 
-if ($Action -eq 'workspace' -and !$roles.projectNameFocused) {
-    throw 'The project name did not retain keyboard focus.'
+if ($Action -eq 'workspace' -and !$roles.projectTabFocused) {
+    throw 'The project tab did not retain keyboard focus.'
 }
 $roles | ConvertTo-Json

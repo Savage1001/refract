@@ -66,16 +66,38 @@ impl PaneVisibility {
     }
 
     pub fn read(path: &Path) -> Self {
-        let mut panes: Self = File::open(path)
-            .ok()
-            .and_then(|file| serde_json::from_reader(file.take(1024)).ok())
-            .unwrap_or_default();
-        panes.restore_editor_if_empty();
-        panes
+        PaneSettings::read(path).panes
     }
 
     pub fn save(self, path: &Path) -> io::Result<()> {
-        // Pane visibility is a non-critical UI preference: atomic
+        PaneSettings {
+            panes: self,
+            compact_preview: false,
+        }
+        .save(path)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct PaneSettings {
+    #[serde(flatten)]
+    pub panes: PaneVisibility,
+    compact_preview: bool,
+}
+
+impl PaneSettings {
+    pub fn read(path: &Path) -> Self {
+        let mut settings: Self = File::open(path)
+            .ok()
+            .and_then(|file| serde_json::from_reader(file.take(1024)).ok())
+            .unwrap_or_default();
+        settings.panes.restore_editor_if_empty();
+        settings
+    }
+
+    pub fn save(self, path: &Path) -> io::Result<()> {
+        // Pane settings are non-critical UI preferences: atomic
         // temp-file + persist rename, without `fsync`.
         let root = path
             .parent()
@@ -104,6 +126,21 @@ impl WorkspaceLayout {
         Self {
             panes,
             ..Self::default()
+        }
+    }
+
+    pub fn from_settings(settings: PaneSettings) -> Self {
+        Self {
+            panes: settings.panes,
+            compact_preview: settings.compact_preview,
+            ..Self::default()
+        }
+    }
+
+    pub fn settings(&self) -> PaneSettings {
+        PaneSettings {
+            panes: self.panes,
+            compact_preview: self.compact_preview,
         }
     }
 
@@ -194,7 +231,7 @@ impl WorkspaceLayout {
     pub fn chat_height(&self, width: f32, height: f32, has_messages: bool) -> f32 {
         let minimum = chat_min_height(height);
         let fraction = if Self::compact(width) { 0.55 } else { 0.65 };
-        let maximum = ((height - WORKSPACE_HEADER_HEIGHT) * fraction).max(minimum);
+        let maximum = (height * fraction).max(minimum);
         let default = if has_messages {
             380.
         } else if height <= 720. {
@@ -220,7 +257,7 @@ impl WorkspaceLayout {
             }
             Divider::Chat => {
                 let minimum = chat_min_height(viewport);
-                let maximum = (viewport - WORKSPACE_HEADER_HEIGHT - 100.).max(minimum);
+                let maximum = (viewport - 100.).max(minimum);
                 self.chat_height = Some(length.clamp(minimum, maximum));
             }
         }
@@ -257,12 +294,14 @@ mod tests {
         assert_eq!(layout.chat_height(1200., 900., false), 260.);
         assert_eq!(layout.chat_height(900., 650., false), 235.);
         assert_eq!(layout.chat_height(1440., 900., true), 380.);
-        assert!((layout.chat_height(900., 650., true) - 334.4).abs() < 0.001);
+        assert!((layout.chat_height(900., 650., true) - 357.5).abs() < 0.001);
         layout.resize(Divider::Chat, 440., 900.);
         assert_eq!(layout.chat_height(1440., 900., true), 440.);
-        assert!((layout.chat_height(900., 650., true) - 334.4).abs() < 0.001);
+        assert!((layout.chat_height(900., 650., true) - 357.5).abs() < 0.001);
         layout.resize(Divider::Chat, 40., 650.);
         assert_eq!(layout.chat_height(900., 650., false), 190.);
+        layout.resize(Divider::Chat, 10000., 1000.);
+        assert_eq!(layout.chat_height(1440., 2000., true), 900.);
     }
 
     #[test]
@@ -316,5 +355,20 @@ mod tests {
         assert!(!layout.visible(1000.).editor);
         layout.panes.save(&settings).unwrap();
         assert_eq!(PaneVisibility::read(&settings), layout.panes);
+    }
+
+    #[test]
+    fn project_settings_preserve_compact_preview_and_desktop_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        fs::write(&path, br#"{"editor":true,"preview":false}"#).unwrap();
+        let mut layout = WorkspaceLayout::from_settings(PaneSettings::read(&path));
+        assert!(layout.panes.agent);
+        assert!(!layout.panes.preview);
+        layout.reveal(Pane::Preview, 900.);
+        layout.settings().save(&path).unwrap();
+        let restored = WorkspaceLayout::from_settings(PaneSettings::read(&path));
+        assert!(restored.visible(900.).preview);
+        assert_eq!(restored.visible(1440.), layout.panes);
     }
 }

@@ -4,10 +4,11 @@ use crate::{
     project_tabs::ProjectTabs,
 };
 use gpui::{
-    AccessibleAction, BoxShadow, ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, Role, ScrollEvent, SharedString, Stateful, Window,
-    div, point, prelude::*, px, rgb, svg, transparent_black,
+    AccessibleAction, Animation, AnimationExt as _, BoxShadow, ClickEvent, Context, Div,
+    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role, ScrollEvent,
+    SharedString, Stateful, Window, div, point, prelude::*, px, rgb, svg, transparent_black,
 };
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use std::cell::Cell;
 
@@ -23,14 +24,15 @@ pub(super) fn project_tab_strip(
     tabs: &ProjectTabs,
     window: &Window,
     palette: Palette,
-    cx: &Context<ProjectTabs>,
-) -> impl IntoElement {
+    cx: &mut Context<ProjectTabs>,
+) -> Stateful<Div> {
     let enabled = tabs.can_switch();
     let drag = DragFrame::new(tabs, window, cx);
     let dragging = drag.as_ref().is_some_and(DragFrame::dragging);
     let animate = !cx.reduce_motion() && window.is_visible();
     let now = cx.background_executor().now();
     let home_selected = tabs.active.is_none();
+    let width = f32::from(window.viewport_size().width);
     let focused_project = tabs.projects.iter().enumerate().find_map(|(index, tab)| {
         let close_focused = tab.close_focus.is_focused(window);
         (close_focused || tab.focus.is_focused(window)).then_some((index, close_focused))
@@ -131,6 +133,9 @@ pub(super) fn project_tab_strip(
             let press_id = tab.id.clone();
             let close_id = tab.id.clone();
             let middle_close_id = tab.id.clone();
+            let context_rename_id = tab.id.clone();
+            let context_tabs = cx.weak_entity();
+            let key_rename_id = tab.id.clone();
             let name = tab.name.clone();
             let close_label = format!("Close {name}");
 
@@ -171,12 +176,32 @@ pub(super) fn project_tab_strip(
                         },
                     )
                     .when(enabled, |control| {
-                        control.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |tabs, event, window, cx| {
-                                tabs.press_project_tab(&press_id, event, window, cx);
-                            }),
-                        )
+                        control
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |tabs, event: &MouseDownEvent, window, cx| {
+                                    if event.click_count == 2 {
+                                        window.prevent_default();
+                                        tabs.rename_open_project(press_id.clone(), window, cx);
+                                    } else {
+                                        tabs.press_project_tab(&press_id, event, window, cx);
+                                    }
+                                }),
+                            )
+                            .on_key_down(cx.listener(
+                                move |tabs, event: &KeyDownEvent, window, cx| {
+                                    let modifiers = &event.keystroke.modifiers;
+                                    if event.keystroke.key == "f2"
+                                        && !modifiers.control
+                                        && !modifiers.alt
+                                        && !modifiers.platform
+                                    {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        tabs.rename_open_project(key_rename_id.clone(), window, cx);
+                                    }
+                                },
+                            ))
                     })
                     .role(Role::Tab)
                     .aria_label(name.clone())
@@ -189,7 +214,18 @@ pub(super) fn project_tab_strip(
                         palette.sidebar_muted
                     }))
                     .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                    .child(div().truncate().child(tab.name.clone())),
+                    .child(div().truncate().child(tab.name.clone()))
+                    .context_menu(move |menu, _, _| {
+                        let tabs = context_tabs.clone();
+                        let rename_id = context_rename_id.clone();
+                        menu.item(PopupMenuItem::new("Rename").disabled(!enabled).on_click(
+                            move |_, window, app| {
+                                let _ = tabs.update(app, |tabs, cx| {
+                                    tabs.rename_open_project(rename_id.clone(), window, cx);
+                                });
+                            },
+                        ))
+                    }),
                 )
                 .child(
                     tab_control(
@@ -287,7 +323,7 @@ pub(super) fn project_tab_strip(
                     .size(px(14.))
                     .text_color(rgb(palette.text)),
             )
-            .child("Home"),
+            .when(width >= 560., |button| button.child("Home")),
         )
         .child(
             div()
@@ -322,24 +358,72 @@ pub(super) fn project_tab_strip(
         )
         .child(drag_events(cx));
 
+    let spacer = div()
+        .flex_1()
+        .min_w(px(if width < 480. { 12. } else { 28. }))
+        .h_full()
+        .flex();
     #[cfg(windows)]
-    let strip = strip.when(!window.is_fullscreen(), |strip| {
+    let (strip, spacer) = {
         use crate::window_chrome;
-
-        strip.pr(window_chrome::controls_width(window)).child(
-            div()
-                .flex_1()
-                .min_w(px(28.))
-                .h_full()
-                .flex()
-                .child(window_chrome::drag_space(
+        (
+            strip.pr(px(8.) + window_chrome::controls_width(window)),
+            spacer.when(!window.is_fullscreen(), |space| {
+                space.child(window_chrome::drag_space(
                     px(PROJECT_TAB_STRIP_HEIGHT - 1.),
                     window_chrome::resize_strip(window),
-                )),
+                ))
+            }),
         )
-    });
-
-    strip
+    };
+    strip.child(spacer).when(!home_selected, |strip| {
+        let view = tabs.active_view().clone();
+        // Leave a scrollable tab and a drag target even on very narrow windows.
+        if width < 480. {
+            use gpui_component::{
+                Disableable, Icon, Sizable,
+                button::{Button, ButtonVariants},
+                popover::Popover,
+            };
+            return strip.child(
+                Popover::new("workspace-overflow")
+                    .anchor(gpui::Anchor::TopRight)
+                    .trigger(
+                        Button::new("workspace-overflow-toggle")
+                            .debug_selector(|| "workspace-overflow-toggle".into())
+                            .ghost()
+                            .small()
+                            .disabled(!enabled)
+                            .icon(Icon::empty().path("refract/ellipsis.svg"))
+                            .accessibility_label("Workspace controls")
+                            .tooltip("Workspace controls"),
+                    )
+                    .content(move |_, _, cx| {
+                        view.update(cx, |view, cx| view.workspace_actions(width, palette, cx))
+                    }),
+            );
+        }
+        let actions = view
+            .update(cx, |view, cx| view.workspace_actions(width, palette, cx))
+            .when(!enabled, |actions| {
+                actions
+                    .relative()
+                    .opacity(0.55)
+                    .child(div().absolute().inset_0().occlude())
+            });
+        if animate {
+            strip.child(
+                actions.with_animation(
+                    "workspace-actions",
+                    Animation::new(crate::workspace_motion::LAYOUT_DURATION)
+                        .with_easing(crate::workspace_motion::layout_ease),
+                    |actions, progress| actions.opacity(progress),
+                ),
+            )
+        } else {
+            strip.child(actions)
+        }
+    })
 }
 
 fn tab_frame() -> Div {

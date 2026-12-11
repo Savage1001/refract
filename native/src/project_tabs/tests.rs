@@ -1,3 +1,5 @@
+mod workspace;
+
 use super::ProjectTabs;
 use crate::{Library, Navigation, initialize_app, synctex_view::SyncResult};
 use gpui::{
@@ -765,6 +767,9 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
                 .collect::<Vec<_>>()
         })
     };
+    // Include room for the fixed workspace controls alongside all five tabs.
+    cx.simulate_resize(size(px(1680.), px(900.)));
+    cx.refresh().unwrap();
     let wide = widths(cx);
     assert!(wide[0] < wide[1], "tab widths should follow their labels");
     cx.update(|_, app| assert_eq!(tabs.read(app).scroll.max_offset().x, px(0.)));
@@ -777,7 +782,7 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
         window.focus(&close, app);
     });
     cx.refresh().unwrap();
-    cx.simulate_resize(size(px(540.), px(900.)));
+    cx.simulate_resize(size(px(720.), px(900.)));
     cx.run_until_parked();
     cx.refresh().unwrap();
     assert_eq!(widths(cx), wide, "overflow must not shrink project tabs");
