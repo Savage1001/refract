@@ -28,6 +28,11 @@ impl Library {
         } else {
             ((width * 0.05).clamp(24., 80.), 44.)
         };
+        let top_padding = if self.tab.is_some() {
+            vertical_padding
+        } else {
+            WORKSPACE_HEADER_HEIGHT + vertical_padding
+        };
         let scroll = &self.project_scroll;
         let reserve_gutter = !cfg!(target_os = "macos") && scroll.max_offset().y > px(0.);
         let gutter = if reserve_gutter {
@@ -276,7 +281,7 @@ impl Library {
                         .w_full()
                         .pl(px(padding))
                         .pr(px(padding) + gutter)
-                        .pt(px(WORKSPACE_HEADER_HEIGHT + vertical_padding))
+                        .pt(px(top_padding))
                         .pb(px(vertical_padding))
                         .child(content),
                 ),

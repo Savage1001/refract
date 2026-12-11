@@ -495,6 +495,12 @@ fn open_version(folder: &Path, version_id: &str) -> io::Result<(Version, ZipArch
             "Invalid folder or root document in version",
         ));
     }
+    let mut archive = open_version_archive(&versions_dir, version_id)?;
+    verify_version_archive(&version, &mut archive)?;
+    Ok((version, archive))
+}
+
+fn open_version_archive(versions_dir: &Path, version_id: &str) -> io::Result<ZipArchive<File>> {
     let path = versions_dir.join(format!("{version_id}.zip"));
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::new(
@@ -502,10 +508,8 @@ fn open_version(folder: &Path, version_id: &str) -> io::Result<(Version, ZipArch
             "Invalid version archive",
         ));
     }
-    let mut archive = ZipArchive::new(open_local_file(&versions_dir, &path)?)
-        .map_err(|error| integrity_error(version_id, format!("invalid archive: {error}")))?;
-    verify_version_archive(&version, &mut archive)?;
-    Ok((version, archive))
+    ZipArchive::new(open_local_file(versions_dir, &path)?)
+        .map_err(|error| integrity_error(version_id, format!("invalid archive: {error}")))
 }
 
 fn integrity_error(version_id: &str, detail: String) -> io::Error {
@@ -787,6 +791,42 @@ fn list_project_versions(folder: &Path) -> io::Result<Vec<Version>> {
             .then_with(|| left.id.cmp(&right.id))
     });
     Ok(versions)
+}
+
+/// Only the automatic starter snapshot is disposable along with an unused tab.
+pub(crate) fn has_only_starter_history(folder: &Path, starter: &str) -> io::Result<bool> {
+    let directory = version_folder(folder, false)?;
+    let mut entries = fs::read_dir(&directory)?;
+    if entries.next().transpose()?.is_none() {
+        return Ok(true);
+    }
+    if entries.next().transpose()?.is_none() || entries.next().transpose()?.is_some() {
+        return Ok(false);
+    }
+
+    let versions = list_project_versions(folder)?;
+    let [version] = versions.as_slice() else {
+        return Ok(false);
+    };
+    if version.sequence != 1
+        || version.files != ["main.tex"]
+        || version.directories.as_deref() != Some(&[])
+        || version.root_file.as_deref() != Some("main.tex")
+    {
+        return Ok(false);
+    }
+    let mut archive = open_version_archive(&directory, &version.id)?;
+    if archive.len() != 1 || archive.has_duplicate_names() {
+        return Ok(false);
+    }
+    let entry = version_file(&mut archive, "main.tex")?;
+    let size = starter.len() as u64;
+    if entry.size() != size {
+        return Ok(false);
+    }
+    let mut source = Vec::new();
+    entry.take(size + 1).read_to_end(&mut source)?;
+    Ok(source == starter.as_bytes())
 }
 
 fn read_manifest(folder: &Path, id: &str) -> io::Result<Version> {

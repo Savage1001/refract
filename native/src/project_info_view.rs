@@ -165,7 +165,17 @@ impl Library {
                     info.writing = None;
                     match updated {
                         Ok(project) => {
-                            if let Some(Ok(projects)) = &mut library.projects {
+                            // Mirror project rename: a tabbed Library does
+                            // not own the Home catalog, so publish through
+                            // ProjectTabs (which also updates Home's
+                            // open-project record); standalone windows
+                            // replace their own catalog entry.
+                            if let Some(tab) = library.tab.as_ref().filter(|tab| !tab.is_home()) {
+                                let updated = project.clone();
+                                tab.defer(window, cx, move |tabs, _, cx| {
+                                    tabs.update_project(updated, cx);
+                                });
+                            } else if let Some(Ok(projects)) = &mut library.projects {
                                 library.catalog.replace_project(projects, project.clone());
                             }
                             selection.project = project;
@@ -523,6 +533,81 @@ mod tests {
                 fs::read_to_string(pdf)
                     .unwrap()
                     .contains("xelatex draft=true")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn project_info_change_updates_the_home_record_of_an_open_tab(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        let tab_view = cx.update(|_, app| tabs.read(app).active_view().clone());
+        cx.update(|window, app| {
+            tab_view.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.load_project_info(window, cx);
+            });
+            let engine = tab_view
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .project_info
+                .as_ref()
+                .unwrap()
+                .engine
+                .clone();
+            engine.update(app, |state, cx| {
+                state.set_selected_value(&LatexEngine::XeLatex, window, cx);
+                cx.emit(SelectEvent::Confirm(Some(LatexEngine::XeLatex)));
+            });
+        });
+        cx.run_until_parked();
+
+        let home = cx.update(|_, app| tabs.read(app).home.clone());
+        cx.update(|_, app| {
+            let home = home.read(app);
+            assert_eq!(
+                home.open_projects[&id].latex_engine().unwrap(),
+                LatexEngine::XeLatex
+            );
+            let records = home.projects.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(
+                records
+                    .iter()
+                    .find(|record| record.id == id)
+                    .unwrap()
+                    .latex_engine()
+                    .unwrap(),
+                LatexEngine::XeLatex
+            );
+            assert_eq!(
+                tab_view
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .project
+                    .latex_engine()
+                    .unwrap(),
+                LatexEngine::XeLatex
             );
         });
     }

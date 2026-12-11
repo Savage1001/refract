@@ -2,7 +2,7 @@
 pub(crate) mod title_model;
 
 use super::{Library, Navigation, Palette};
-use crate::account_settings_view::{AccountControls, AccountSection};
+use crate::account_settings_view::{AccountControls, AccountProfile, AccountSection};
 use crate::conversation_view::models::provider_logo;
 use gpui::{
     Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
@@ -310,7 +310,12 @@ impl Drop for UpdateWork {
 }
 
 impl SettingsView {
-    pub(super) fn new(projects_dir: &Path, window: &mut Window, cx: &mut Context<Library>) -> Self {
+    pub(super) fn new(
+        projects_dir: &Path,
+        account_profile: Option<AccountProfile>,
+        window: &mut Window,
+        cx: &mut Context<Library>,
+    ) -> Self {
         let profile = Profile::from_projects_dir(projects_dir);
         let track = UpdateTrack::load(profile.dir());
         let selector = cx.new(|cx| {
@@ -328,7 +333,7 @@ impl SettingsView {
             }
         });
         let updater = DesktopUpdater::installed(profile.dir());
-        let account = AccountControls::new(profile.dir(), window, cx);
+        let account = AccountControls::new(profile.dir(), account_profile, window, cx);
         let message = if updater.is_some() {
             "Checked automatically every 10 min"
         } else {
@@ -1084,20 +1089,45 @@ impl Library {
         cx.spawn_in(window, async move |library, cx| {
             let result = operation.await;
             let _ = library.update_in(cx, |library, window, cx| {
-                library.settings.opencode_work = None;
-                match result {
-                    Ok(()) => library.settings.opencode_installed = true,
-                    Err(error) => {
-                        library.settings.opencode_error =
-                            Some(format!("Could not install OpenCode. {error}"));
-                    }
-                }
-                library.resume_navigation(window, cx);
-                cx.notify();
+                library.finish_opencode_install(result, window, cx);
             });
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn finish_opencode_install(
+        &mut self,
+        result: std::io::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.opencode_work = None;
+        match result {
+            Ok(()) => {
+                self.settings.opencode_installed = true;
+                self.refresh_open_tabs_provider_models(Provider::OpenCode, window, cx);
+            }
+            Err(error) => {
+                self.settings.opencode_error = Some(format!("Could not install OpenCode. {error}"));
+            }
+        }
+        self.resume_navigation(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn finish_antigravity_connection(
+        &mut self,
+        signed_in: bool,
+        status: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.antigravity_connection = AntigravityConnection::from_sign_in(signed_in);
+        self.settings.antigravity_status = status;
+        if !self.preparing_exit() {
+            self.refresh_open_tabs_provider_models(Provider::Antigravity, window, cx);
+        }
     }
 
     fn refresh_antigravity_connection(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1156,7 +1186,7 @@ impl Library {
     fn update_antigravity_connection(
         &mut self,
         action: AntigravityAction,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.preparing_exit() || self.settings.antigravity_work.is_some() {
@@ -1186,6 +1216,8 @@ impl Library {
         let cwd = self.settings.profile.dir().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
+        self.invalidate_warm_process();
+        self.invalidate_open_tabs_warm_processes(window, cx);
         self.settings.antigravity_work = Some(AntigravityWork { action, cancel });
         self.settings.antigravity_status = match action {
             AntigravityAction::SignIn if cli.is_none() => {
@@ -1196,6 +1228,7 @@ impl Library {
         };
         let (progress, updates) = async_channel::bounded(8);
         let operation = cx.background_executor().spawn(async move {
+            let installed = cli.is_none();
             let cli = match cli {
                 Some(cli) => cli,
                 None => match install_antigravity_cli(&job_cancel, |message| {
@@ -1208,6 +1241,7 @@ impl Library {
                             ProviderError::other(format!(
                                 "Could not install Antigravity CLI. {error}"
                             )),
+                            false,
                         ));
                     }
                 },
@@ -1225,9 +1259,9 @@ impl Library {
             } else {
                 previous
             };
-            action_result.map_err(|error| (fallback, error))?;
+            action_result.map_err(|error| (fallback, error, installed))?;
             cli.is_signed_in(&cwd, &job_cancel)
-                .map_err(|error| (AntigravityConnection::Unknown, error))
+                .map_err(|error| (AntigravityConnection::Unknown, error, installed))
         });
         cx.spawn_in(window, async move |library, cx| {
             while let Ok(status) = updates.recv().await {
@@ -1241,15 +1275,20 @@ impl Library {
                 library.settings.antigravity_work = None;
                 match result {
                     Ok(signed_in) => {
-                        library.settings.antigravity_connection =
-                            AntigravityConnection::from_sign_in(signed_in);
-                        library.settings.antigravity_status = (signed_in
-                            && action == AntigravityAction::SignOut)
+                        let status = (signed_in && action == AntigravityAction::SignOut)
                             .then(|| "The Antigravity CLI still reports a connection.".into());
+                        library.finish_antigravity_connection(signed_in, status, window, cx);
                     }
-                    Err((connection, error)) => {
+                    Err((connection, error, installed)) => {
                         library.settings.antigravity_connection = connection;
                         library.settings.antigravity_status = Some(error.message().to_owned());
+                        if installed && !library.preparing_exit() {
+                            library.refresh_open_tabs_provider_models(
+                                Provider::Antigravity,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
                 if library.settings.antigravity_refresh_pending {
@@ -1369,12 +1408,18 @@ impl Library {
                 })
         });
         window.focus(&account_focus, cx);
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, |_, _, cx| cx.notify());
+        }
     }
 
-    fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.dialog_is_open = false;
         self.settings.title_controls = None;
         window.focus(&self.settings.open_focus, cx);
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, |_, _, cx| cx.notify());
+        }
         cx.notify();
     }
 
@@ -1508,17 +1553,25 @@ impl Library {
 
     fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.prepared.is_some() {
-            self.request_navigation(Navigation::RestartForUpdate, window, cx);
+            if let Some(tab) = &self.tab {
+                tab.defer(window, cx, |tabs, window, cx| {
+                    tabs.request_exit(Navigation::RestartForUpdate, window, cx);
+                });
+            } else {
+                self.request_navigation(Navigation::RestartForUpdate, window, cx);
+            }
         }
     }
 
     pub(super) fn launch_prepared_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(installer) = self.settings.prepared.take() else {
+            self.abort_tabbed_exit(window, cx);
             return;
         };
         match installer.launch() {
             Ok(()) => window.remove_window(),
             Err(error) => {
+                self.abort_tabbed_exit(window, cx);
                 self.settings.message =
                     format!("Update did not finish: {error}. Check for updates to retry.");
                 cx.notify();

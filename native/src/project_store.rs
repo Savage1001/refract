@@ -24,6 +24,8 @@ pub struct Project {
     pub(crate) engine: serde_json::Value,
     #[serde(default)]
     pub(crate) draft_mode: serde_json::Value,
+    #[serde(default)]
+    tab_draft: bool,
     /// `created` parsed once when the project is loaded or created, so the
     /// home screen never re-parses RFC 3339 strings per frame. Kept in sync
     /// by [`Project::refresh_derived`]; never serialized.
@@ -37,6 +39,10 @@ pub struct Project {
 }
 
 impl Project {
+    pub(crate) fn is_tab_draft(&self) -> bool {
+        self.tab_draft
+    }
+
     /// Recompute the derived cache fields from `name` and `created`. Call
     /// after deserializing a project or mutating either source field.
     pub fn refresh_derived(&mut self) {
@@ -91,6 +97,7 @@ pub fn list_projects(projects_dir: &Path) -> io::Result<Vec<Project>> {
         };
         if let Ok(mut project) = serde_json::from_slice::<Project>(&metadata)
             && project.id == id
+            && !project.is_tab_draft()
         {
             project.refresh_derived();
             projects.push(project);

@@ -685,8 +685,10 @@ impl ModelMenu {
                         .outline()
                         .cursor_pointer()
                         .label("Sign in with Google")
-                        .on_click(move |_, _, app| {
-                            let _ = source.update(app, |picker, cx| picker.load_catalog(true, cx));
+                        .on_click(move |_, window, app| {
+                            let _ = source.update(app, |picker, cx| {
+                                picker.load_catalog(Some(window.window_handle()), cx)
+                            });
                         }),
                 )
             }
@@ -1663,7 +1665,7 @@ impl Library {
         cx.notify();
     }
 
-    fn close_model_menu(
+    pub(crate) fn close_model_menu(
         &mut self,
         restore_focus: bool,
         window: &mut Window,
@@ -2001,6 +2003,22 @@ mod tests {
                         "retired-antigravity",
                     ),
                 ] {
+                    let preferences = AssistantPreferences {
+                        model: Some(id.into()),
+                        reasoning_effort: Some("low".into()),
+                        favorites: if kind == Provider::Antigravity {
+                            Vec::new()
+                        } else {
+                            vec![favorite.into()]
+                        },
+                        ..Default::default()
+                    };
+                    refract_native::assistant_preferences::save_assistant_preferences(
+                        profile.path(),
+                        mode,
+                        &preferences,
+                    )
+                    .unwrap();
                     let model = cx.new(|_| {
                         let mut picker = ModelPicker::new(
                             None,
@@ -2023,16 +2041,7 @@ mod tests {
                                 default_effort: Some("low".into()),
                                 is_default: true,
                             }]),
-                            preferences: AssistantPreferences {
-                                model: Some(id.into()),
-                                reasoning_effort: Some("low".into()),
-                                favorites: if kind == Provider::Antigravity {
-                                    Vec::new()
-                                } else {
-                                    vec![favorite.into()]
-                                },
-                                ..Default::default()
-                            },
+                            preferences,
                         }));
                         picker
                     });

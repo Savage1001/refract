@@ -24,7 +24,8 @@ use refract_native::workspace_layout::{
     Divider, Pane, PaneVisibility, WORKSPACE_HEADER_HEIGHT, WorkspaceLayout,
 };
 use refract_native::{
-    Project, ProjectEntry, ProjectFilePath, list_projects, project_tree, save_source,
+    Project, ProjectEntry, ProjectFilePath, list_projects, project_tree, recover_tab_projects,
+    save_source,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -75,6 +76,8 @@ mod project_folders_view;
 mod project_import_view;
 mod project_info_view;
 mod project_management_view;
+mod project_tab_strip;
+mod project_tabs;
 mod project_thumbnails;
 mod project_view_transition;
 mod prompt_view;
@@ -128,6 +131,7 @@ use project_folders_view::ProjectFolders;
 use project_import_view::ImportDraft;
 use project_info_view::ProjectInfoState;
 use project_management_view::{ProjectFocus, RenameDraft};
+use project_tabs::{ProjectTabs, TabBinding};
 use project_thumbnails::ProjectThumbnails;
 use project_view_transition::{
     CardKey, MovingCard, ProjectCardBounds, ProjectCardContent, ProjectCardMorph, ProjectViewSlide,
@@ -178,6 +182,9 @@ struct SourceSave {
 struct Library {
     projects_dir: PathBuf,
     profile: Profile,
+    tab: Option<TabBinding>,
+    open_projects: HashMap<String, Project>,
+    catalog_promotions: HashMap<String, Project>,
     projects: Option<io::Result<Vec<Project>>>,
     project_query: Entity<InputState>,
     project_scroll: ScrollHandle,
@@ -203,6 +210,7 @@ struct Library {
     rename_draft: Option<RenameDraft>,
     selection: Option<Selection>,
     warm_pool: std::sync::Arc<WarmAssistantPool<CodexWarmSession>>,
+    _app_quit: Subscription,
     warm_tool_server: Option<std::sync::Arc<AssistantToolServer>>,
     tree_task: Option<Task<()>>,
     entry_write_task: Option<Task<()>>,
@@ -215,7 +223,7 @@ struct Library {
     move_draft: Option<EntryMoveDraft>,
     preview_task: Option<Task<()>>,
     editor_find: EditorFind,
-    editor_views: EditorViews,
+    editor_views: Rc<RefCell<EditorViews>>,
     commands: Commands,
     outline: Entity<OutlinePane>,
     comments_task: Option<Task<()>>,
@@ -421,6 +429,7 @@ impl EditorDocument {
 enum Navigation {
     CloseFile(ProjectFilePath),
     Projects,
+    CloseProjectTab,
     CloseWindow,
     RestartForUpdate,
 }
@@ -447,8 +456,25 @@ enum RestoreKind {
 }
 
 impl Library {
+    #[cfg(all(test, feature = "ui-tests"))]
     fn new(projects_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let path = projects_dir.clone();
+        Self::new_view(
+            projects_dir,
+            AsyncPersistence::default(),
+            Rc::default(),
+            None,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    fn load_initial_projects(
+        projects_dir: &std::path::Path,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = projects_dir.to_path_buf();
         let load = cx.background_executor().spawn(async move {
             if let Err(error) = refract_native::migrate_legacy_projects(&path) {
                 eprintln!(
@@ -462,8 +488,13 @@ impl Library {
                     error.kind()
                 );
             }
+            let draft_warnings = recover_tab_projects(&path).unwrap_or_else(|error| {
+                vec![format!("Couldn’t recover new project tabs. {error}")]
+            });
             let projects = list_projects(&path)?;
-            Ok(recover_startup_projects(&path, projects))
+            let mut recovery = recover_startup_projects(&path, projects);
+            recovery.warnings.extend(draft_warnings);
+            Ok(recovery)
         });
         cx.spawn_in(window, async move |library, cx| {
             let (projects, recovery_warnings) = match load.await {
@@ -485,6 +516,9 @@ impl Library {
                     library.workspace_layout.panes = PaneVisibility::read(&layout_path);
                 }
                 library.set_projects(projects, window, cx);
+                if let Some(tab) = &library.tab {
+                    tab.defer(window, cx, |_, _, cx| cx.notify());
+                }
                 if !recovery_warnings.is_empty() {
                     for warning in &recovery_warnings {
                         eprintln!("{warning}");
@@ -493,7 +527,7 @@ impl Library {
                         recovery_warnings.into_iter().next().expect("one warning")
                     } else {
                         format!(
-                            "{} interrupted restores needed attention at startup: {}",
+                            "{} project recovery issues needed attention at startup: {}",
                             recovery_warnings.len(),
                             recovery_warnings.join(" ")
                         )
@@ -505,9 +539,25 @@ impl Library {
             });
         })
         .detach();
+    }
 
+    fn new_view(
+        projects_dir: PathBuf,
+        persistence: AsyncPersistence,
+        editor_views: Rc<RefCell<EditorViews>>,
+        tab: Option<TabBinding>,
+        account_profile: Option<account_settings_view::AccountProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let library_view = tab.as_ref().is_none_or(TabBinding::is_home);
+        if library_view {
+            Self::load_initial_projects(&projects_dir, window, cx);
+        }
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
+        if library_view {
+            window.focus(&focus_handle, cx);
+        }
         let owner = cx.weak_entity();
         let window_id = window.window_handle().window_id();
         // Cancel the drag before bindings on the focused control handle Escape.
@@ -516,9 +566,10 @@ impl Library {
                 return;
             }
             let _ = owner.update(app, |library, cx| {
-                if (library.selection.is_some()
-                    || library.catalog.project_lift.upgrade().is_some()
-                    || library.catalog.folder_lift.upgrade().is_some())
+                if library.is_active_tab()
+                    && (library.selection.is_some()
+                        || library.catalog.project_lift.upgrade().is_some()
+                        || library.catalog.folder_lift.upgrade().is_some())
                     && cx.stop_active_drag(window)
                 {
                     library.queue_file_drag_return(window, cx);
@@ -530,12 +581,14 @@ impl Library {
             });
         });
         cx.observe_window_bounds(window, |view, window, cx| {
-            view.sync_pdf_visibility(window, cx);
-            cx.notify();
+            if view.is_active_tab() {
+                view.sync_pdf_visibility(window, cx);
+                cx.notify();
+            }
         })
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
-            if !window.is_window_active() {
+            if view.is_active_tab() && !window.is_window_active() {
                 let slides = view.catalog.folder_slides.get_mut();
                 let folder_slide = !slides.is_empty();
                 slides.clear();
@@ -546,13 +599,19 @@ impl Library {
             }
         })
         .detach();
-        gpui_component::Theme::sync_system_appearance(Some(window), cx);
-        cx.observe_window_appearance(window, |view, window, cx| {
+        if library_view {
             gpui_component::Theme::sync_system_appearance(Some(window), cx);
-            let editor_focused = view
-                .active_editor()
-                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
-            source_theme::set_editor_focus(editor_focused, cx);
+        }
+        cx.observe_window_appearance(window, |view, window, cx| {
+            if view.tab.as_ref().is_none_or(TabBinding::is_home) {
+                gpui_component::Theme::sync_system_appearance(Some(window), cx);
+            }
+            if view.is_active_tab() {
+                let editor_focused = view
+                    .active_editor()
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+                source_theme::set_editor_focus(editor_focused, cx);
+            }
             cx.notify();
         })
         .detach();
@@ -561,7 +620,6 @@ impl Library {
         // One writer shared with the outline pane, so the exit drain in
         // `navigate` also awaits pending outline-height writes (their
         // per-job callbacks keep reporting to the right entity).
-        let persistence = AsyncPersistence::default();
         let outline_persistence = persistence.clone();
         let outline = cx.new(move |cx| {
             OutlinePane::new(&outline_dir, outline_owner.clone(), outline_persistence, cx)
@@ -578,7 +636,7 @@ impl Library {
         });
         let catalog = ProjectCatalogView::new(&projects_dir, window, cx);
         let last_persisted_project_folders = catalog.folders.clone();
-        let settings = SettingsView::new(&projects_dir, window, cx);
+        let settings = SettingsView::new(&projects_dir, account_profile, window, cx);
         let profile = Profile::from_projects_dir(&projects_dir);
         let workspace_layout =
             WorkspaceLayout::new(PaneVisibility::read(&profile.workspace_layout_file()));
@@ -586,17 +644,21 @@ impl Library {
         // GPUI quit paths may exit without dropping entities, which would
         // orphan a warm provider process in its own process group. Tear
         // it down deterministically on app quit.
-        let quit_pool = warm_pool.clone();
-        cx.on_app_quit(move |_, _| {
+        let quit_pool = Arc::downgrade(&warm_pool);
+        let app_quit = cx.on_app_quit(move |_, _| {
             // `shutdown`, not `invalidate`: a turn may own a checked-out
             // session that invalidation alone cannot stop.
-            quit_pool.shutdown();
+            if let Some(pool) = quit_pool.upgrade() {
+                pool.shutdown();
+            }
             std::future::ready(())
-        })
-        .detach();
+        });
         Self {
             projects_dir,
             profile,
+            tab,
+            open_projects: HashMap::new(),
+            catalog_promotions: HashMap::new(),
             projects: None,
             project_query,
             project_scroll: ScrollHandle::new(),
@@ -622,6 +684,7 @@ impl Library {
             rename_draft: None,
             selection: None,
             warm_pool,
+            _app_quit: app_quit,
             warm_tool_server: None,
             tree_task: None,
             entry_write_task: None,
@@ -634,7 +697,7 @@ impl Library {
             move_draft: None,
             preview_task: None,
             editor_find: EditorFind::new(window, cx),
-            editor_views: EditorViews::default(),
+            editor_views,
             commands: Commands::default(),
             outline,
             comments_task: None,
@@ -681,6 +744,8 @@ impl Library {
         if self.project_action_prompt.is_some()
             || self.deleted_projects_dialog.is_some()
             || self.project_action_source.as_deref() == Some(project.id.as_str())
+            || self.tab.as_ref().is_some_and(TabBinding::is_home)
+                && self.project_rename_task.is_some()
         {
             return;
         }
@@ -693,6 +758,12 @@ impl Library {
         self.project_menu = None;
         self.entry_menu = None;
         self.project_open_sequence = self.project_open_sequence.wrapping_add(1);
+        if let Some(tab) = self.tab.as_ref().filter(|tab| tab.is_home()) {
+            tab.defer(window, cx, move |tabs, window, cx| {
+                tabs.open_project(project, window, cx);
+            });
+            return;
+        }
         self.discard_warm_assistant();
         let file = project
             .root_path()
@@ -787,7 +858,9 @@ impl Library {
         self.open_file(file, window, cx);
         self.snapshot_needed = true;
         self.start_snapshot(window, cx);
-        window.focus(&self.project_name_focus, cx);
+        if self.is_active_tab() {
+            window.focus(&self.project_name_focus, cx);
+        }
     }
 
     fn open_file(&mut self, file: ProjectFilePath, window: &mut Window, cx: &mut Context<Self>) {
@@ -843,6 +916,7 @@ impl Library {
         self.preview_task = Some(cx.spawn_in(window, async move |library, cx| {
             let source = load.await;
             let _ = library.update_in(cx, |library, window, cx| {
+                let active = library.is_active_tab();
                 let Some(selection) = &mut library.selection else {
                     return;
                 };
@@ -869,6 +943,7 @@ impl Library {
                         digest.unwrap_or_else(|| editor_views::source_digest(&source));
                     let state = library
                         .editor_views
+                        .borrow_mut()
                         .restore(&selection.project.id, &file, saved_hash, saved_len)
                         .unwrap_or_else(|| {
                             cx.new(|cx| {
@@ -907,31 +982,8 @@ impl Library {
                 let has_source_destination = selection.pending_comment.is_some()
                     || selection.pending_source_jump.is_some()
                     || selection.file_search.pending_hit.is_some();
-                if let Some(Ok(editor)) = tab.editor.as_ref()
-                    && let Some(comment) = selection.pending_comment.take()
-                {
-                    selection.comment_status =
-                        Self::jump_to_comment(&editor.state, &comment, window, cx);
-                }
-                if let Some((target, word)) = selection.pending_source_jump.take()
-                    && target.file.as_str() == file.as_str()
-                    && let Some(Ok(editor)) = tab.editor.as_ref()
-                {
-                    Self::select_source_line(&editor.state, target.line, word.as_ref(), window, cx);
-                }
-                if let Some(hit) = selection.file_search.pending_hit.take()
-                    && hit.file == file
-                    && let Some(Ok(editor)) = tab.editor.as_ref()
-                {
-                    Self::select_search_hit(&editor.state, &hit, window, cx);
-                }
-                if std::mem::take(&mut selection.focus_source_on_load)
-                    && selection.file.as_deref() == Some(file.as_str())
-                    && let Some(Ok(editor)) = tab.editor.as_ref()
-                {
-                    editor
-                        .state
-                        .update(cx, |editor, cx| editor.focus(window, cx));
+                if active {
+                    library.apply_pending_source_target(window, cx);
                 }
                 cx.notify();
                 if let Some(editor) = library.active_editor() {
@@ -943,6 +995,43 @@ impl Library {
             });
         }));
         cx.notify();
+    }
+
+    fn apply_pending_source_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        // A SyncTeX source jump deferred while this tab was inactive still
+        // has to reveal the editor before the deferred selection and focus
+        // land, matching an active jump.
+        let reveal_editor = self.selection.as_ref().is_some_and(|selection| {
+            selection
+                .pending_source_jump
+                .as_ref()
+                .is_some_and(|(target, _)| selection.file.as_deref() == Some(target.file.as_str()))
+        });
+        if reveal_editor {
+            self.reveal_workspace_pane(Pane::Editor, window, cx);
+        }
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        if let Some(comment) = selection.pending_comment.take() {
+            selection.comment_status = Self::jump_to_comment(&editor, &comment, window, cx);
+        }
+        if let Some((target, word)) = selection.pending_source_jump.take()
+            && selection.file.as_deref() == Some(target.file.as_str())
+        {
+            Self::select_source_line(&editor, target.line, word.as_ref(), window, cx);
+        }
+        if let Some(hit) = selection.file_search.pending_hit.take()
+            && selection.file.as_ref() == Some(&hit.file)
+        {
+            Self::select_search_hit(&editor, &hit, window, cx);
+        }
+        if std::mem::take(&mut selection.focus_source_on_load) {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
     }
 
     fn watch_source(
@@ -994,6 +1083,7 @@ impl Library {
         let had_focus = tab.close_focus.is_focused(window);
         if let Some(Ok(editor)) = tab.editor {
             self.editor_views
+                .borrow_mut()
                 .remember(&selection.project.id, tab.path, editor, cx);
         }
         if selection.file.as_deref() == Some(file.as_str()) {
@@ -1043,7 +1133,7 @@ impl Library {
         cx.notify();
     }
 
-    fn return_to_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn release_project(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Project> {
         self.discard_warm_assistant();
         self.tree_task = None;
         self.divider_drag = None;
@@ -1053,32 +1143,44 @@ impl Library {
         self.commands.close();
         self.outline.update(cx, |outline, _| outline.clear(window));
         self.comments_task = None;
-        if let Some(mut previous) = self.selection.take() {
+        self.selection.take().map(|mut previous| {
             previous.file_thumbnails.clear(window);
             previous
                 .conversation
                 .update(cx, |pane, _| pane.clear_thumbnails(window));
             for tab in previous.tabs.drain(..) {
                 if let Some(Ok(editor)) = tab.editor {
-                    self.editor_views
-                        .remember(&previous.project.id, tab.path, editor, cx);
+                    self.editor_views.borrow_mut().remember(
+                        &previous.project.id,
+                        tab.path,
+                        editor,
+                        cx,
+                    );
                 }
             }
             previous
                 .build
                 .preview
                 .update(cx, |preview, _| preview.release(window));
-            // Drop the PDF backend's cached parse before the retained
-            // snapshot itself is released with `previous`.
-            pdf_view::forget_cached_pdf();
+            if self.is_active_tab() {
+                // The active preview owns the global worker cache. Keep it
+                // available when releasing another tab.
+                pdf_view::forget_cached_pdf();
+            }
             if let Some(asset) = previous.asset_preview {
                 asset.release(window);
             }
+            previous.project
+        })
+    }
+
+    fn return_to_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.release_project(window, cx) {
             let query = self.project_query.read(cx).value().to_lowercase();
             if let Some(focus) = self
                 .project_focus
-                .get(&previous.project.id)
-                .filter(|_| matches_query(&previous.project, &query))
+                .get(&project.id)
+                .filter(|_| matches_query(&project, &query))
             {
                 window.focus(&focus.open, cx);
             } else {
@@ -1839,11 +1941,15 @@ impl Library {
                 break;
             };
             let closing_window = navigation.exits();
+            let closing_tab = matches!(navigation, Navigation::CloseProjectTab);
             match self.dispatch_navigation(navigation, window, cx) {
                 DispatchOutcome::Done => {
-                    if closing_window {
+                    if closing_window || closing_tab {
                         return;
                     }
+                }
+                DispatchOutcome::Blocked(_) if closing_tab => {
+                    self.finish_project_tab_close(false, window, cx);
                 }
                 DispatchOutcome::Deferred(navigation) | DispatchOutcome::Blocked(navigation) => {
                     // Keep the front request at the front: items queued
@@ -1955,8 +2061,34 @@ impl Library {
             self.queue_navigation(navigation);
             return;
         }
+        if matches!(navigation, Navigation::CloseProjectTab)
+            && let Some(selection) = &self.selection
+        {
+            // Retry each failed write once per close request. Resuming a
+            // queued close after a failed write must reach the discard prompt.
+            for tab in &selection.tabs {
+                let save_failed = tab
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| editor.as_ref().ok())
+                    .is_some_and(|editor| editor.save_error.is_some() && !editor.matches_saved(cx));
+                if save_failed && !self.save_queue.iter().any(|queued| queued.file == tab.path) {
+                    self.save_queue.push_back(SourceSave {
+                        file: tab.path.clone(),
+                        explicit: false,
+                    });
+                }
+            }
+        }
         match self.dispatch_navigation(navigation, window, cx) {
-            DispatchOutcome::Done | DispatchOutcome::Blocked(_) => {}
+            DispatchOutcome::Done => {}
+            DispatchOutcome::Blocked(Navigation::CloseProjectTab) => {
+                self.finish_project_tab_close(false, window, cx);
+            }
+            DispatchOutcome::Blocked(navigation) if navigation.exits() => {
+                self.abort_tabbed_exit(window, cx);
+            }
+            DispatchOutcome::Blocked(_) => {}
             DispatchOutcome::Deferred(navigation) => self.queue_navigation(navigation),
         }
     }
@@ -1982,13 +2114,20 @@ impl Library {
         if navigation.exits() {
             self.settings.prepare_exit();
         }
+        if matches!(navigation, Navigation::CloseProjectTab) {
+            self.cancel_project_turn(cx);
+        }
         if (self.build_task.is_some() || self.sync_task.is_some())
             && !matches!(navigation, Navigation::CloseFile(_))
         {
             self.stop_build();
             return DispatchOutcome::Deferred(navigation);
         }
-        if self.busy(WriteLane::NAVIGATION_QUEUE) || navigation.exits() && !self.ready_to_exit() {
+        if self.busy(WriteLane::NAVIGATION_QUEUE)
+            || navigation.exits() && !self.ready_to_exit()
+            || matches!(navigation, Navigation::CloseProjectTab)
+                && self.has_pending_conversation_changes(cx)
+        {
             return DispatchOutcome::Deferred(navigation);
         }
         if !matches!(navigation, Navigation::CloseFile(_))
@@ -2001,10 +2140,17 @@ impl Library {
             self.navigate(navigation, window, cx, false);
             return DispatchOutcome::Done;
         }
+        let title = if matches!(navigation, Navigation::CloseProjectTab)
+            && let Some(selection) = &self.selection
+        {
+            format!("Discard unsaved changes in {}?", selection.project.name)
+        } else {
+            "Discard unsaved changes?".to_owned()
+        };
         let answer = prompt_view::open(
             window,
             cx,
-            "Discard unsaved changes?",
+            title,
             Some(
                 "Refract couldn’t save these changes. You can return to the editor to keep your draft.",
             ),
@@ -2024,6 +2170,10 @@ impl Library {
                         closed = closing_window;
                         library.navigate(navigation, window, cx, true);
                     }
+                } else if matches!(navigation, Navigation::CloseProjectTab) {
+                    library.finish_project_tab_close(false, window, cx);
+                } else if closing_window {
+                    library.abort_tabbed_exit(window, cx);
                 }
                 // Drain whatever queued behind this navigation (also when
                 // the user chose to keep editing and this request was
@@ -2044,6 +2194,30 @@ impl Library {
         cx: &mut Context<Self>,
         discard_confirmed: bool,
     ) {
+        if matches!(navigation, Navigation::CloseProjectTab) {
+            if self.flush_chat_draft(cx) {
+                self.discard_warm_assistant();
+                self.finish_project_tab_close(true, window, cx);
+            } else {
+                let answer = prompt_view::open(
+                    window,
+                    cx,
+                    "Refract could not finish closing safely.",
+                    Some("Refract couldn’t save your chat draft. Try again before closing."),
+                    "Return to Refract",
+                    None,
+                );
+                self.discard_prompt = Some(cx.spawn_in(window, async move |library, cx| {
+                    let _ = answer.recv().await;
+                    let _ = library.update_in(cx, |library, window, cx| {
+                        library.discard_prompt = None;
+                        library.finish_project_tab_close(false, window, cx);
+                        library.resume_navigation(window, cx);
+                    });
+                }));
+            }
+            return;
+        }
         if !matches!(&navigation, Navigation::CloseFile(_)) {
             let saved = self.flush_chat_draft(cx);
             if !saved && navigation.exits() {
@@ -2055,6 +2229,7 @@ impl Library {
                     "Return to Refract",
                     None,
                 );
+                self.abort_tabbed_exit(window, cx);
                 return;
             }
         }
@@ -2107,6 +2282,7 @@ impl Library {
                             }
                             // The exit is aborted, so anything queued
                             // behind it must resume instead of stranding.
+                            library.abort_tabbed_exit(window, cx);
                             library.resume_navigation(window, cx);
                             cx.notify();
                             return;
@@ -2148,6 +2324,7 @@ impl Library {
                                 "Return to Refract",
                                 None,
                             );
+                            library.abort_tabbed_exit(window, cx);
                             return;
                         }
                         // The deferred exit proceeds now (it bypasses the
@@ -2177,6 +2354,9 @@ impl Library {
             Navigation::Projects => self.return_to_projects(window, cx),
             Navigation::CloseWindow => window.remove_window(),
             Navigation::RestartForUpdate => self.launch_prepared_update(window, cx),
+            Navigation::CloseProjectTab => {
+                unreachable!("project tabs close through the tab controller")
+            }
         }
     }
 
@@ -2315,13 +2495,13 @@ impl Render for Library {
             })
             .children(self.entry_menu_layer(palette, cx))
             .children(self.model_menu_layer(window, cx))
-            .when(self.settings.dialog_open(), |root| {
+            .when(self.tab.is_none() && self.settings.dialog_open(), |root| {
                 root.child(div().absolute().inset_0().bg(gpui::rgba(0x00000066)))
             });
         #[cfg(windows)]
-        let root = root
-            .relative()
-            .children(window_chrome::overlay(window, self.selection.is_none()));
+        let root = root.when(self.tab.is_none(), |root| {
+            root.children(window_chrome::overlay(window, self.selection.is_none()))
+        });
         div().size_full().child(root).children(
             self.settings
                 .title_controls
@@ -2368,19 +2548,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_window_title("Refract");
                 #[cfg(windows)]
                 window_chrome::watch_motion_preference(window, cx);
-                let library = cx.new(|cx| Library::new(projects_dir, window, cx));
-                library.update(cx, |library, cx| library.start_update_checks(window, cx));
-                let close_guard = library.downgrade();
-                window.on_window_should_close(cx, move |window, cx| {
-                    let guard = close_guard.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = guard.update(cx, |library, cx| {
-                            library.request_navigation(Navigation::CloseWindow, window, cx);
-                        });
-                    });
-                    false
-                });
-                cx.new(|cx| Root::new(library, window, cx))
+                let tabs = cx.new(|cx| ProjectTabs::new(projects_dir, window, cx));
+                tabs.update(cx, |tabs, cx| tabs.start_update_checks(window, cx));
+                ProjectTabs::guard_window_close(&tabs, window, cx);
+                cx.new(|cx| Root::new(tabs, window, cx))
             },
         );
         match window {

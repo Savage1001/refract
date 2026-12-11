@@ -1,6 +1,15 @@
 use super::*;
 
 impl Library {
+    pub(super) fn workspace_viewport_height(&self, window: &Window) -> Pixels {
+        let tab_strip_height = if self.tab.is_some() {
+            px(crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT)
+        } else {
+            px(0.)
+        };
+        (window.viewport_size().height - tab_strip_height).max(px(0.))
+    }
+
     pub(super) fn workspace(
         &self,
         selection: &Selection,
@@ -9,6 +18,8 @@ impl Library {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
+        #[cfg(windows)]
+        let window_chrome_here = self.tab.is_none() && !window.is_fullscreen();
         let collapsed = self.workspace_layout.sidebar_collapsed;
         let sidebar = self.workspace_layout.sidebar_width(width);
         let slide = selection.sidebar_slide.get().and_then(|slide| {
@@ -57,7 +68,7 @@ impl Library {
         let split = left && (visible.preview || selection.tool.is_some());
         let content_width = (width - sidebar_edge).max(0.);
         let content_height =
-            (f32::from(window.viewport_size().height) - WORKSPACE_HEADER_HEIGHT).max(0.);
+            (f32::from(self.workspace_viewport_height(window)) - WORKSPACE_HEADER_HEIGHT).max(0.);
         let margin = if width <= 800. { 10. } else { 16. };
         let agent_height = if !visible.agent {
             0.
@@ -278,13 +289,11 @@ impl Library {
             .when(sidebar > 165., |home| {
                 home.child(tracked_label::tracked_label("Refract", -0.02))
             })
-            .on_click(cx.listener(|library, _, window, cx| {
-                library.request_navigation(Navigation::Projects, window, cx)
-            }))
+            .on_click(cx.listener(|library, _, window, cx| library.show_projects(window, cx)))
             .on_key_down(
                 cx.listener(|library, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                        library.request_navigation(Navigation::Projects, window, cx);
+                        library.show_projects(window, cx);
                     }
                 }),
             );
@@ -326,7 +335,7 @@ impl Library {
                             .when(slide.is_some(), |bar| bar.justify_end())
                             .map(|bar| {
                                 #[cfg(windows)]
-                                let bar = bar.when(!collapsed && !window.is_fullscreen(), |bar| {
+                                let bar = bar.when(!collapsed && window_chrome_here, |bar| {
                                     bar.child(window_chrome::drag_space(
                                         px(WORKSPACE_HEADER_HEIGHT - 11.),
                                         px(0.),
@@ -355,7 +364,7 @@ impl Library {
                             ))
                             .map(|title| {
                                 #[cfg(windows)]
-                                let title = title.when(!window.is_fullscreen(), |title| {
+                                let title = title.when(window_chrome_here, |title| {
                                     title.child(window_chrome::drag_space(
                                         px(WORKSPACE_HEADER_HEIGHT),
                                         window_chrome::resize_strip(window),
@@ -373,8 +382,9 @@ impl Library {
                             .pr_3()
                             .map(|actions| {
                                 #[cfg(windows)]
-                                let actions =
-                                    actions.pr(px(12.) + window_chrome::controls_width(window));
+                                let actions = actions.when(window_chrome_here, |actions| {
+                                    actions.pr(px(12.) + window_chrome::controls_width(window))
+                                });
                                 actions
                             })
                             .flex_none()

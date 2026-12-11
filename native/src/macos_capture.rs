@@ -1,4 +1,6 @@
-use super::{Library, RefractAssets, Root, initialize_app, settings_view::SettingsFixture};
+use super::{
+    RefractAssets, Root, initialize_app, project_tabs::ProjectTabs, settings_view::SettingsFixture,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, ElementId, HeadlessAppContext, Window,
     platform::{current_headless_renderer, current_platform},
@@ -103,15 +105,16 @@ fn capture_settings_fixtures(
     output: &Path,
     screenshots: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut library = None;
+    let mut root_tabs = None;
     let handle = cx
         .open_window(size(px(900.), px(900.)), |window, app| {
-            let view = app.new(|cx| Library::new(projects.to_path_buf(), window, cx));
-            library = Some(view.clone());
-            app.new(|cx| Root::new(view, window, cx))
+            let tabs = app.new(|cx| ProjectTabs::new(projects.to_path_buf(), window, cx));
+            root_tabs = Some(tabs.clone());
+            app.new(|cx| Root::new(tabs, window, cx))
         })?
         .into();
-    let library = library.expect("opening the offscreen window built the library");
+    let tabs = root_tabs.expect("opening the offscreen window built the project tabs");
+    let home = cx.update(|app| tabs.read(app).home.clone());
     cx.simulate_window_scale_factor_change(handle, 2.);
     cx.run_until_parked();
     for (theme, fixture, scene) in [
@@ -138,7 +141,7 @@ fn capture_settings_fixtures(
     ] {
         cx.update_window(handle, |_, window, app| {
             Theme::change(theme, Some(window), app);
-            library.update(app, |view, cx| {
+            home.update(app, |view, cx| {
                 view.open_settings_fixture(fixture, window, cx)
             });
         })?;
@@ -166,21 +169,22 @@ fn capture_viewport(
     compact: bool,
 ) -> Result<Value, Box<dyn Error>> {
     let (width, height) = if compact { (900., 650.) } else { (1440., 900.) };
-    let mut root_library = None;
+    let mut root_tabs = None;
     let handle = cx.open_window(size(px(width), px(height)), |window, app| {
-        let library = app.new(|cx| Library::new(projects.to_path_buf(), window, cx));
-        root_library = Some(library.clone());
-        app.new(|cx| Root::new(library, window, cx))
+        let tabs = app.new(|cx| ProjectTabs::new(projects.to_path_buf(), window, cx));
+        root_tabs = Some(tabs.clone());
+        app.new(|cx| Root::new(tabs, window, cx))
     })?;
     let handle = handle.into();
-    let library = root_library.expect("opening the offscreen window built the library");
+    let tabs = root_tabs.expect("opening the offscreen window built the project tabs");
+    let home = cx.update(|app| tabs.read(app).home.clone());
     cx.simulate_window_scale_factor_change(handle, 2.);
     cx.run_until_parked();
     cx.update(|app| {
         // Let the simulated window deliver its initial light appearance before
         // selecting the fixture theme.
         Theme::change(theme, None, app);
-        library.update(app, |view, cx| view.set_library_grid(false, cx));
+        home.update(app, |view, cx| view.set_library_grid(false, cx));
     });
     let library_layout = capture(
         cx,
@@ -197,7 +201,7 @@ fn capture_viewport(
     )?;
 
     cx.update_window(handle, |_, window, app| {
-        library.update(app, |view, cx| view.set_library_grid(true, cx));
+        home.update(app, |view, cx| view.set_library_grid(true, cx));
         window.render_frame(app);
         window.click("settings", app);
     })?;
@@ -221,7 +225,7 @@ fn capture_viewport(
     })?;
     cx.run_until_parked();
     cx.update(|cx| -> io::Result<()> {
-        let library = library.read(cx);
+        let library = tabs.read(cx).active_view().read(cx);
         let editor = library.active_editor().expect("opened the fixture source");
         assert_eq!(editor.read(cx).value().as_ref(), SOURCE);
         let build = &library

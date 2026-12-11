@@ -1,5 +1,5 @@
 use super::{
-    Library, Palette, Selection, WriteLane, asset_image,
+    Library, Navigation, Palette, Selection, WriteLane, asset_image,
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
@@ -95,6 +95,9 @@ pub(super) struct ConversationPane {
     composer: Option<Composer>,
     providers: Vec<InstalledProvider>,
     providers_loaded: bool,
+    /// Bumped by every account-driven provider refresh, so a slower
+    /// earlier reload cannot overwrite a newer one.
+    providers_generation: u64,
     provider: Option<Provider>,
     model_menu: Option<Entity<models::ModelMenu>>,
     model_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -159,6 +162,7 @@ impl Default for ConversationPane {
             composer: Default::default(),
             providers: Default::default(),
             providers_loaded: Default::default(),
+            providers_generation: Default::default(),
             provider: Default::default(),
             model_menu: Default::default(),
             model_anchor: Default::default(),
@@ -817,13 +821,14 @@ impl Library {
         let image_task = cx.spawn_in(window, async move |library, cx| {
             let result = load.await;
             let _ = library.update_in(cx, |library, window, cx| {
-                if library.project_open_sequence != sequence {
-                    return;
-                }
-                if library.selection.is_none() {
-                    return;
-                }
                 pane_for_task.update(cx, |pane, _| pane.image_task = None);
+                if library.project_open_sequence != sequence
+                    || library.selection.is_none()
+                    || !library.is_active_tab()
+                    || window.has_active_dialog(cx)
+                {
+                    return;
+                }
                 match result {
                     Ok(bitmap) => {
                         let close_focus = cx.focus_handle().tab_stop(true);
@@ -931,7 +936,9 @@ impl Library {
         let project = selection.project.clone();
         let path = self.projects_dir.clone();
         pane_entity.update(cx, |pane, _| pane.error = None);
-        let needs_providers = !pane_entity.read(cx).providers_loaded;
+        let pane = pane_entity.read(cx);
+        let needs_providers = !pane.providers_loaded;
+        let providers_generation = pane.providers_generation;
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let account = self.settings.account.service();
         let profile = self.profile.clone();
@@ -960,7 +967,9 @@ impl Library {
                     let pane_entity = selection.conversation.clone();
                     let (opened, provider_changed) = pane_entity.update(cx, |pane, cx| {
                         pane.load_task = None;
-                        if let Some(providers) = providers {
+                        if let Some(providers) = providers
+                            && pane.providers_generation == providers_generation
+                        {
                             pane.providers = providers;
                             pane.providers_loaded = true;
                         }
@@ -1045,14 +1054,19 @@ impl Library {
         }
     }
 
+    pub(super) fn has_pending_conversation_changes(&self, cx: &Context<Self>) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| !selection.conversation.read(cx).pending_changes.is_empty())
+    }
+
     fn change_conversation(&mut self, change: Change, window: &Window, cx: &mut Context<Self>) {
         let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
-        let Some(selection) = &self.selection else {
+        if self.selection.is_none() {
             return;
-        };
-        let pane_entity = selection.conversation.clone();
+        }
         if !matches!(change, Change::Generated { .. })
-            && (!writable || !pane_entity.read(cx).pending_changes.is_empty())
+            && (!writable || self.has_pending_conversation_changes(cx))
         {
             if !self.preparing_exit() {
                 self.queue_conversation_change(change, window, cx);
@@ -1092,8 +1106,13 @@ impl Library {
                         let pane = library.selection.as_ref()?.conversation.clone();
                         let (change, deadline) = pane.read(cx).pending_changes.front()?;
                         let now = executor.now();
+                        // A tab close waits for queued chat writes to start and finish.
+                        let closing_tab = matches!(
+                            library.pending_navigations.front(),
+                            Some(Navigation::CloseProjectTab)
+                        );
                         let ready = !library.busy(WriteLane::PROJECT_READY)
-                            && !library.has_pending_navigation()
+                            && (closing_tab || !library.has_pending_navigation())
                             && !library.preparing_exit()
                             && (!matches!(change, Change::Create)
                                 || pane.read(cx).load_task.is_none());
@@ -1109,6 +1128,10 @@ impl Library {
                                 pane.error = Some("The project is still busy. Try again.".into());
                                 cx.notify();
                             });
+                            if closing_tab {
+                                library.pending_navigations.pop_front();
+                                library.finish_project_tab_close(false, window, cx);
+                            }
                         }
                         (!pane.read(cx).pending_changes.is_empty()).then_some(Duration::ZERO)
                     })
@@ -2179,7 +2202,7 @@ impl Library {
         let viewport = window.viewport_size();
         self.workspace_layout.chat_height(
             f32::from(viewport.width),
-            f32::from(viewport.height),
+            f32::from(self.workspace_viewport_height(window)),
             has_messages,
         )
     }
@@ -2220,7 +2243,7 @@ impl Render for ConversationPane {
                             .map(|_| {
                                 library.workspace_layout.chat_height(
                                     f32::from(viewport.width),
-                                    f32::from(viewport.height),
+                                    f32::from(library.workspace_viewport_height(window)),
                                     has_messages,
                                 )
                             })
@@ -2944,6 +2967,234 @@ mod tests {
             });
             assert_eq!(std::fs::read(&history_path).unwrap(), contents);
         }
+    }
+
+    #[gpui::test]
+    fn provider_changes_refresh_open_tabs(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        // Seed the open tab with the stale account-bound provider a turn
+        // would have used before the settings change.
+        let tab_view = cx.update(|_, app| tabs.read(app).active_view().clone());
+        let (pane_id, generation) = cx.update(|_, app| {
+            tab_view.update(app, |view, cx| {
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                let codex = InstalledProvider::CodexAccount(view.settings.account.service());
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                let codex = InstalledProvider::CodexAccount;
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                let pane_id = pane_entity.entity_id();
+                let generation = pane_entity.update(cx, |pane, _| {
+                    pane.providers = vec![codex];
+                    pane.providers_loaded = true;
+                    pane.provider = Some(Provider::Codex);
+                    pane.providers_generation
+                });
+                (pane_id, generation)
+            })
+        });
+
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.activate(None, window, cx));
+        });
+        let home = cx.update(|_, app| tabs.read(app).home.clone());
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        cx.update(|_, app| {
+            assert!(std::sync::Arc::ptr_eq(
+                &home.read(app).settings.account.service(),
+                &tab_view.read(app).settings.account.service(),
+            ));
+        });
+        cx.update(|window, app| {
+            home.update(app, |view, cx| {
+                view.account_action(
+                    crate::account_settings_view::AccountAction::Select(
+                        refract_native::codex_connection::CodexMode::Cli,
+                    ),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            refract_native::codex_connection::CodexMode::load(profile.path()),
+            refract_native::codex_connection::CodexMode::Cli
+        );
+
+        let codex_generation = cx.update(|_, app| {
+            tab_view.update(app, |view, cx| {
+                let pane_entity = view.selection.as_ref().unwrap().conversation.clone();
+                // The retained pane (not a recreated one) carries the
+                // refreshed providers, so normal tab switching still
+                // keeps the tab's work.
+                assert_eq!(pane_entity.entity_id(), pane_id);
+                let pane = pane_entity.read(cx);
+                assert!(pane.providers_loaded);
+                assert!(pane.providers_generation > generation);
+                assert!(
+                    pane.providers
+                        .iter()
+                        .all(|provider| provider.mode()
+                            != refract_native::assistant_preferences::AssistantConnection::CodexAccount)
+                );
+                assert!(
+                    pane.selected_provider()
+                        .is_none_or(|provider| provider.mode()
+                            != refract_native::assistant_preferences::AssistantConnection::CodexAccount)
+                );
+                pane.providers_generation
+            })
+        });
+
+        // Simulate a successful install without modifying the local CLI.
+        cx.update(|window, app| {
+            home.update(app, |view, cx| {
+                view.finish_opencode_install(Ok(()), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let opencode_generation = cx.update(|_, app| {
+            let pane = &tab_view.read(app).selection.as_ref().unwrap().conversation;
+            assert_eq!(pane.entity_id(), pane_id);
+            assert!(pane.read(app).providers_loaded);
+            assert!(pane.read(app).providers_generation > codex_generation);
+            pane.read(app).providers_generation
+        });
+
+        // Simulate an Antigravity sign-in completing in Settings
+        // without signing in or installing the live CLI.
+        cx.update(|window, app| {
+            home.update(app, |view, cx| {
+                view.finish_antigravity_connection(true, None, window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let pane = &tab_view.read(app).selection.as_ref().unwrap().conversation;
+            assert_eq!(pane.entity_id(), pane_id);
+            assert!(pane.read(app).providers_loaded);
+            assert!(pane.read(app).providers_generation > opencode_generation);
+        });
+
+        // A sign-in from a project picker must reach the other tabs even
+        // if the user closes its project while model discovery is pending.
+        let second = create_project(&projects, "Appendix").unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(second.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let (pane, previous, signed_in) = cx.update(|window, app| {
+            let view = tabs.read(app).active_view().read(app);
+            let pane = view.selection.as_ref().unwrap().conversation.clone();
+            let previous = pane.read(app).providers_generation;
+            let signed_in = tab_view
+                .read(app)
+                .refresh_tabs_on_provider_sign_in(
+                    Provider::Antigravity,
+                    window.window_handle(),
+                    app,
+                )
+                .unwrap();
+            tabs.update(app, |tabs, cx| tabs.close_project(&project.id, window, cx));
+            (pane, previous, signed_in)
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| assert!(tab_view.read(app).selection.is_none()));
+        drop(tab_view);
+        signed_in.try_send(()).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let pane = pane.read(app);
+            assert!(pane.providers_loaded);
+            assert!(pane.providers_generation > previous);
+        });
+    }
+
+    #[gpui::test]
+    fn closing_a_project_tab_finishes_queued_chat_changes(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let chat = create_conversation(&projects, &project).unwrap();
+
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let tab = cx.update(|window, app| {
+            let tab = tabs.read(app).active_view().clone();
+            tab.update(app, |view, cx| {
+                view.entry_write_task = Some(Task::ready(()));
+                view.change_conversation(
+                    Change::Rename {
+                        id: chat.clone(),
+                        title: "Saved before closing".into(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(view.has_pending_conversation_changes(cx));
+            });
+            tabs.update(app, |tabs, cx| tabs.close_project(&project.id, window, cx));
+            tab
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, app| {
+            tab.update(app, |view, cx| {
+                view.entry_write_task = None;
+                view.resume_navigation(window, cx);
+                assert!(view.selection.is_some());
+            });
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+
+        assert_eq!(
+            load_conversation(&projects, &project, &chat)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Saved before closing")
+        );
+        cx.update(|_, app| assert!(tab.read(app).selection.is_none()));
     }
 
     #[gpui::test]
@@ -3956,6 +4207,64 @@ mod tests {
         assert_eq!(top, 118);
         let prompt = cx.debug_bounds("chat-message-118").unwrap();
         assert_eq!(prompt.top() - viewport_top, px(12.));
+    }
+
+    #[gpui::test]
+    fn image_preview_finishing_in_a_background_tab_keeps_settings_in_front(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let mut screenshot = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut screenshot, image::ImageFormat::Png)
+            .unwrap();
+        let attachment = refract_native::conversation::attach_conversation_image(
+            &projects,
+            &project,
+            screenshot.get_ref(),
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects, window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        let workspace = cx.update(|window, app| {
+            let workspace = tabs.read(app).active_view().clone();
+            workspace.update(app, |view, cx| {
+                view.preview_conversation_image(attachment, window, cx);
+            });
+            tabs.update(app, |tabs, cx| tabs.activate(None, window, cx));
+            let home = tabs.read(app).home.clone();
+            home.update(app, |view, cx| {
+                view.open_settings_fixture(
+                    crate::settings_view::SettingsFixture::Unavailable,
+                    window,
+                    cx,
+                );
+            });
+            workspace
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-header").is_some());
+        assert!(cx.debug_bounds("chat-image-full").is_none());
+        cx.update(|_, app| {
+            let selection = workspace.read(app).selection.as_ref().unwrap();
+            assert!(selection.conversation.read(app).image_task.is_none());
+        });
     }
 
     #[gpui::test]

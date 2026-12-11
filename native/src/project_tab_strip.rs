@@ -1,0 +1,368 @@
+use crate::{
+    Palette,
+    editor_find_view::{FindNext, FindPrevious, OpenFind},
+    project_tabs::ProjectTabs,
+};
+use gpui::{
+    AccessibleAction, BoxShadow, ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, Role, ScrollEvent, SharedString, Stateful, Window,
+    div, point, prelude::*, px, rgb, svg, transparent_black,
+};
+use gpui_component::tooltip::Tooltip;
+use std::cell::Cell;
+
+pub(super) const PROJECT_TAB_STRIP_HEIGHT: f32 =
+    refract_native::workspace_layout::WORKSPACE_HEADER_HEIGHT;
+
+pub(super) fn project_tab_strip(
+    tabs: &ProjectTabs,
+    window: &Window,
+    palette: Palette,
+    cx: &Context<ProjectTabs>,
+) -> impl IntoElement {
+    let enabled = tabs.can_switch();
+    let home_selected = tabs.active.is_none();
+    let focused_project = tabs.projects.iter().enumerate().find_map(|(index, tab)| {
+        let close_focused = tab.close_focus.is_focused(window);
+        (close_focused || tab.focus.is_focused(window)).then_some((index, close_focused))
+    });
+    // The roving tab stop sits on the selected tab, or on the first tab
+    // while Home is showing so the tab list stays reachable by Tab.
+    // Only the selected tab's close button is in the tab order.
+    let roving_tab_id = tabs
+        .projects
+        .iter()
+        .find(|tab| Some(&tab.id) == tabs.active.as_ref())
+        .or_else(|| tabs.projects.first())
+        .map(|tab| tab.id.clone());
+    let scroll = tabs.scroll.clone();
+    let projects = div()
+        .on_children_prepainted(move |_, window, app| {
+            let viewport = scroll.bounds();
+            let focused_tab = focused_project.and_then(|(index, close_focused)| {
+                Some((scroll.bounds_for_item(index)?, close_focused))
+            });
+            let state = (focused_project, focused_tab, viewport);
+            let last_focus =
+                window.use_keyed_state("project-tab-list-focus", app, |_, _| Cell::new(None));
+            if last_focus.read(app).replace(Some(state)) == Some(state) {
+                return;
+            }
+
+            // Reveal focus after a focus or layout change. Scrolling alone can move it offscreen.
+            if let Some((tab, close_focused)) = focused_tab {
+                let offset = scroll.offset();
+                let visible_width = tab.size.width.min(viewport.size.width);
+                let left = if close_focused {
+                    tab.right() - visible_width
+                } else {
+                    tab.left()
+                };
+                let min_offset = viewport.left() - left;
+                let max_offset = min_offset + (viewport.size.width - visible_width);
+                let x = offset.x.clamp(min_offset, max_offset);
+                if x != offset.x {
+                    scroll.set_offset(point(x, offset.y));
+                    window.defer(app, |window, _| window.refresh());
+                }
+            }
+        })
+        .id("project-tab-list")
+        .role(Role::TabList)
+        .aria_label("Open projects")
+        .flex()
+        .flex_initial()
+        .min_w(px(0.))
+        .h_full()
+        .gap(px(2.))
+        .overflow_x_scroll()
+        .track_scroll(&tabs.scroll)
+        // Restricting to the gesture axis stops GPUI remapping vertical
+        // input to x natively; the handler below applies that mapping
+        // itself, exactly once. Horizontal (trackpad) deltas are left to
+        // GPUI's native x scrolling and its clamping.
+        .restrict_scroll_to_axis()
+        .on_scroll(cx.listener(|tabs, event: &ScrollEvent, window, cx| {
+            let delta = event.delta.pixel_delta(window.line_height());
+            if delta.x != px(0.) || delta.y == px(0.) {
+                return;
+            }
+            let offset = tabs.scroll.offset();
+            let x = (offset.x + delta.y).clamp(-tabs.scroll.max_offset().x, px(0.));
+            if x != offset.x {
+                tabs.scroll.set_offset(point(x, offset.y));
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        }))
+        .on_key_down(cx.listener(|tabs, event: &KeyDownEvent, window, cx| {
+            let modifiers = &event.keystroke.modifiers;
+            if modifiers.control || modifiers.alt || modifiers.platform {
+                return;
+            }
+            let forward = match event.keystroke.key.as_str() {
+                "right" => true,
+                "left" => false,
+                _ => return,
+            };
+            if tabs.can_switch() {
+                window.prevent_default();
+                cx.stop_propagation();
+                tabs.cycle_project_tab(forward, window, cx);
+            }
+        }))
+        .children(tabs.projects.iter().map(|tab| {
+            let selected = tabs.active.as_deref() == Some(tab.id.as_str());
+            let is_roving_stop = roving_tab_id.as_deref() == Some(tab.id.as_str());
+            let open_id = tab.id.clone();
+            let close_id = tab.id.clone();
+            let middle_close_id = tab.id.clone();
+            let name = tab.name.clone();
+            let close_label = format!("Close {name}");
+
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .self_end()
+                .h(px(36.))
+                .max_w(px(224.))
+                .px(px(3.))
+                .gap(px(2.))
+                .rounded_t(px(6.))
+                .border_b_2()
+                .border_color(transparent_black())
+                .when(selected, |tab| {
+                    tab.bg(rgb(palette.selection))
+                        .border_color(rgb(palette.accent))
+                })
+                // Capture the middle button so closing neither activates
+                // the tab nor moves focus onto the tab being closed.
+                .capture_any_mouse_down(cx.listener(
+                    move |tabs, event: &MouseDownEvent, window, cx| {
+                        if enabled && event.button == MouseButton::Middle {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            tabs.close_project(&middle_close_id, window, cx);
+                        }
+                    },
+                ))
+                .child(
+                    tab_control(
+                        format!("project-tab-{}", tab.id),
+                        tab.focus.clone().tab_stop(is_roving_stop),
+                        enabled,
+                        palette,
+                        cx,
+                        move |tabs, window, cx, pointer| {
+                            if pointer {
+                                tabs.activate_from_pointer(Some(open_id.clone()), window, cx)
+                            } else {
+                                tabs.activate(Some(open_id.clone()), window, cx)
+                            }
+                        },
+                    )
+                    .role(Role::Tab)
+                    .aria_label(name.clone())
+                    .aria_selected(selected)
+                    .min_w(px(40.))
+                    .px(px(7.))
+                    .text_color(rgb(if selected {
+                        palette.text
+                    } else {
+                        palette.sidebar_muted
+                    }))
+                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                    .child(div().truncate().child(tab.name.clone())),
+                )
+                .child(
+                    tab_control(
+                        format!("project-tab-close-{}", tab.id),
+                        tab.close_focus.clone().tab_stop(selected),
+                        enabled,
+                        palette,
+                        cx,
+                        move |tabs, window, cx, _pointer| tabs.close_project(&close_id, window, cx),
+                    )
+                    .role(Role::Button)
+                    .aria_label(close_label.clone())
+                    .flex_none()
+                    .w(px(26.))
+                    .tooltip(move |window, cx| Tooltip::new(close_label.clone()).build(window, cx))
+                    .child(
+                        svg()
+                            .path("refract/close.svg")
+                            .size(px(14.))
+                            .text_color(rgb(palette.sidebar_muted)),
+                    ),
+                )
+        }));
+
+    let strip = div()
+        .id("project-tab-strip")
+        .debug_selector(|| "project-tab-strip".into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .w_full()
+        .h(px(PROJECT_TAB_STRIP_HEIGHT))
+        .px(px(8.))
+        .gap(px(6.))
+        .border_b_1()
+        .border_color(rgb(palette.border))
+        .bg(rgb(palette.sidebar))
+        .text_color(rgb(palette.text))
+        .text_size(px(12.))
+        .on_action(cx.listener(|tabs, _: &OpenFind, window, cx| {
+            tabs.active_view()
+                .update(cx, |view, cx| view.open_find(window, cx));
+        }))
+        .on_action(cx.listener(|tabs, _: &FindNext, window, cx| {
+            tabs.active_view()
+                .update(cx, |view, cx| view.navigate_find(false, window, cx));
+        }))
+        .on_action(cx.listener(|tabs, _: &FindPrevious, window, cx| {
+            tabs.active_view()
+                .update(cx, |view, cx| view.navigate_find(true, window, cx));
+        }))
+        .child(
+            tab_control(
+                "project-tabs-home",
+                tabs.home_focus.clone(),
+                enabled,
+                palette,
+                cx,
+                |tabs, window, cx, pointer| {
+                    if pointer {
+                        tabs.activate_from_pointer(None, window, cx)
+                    } else {
+                        tabs.activate(None, window, cx)
+                    }
+                },
+            )
+            .role(Role::Button)
+            .aria_label("Home")
+            .aria_toggled(home_selected.into())
+            .flex_none()
+            .gap(px(6.))
+            .px(px(8.))
+            .font_weight(FontWeight::MEDIUM)
+            .border_color(rgb(palette.input_border))
+            .when(home_selected, |home| home.bg(rgb(palette.surface)))
+            .child(
+                svg()
+                    .path("refract/home.svg")
+                    .size(px(14.))
+                    .text_color(rgb(palette.text)),
+            )
+            .child("Home"),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(22.))
+                .bg(rgb(palette.border)),
+        )
+        // With no open projects the empty list is omitted entirely, so
+        // the strip gap stays balanced around the divider.
+        .when(!tabs.projects.is_empty(), |strip| strip.child(projects))
+        .child(
+            tab_control(
+                "project-tabs-open",
+                tabs.add_focus.clone(),
+                tabs.can_create_project_tab(cx),
+                palette,
+                cx,
+                |tabs, window, cx, _pointer| tabs.create_project_tab(window, cx),
+            )
+            .role(Role::Button)
+            .aria_label("New project tab")
+            .flex_none()
+            .w(px(28.))
+            .tooltip(|window, cx| Tooltip::new("New project tab").build(window, cx))
+            .child(
+                svg()
+                    .path("refract/plus.svg")
+                    .size(px(16.))
+                    .text_color(rgb(palette.text)),
+            ),
+        );
+
+    #[cfg(windows)]
+    let strip = strip.when(!window.is_fullscreen(), |strip| {
+        use crate::window_chrome;
+
+        strip.pr(window_chrome::controls_width(window)).child(
+            div()
+                .flex_1()
+                .min_w(px(28.))
+                .h_full()
+                .flex()
+                .child(window_chrome::drag_space(
+                    px(PROJECT_TAB_STRIP_HEIGHT - 1.),
+                    window_chrome::resize_strip(window),
+                )),
+        )
+    });
+
+    strip
+}
+
+fn tab_control(
+    id: impl Into<SharedString>,
+    focus: FocusHandle,
+    enabled: bool,
+    palette: Palette,
+    cx: &Context<ProjectTabs>,
+    activate: impl Fn(&mut ProjectTabs, &mut Window, &mut Context<ProjectTabs>, bool) + Clone + 'static,
+) -> Stateful<Div> {
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .accessibility_id(id.clone())
+        .debug_selector(move || id.to_string())
+        .h(px(28.))
+        .flex()
+        .track_focus(&focus)
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(transparent_black())
+        .when(!enabled, |control| control.opacity(0.55))
+        .when(enabled, |control| {
+            let click = activate.clone();
+            let accessible_tabs = cx.entity().downgrade();
+            control
+                .cursor_pointer()
+                .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.text)))
+                .active(move |style| style.bg(rgb(palette.selection)))
+                .focus_visible(move |style| {
+                    style
+                        .border_color(rgb(palette.focus))
+                        .shadow(vec![BoxShadow {
+                            color: rgb(palette.focus).into(),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(1.),
+                            inset: false,
+                        }])
+                })
+                // GPUI turns Enter and Space on a focused control into
+                // keyboard clicks; report those (and accessibility
+                // activation) as non-pointer so callers can keep mouse
+                // and keyboard activation distinct, while close and
+                // create treat both the same.
+                .on_click(cx.listener(move |tabs, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let pointer = matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_));
+                    click(tabs, window, cx, pointer);
+                }))
+                .on_a11y_action(AccessibleAction::Click, move |_, window, app| {
+                    let _ =
+                        accessible_tabs.update(app, |tabs, cx| activate(tabs, window, cx, false));
+                })
+        })
+}

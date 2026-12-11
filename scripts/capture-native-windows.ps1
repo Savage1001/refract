@@ -208,11 +208,12 @@ function Measure-Settings([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dar
 }
 
 function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Dark) {
-    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((220 * $Scale), (8 * $Scale), (300 * $Scale), (29 * $Scale))) $Dark
-    $source = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((230 * $Scale), (140 * $Scale), (520 * $Scale), (144 * $Scale))) $Dark
+    $tabStripHeight = 42 # PROJECT_TAB_STRIP_HEIGHT in the native window
+    $title = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((220 * $Scale), (($tabStripHeight + 8) * $Scale), (300 * $Scale), (29 * $Scale))) $Dark
+    $source = Measure-Ink $Bitmap ([Drawing.Rectangle]::new((230 * $Scale), (($tabStripHeight + 140) * $Scale), (520 * $Scale), (144 * $Scale))) $Dark
     if ($title.pixels -lt 35 -or $source.pixels -lt 100) { return }
     $thumbnailPixels = 0
-    for ($y = [int] (218 * $Scale); $y -lt [int] (383 * $Scale); $y++) {
+    for ($y = [int] (($tabStripHeight + 218) * $Scale); $y -lt [int] (($tabStripHeight + 383) * $Scale); $y++) {
         for ($x = [int] (10 * $Scale); $x -lt [int] (70 * $Scale); $x++) {
             $color = $Bitmap.GetPixel($x, $y)
             if ([Math]::Abs($color.R - 210) -le 5 -and
@@ -224,8 +225,8 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
     }
     if ($thumbnailPixels -lt 180 * $Scale * $Scale) { return }
     $focusRingPixels = 0
-    for ($y = [int] (2 * $Scale); $y -lt [int] (41 * $Scale); $y++) {
-        if ($y -ge 12 * $Scale -and $y -lt 31 * $Scale) { continue }
+    for ($y = [int] (($tabStripHeight + 2) * $Scale); $y -lt [int] (($tabStripHeight + 41) * $Scale); $y++) {
+        if ($y -ge ($tabStripHeight + 12) * $Scale -and $y -lt ($tabStripHeight + 31) * $Scale) { continue }
         for ($x = [int] (218 * $Scale); $x -lt [int] (520 * $Scale); $x++) {
             $color = $Bitmap.GetPixel($x, $y)
             if (([int] $color.B - [int] $color.R) -ge 80 -and
@@ -233,7 +234,7 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
         }
     }
     if ($focusRingPixels -lt 500 * $Scale * $Scale) { return }
-    $scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark 138 380
+    $scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark ($tabStripHeight + 138) ($tabStripHeight + 380)
     return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels; scrollbarPixels = $scrollbarPixels; focusRingPixels = $focusRingPixels }
 }
 

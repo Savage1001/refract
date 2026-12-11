@@ -1,0 +1,757 @@
+use super::ProjectTabs;
+use crate::{Library, Navigation, initialize_app, synctex_view::SyncResult};
+use gpui::{
+    AppContext as _, Entity, Focusable as _, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Task, TestAppContext,
+    VisualTestContext, point, px, size,
+};
+use gpui_component::{Root, WindowExt as _, input::Position};
+use refract_native::{
+    ProjectFilePath,
+    tex::{
+        BuildResult,
+        synctex::{PdfPosition, SourcePosition},
+    },
+};
+use std::{fs, io, path::PathBuf, time::Duration};
+
+const FIRST: &str = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND: &str = "b3b9ffb5-13c0-4d22-b427-54520347684b";
+const FIRST_ROW: &str = "project-created-b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND_ROW: &str = "project-created-b3b9ffb5-13c0-4d22-b427-54520347684b";
+const FIRST_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684b";
+const FIRST_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684b";
+
+fn projects_fixture() -> (tempfile::TempDir, PathBuf) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects_dir = profile.path().join("projects");
+    for (id, name) in [(FIRST, "First"), (SECOND, "Second")] {
+        let project_dir = projects_dir.join(id);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join(".refract.json"),
+            serde_json::json!({"id": id, "name": name, "created": "2026-01-01T00:00:00Z"})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(project_dir.join("main.tex"), format!("{name}\n")).unwrap();
+    }
+    (profile, projects_dir)
+}
+
+fn mount(
+    cx: &mut TestAppContext,
+    projects_dir: PathBuf,
+) -> (Entity<ProjectTabs>, &mut VisualTestContext) {
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut tabs = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| ProjectTabs::new(projects_dir, window, cx));
+        ProjectTabs::guard_window_close(&view, window, cx);
+        tabs = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    cx.run_until_parked();
+    (tabs.unwrap(), cx)
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    cx.refresh().unwrap();
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn active_view(
+    cx: &mut VisualTestContext,
+    tabs: &Entity<ProjectTabs>,
+    id: &str,
+) -> Entity<Library> {
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.active.as_deref(), Some(id));
+        tabs.projects
+            .iter()
+            .find(|tab| tab.id == id)
+            .unwrap()
+            .view
+            .clone()
+    })
+}
+
+fn append_source(cx: &mut VisualTestContext, view: &Entity<Library>, column: u32, text: &str) {
+    cx.update(|window, app| {
+        let editor = view.read(app).active_editor().expect("source editor");
+        editor.update(app, |editor, cx| {
+            editor.set_cursor_position(Position::new(0, column), window, cx);
+            editor.focus(window, cx);
+        });
+    });
+    cx.simulate_input(text);
+}
+
+#[gpui::test]
+fn project_tabs_keep_editors_and_background_saves_isolated(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let first_source = projects_dir.join(FIRST).join("main.tex");
+    let second_source = projects_dir.join(SECOND).join("main.tex");
+    let (tabs, cx) = mount(cx, projects_dir);
+
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    let first_editor = cx.update(|_, app| first.read(app).active_editor().unwrap());
+    append_source(cx, &first, 5, " pending");
+    assert_eq!(fs::read_to_string(&first_source).unwrap(), "First\n");
+
+    click(cx, "project-tabs-home");
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+    let second_editor = cx.update(|_, app| second.read(app).active_editor().unwrap());
+    assert_ne!(first_editor.entity_id(), second_editor.entity_id());
+    append_source(cx, &second, 6, " changed");
+
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "First pending\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&second_source).unwrap(),
+        "Second changed\n"
+    );
+
+    click(cx, FIRST_TAB);
+    let reopened = active_view(cx, &tabs, FIRST);
+    cx.update(|_, app| {
+        assert_eq!(
+            reopened.read(app).active_editor().unwrap().entity_id(),
+            first_editor.entity_id()
+        );
+    });
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    });
+    cx.update(|_, app| assert!(reopened.read(app).editor_find.visible));
+    click(cx, "project-tabs-home");
+    click(cx, FIRST_TAB);
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, app| assert!(!reopened.read(app).editor_find.visible));
+    click(cx, "project-tabs-home");
+    click(cx, FIRST_ROW);
+    cx.update(|_, app| assert_eq!(tabs.read(app).projects.len(), 2));
+
+    append_source(cx, &first, 13, " closing");
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "First pending\n"
+    );
+    click(cx, FIRST_CLOSE);
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "First pending closing\n"
+    );
+    assert_eq!(
+        active_view(cx, &tabs, SECOND).entity_id(),
+        second.entity_id()
+    );
+
+    click(cx, SECOND_CLOSE);
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert!(tabs.active.is_none());
+        assert!(tabs.projects.is_empty());
+    });
+}
+
+#[gpui::test]
+fn synctex_results_for_an_inactive_tab_do_not_steal_focus_or_reveal_panes(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let pdf_path = projects_dir.join(FIRST).join("main.pdf");
+    let (tabs, cx) = mount(cx, projects_dir);
+
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    let first_editor = cx.update(|_, app| first.read(app).active_editor().unwrap());
+    cx.update(|_, app| {
+        first.update(app, |view, _| {
+            let selection = view.selection.as_mut().unwrap();
+            selection.build.set_outcome(Some(Ok(BuildResult {
+                arguments: Vec::new(),
+                exit_code: Some(0),
+                log: String::new(),
+                pdf: Some(pdf_path.clone()),
+                cached: false,
+                cancelled: false,
+            })));
+            view.workspace_layout.panes.editor = false;
+            view.workspace_layout.panes.preview = false;
+        })
+    });
+
+    // The active project keeps its existing behavior: the editor is
+    // revealed and focused immediately.
+    cx.update(|window, app| {
+        first.update(app, |view, cx| {
+            let sequence = view.project_open_sequence;
+            view.apply_synctex_result(
+                Ok(SyncResult::Source(
+                    SourcePosition {
+                        file: "main.tex".into(),
+                        line: 1,
+                    },
+                    None,
+                )),
+                sequence,
+                None,
+                window,
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let view = first.read(app);
+        assert!(view.workspace_layout.panes.editor);
+        assert!(!view.workspace_layout.panes.preview);
+        assert!(
+            view.selection
+                .as_ref()
+                .unwrap()
+                .pending_source_jump
+                .is_none()
+        );
+        assert!(first_editor.read(app).focus_handle(app).is_focused(window));
+        assert_eq!(first_editor.read(app).cursor_position().line, 0);
+    });
+
+    // Hide both panes again, then switch to the second project. SyncTeX
+    // results that now complete for the first (inactive) project must be
+    // preserved there without touching the visible project's focus or panes.
+    cx.update(|_, app| {
+        first.update(app, |view, _| {
+            view.workspace_layout.panes.editor = false;
+            view.workspace_layout.panes.preview = false;
+        })
+    });
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+    let second_editor = cx.update(|_, app| second.read(app).active_editor().unwrap());
+    let (focus_before, second_panes) = cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        let second_tab = tabs.projects.iter().find(|tab| tab.id == SECOND).unwrap();
+        (
+            (
+                second_tab.focus.is_focused(window),
+                second_editor.read(app).focus_handle(app).is_focused(window),
+                second.read(app).project_name_focus.is_focused(window),
+            ),
+            second.read(app).workspace_layout.panes,
+        )
+    });
+
+    cx.update(|window, app| {
+        first.update(app, |view, cx| {
+            let sequence = view.project_open_sequence;
+            view.apply_synctex_result(
+                Ok(SyncResult::Pdf(PdfPosition {
+                    page: 2,
+                    x: 10.,
+                    y: 20.,
+                })),
+                sequence,
+                Some(ProjectFilePath::new("main.tex").unwrap()),
+                window,
+                cx,
+            );
+            view.apply_synctex_result(
+                Ok(SyncResult::Source(
+                    SourcePosition {
+                        file: "main.tex".into(),
+                        line: 2,
+                    },
+                    None,
+                )),
+                sequence,
+                None,
+                window,
+                cx,
+            );
+            view.apply_synctex_result(
+                Err(io::Error::new(io::ErrorKind::NotFound, "no match")),
+                sequence,
+                None,
+                window,
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        let second_tab = tabs.projects.iter().find(|tab| tab.id == SECOND).unwrap();
+        assert_eq!(
+            (
+                second_tab.focus.is_focused(window),
+                second_editor.read(app).focus_handle(app).is_focused(window),
+                second.read(app).project_name_focus.is_focused(window),
+            ),
+            focus_before
+        );
+        assert!(!first_editor.read(app).focus_handle(app).is_focused(window));
+        assert_eq!(second.read(app).workspace_layout.panes, second_panes);
+
+        let view = first.read(app);
+        assert!(!view.workspace_layout.panes.editor);
+        assert!(!view.workspace_layout.panes.preview);
+        let selection = view.selection.as_ref().unwrap();
+        let (target, word) = selection
+            .pending_source_jump
+            .as_ref()
+            .expect("deferred source jump");
+        assert_eq!(
+            target,
+            &SourcePosition {
+                file: "main.tex".into(),
+                line: 2,
+            }
+        );
+        assert!(word.is_none());
+        assert!(selection.build.pending_sync_reveal);
+        assert_eq!(
+            selection.build.preview.read(app).pending_sync_jump(),
+            Some(PdfPosition {
+                page: 2,
+                x: 10.,
+                y: 20.
+            })
+        );
+        assert!(
+            selection
+                .build
+                .sync_error
+                .as_deref()
+                .is_some_and(|error| error.contains("find PDF source"))
+        );
+        assert_eq!(first_editor.read(app).cursor_position().line, 0);
+    });
+
+    // Returning to the first project replays the deferred results there.
+    click(cx, FIRST_TAB);
+    active_view(cx, &tabs, FIRST);
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let view = first.read(app);
+        assert!(view.workspace_layout.panes.editor);
+        assert!(view.workspace_layout.panes.preview);
+        let selection = view.selection.as_ref().unwrap();
+        assert!(selection.pending_source_jump.is_none());
+        assert!(!selection.build.pending_sync_reveal);
+        assert_eq!(
+            selection.build.preview.read(app).pending_sync_jump(),
+            Some(PdfPosition {
+                page: 2,
+                x: 10.,
+                y: 20.
+            })
+        );
+        assert!(selection.build.sync_error.is_some());
+        assert_eq!(second.read(app).workspace_layout.panes, second_panes);
+        assert!(first_editor.read(app).focus_handle(app).is_focused(window));
+        assert_eq!(first_editor.read(app).cursor_position().line, 1);
+    });
+}
+
+#[gpui::test]
+fn keeping_edits_after_a_background_save_failure_cancels_window_exit(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let first_source = projects_dir.join(FIRST).join("main.tex");
+    let (tabs, cx) = mount(cx, projects_dir);
+
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    fs::write(&first_source, "External edit\n").unwrap();
+    append_source(cx, &first, 5, " draft");
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    active_view(cx, &tabs, SECOND);
+
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.request_exit(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, app| assert!(window.has_active_dialog(app)));
+    click(cx, "prompt-cancel");
+
+    cx.update(|window, app| {
+        assert!(!window.has_active_dialog(app));
+        assert_eq!(tabs.read(app).projects.len(), 2);
+        assert_eq!(tabs.read(app).active.as_deref(), Some(SECOND));
+        let draft = first.read(app).active_editor().unwrap();
+        assert_eq!(draft.read(app).value().as_str(), "First draft\n");
+    });
+    assert_eq!(
+        fs::read_to_string(&first_source).unwrap(),
+        "External edit\n"
+    );
+
+    fs::write(&first_source, "First\n").unwrap();
+    click(cx, FIRST_CLOSE);
+    cx.update(|window, app| {
+        assert!(!window.has_active_dialog(app));
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.projects.len(), 1);
+        assert_eq!(tabs.active.as_deref(), Some(SECOND));
+    });
+    assert_eq!(fs::read_to_string(first_source).unwrap(), "First draft\n");
+}
+
+#[gpui::test]
+fn background_tab_close_keeps_the_active_editor_interactive(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let second_source = projects_dir.join(SECOND).join("main.tex");
+    let app = cx.clone();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+
+    let close_focus = cx.update(|window, app| {
+        first.update(app, |view, cx| {
+            view.save_task = Some(cx.spawn_in(window, async |_, _| {
+                std::future::pending::<()>().await;
+            }));
+        });
+        let close_focus = tabs.read(app).projects[0].close_focus.clone();
+        window.focus(&close_focus, app);
+        close_focus
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        assert_eq!(tabs.read(app).closing.as_deref(), Some(FIRST));
+        assert!(close_focus.is_focused(window));
+    });
+
+    append_source(cx, &second, 6, " still editable");
+    cx.update(|_, app| {
+        let editor = second.read(app).active_editor().unwrap();
+        assert_eq!(editor.read(app).value().as_str(), "Second still editable\n");
+    });
+
+    assert!(!cx.simulate_close());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(tabs.read(app).exit.is_some());
+        first.update(app, |view, cx| {
+            view.save_task = None;
+            view.resume_navigation(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(app.update(|app| app.windows().is_empty()));
+    assert_eq!(
+        fs::read_to_string(second_source).unwrap(),
+        "Second still editable\n"
+    );
+}
+
+#[gpui::test]
+fn keyboard_open_keeps_the_project_name_focus_indicator(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        let focus = tabs.read(app).home.read(app).project_focus[FIRST]
+            .open
+            .clone();
+        window.focus(&focus, app);
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    let project = active_view(cx, &tabs, FIRST);
+    cx.update(|window, app| {
+        let project = project.read(app);
+        assert!(project.keyboard_focus);
+        assert!(project.project_name_focus.is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn home_cannot_open_another_project_until_a_background_tab_finishes_closing(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    click(cx, "project-tabs-home");
+    cx.update(|_, app| {
+        first.update(app, |view, _| view.entry_write_task = Some(Task::ready(())));
+    });
+    click(cx, FIRST_CLOSE);
+    click(cx, SECOND_ROW);
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.closing.as_deref(), Some(FIRST));
+        assert!(tabs.active.is_none());
+        assert_eq!(tabs.projects.len(), 1);
+        first.update(app, |view, cx| {
+            view.entry_write_task = None;
+            view.resume_navigation(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, SECOND_ROW);
+    active_view(cx, &tabs, SECOND);
+}
+
+#[gpui::test]
+fn settings_dims_the_tab_strip_and_window_close_preserves_project_dialogs(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, "settings");
+    cx.refresh().unwrap();
+    let backdrop = cx.debug_bounds("project-tabs-settings-backdrop").unwrap();
+    let strip = cx.debug_bounds("project-tab-strip").unwrap();
+    assert!(backdrop.contains(&strip.center()));
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tabs-settings-backdrop").is_none());
+
+    click(cx, FIRST_ROW);
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.rename_open_project(FIRST.into(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.simulate_close());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(window.has_active_dialog(app));
+        assert!(tabs.read(app).exit.is_none());
+    });
+}
+
+#[gpui::test]
+fn keyboard_switches_project_tabs_and_pointer_activation_clears_keyboard_mode(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+    cx.update(|window, app| {
+        let editor = second.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.update(|window, app| {
+        assert_eq!(tabs.read(app).active.as_deref(), Some(FIRST));
+        assert!(tabs.read(app).projects[0].focus.is_focused(window));
+        assert!(first.read(app).keyboard_focus);
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("right");
+    cx.update(|_, app| assert_eq!(tabs.read(app).active.as_deref(), Some(SECOND)));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("left");
+    cx.update(|_, app| assert_eq!(tabs.read(app).active.as_deref(), Some(FIRST)));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    cx.update(|_, app| {
+        assert_eq!(tabs.read(app).active.as_deref(), Some(SECOND));
+        assert!(second.read(app).keyboard_focus);
+    });
+
+    click(cx, FIRST_TAB);
+    cx.update(|_, app| assert!(!first.read(app).keyboard_focus));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    click(cx, "project-tabs-home");
+    cx.update(|_, app| assert!(!tabs.read(app).home.read(app).keyboard_focus));
+
+    let (new_tab, close_tab) = if cfg!(target_os = "macos") {
+        ("cmd-t", "cmd-w")
+    } else {
+        ("ctrl-t", "ctrl-w")
+    };
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(new_tab);
+    let draft = cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        let tab = &tabs.projects[2];
+        assert!(tab.is_draft);
+        assert_eq!(tabs.active.as_deref(), Some(tab.id.as_str()));
+        tab.id.clone()
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.update(|_, app| assert!(tabs.read(app).projects.iter().all(|tab| tab.id != draft)));
+
+    cx.refresh().unwrap();
+    let position = cx.debug_bounds(SECOND_TAB).unwrap().center();
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Middle,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        button: MouseButton::Middle,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.active.as_deref(), Some(FIRST));
+        assert_eq!(tabs.projects.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects_dir = profile.path().join("projects");
+    let projects = [
+        "Notes",
+        "Conference results and supplemental figures",
+        "Supplementary tables for the journal",
+        "Field observations and appendices",
+        "Revision notes for the spring draft",
+    ]
+    .map(|name| refract_native::create_project(&projects_dir, name).unwrap());
+    let first = projects[0].id.clone();
+    let last = projects.last().unwrap().id.clone();
+    let count = projects.len();
+    let (tabs, cx) = mount(cx, projects_dir);
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            for project in projects {
+                tabs.open_project(project, window, cx);
+            }
+            tabs.activate(Some(first), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let widths = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let scroll = &tabs.read(app).scroll;
+            (0..count)
+                .map(|index| scroll.bounds_for_item(index).unwrap().size.width)
+                .collect::<Vec<_>>()
+        })
+    };
+    let wide = widths(cx);
+    assert!(wide[0] < wide[1], "tab widths should follow their labels");
+    cx.update(|_, app| assert_eq!(tabs.read(app).scroll.max_offset().x, px(0.)));
+
+    // A keyboard-focused close button can belong to an inactive tab.
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        assert_ne!(tabs.active.as_deref(), Some(last.as_str()));
+        let close = tabs.projects.last().unwrap().close_focus.clone();
+        window.focus(&close, app);
+    });
+    cx.refresh().unwrap();
+    cx.simulate_resize(size(px(540.), px(900.)));
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert_eq!(widths(cx), wide, "overflow must not shrink project tabs");
+    cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        assert!(scroll.max_offset().x > px(0.));
+        let focused_tab = scroll.bounds_for_item(count - 1).unwrap();
+        assert!(
+            focused_tab.right() + scroll.offset().x <= scroll.bounds().right() + px(1.),
+            "resizing should keep the focused close button visible"
+        );
+    });
+    let home = cx.debug_bounds("project-tabs-home").unwrap();
+    let add = cx.debug_bounds("project-tabs-open").unwrap();
+
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| tabs.activate(Some(last), window, cx));
+    });
+    cx.refresh().unwrap();
+    cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        let offset = scroll.offset().x;
+        let viewport = scroll.bounds();
+        let tab = scroll.bounds_for_item(count - 1).unwrap();
+        assert!(
+            offset < px(0.),
+            "activating an overflowed tab should scroll"
+        );
+        assert!(tab.left() + offset >= viewport.left() - px(1.));
+        assert!(tab.right() + offset <= viewport.right() + px(1.));
+    });
+    assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
+    assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));
+
+    let (position, offset) = cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        (scroll.bounds().center(), scroll.offset().x)
+    });
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., 4.)),
+        ..ScrollEvent::default()
+    });
+    cx.refresh().unwrap();
+    cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        assert!(scroll.offset().x > offset);
+        assert!(scroll.offset().x <= px(0.));
+    });
+    assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
+    assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));
+}

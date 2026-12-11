@@ -17,6 +17,9 @@ use std::{cell::Cell, io, rc::Rc};
 
 pub(super) const PROJECT_ACTIONS_SIZE: f32 = 32.;
 
+const DUPLICATE_OPEN_PROJECT_MESSAGE: &str =
+    "Close the project tab before duplicating the project.";
+
 pub(super) struct RenameDraft {
     project: Project,
     input: Entity<InputState>,
@@ -26,6 +29,15 @@ pub(super) struct RenameDraft {
 pub(super) struct ProjectFocus {
     pub(super) open: FocusHandle,
     actions: FocusHandle,
+}
+
+impl ProjectFocus {
+    fn new(cx: &gpui::App) -> Self {
+        Self {
+            open: cx.focus_handle().tab_stop(true).tab_index(2),
+            actions: cx.focus_handle().tab_stop(true).tab_index(2),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,26 +112,58 @@ pub(super) fn project_menu_item(
 impl Library {
     pub(super) fn set_projects(
         &mut self,
-        projects: io::Result<Vec<Project>>,
+        mut projects: io::Result<Vec<Project>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(projects) = &projects {
+        if let Ok(projects) = &mut projects {
+            // A catalog read may have started before a different tab published or renamed its project.
+            let mut promotions = std::mem::take(&mut self.catalog_promotions);
+            for project in projects.iter_mut() {
+                if let Some(promoted) = promotions.remove(&project.id) {
+                    *project = promoted;
+                }
+                if let Some(open) = self.open_projects.get(&project.id) {
+                    project.clone_from(open);
+                }
+            }
+            projects.extend(promotions.into_values());
             let mut previous = std::mem::take(&mut self.project_focus);
             self.project_focus = projects
                 .iter()
                 .map(|project| {
                     let focus = previous
                         .remove(&project.id)
-                        .unwrap_or_else(|| ProjectFocus {
-                            open: cx.focus_handle().tab_stop(true).tab_index(2),
-                            actions: cx.focus_handle().tab_stop(true).tab_index(2),
-                        });
+                        .unwrap_or_else(|| ProjectFocus::new(cx));
                     (project.id.clone(), focus)
                 })
                 .collect();
         }
         self.projects = Some(projects);
+        self.project_catalog_changed(window, cx);
+    }
+
+    pub(super) fn record_published_project(
+        &mut self,
+        project: Project,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Ok(projects)) = &mut self.projects else {
+            return;
+        };
+        if !projects.iter().any(|item| item.id == project.id) {
+            self.project_focus
+                .insert(project.id.clone(), ProjectFocus::new(cx));
+            self.catalog_promotions
+                .insert(project.id.clone(), project.clone());
+            projects.push(project);
+            self.project_catalog_changed(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn project_catalog_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.catalog.projects_revision += 1;
         self.refresh_project_edits(cx);
         self.refresh_project_thumbnails(window, cx);
@@ -154,6 +198,16 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // Commit-time recheck: the project may have opened in a tab
+        // since its menu item was chosen, and duplicating then would
+        // copy the on-disk files behind the tab's editors.
+        if let Some((project, ProjectAction::Duplicate)) = &source
+            && self.open_projects.contains_key(&project.id)
+        {
+            self.project_menu = None;
+            self.show_toast(DUPLICATE_OPEN_PROJECT_MESSAGE, false, window, cx);
+            return;
+        }
         self.project_menu = None;
         self.project_action_source = source.as_ref().map(|(project, _)| project.id.clone());
         let action = match &source {
@@ -183,6 +237,11 @@ impl Library {
                 let source = library.project_action_source.take();
                 match result {
                     Ok((project, projects)) => {
+                        if action == "delete"
+                            && let Some(id) = &source
+                        {
+                            library.catalog_promotions.remove(id);
+                        }
                         library.set_projects(projects, window, cx);
                         if library.selection.is_none()
                             && library.project_open_sequence == sequence
@@ -190,7 +249,7 @@ impl Library {
                         {
                             if let Some(project) = project {
                                 library.open_project(project, window, cx);
-                            } else {
+                            } else if library.is_active_tab() {
                                 let next = library
                                     .projects
                                     .as_ref()
@@ -213,7 +272,8 @@ impl Library {
                             window,
                             cx,
                         );
-                        if library.selection.is_none()
+                        if library.is_active_tab()
+                            && library.selection.is_none()
                             && library.project_open_sequence == sequence
                             && let Some(focus) =
                                 source.and_then(|id| library.project_focus.get(&id))
@@ -252,6 +312,15 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         if !self.can_create_project() || self.project_menu.as_deref() != Some(project.id.as_str()) {
+            return;
+        }
+        if self.open_projects.contains_key(&project.id) {
+            let message = match action {
+                ProjectAction::Duplicate => DUPLICATE_OPEN_PROJECT_MESSAGE,
+                ProjectAction::Delete => "Close the project tab before deleting the project.",
+            };
+            self.dismiss_project_menu(cx);
+            self.show_toast(message, false, window, cx);
             return;
         }
         let (title, confirm) = match action {
@@ -568,7 +637,7 @@ impl Library {
         }
     }
 
-    fn open_rename_dialog(
+    pub(super) fn open_rename_dialog(
         &mut self,
         project: Project,
         return_focus: FocusHandle,
@@ -580,6 +649,14 @@ impl Library {
             return;
         }
         self.dismiss_project_menu(cx);
+        if self.open_projects.contains_key(&project.id)
+            && let Some(tab) = &self.tab
+        {
+            tab.defer(window, cx, move |tabs, window, cx| {
+                tabs.rename_open_project(project.id, window, cx);
+            });
+            return;
+        }
         let name = project.name.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let invalid = Rc::new(Cell::new(false));
@@ -680,9 +757,16 @@ impl Library {
                         if let Some(selection) = &mut library.selection
                             && selection.project.id == project.id
                         {
-                            selection.project = project;
+                            selection.project = project.clone();
                         }
-                        library.set_projects(projects, window, cx);
+                        if let Some(tab) = library.tab.as_ref().filter(|tab| !tab.is_home()) {
+                            tab.defer(window, cx, move |tabs, _, cx| {
+                                tabs.update_project(project, cx);
+                            });
+                        } else {
+                            library.catalog_promotions.remove(&project.id);
+                            library.set_projects(projects, window, cx);
+                        }
                     }
                     Err(error) => library.show_toast(
                         format!("Couldn’t rename project. {error}"),
@@ -929,6 +1013,73 @@ mod tests {
                 .iter()
                 .any(|project| project.name == "Paper" && project.id == original.id)
         );
+    }
+
+    #[gpui::test]
+    fn duplicating_a_project_open_in_a_tab_is_blocked(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let original = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+
+        // Choosing Duplicate for a project open in a tab is blocked
+        // before the confirmation prompt, with a toast explaining why.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_projects
+                    .insert(original.id.clone(), original.clone());
+                view.project_menu = Some(original.id.clone());
+                view.confirm_project_action(original.clone(), ProjectAction::Duplicate, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            let view = library.read(app);
+            assert!(view.project_menu.is_none());
+            assert!(view.project_action_prompt.is_none());
+            assert_eq!(view.toasts.len(), 1);
+            assert_eq!(
+                view.toasts[0].message,
+                "Close the project tab before duplicating the project."
+            );
+        });
+        assert_eq!(list_projects(&projects).unwrap().len(), 1);
+
+        // The worker entry point rechecks at commit time, so a project
+        // that opened in a tab after the menu item was chosen is still
+        // not duplicated.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.toasts.clear();
+                view.start_library_operation(
+                    Some((original.clone(), ProjectAction::Duplicate)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let view = library.read(app);
+            assert!(view.project_action_source.is_none());
+            assert_eq!(view.toasts.len(), 1);
+            assert_eq!(
+                view.toasts[0].message,
+                "Close the project tab before duplicating the project."
+            );
+        });
+        assert_eq!(list_projects(&projects).unwrap().len(), 1);
     }
 
     #[gpui::test]

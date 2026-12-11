@@ -135,6 +135,12 @@ impl EditorFind {
         self.reset_selection(cx);
     }
 
+    pub(super) fn focus_query(&self, window: &mut Window, cx: &mut App) {
+        if self.visible {
+            self.query.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Library>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
         let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
@@ -177,7 +183,7 @@ impl Library {
         Some(tab.editor.as_ref()?.as_ref().ok()?.state.clone())
     }
 
-    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_editor() else {
             return;
         };
@@ -515,7 +521,12 @@ impl Library {
         self.update_find_status(editor, results, Some(edge), cx);
     }
 
-    fn navigate_find(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn navigate_find(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // F3 / Shift+F3 resolve against the cached ranges: on a cache hit
         // this allocates no editor text and runs no regex. On a miss (an
         // edit debounce is still pending) the step is queued against the

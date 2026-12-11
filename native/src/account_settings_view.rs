@@ -96,7 +96,7 @@ impl Drop for AccountWork {
 }
 
 #[derive(Clone)]
-struct AccountProfile {
+pub(super) struct AccountProfile {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     path: PathBuf,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -104,6 +104,15 @@ struct AccountProfile {
 }
 
 impl AccountProfile {
+    fn new(profile: &Path) -> Self {
+        Self {
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            path: profile.to_path_buf(),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            service: Arc::new(CodexAccount::new(profile.to_path_buf())),
+        }
+    }
+
     fn status(&self) -> io::Result<AccountDisplay> {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
@@ -218,7 +227,12 @@ pub(super) struct AccountSection {
 }
 
 impl AccountControls {
-    pub(super) fn new(profile: &Path, window: &mut Window, cx: &mut Context<Library>) -> Self {
+    pub(super) fn new(
+        profile: &Path,
+        shared_profile: Option<AccountProfile>,
+        window: &mut Window,
+        cx: &mut Context<Library>,
+    ) -> Self {
         let mode = CodexMode::load(profile);
         let selector = cx.new(|cx| {
             let options = vec![ModeChoice(CodexMode::Account), ModeChoice(CodexMode::Cli)];
@@ -234,12 +248,7 @@ impl AccountControls {
             }
         });
         Self {
-            profile: AccountProfile {
-                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-                path: profile.to_path_buf(),
-                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                service: Arc::new(CodexAccount::new(profile.to_path_buf())),
-            },
+            profile: shared_profile.unwrap_or_else(|| AccountProfile::new(profile)),
             selector,
             _select: select,
             action_focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -255,6 +264,10 @@ impl AccountControls {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn service(&self) -> Arc<CodexAccount> {
         self.profile.service.clone()
+    }
+
+    pub(super) fn profile(&self) -> AccountProfile {
+        self.profile.clone()
     }
 
     pub(super) fn focus_handle(&self, app: &App) -> FocusHandle {
@@ -492,20 +505,16 @@ impl Library {
     pub(super) fn account_action(
         &mut self,
         action: AccountAction,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.preparing_exit() {
+        if self.preparing_exit() || self.settings.account.work.is_some() {
             return;
         }
-        // A warm Codex process is bound to the connection mode and account
-        // identity it was spawned with; changing either (or signing out)
-        // tears it down now instead of at the next turn or idle expiry.
+        // Warm Codex sessions retain the connection that started them.
         self.invalidate_warm_process();
+        self.invalidate_open_tabs_warm_processes(window, cx);
         let account = &mut self.settings.account;
-        if account.work.is_some() {
-            return;
-        }
         account.refresh = None;
         if let AccountAction::Select(mode) = action {
             account.display.mode = mode;
@@ -566,7 +575,8 @@ impl Library {
                         };
                         account.apply_status(status, window, cx);
                         if !library.preparing_exit() {
-                            library.refresh_account_models(window, cx);
+                            library.refresh_provider_models(Provider::Codex, window, cx);
+                            library.refresh_open_tabs_provider_models(Provider::Codex, window, cx);
                         }
                         library.resume_navigation(window, cx);
                         cx.notify();
