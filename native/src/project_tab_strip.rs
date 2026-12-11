@@ -1,11 +1,11 @@
 use crate::{
-    Palette, REFRACT_LOGO,
+    Palette,
     editor_find_view::{FindNext, FindPrevious, OpenFind},
     project_tabs::ProjectTabs,
 };
 use gpui::{
     AccessibleAction, BoxShadow, Context, Div, FocusHandle, FontWeight, IntoElement, Role,
-    SharedString, Stateful, Window, div, img, point, prelude::*, px, rgb, svg, transparent_black,
+    SharedString, Stateful, Window, div, point, prelude::*, px, rgb, svg, transparent_black,
 };
 use gpui_component::tooltip::Tooltip;
 use std::cell::Cell;
@@ -178,7 +178,12 @@ pub(super) fn project_tab_strip(
             .font_weight(FontWeight::MEDIUM)
             .border_color(rgb(palette.input_border))
             .when(home_selected, |home| home.bg(rgb(palette.surface)))
-            .child(img(REFRACT_LOGO.clone()).size(px(14.)).rounded(px(3.)))
+            .child(
+                svg()
+                    .path("refract/home.svg")
+                    .size(px(14.))
+                    .text_color(rgb(palette.text)),
+            )
             .child("Home"),
         )
         .child(
