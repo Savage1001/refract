@@ -414,6 +414,8 @@ impl SettingsDialog {
         };
         let keyboard_close = close.clone();
         div()
+            .id("settings-header")
+            .test_support()
             .debug_selector(|| "settings-header".into())
             .flex_none()
             .h(HEADER_HEIGHT)
@@ -1814,6 +1816,10 @@ mod tests {
         assert!((compact.size.height - px(552.5)).abs() <= px(1.));
         let header = cx.debug_bounds("settings-header").unwrap();
         let body = cx.debug_bounds("settings-scroll").unwrap();
+        cx.update(|window, _| {
+            use gpui::test::TestWindowExt;
+            assert_eq!(window.find("settings-header").bounds(), header);
+        });
         let close = cx.debug_bounds("close-settings").unwrap();
         let initial_check = cx.debug_bounds("check-updates").unwrap();
         assert!(header.bottom() <= body.top());

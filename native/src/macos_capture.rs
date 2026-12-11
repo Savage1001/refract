@@ -153,7 +153,7 @@ fn capture_viewport(
         },
         theme,
         screenshots,
-        &["settings-scroll".into()],
+        &["settings-header".into(), "settings-scroll".into()],
     )?;
     cx.update_window(handle, |_, window, cx| window.press("escape", cx))?;
     cx.update_window(handle, |_, window, cx| {
@@ -216,7 +216,7 @@ fn capture(
 ) -> Result<Vec<Value>, Box<dyn Error>> {
     cx.update_window(handle, |_, window, app| window.render_frame(app))?;
     cx.run_until_parked();
-    let (bounds, dimensions) = cx.update_window(handle, |_, window: &mut Window, app: &mut App| {
+    let (bounds, dimensions, settings_probe) = cx.update_window(handle, |_, window: &mut Window, app: &mut App| {
         assert_eq!(
             Theme::global(app).mode,
             theme,
@@ -238,14 +238,21 @@ fn capture(
             (f32::from(viewport.width) * scale).round() as u32,
             (f32::from(viewport.height) * scale).round() as u32,
         );
-        (bounds, dimensions)
+        let settings_probe = (scene == "settings-compact").then(|| {
+            let center = window.find("settings-header").bounds().center();
+            (
+                (f32::from(center.x) * scale).round() as u32,
+                (f32::from(center.y) * scale).round() as u32,
+            )
+        });
+        (bounds, dimensions, settings_probe)
     })?;
     if screenshots {
         let image = cx.capture_screenshot(handle)?;
         assert_eq!(image.dimensions(), dimensions);
         image.save(output.join(format!("{}-{scene}.png", theme.name())))?;
-        if scene == "settings-compact" {
-            let [red, green, blue, _] = image.get_pixel(900, 210).0;
+        if let Some((x, y)) = settings_probe {
+            let [red, green, blue, _] = image.get_pixel(x, y).0;
             let surface = [red, green, blue];
             assert!(
                 surface.into_iter().all(|value| if theme.is_dark() {
