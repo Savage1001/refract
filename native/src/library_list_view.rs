@@ -823,17 +823,18 @@ impl Library {
         })
         .hover(move |style| style.bg(rgb(palette.selection)))
         // Middle-click opens the project in a background tab without
-        // switching (like a browser link). Capture stops the press
-        // from also becoming a normal activating click on release.
-        .capture_any_mouse_down(cx.listener(
-            move |library, event: &gpui::MouseDownEvent, window, cx| {
-                if event.button == gpui::MouseButton::Middle {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    library.open_project_in_background(middle_project.clone(), window, cx);
-                }
-            },
-        ))
+        // switching (like a browser link). Bubble phase on the middle
+        // button only: GPUI clicks activate on the left button, so a
+        // middle press cannot also become a normal activating click,
+        // and descendants (the `...` actions button) can stop it.
+        .on_mouse_down(
+            gpui::MouseButton::Middle,
+            cx.listener(move |library, _event: &gpui::MouseDownEvent, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                library.open_project_in_background(middle_project.clone(), window, cx);
+            }),
+        )
         .on_click(
             cx.listener(move |library, event: &gpui::ClickEvent, window, cx| {
                 library.keyboard_focus = event.is_keyboard();

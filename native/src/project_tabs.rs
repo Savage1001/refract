@@ -744,7 +744,8 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_switch() || window.has_active_dialog(cx) {
+        self.cancel_tab_drag(window, cx);
+        if !self.can_switch() || self.tab_search.is_some() || window.has_active_dialog(cx) {
             return;
         }
         self.attach_project(project, false, false, window, cx);

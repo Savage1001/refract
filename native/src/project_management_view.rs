@@ -399,6 +399,7 @@ impl Library {
             .relative()
             .flex_none()
             .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_key_down(
                 cx.listener(move |library, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape"

@@ -97,6 +97,65 @@ pub(super) struct KeybindEntry {
     pub(super) description: &'static str,
     /// Alternate bindings, each a chord of key labels in order.
     pub(super) chords: Vec<Vec<String>>,
+    /// Lowercased typed-name aliases for every chord (`cmd+w`,
+    /// `ctrl w`, `pageup`, …), so filtering matches key names typed
+    /// on any platform, not just the formatted display labels.
+    pub(super) aliases: String,
+}
+
+/// Typed-name aliases for a token, platform-independent: users type
+/// `cmd`, `ctrl`, `option`, `return`, `pageup` regardless of the
+/// symbols the catalog displays on their platform.
+fn token_aliases(token: KeyToken) -> Vec<String> {
+    match token {
+        KeyToken::Control => vec!["ctrl".into(), "control".into(), "⌃".into()],
+        KeyToken::Command => vec!["cmd".into(), "command".into(), "⌘".into()],
+        KeyToken::Shift => vec!["shift".into(), "⇧".into()],
+        KeyToken::Alt => vec!["alt".into(), "opt".into(), "option".into(), "⌥".into()],
+        KeyToken::Tab => vec!["tab".into()],
+        KeyToken::Enter => vec!["enter".into(), "return".into(), "↵".into()],
+        KeyToken::Space => vec!["space".into()],
+        KeyToken::Escape => vec!["esc".into(), "escape".into()],
+        KeyToken::F3 => vec!["f3".into()],
+        KeyToken::PageUp => vec!["pgup".into(), "pageup".into()],
+        KeyToken::PageDown => vec!["pgdn".into(), "pagedown".into()],
+        KeyToken::ArrowLeft => vec!["left".into(), "←".into()],
+        KeyToken::ArrowRight => vec!["right".into(), "→".into()],
+        KeyToken::Text(text) => vec![text.to_lowercase()],
+    }
+}
+
+fn bindings_alias_text(bindings: &[&[KeyToken]]) -> String {
+    let mut text = String::new();
+    for chord in bindings {
+        let per_token: Vec<Vec<String>> = chord.iter().map(|token| token_aliases(*token)).collect();
+        let primaries: Vec<&str> = per_token
+            .iter()
+            .map(|aliases| aliases[0].as_str())
+            .collect();
+        text.push_str(&primaries.join("+"));
+        text.push(' ');
+        text.push_str(&primaries.join(" "));
+        text.push(' ');
+        // The platform command key also answers to the name of the
+        // physical key it maps to on Windows/Linux (`ctrl+w` there,
+        // `cmd+w` on macOS), so index that spelling as well.
+        if chord.contains(&KeyToken::Command) {
+            let ctrl_primaries: Vec<&str> = primaries
+                .iter()
+                .map(|primary| if *primary == "cmd" { "ctrl" } else { primary })
+                .collect();
+            text.push_str(&ctrl_primaries.join("+"));
+            text.push(' ');
+            text.push_str(&ctrl_primaries.join(" "));
+            text.push(' ');
+        }
+        for aliases in &per_token {
+            text.push_str(&aliases.join(" "));
+            text.push(' ');
+        }
+    }
+    text
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +179,7 @@ fn entry(
             .iter()
             .map(|chord| format_chord(chord, macos))
             .collect(),
+        aliases: bindings_alias_text(bindings),
     }
 }
 
@@ -300,10 +360,11 @@ pub(super) fn catalog(macos: bool) -> Vec<KeybindSection> {
 /// (so queries like `ctrl+w` match the formatted key text).
 fn entry_search_text(section: &str, entry: &KeybindEntry) -> String {
     let mut text = format!(
-        "{} {} {}",
+        "{} {} {} {}",
         section.to_lowercase(),
         entry.title.to_lowercase(),
-        entry.description.to_lowercase()
+        entry.description.to_lowercase(),
+        entry.aliases
     );
     for chord in &entry.chords {
         text.push(' ');
@@ -425,6 +486,66 @@ mod tests {
 
         assert!(filter_catalog(&sections, "no-such-shortcut").is_empty());
         assert_eq!(filter_catalog(&sections, "  ").len(), sections.len());
+    }
+
+    #[test]
+    fn typed_key_names_match_on_every_platform() {
+        for macos in [false, true] {
+            let sections = catalog(macos);
+            let ids_for = |query: &str| {
+                filter_catalog(&sections, query)
+                    .iter()
+                    .flat_map(|section| section.entries.iter().map(|entry| entry.id))
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                ids_for("cmd+w").contains(&"project.close"),
+                "macos={macos}: cmd+w"
+            );
+            assert!(
+                ids_for("ctrl w").contains(&"project.close"),
+                "macos={macos}: ctrl w"
+            );
+            assert!(
+                ids_for("cmd+shift+a").contains(&"project.search"),
+                "macos={macos}: cmd+shift+a"
+            );
+            assert!(
+                ids_for("ctrl+tab").contains(&"project.next"),
+                "macos={macos}: ctrl+tab"
+            );
+            assert!(
+                ids_for("enter").contains(&"find.next")
+                    && ids_for("enter").contains(&"pdf.synctex"),
+                "macos={macos}: enter"
+            );
+            let pageup = ids_for("pageup");
+            assert!(
+                pageup.contains(&"project.move_left"),
+                "macos={macos}: pageup in {pageup:?}"
+            );
+            // Previous binds PgUp on Windows/Linux but not on macOS
+            // (Cmd+Option+Left instead), matching project_tabs::init.
+            assert_eq!(
+                pageup.contains(&"project.previous"),
+                !macos,
+                "macos={macos}: pageup in {pageup:?}"
+            );
+            assert!(
+                ids_for("escape").contains(&"find.close"),
+                "macos={macos}: escape"
+            );
+            assert!(
+                ids_for("pagedown").contains(&"project.move_right"),
+                "macos={macos}: pagedown"
+            );
+            let option = ids_for("option");
+            assert_eq!(
+                option.contains(&"project.next"),
+                macos,
+                "macos={macos}: option only exists in the macOS chords"
+            );
+        }
     }
 
     #[test]

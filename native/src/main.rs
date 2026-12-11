@@ -892,6 +892,14 @@ impl Library {
         {
             return;
         }
+        // A background open must not leave another project's menu
+        // (or an entry menu) stuck open over the home screen.
+        let menus_open = self.project_menu.is_some() || self.entry_menu.is_some();
+        self.project_menu = None;
+        self.entry_menu = None;
+        if menus_open {
+            cx.notify();
+        }
         if let Some(tab) = self.tab.as_ref().filter(|tab| tab.is_home()) {
             tab.defer(window, cx, move |tabs, window, cx| {
                 tabs.open_project_in_background(project, window, cx);

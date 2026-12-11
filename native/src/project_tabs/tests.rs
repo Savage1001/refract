@@ -1432,6 +1432,62 @@ fn middle_click_opens_a_project_tab_in_the_background(cx: &mut TestAppContext) {
     active_view(cx, &tabs, SECOND);
 }
 
+fn middle_click_at(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Middle,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        button: MouseButton::Middle,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn middle_click_on_project_actions_button_does_not_open_in_background(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+
+    // The `...` button (and its menu) swallow middle presses: no tab.
+    let toggle = cx.debug_bounds("project-actions-toggle").unwrap();
+    middle_click_at(cx, toggle.center());
+    assert!(project_order(cx, &tabs).is_empty());
+    cx.update(|_, app| assert!(tabs.read(app).active.is_none()));
+
+    // Open a row's menu, then middle-click the other row: the menu is
+    // dismissed and that project opens in the background, staying on
+    // Home. (Which row owns the shared toggle selector depends on
+    // rendered order, so derive it from the open menu.)
+    click(cx, "project-actions-toggle");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-actions-menu").is_some());
+    let (other_row, other_id) = cx.update(|_, app| {
+        let menu_project = tabs.read(app).home.read(app).project_menu.clone().unwrap();
+        if menu_project == FIRST {
+            (SECOND_ROW, SECOND)
+        } else {
+            (FIRST_ROW, FIRST)
+        }
+    });
+    let other_bounds = cx.debug_bounds(other_row).unwrap();
+    middle_click_at(cx, other_bounds.center());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-actions-menu").is_none());
+    cx.update(|_, app| {
+        assert!(tabs.read(app).home.read(app).project_menu.is_none());
+        assert!(tabs.read(app).active.is_none());
+    });
+    assert_eq!(project_order(cx, &tabs), vec![other_id.to_owned()]);
+}
+
 #[gpui::test]
 fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
     #[cfg(windows)]

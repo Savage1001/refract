@@ -295,13 +295,27 @@ impl SettingsScroll {
         } else {
             px(0.)
         };
-        let max_height = (viewport.height * 0.85 - HEADER_HEIGHT - px(2.)).max(px(0.));
+        let keybinds_pinned = settings.active_tab == SettingsTab::Keybinds;
+        let pinned_bar_height = if keybinds_pinned { px(44.) } else { px(0.) };
+        let max_height =
+            (viewport.height * 0.85 - HEADER_HEIGHT - px(2.) - pinned_bar_height).max(px(0.));
         let measured = self.handle.clone();
+        let filter_library = library.clone();
         div()
             .debug_selector(|| "settings-dialog".into())
             .flex()
             .flex_col()
             .child(settings.header(library.clone(), palette, app))
+            .when(keybinds_pinned, |column| {
+                column.child(
+                    div()
+                        .px(DIALOG_PADDING)
+                        .pb(px(10.))
+                        .border_b_1()
+                        .border_color(rgb(palette.border))
+                        .child(settings.keybinds_filter_bar(filter_library, palette, app)),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -590,6 +604,10 @@ impl SettingsDialog {
                 }
             })
             .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                let modifiers = &event.keystroke.modifiers;
+                if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
+                    return;
+                }
                 let focused_tab = if general_focus.is_focused(window) {
                     Some(SettingsTab::General)
                 } else if keybinds_focus.is_focused(window) {
@@ -887,72 +905,8 @@ impl SettingsDialog {
         };
         let chip_fill: u32 = if dark { 0x18181b } else { 0xf4f4f5 };
         let query = self.keybinds_query.read(app).value().to_string();
-        let searching = !query.trim().is_empty();
         let sections = filter_catalog(&keybind_catalog(cfg!(target_os = "macos")), &query);
-        let clear_library = library.clone();
-        let filter_bar = div()
-            .id("settings-keybinds-filter")
-            .debug_selector(|| "settings-keybinds-filter".into())
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(34.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.input_border))
-            .bg(rgb(if dark {
-                palette.canvas
-            } else {
-                palette.surface
-            }))
-            .px(px(10.))
-            .child(
-                svg()
-                    .path("refract/search.svg")
-                    .size(px(14.))
-                    .flex_none()
-                    .text_color(rgb(palette.muted)),
-            )
-            .child(
-                div().flex_1().min_w_0().h_full().child(
-                    Input::new(&self.keybinds_query)
-                        .aria_label("Filter keybinds")
-                        .appearance(false)
-                        .h_full()
-                        .px(px(0.))
-                        .text_size(px(13.)),
-                ),
-            )
-            .when(searching, |bar| {
-                let clear_library = clear_library.clone();
-                bar.child(
-                    div()
-                        .id("settings-keybinds-clear")
-                        .debug_selector(|| "settings-keybinds-clear".into())
-                        .role(gpui::Role::Button)
-                        .aria_label("Clear filter")
-                        .flex_none()
-                        .size(px(22.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(rgb(palette.muted))
-                        .hover(move |style| {
-                            style
-                                .bg(rgb(palette.selection))
-                                .text_color(rgb(palette.text))
-                        })
-                        .child(svg().path("refract/close.svg").size(px(12.)))
-                        .on_click(move |_, window, app| {
-                            let _ = clear_library.update(app, |library, cx| {
-                                library.clear_keybinds_filter(window, cx);
-                            });
-                        }),
-                )
-            });
-        let body = if sections.is_empty() {
+        if sections.is_empty() {
             let clear_library = library.clone();
             div()
                 .id("settings-keybinds-empty")
@@ -1016,13 +970,83 @@ impl SettingsDialog {
                     settings_section(section.name, card, palette)
                 }))
                 .into_any_element()
-        };
+        }
+    }
+
+    /// The Keybinds filter bar, rendered pinned above the scroll
+    /// area by `SettingsScroll::contents` so it stays reachable
+    /// while the shortcut list scrolls.
+    fn keybinds_filter_bar(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        app: &gpui::App,
+    ) -> impl IntoElement {
+        let dark = Theme::global(app).mode.is_dark();
+        let query = self.keybinds_query.read(app).value().to_string();
+        let clear_library = library.clone();
         div()
+            .id("settings-keybinds-filter")
+            .debug_selector(|| "settings-keybinds-filter".into())
             .flex()
-            .flex_col()
-            .gap(px(16.))
-            .child(filter_bar)
-            .child(body)
+            .items_center()
+            .gap(px(8.))
+            .h(px(34.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.input_border))
+            .bg(rgb(if dark {
+                palette.canvas
+            } else {
+                palette.surface
+            }))
+            .px(px(10.))
+            .child(
+                svg()
+                    .path("refract/search.svg")
+                    .size(px(14.))
+                    .flex_none()
+                    .text_color(rgb(palette.muted)),
+            )
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    Input::new(&self.keybinds_query)
+                        .aria_label("Filter keybinds")
+                        .appearance(false)
+                        .h_full()
+                        .px(px(0.))
+                        .text_size(px(13.)),
+                ),
+            )
+            .when(!query.is_empty(), |bar| {
+                let clear_library = clear_library.clone();
+                bar.child(
+                    div()
+                        .id("settings-keybinds-clear")
+                        .debug_selector(|| "settings-keybinds-clear".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Clear filter")
+                        .flex_none()
+                        .size(px(22.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(rgb(palette.muted))
+                        .hover(move |style| {
+                            style
+                                .bg(rgb(palette.selection))
+                                .text_color(rgb(palette.text))
+                        })
+                        .child(svg().path("refract/close.svg").size(px(12.)))
+                        .on_click(move |_, window, app| {
+                            let _ = clear_library.update(app, |library, cx| {
+                                library.clear_keybinds_filter(window, cx);
+                            });
+                        }),
+                )
+            })
     }
 
     fn antigravity_row(
@@ -1938,10 +1962,15 @@ impl Library {
         // clears it instead of closing the dialog (bound dialog
         // actions dispatch before element key handlers, so intercept).
         let escape_owner = owner.clone();
+        let settings_window_id = window.window_handle().window_id();
         self.settings.keybinds_escape_keys =
             Some(cx.intercept_keystrokes(move |event, window, app| {
+                if window.window_handle().window_id() != settings_window_id {
+                    return;
+                }
                 let _ = escape_owner.update(app, |library, cx| {
-                    if library.settings.active_tab != SettingsTab::Keybinds
+                    if !library.settings.dialog_is_open
+                        || library.settings.active_tab != SettingsTab::Keybinds
                         || event.keystroke.key != "escape"
                     {
                         return;
@@ -1952,7 +1981,7 @@ impl Library {
                     }
                     let query = library.settings.keybinds_query.clone();
                     let focused = query.read(cx).focus_handle(cx).contains_focused(window, cx);
-                    let non_empty = !query.read(cx).value().trim().is_empty();
+                    let non_empty = !query.read(cx).value().is_empty();
                     if focused && non_empty {
                         library.clear_keybinds_filter(window, cx);
                         window.prevent_default();
@@ -2019,6 +2048,7 @@ impl Library {
         self.settings.dialog_is_open = false;
         self.settings.active_tab = SettingsTab::General;
         self.settings.keybinds_escape_keys = None;
+        self.settings.scroll_handle = None;
         self.settings
             .keybinds_query
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -3130,6 +3160,18 @@ mod tests {
             assert_eq!(settings.active_tab, SettingsTab::General);
             assert!(settings.general_focus.is_focused(window));
         });
+        // Modified arrows are not tab shortcuts and must not switch
+        // (a plain Right from here would go to Keybinds).
+        cx.simulate_keystrokes("ctrl-right");
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(library.read(app).settings.active_tab, SettingsTab::General);
+        });
+        cx.simulate_keystrokes("shift-right");
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(library.read(app).settings.active_tab, SettingsTab::General);
+        });
         cx.simulate_keystrokes("enter");
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("settings-startup").is_some());
@@ -3160,6 +3202,27 @@ mod tests {
             let settings = &library.read(app).settings;
             assert_eq!(settings.active_tab, SettingsTab::Keybinds);
             assert!(settings.keybinds_query.read(app).value().is_empty());
+        });
+
+        // Whitespace-only text is still clearable: the × shows, and
+        // Escape clears it without closing Settings.
+        cx.simulate_input(" ");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-keybinds-clear").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        assert!(cx.debug_bounds("settings-keybind-project.new").is_some());
+        cx.update(|_, app| {
+            assert!(
+                library
+                    .read(app)
+                    .settings
+                    .keybinds_query
+                    .read(app)
+                    .value()
+                    .is_empty()
+            );
         });
 
         // An unmatched query shows the empty state; its button clears.
