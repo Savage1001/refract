@@ -1,8 +1,9 @@
 use super::ProjectTabs;
 use crate::{Library, Navigation, initialize_app, synctex_view::SyncResult};
 use gpui::{
-    AppContext as _, Entity, Focusable as _, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
-    VisualTestContext, px, size,
+    AppContext as _, Entity, Focusable as _, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, Task, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use gpui_component::{Root, WindowExt as _, input::Position};
 use refract_native::{
@@ -19,6 +20,7 @@ const SECOND: &str = "b3b9ffb5-13c0-4d22-b427-54520347684b";
 const FIRST_ROW: &str = "project-created-b3b9ffb5-13c0-4d22-b427-54520347684a";
 const SECOND_ROW: &str = "project-created-b3b9ffb5-13c0-4d22-b427-54520347684b";
 const FIRST_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684a";
+const SECOND_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684b";
 const FIRST_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684a";
 const SECOND_CLOSE: &str = "project-tab-close-b3b9ffb5-13c0-4d22-b427-54520347684b";
 
@@ -507,6 +509,152 @@ fn keyboard_open_keeps_the_project_name_focus_indicator(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn home_cannot_open_another_project_until_a_background_tab_finishes_closing(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    click(cx, "project-tabs-home");
+    cx.update(|_, app| {
+        first.update(app, |view, _| view.entry_write_task = Some(Task::ready(())));
+    });
+    click(cx, FIRST_CLOSE);
+    click(cx, SECOND_ROW);
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.closing.as_deref(), Some(FIRST));
+        assert!(tabs.active.is_none());
+        assert_eq!(tabs.projects.len(), 1);
+        first.update(app, |view, cx| {
+            view.entry_write_task = None;
+            view.resume_navigation(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, SECOND_ROW);
+    active_view(cx, &tabs, SECOND);
+}
+
+#[gpui::test]
+fn settings_dims_the_tab_strip_and_window_close_preserves_project_dialogs(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, "settings");
+    cx.refresh().unwrap();
+    let backdrop = cx.debug_bounds("project-tabs-settings-backdrop").unwrap();
+    let strip = cx.debug_bounds("project-tab-strip").unwrap();
+    assert!(backdrop.contains(&strip.center()));
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tabs-settings-backdrop").is_none());
+
+    click(cx, FIRST_ROW);
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.rename_open_project(FIRST.into(), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.simulate_close());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(window.has_active_dialog(app));
+        assert!(tabs.read(app).exit.is_none());
+    });
+}
+
+#[gpui::test]
+fn keyboard_switches_project_tabs_and_pointer_activation_clears_keyboard_mode(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    click(cx, FIRST_ROW);
+    let first = active_view(cx, &tabs, FIRST);
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    let second = active_view(cx, &tabs, SECOND);
+    cx.update(|window, app| {
+        let editor = second.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.update(|window, app| {
+        assert_eq!(tabs.read(app).active.as_deref(), Some(FIRST));
+        assert!(tabs.read(app).projects[0].focus.is_focused(window));
+        assert!(first.read(app).keyboard_focus);
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("right");
+    cx.update(|_, app| assert_eq!(tabs.read(app).active.as_deref(), Some(SECOND)));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("left");
+    cx.update(|_, app| assert_eq!(tabs.read(app).active.as_deref(), Some(FIRST)));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    cx.update(|_, app| {
+        assert_eq!(tabs.read(app).active.as_deref(), Some(SECOND));
+        assert!(second.read(app).keyboard_focus);
+    });
+
+    click(cx, FIRST_TAB);
+    cx.update(|_, app| assert!(!first.read(app).keyboard_focus));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    click(cx, "project-tabs-home");
+    cx.update(|_, app| assert!(!tabs.read(app).home.read(app).keyboard_focus));
+
+    let (new_tab, close_tab) = if cfg!(target_os = "macos") {
+        ("cmd-t", "cmd-w")
+    } else {
+        ("ctrl-t", "ctrl-w")
+    };
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(new_tab);
+    let draft = cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        let tab = &tabs.projects[2];
+        assert!(tab.is_draft);
+        assert_eq!(tabs.active.as_deref(), Some(tab.id.as_str()));
+        tab.id.clone()
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.update(|_, app| assert!(tabs.read(app).projects.iter().all(|tab| tab.id != draft)));
+
+    cx.refresh().unwrap();
+    let position = cx.debug_bounds(SECOND_TAB).unwrap().center();
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Middle,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        button: MouseButton::Middle,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.active.as_deref(), Some(FIRST));
+        assert_eq!(tabs.projects.len(), 1);
+    });
+}
+
+#[gpui::test]
 fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
@@ -585,6 +733,24 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
         );
         assert!(tab.left() + offset >= viewport.left() - px(1.));
         assert!(tab.right() + offset <= viewport.right() + px(1.));
+    });
+    assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
+    assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));
+
+    let (position, offset) = cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        (scroll.bounds().center(), scroll.offset().x)
+    });
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., 4.)),
+        ..ScrollEvent::default()
+    });
+    cx.refresh().unwrap();
+    cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        assert!(scroll.offset().x > offset);
+        assert!(scroll.offset().x <= px(0.));
     });
     assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
     assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));

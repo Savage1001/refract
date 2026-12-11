@@ -562,8 +562,8 @@ impl Library {
                         };
                         account.apply_status(status, window, cx);
                         if !library.preparing_exit() {
-                            library.refresh_account_models(window, cx);
-                            library.refresh_open_tabs_account_models(window, cx);
+                            library.refresh_provider_models(Provider::Codex, window, cx);
+                            library.refresh_open_tabs_provider_models(Provider::Codex, window, cx);
                         }
                         library.resume_navigation(window, cx);
                         cx.notify();

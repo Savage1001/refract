@@ -210,6 +210,7 @@ struct Library {
     rename_draft: Option<RenameDraft>,
     selection: Option<Selection>,
     warm_pool: std::sync::Arc<WarmAssistantPool<CodexWarmSession>>,
+    _app_quit: Subscription,
     warm_tool_server: Option<std::sync::Arc<AssistantToolServer>>,
     tree_task: Option<Task<()>>,
     entry_write_task: Option<Task<()>>,
@@ -642,15 +643,14 @@ impl Library {
         // orphan a warm provider process in its own process group. Tear
         // it down deterministically on app quit.
         let quit_pool = Arc::downgrade(&warm_pool);
-        cx.on_app_quit(move |_, _| {
+        let app_quit = cx.on_app_quit(move |_, _| {
             // `shutdown`, not `invalidate`: a turn may own a checked-out
             // session that invalidation alone cannot stop.
             if let Some(pool) = quit_pool.upgrade() {
                 pool.shutdown();
             }
             std::future::ready(())
-        })
-        .detach();
+        });
         Self {
             projects_dir,
             profile,
@@ -682,6 +682,7 @@ impl Library {
             rename_draft: None,
             selection: None,
             warm_pool,
+            _app_quit: app_quit,
             warm_tool_server: None,
             tree_task: None,
             entry_write_task: None,
@@ -2120,7 +2121,11 @@ impl Library {
             self.stop_build();
             return DispatchOutcome::Deferred(navigation);
         }
-        if self.busy(WriteLane::NAVIGATION_QUEUE) || navigation.exits() && !self.ready_to_exit() {
+        if self.busy(WriteLane::NAVIGATION_QUEUE)
+            || navigation.exits() && !self.ready_to_exit()
+            || matches!(navigation, Navigation::CloseProjectTab)
+                && self.has_pending_conversation_changes(cx)
+        {
             return DispatchOutcome::Deferred(navigation);
         }
         if !matches!(navigation, Navigation::CloseFile(_))
@@ -2488,7 +2493,7 @@ impl Render for Library {
             })
             .children(self.entry_menu_layer(palette, cx))
             .children(self.model_menu_layer(window, cx))
-            .when(self.settings.dialog_open(), |root| {
+            .when(self.tab.is_none() && self.settings.dialog_open(), |root| {
                 root.child(div().absolute().inset_0().bg(gpui::rgba(0x00000066)))
             });
         #[cfg(windows)]

@@ -751,11 +751,13 @@ fn preferred_effort(efforts: &[String], default: Option<&str>) -> Option<String>
 }
 
 impl Library {
-    pub(crate) fn refresh_account_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A warm Codex process is bound to the mode and account identity
-        // it was spawned with, and this pane's provider list and Codex
-        // model picker were built from the previous ones: drop all three
-        // now, then reload the providers for the connection now on disk.
+    pub(crate) fn refresh_provider_models(
+        &mut self,
+        changed: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Rediscover providers and rebuild the catalog for the changed connection.
         self.invalidate_warm_process();
         let Some(selection) = &self.selection else {
             return;
@@ -766,9 +768,8 @@ impl Library {
             pane.providers_generation = pane.providers_generation.wrapping_add(1);
             let generation = pane.providers_generation;
             pane.providers_loaded = false;
-            pane.providers
-                .retain(|provider| provider.kind() != Provider::Codex);
-            pane.models.remove(&Provider::Codex);
+            pane.providers.retain(|provider| provider.kind() != changed);
+            pane.models.remove(&changed);
             cx.notify();
             generation
         });
@@ -794,7 +795,7 @@ impl Library {
                     }
                     pane.providers = providers;
                     pane.providers_loaded = true;
-                    pane.models.remove(&Provider::Codex);
+                    pane.models.remove(&changed);
                     cx.notify();
                     true
                 });

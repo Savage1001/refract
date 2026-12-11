@@ -17,6 +17,9 @@ use std::{cell::Cell, io, rc::Rc};
 
 pub(super) const PROJECT_ACTIONS_SIZE: f32 = 32.;
 
+const DUPLICATE_OPEN_PROJECT_MESSAGE: &str =
+    "Close the project tab before duplicating the project.";
+
 pub(super) struct RenameDraft {
     project: Project,
     input: Entity<InputState>,
@@ -195,6 +198,16 @@ impl Library {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // Commit-time recheck: the project may have opened in a tab
+        // since its menu item was chosen, and duplicating then would
+        // copy the on-disk files behind the tab's editors.
+        if let Some((project, ProjectAction::Duplicate)) = &source
+            && self.open_projects.contains_key(&project.id)
+        {
+            self.project_menu = None;
+            self.show_toast(DUPLICATE_OPEN_PROJECT_MESSAGE, false, window, cx);
+            return;
+        }
         self.project_menu = None;
         self.project_action_source = source.as_ref().map(|(project, _)| project.id.clone());
         let action = match &source {
@@ -301,14 +314,13 @@ impl Library {
         if !self.can_create_project() || self.project_menu.as_deref() != Some(project.id.as_str()) {
             return;
         }
-        if matches!(action, ProjectAction::Delete) && self.open_projects.contains_key(&project.id) {
+        if self.open_projects.contains_key(&project.id) {
+            let message = match action {
+                ProjectAction::Duplicate => DUPLICATE_OPEN_PROJECT_MESSAGE,
+                ProjectAction::Delete => "Close the project tab before deleting the project.",
+            };
             self.dismiss_project_menu(cx);
-            self.show_toast(
-                "Close the project tab before deleting the project.",
-                false,
-                window,
-                cx,
-            );
+            self.show_toast(message, false, window, cx);
             return;
         }
         let (title, confirm) = match action {
@@ -1001,6 +1013,73 @@ mod tests {
                 .iter()
                 .any(|project| project.name == "Paper" && project.id == original.id)
         );
+    }
+
+    #[gpui::test]
+    fn duplicating_a_project_open_in_a_tab_is_blocked(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let original = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.run_until_parked();
+
+        // Choosing Duplicate for a project open in a tab is blocked
+        // before the confirmation prompt, with a toast explaining why.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_projects
+                    .insert(original.id.clone(), original.clone());
+                view.project_menu = Some(original.id.clone());
+                view.confirm_project_action(original.clone(), ProjectAction::Duplicate, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            let view = library.read(app);
+            assert!(view.project_menu.is_none());
+            assert!(view.project_action_prompt.is_none());
+            assert_eq!(view.toasts.len(), 1);
+            assert_eq!(
+                view.toasts[0].message,
+                "Close the project tab before duplicating the project."
+            );
+        });
+        assert_eq!(list_projects(&projects).unwrap().len(), 1);
+
+        // The worker entry point rechecks at commit time, so a project
+        // that opened in a tab after the menu item was chosen is still
+        // not duplicated.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.toasts.clear();
+                view.start_library_operation(
+                    Some((original.clone(), ProjectAction::Duplicate)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let view = library.read(app);
+            assert!(view.project_action_source.is_none());
+            assert_eq!(view.toasts.len(), 1);
+            assert_eq!(
+                view.toasts[0].message,
+                "Close the project tab before duplicating the project."
+            );
+        });
+        assert_eq!(list_projects(&projects).unwrap().len(), 1);
     }
 
     #[gpui::test]
