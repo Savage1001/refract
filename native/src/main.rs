@@ -1147,9 +1147,11 @@ impl Library {
                 .build
                 .preview
                 .update(cx, |preview, _| preview.release(window));
-            // Drop the PDF backend's cached parse before the retained
-            // snapshot itself is released with `previous`.
-            pdf_view::forget_cached_pdf();
+            if self.is_active_tab() {
+                // The active preview owns the global worker cache. Keep it
+                // available when releasing another tab.
+                pdf_view::forget_cached_pdf();
+            }
             if let Some(asset) = previous.asset_preview {
                 asset.release(window);
             }

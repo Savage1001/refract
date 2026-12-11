@@ -1,6 +1,9 @@
 use super::ProjectTabs;
 use crate::{Library, Navigation, initialize_app};
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    AppContext as _, Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+    px, size,
+};
 use gpui_component::{Root, WindowExt as _, input::Position};
 use std::{fs, path::PathBuf, time::Duration};
 
@@ -225,15 +228,27 @@ fn background_tab_close_keeps_the_active_editor_interactive(cx: &mut TestAppCont
     click(cx, SECOND_ROW);
     let second = active_view(cx, &tabs, SECOND);
 
-    cx.update(|window, app| {
+    let close_focus = cx.update(|window, app| {
         first.update(app, |view, cx| {
             view.save_task = Some(cx.spawn_in(window, async |_, _| {
                 std::future::pending::<()>().await;
             }));
         });
+        let close_focus = tabs.read(app).projects[0].close_focus.clone();
+        window.focus(&close_focus, app);
+        close_focus
     });
-    click(cx, FIRST_CLOSE);
-    cx.update(|_, app| assert_eq!(tabs.read(app).closing.as_deref(), Some(FIRST)));
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        assert_eq!(tabs.read(app).closing.as_deref(), Some(FIRST));
+        assert!(close_focus.is_focused(window));
+    });
 
     append_source(cx, &second, 6, " still editable");
     cx.update(|_, app| {

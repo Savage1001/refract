@@ -91,6 +91,29 @@ impl PdfViewport {
         }
     }
 
+    /// Keep the extracted pages needed to highlight and copy a completed selection.
+    pub(super) fn suspend_selection(&mut self) {
+        self.pending_drag = None;
+        self.pending_sync = None;
+        self.text_requests.clear();
+        if self
+            .text_selection
+            .is_some_and(|selected| selected.dragging)
+        {
+            self.text_selection = None;
+        }
+        match self.text_selection {
+            Some(selected) => {
+                self.text_pages
+                    .retain(|&index, _| selected.contains_page(index));
+            }
+            None => {
+                self.text_pages.clear();
+                self.invalidate_highlight_cache();
+            }
+        }
+    }
+
     /// Attach a pending first drag now that its page's text has landed.
     /// No-op when no drag is pending for this page (or the pointer was
     /// already released, which clears the pending drag).
@@ -357,4 +380,108 @@ pub(super) fn highlights(preview: &PdfViewport, index: u32, slot: &PageSlot) -> 
         .inset_0()
         .into_any_element(),
     )
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::super::{PendingSync, RasterizedPage};
+    use super::*;
+    use crate::asset_image;
+    use gpui::{Point, TestAppContext, px, size};
+    use refract_native::{
+        pdf_raster::{PageSize, stack::INSET, text::TextPage},
+        tex::synctex::PdfPosition,
+    };
+
+    #[gpui::test]
+    fn suspend_preserves_completed_selection_but_hide_clears_it(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let mut view = PdfViewport {
+                viewport: size(px(320. + 2. * INSET), px(100.)),
+                ..PdfViewport::default()
+            };
+            let page_size = PageSize {
+                width: 320.,
+                height: 480.,
+            };
+            view.set_document(Ok(vec![page_size; 2]), window);
+            view.accept_page(
+                view.request(0, 1.),
+                Ok(RasterizedPage {
+                    current: 0,
+                    count: 2,
+                    width: 320.,
+                    height: 480.,
+                    image: asset_image::frame_image(image::RgbaImage::new(32, 48)),
+                }),
+                window,
+            );
+            assert!(view.frames.contains_key(&0));
+
+            let completed = TextSelection {
+                anchor: Caret { page: 0, offset: 0 },
+                end: Caret { page: 0, offset: 0 },
+                dragging: false,
+            };
+            view.text_pages.insert(0, TextPage::default());
+            view.text_pages.insert(1, TextPage::default());
+            view.text_requests.insert(1);
+            view.pending_sync = Some(PendingSync {
+                index: 1,
+                position: PdfPosition {
+                    page: 2,
+                    x: 0.,
+                    y: 0.,
+                },
+                x: 0.,
+                y: 0.,
+            });
+            view.pending_drag = Some(PendingDrag {
+                index: 1,
+                origin: Point { x: 0., y: 0. },
+                current: Point { x: 0., y: 0. },
+                shift_anchor: None,
+            });
+            view.text_selection = Some(completed);
+            let (page, zoom) = (view.page, view.zoom.percentage());
+
+            view.suspend(window);
+
+            assert!(
+                view.text_selection
+                    .is_some_and(|selected| !selected.dragging && selected.contains_page(0))
+            );
+            assert!(view.text_pages.contains_key(&0));
+            assert!(!view.text_pages.contains_key(&1));
+            assert!(view.pending_drag.is_none());
+            assert!(view.pending_sync.is_none());
+            assert!(view.text_requests.is_empty());
+            assert!(view.frames.is_empty());
+            assert!(view.page_tasks.is_empty());
+            assert!(view.text_tasks.is_empty());
+            assert_eq!((view.page, view.zoom.percentage()), (page, zoom));
+
+            // An in-progress drag is cancelled outright, along with the
+            // text only it covered.
+            view.text_pages.insert(1, TextPage::default());
+            view.text_selection = Some(TextSelection {
+                dragging: true,
+                ..completed
+            });
+            view.suspend(window);
+            assert!(view.text_selection.is_none());
+            assert!(view.text_pages.is_empty());
+
+            // `hide` (the preview pane hidden on the active tab) still
+            // clears a completed selection and its text.
+            view.text_pages.insert(0, TextPage::default());
+            view.text_selection = Some(completed);
+            view.hide(window);
+            assert!(view.text_selection.is_none());
+            assert!(view.text_pages.is_empty());
+        });
+    }
 }

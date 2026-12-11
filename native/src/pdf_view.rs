@@ -259,6 +259,7 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         if let Some(selection) = &self.selection {
+            let active_tab = self.is_active_tab();
             let preview_entity = selection.build.preview.clone();
             preview_entity.update(cx, |preview, cx| {
                 match result {
@@ -279,7 +280,9 @@ impl Library {
                             // The new revision supersedes the cached portable
                             // document and its render cache; the background
                             // reader reopens it under the new generation below.
-                            forget_cached_documents();
+                            if active_tab {
+                                forget_cached_documents();
+                            }
                             preview.document_generation =
                                 preview.document_generation.wrapping_add(1);
                             preview.pending_document = Some(Arc::new(document));
@@ -319,8 +322,13 @@ impl Library {
         if !self.pdf_is_visible(window)
             && let Some(selection) = &self.selection
         {
+            let inactive_tab = !self.is_active_tab();
             selection.build.preview.update(cx, |preview, cx| {
-                preview.hide(window);
+                if inactive_tab {
+                    preview.suspend(window);
+                } else {
+                    preview.hide(window);
+                }
                 cx.notify();
             });
         }
@@ -681,6 +689,18 @@ impl PdfViewport {
         self.pending_sync = None;
         self.text_selection = None;
         self.invalidate_highlight_cache();
+    }
+
+    /// Release offscreen bitmaps without clearing a completed selection.
+    fn suspend(&mut self, window: &mut Window) {
+        self.release(window);
+        self.measurement.set(None);
+        self.page_edit = None;
+        self.page_number_motion.set(None);
+        self.suspend_selection();
+        // Page jobs can be retried on activation. The in-flight document load is retained.
+        self.page_tasks.clear();
+        self.text_tasks.clear();
     }
 
     pub(super) fn release(&mut self, window: &mut Window) {
