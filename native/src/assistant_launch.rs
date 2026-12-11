@@ -230,6 +230,12 @@ pub fn discover_opencode_cli() -> io::Result<OpenCodeCli> {
     CliPaths::current().opencode()
 }
 
+#[cfg(feature = "desktop")]
+mod opencode_install;
+
+#[cfg(feature = "desktop")]
+pub use opencode_install::{install_opencode_cli, opencode_install_supported};
+
 #[derive(Clone, Copy)]
 enum Platform {
     Windows,
@@ -319,25 +325,25 @@ impl CliPaths {
                         directory.join("npm/node_modules/opencode-ai/bin/opencode.exe"),
                     ]
                 })
-                .chain(
-                    self.home
-                        .iter()
-                        .filter(|directory| directory.is_absolute())
-                        .map(|home| home.join(".opencode/bin/opencode.exe")),
-                )
+                .chain(self.default_opencode_path())
                 .find(|file| self.executable(file))
                 .or_else(|| self.find_in_path("opencode.exe")),
             Platform::Unix => self.find_in_path("opencode").or_else(|| {
-                self.home
-                    .as_ref()
-                    .filter(|directory| directory.is_absolute())
-                    .map(|home| home.join(".opencode/bin/opencode"))
+                self.default_opencode_path()
                     .filter(|file| self.executable(file))
             }),
         };
         program
             .map(|program| OpenCodeCli { program })
             .ok_or_else(|| missing("OpenCode"))
+    }
+
+    fn default_opencode_path(&self) -> Option<PathBuf> {
+        let home = self.home.as_ref().filter(|home| home.is_absolute())?;
+        Some(home.join(match self.platform {
+            Platform::Windows => ".opencode/bin/opencode.exe",
+            Platform::Unix => ".opencode/bin/opencode",
+        }))
     }
 
     fn find_in_path(&self, basename: &str) -> Option<PathBuf> {

@@ -19,7 +19,10 @@ use refract_native::updates::{
     CHECK_INTERVAL, DesktopUpdater, PreparedUpdate, UpdateTrack, installed_version,
 };
 use refract_native::{
-    assistant_launch::{discover_antigravity_cli, install_antigravity_cli},
+    assistant_launch::{
+        discover_antigravity_cli, discover_opencode_cli, install_antigravity_cli,
+        install_opencode_cli, opencode_install_supported,
+    },
     profile_path::Profile,
     provider_error::ProviderError,
 };
@@ -79,6 +82,10 @@ pub(super) struct SettingsView {
     antigravity_refresh_pending: bool,
     antigravity_signed_in: Option<bool>,
     antigravity_status: Option<String>,
+    opencode_install_focus: FocusHandle,
+    opencode_work: Option<Arc<AtomicBool>>,
+    opencode_installed: bool,
+    opencode_error: Option<String>,
     track: UpdateTrack,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
     _track_subscription: Subscription,
@@ -105,6 +112,10 @@ struct SettingsDialog {
     antigravity_busy: bool,
     antigravity_signed_in: Option<bool>,
     antigravity_status: Option<String>,
+    opencode_install_focus: FocusHandle,
+    opencode_busy: bool,
+    opencode_installed: bool,
+    opencode_error: Option<String>,
     titles: Option<title_model::Fields>,
     track_select: Entity<SelectState<Vec<TrackChoice>>>,
     close_focus: FocusHandle,
@@ -130,6 +141,7 @@ struct SettingsScroll {
 enum ScrollEdge {
     Top,
     Antigravity,
+    OpenCode,
     Bottom,
 }
 
@@ -146,6 +158,8 @@ impl SettingsScroll {
             Some(ScrollEdge::Top)
         } else if settings.antigravity_sign_in_focus.is_focused(window) {
             Some(ScrollEdge::Antigravity)
+        } else if settings.opencode_install_focus.is_focused(window) {
+            Some(ScrollEdge::OpenCode)
         } else if [
             &settings.close_focus,
             &settings.check_focus,
@@ -163,7 +177,7 @@ impl SettingsScroll {
             match focused_edge {
                 Some(ScrollEdge::Top) => self.handle.set_offset(point(px(0.), px(0.))),
                 Some(ScrollEdge::Bottom) => self.handle.scroll_to_bottom(),
-                Some(ScrollEdge::Antigravity) | None => {}
+                Some(ScrollEdge::Antigravity | ScrollEdge::OpenCode) | None => {}
             }
         }
 
@@ -208,16 +222,13 @@ impl SettingsScroll {
                             .p(DIALOG_PADDING)
                             .pr(DIALOG_PADDING + gutter)
                             .child(DialogTitle::new().child(crate::dialog_title("Settings")))
-                            .child(
-                                settings.contents(
-                                    library,
-                                    palette,
-                                    content_width,
-                                    (focus_changed
-                                        && focused_edge == Some(ScrollEdge::Antigravity))
-                                    .then(|| self.handle.clone()),
-                                ),
-                            ),
+                            .child(settings.contents(
+                                library,
+                                palette,
+                                content_width,
+                                focus_changed.then_some(focused_edge).flatten(),
+                                &self.handle,
+                            )),
                     ),
             )
             .child(
@@ -288,6 +299,10 @@ impl SettingsView {
             antigravity_refresh_pending: false,
             antigravity_signed_in: None,
             antigravity_status: None,
+            opencode_install_focus: cx.focus_handle().tab_stop(true),
+            opencode_work: None,
+            opencode_installed: false,
+            opencode_error: None,
             track,
             track_select: selector,
             _track_subscription: subscription,
@@ -315,6 +330,10 @@ impl SettingsView {
             antigravity_busy: self.antigravity_work.is_some(),
             antigravity_signed_in: self.antigravity_signed_in,
             antigravity_status: self.antigravity_status.clone(),
+            opencode_install_focus: self.opencode_install_focus.clone(),
+            opencode_busy: self.opencode_work.is_some(),
+            opencode_installed: self.opencode_installed,
+            opencode_error: self.opencode_error.clone(),
             titles: self
                 .title_controls
                 .as_ref()
@@ -339,6 +358,9 @@ impl SettingsView {
 
     pub(super) fn prepare_exit(&self) {
         self.account.cancel_setup();
+        if let Some(cancel) = &self.opencode_work {
+            cancel.store(true, Ordering::Relaxed);
+        }
         if let Some(cancel) = &self.antigravity_work {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -356,6 +378,7 @@ impl SettingsView {
             && !self.account.busy()
             && self.antigravity_work.is_none()
             && self.antigravity_refresh.is_none()
+            && self.opencode_work.is_none()
     }
 }
 
@@ -365,7 +388,8 @@ impl SettingsDialog {
         library: WeakEntity<Library>,
         palette: Palette,
         width: Pixels,
-        reveal_antigravity: Option<ScrollHandle>,
+        reveal: Option<ScrollEdge>,
+        scroll: &ScrollHandle,
     ) -> AnyElement {
         let antigravity = library.clone();
         let antigravity_connected = self.antigravity_signed_in == Some(true);
@@ -393,27 +417,10 @@ impl SettingsDialog {
                     });
                 },
             );
-            div()
-                .child(action)
-                .when_some(reveal_antigravity, |button, scroll| {
-                    button.on_children_prepainted(move |children, window, app| {
-                        let Some(bounds) = children.first() else {
-                            return;
-                        };
-                        let viewport = scroll.bounds();
-                        let delta = if bounds.bottom() > viewport.bottom() {
-                            viewport.bottom() - bounds.bottom()
-                        } else {
-                            (viewport.top() - bounds.top()).max(px(0.))
-                        };
-                        if delta != px(0.) {
-                            let offset = scroll.offset();
-                            let y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
-                            scroll.set_offset(point(offset.x, y));
-                            window.defer(app, |window, _| window.refresh());
-                        }
-                    })
-                })
+            settings_action_row(
+                action,
+                (reveal == Some(ScrollEdge::Antigravity)).then(|| scroll.clone()),
+            )
         });
         let check = library.clone();
         let restart = library.clone();
@@ -455,6 +462,11 @@ impl SettingsDialog {
                             .map(|status| div().text_size(px(12.)).child(status)),
                     ),
             )
+            .child(self.opencode_section(
+                library.clone(),
+                palette,
+                (reveal == Some(ScrollEdge::OpenCode)).then(|| scroll.clone()),
+            ))
             .children(
                 self.titles
                     .clone()
@@ -636,7 +648,101 @@ fn settings_action(
         })
 }
 
+fn settings_action_row(action: impl IntoElement, scroll: Option<ScrollHandle>) -> impl IntoElement {
+    div().child(action).when_some(scroll, |row, scroll| {
+        row.on_children_prepainted(move |children, window, app| {
+            let Some(bounds) = children.first() else {
+                return;
+            };
+            let viewport = scroll.bounds();
+            let delta = if bounds.bottom() > viewport.bottom() {
+                viewport.bottom() - bounds.bottom()
+            } else {
+                (viewport.top() - bounds.top()).max(px(0.))
+            };
+            if delta != px(0.) {
+                let offset = scroll.offset();
+                let y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+                scroll.set_offset(point(offset.x, y));
+                window.defer(app, |window, _| window.refresh());
+            }
+        })
+    })
+}
+
+impl SettingsDialog {
+    fn opencode_section(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        scroll: Option<ScrollHandle>,
+    ) -> impl IntoElement {
+        let supported = opencode_install_supported();
+        let status = if self.opencode_installed {
+            Some("OpenCode is installed.")
+        } else if !supported {
+            Some("Automatic installation is unavailable on this platform.")
+        } else {
+            self.opencode_error.as_deref()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().font_weight(FontWeight::MEDIUM).child("OpenCode CLI"))
+            .text_size(px(12.))
+            .children(status.map(|status| div().child(status.to_owned())))
+            .when(supported && !self.opencode_installed, |section| {
+                let action = settings_action(
+                    "settings-opencode-install",
+                    if self.opencode_busy {
+                        "Installing OpenCode…"
+                    } else {
+                        "Install OpenCode"
+                    },
+                    &self.opencode_install_focus,
+                    palette,
+                    false,
+                    !self.opencode_busy,
+                    move |window, app| {
+                        let _ = library.update(app, |library, cx| {
+                            library.install_opencode(window, cx);
+                        });
+                    },
+                );
+                section.child(settings_action_row(action, scroll))
+            })
+    }
+}
+
 impl Library {
+    fn install_opencode(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.preparing_exit() || self.settings.opencode_work.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.settings.opencode_work = Some(cancel.clone());
+        self.settings.opencode_error = None;
+        let operation = cx.background_spawn(async move { install_opencode_cli(&cancel) });
+        cx.spawn_in(window, async move |library, cx| {
+            let result = operation.await;
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.settings.opencode_work = None;
+                match result {
+                    Ok(()) => library.settings.opencode_installed = true,
+                    Err(error) => {
+                        library.settings.opencode_error =
+                            Some(format!("Could not install OpenCode. {error}"));
+                    }
+                }
+                library.resume_navigation(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn refresh_antigravity_connection(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.preparing_exit() {
             return;
@@ -823,6 +929,7 @@ impl Library {
         self.dismiss_project_menu(cx);
         self.refresh_account_settings(window, cx);
         self.refresh_antigravity_connection(window, cx);
+        self.settings.opencode_installed = discover_opencode_cli().is_ok();
         self.settings.title_controls = Some(title_model::Controls::open(
             self.settings.profile.dir().to_path_buf(),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -1160,6 +1267,45 @@ mod tests {
                 assert!(dialog.antigravity_status.is_none());
             });
         });
+    }
+
+    #[gpui::test]
+    fn settings_offers_opencode_install_until_the_cli_is_present(cx: &mut TestAppContext) {
+        if !opencode_install_supported() {
+            return;
+        }
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings(window, cx);
+                library.settings.opencode_installed = false;
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-opencode-install").is_some());
+
+        cx.update(|_, app| {
+            library.update(app, |library, cx| {
+                library.settings.opencode_installed = true;
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-opencode-install").is_none());
     }
 
     #[gpui::test]
