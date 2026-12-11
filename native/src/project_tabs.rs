@@ -493,7 +493,7 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_switch() {
+        if self.exit.is_some() {
             return;
         }
         if window.has_active_dialog(cx) {
@@ -508,19 +508,22 @@ impl ProjectTabs {
         let remaining = self
             .active
             .iter()
-            .cloned()
             .chain(
                 self.projects
                     .iter()
                     .filter(|tab| self.active.as_ref() != Some(&tab.id))
-                    .map(|tab| tab.id.clone()),
+                    .map(|tab| &tab.id),
             )
+            .filter(|id| self.closing.as_ref() != Some(*id))
+            .cloned()
             .collect();
         self.exit = Some(WindowExit {
             navigation,
             remaining,
         });
-        self.advance_exit(window, cx);
+        if self.closing.is_none() {
+            self.advance_exit(window, cx);
+        }
         cx.notify();
     }
 

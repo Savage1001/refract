@@ -40,6 +40,7 @@ fn mount(
     let mut tabs = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| ProjectTabs::new(projects_dir, window, cx));
+        ProjectTabs::guard_window_close(&view, window, cx);
         tabs = Some(view.clone());
         Root::new(view, window, cx)
     });
@@ -212,6 +213,8 @@ fn background_tab_close_keeps_the_active_editor_interactive(cx: &mut TestAppCont
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
     let (_profile, projects_dir) = projects_fixture();
+    let second_source = projects_dir.join(SECOND).join("main.tex");
+    let app = cx.clone();
     let (tabs, cx) = mount(cx, projects_dir);
     click(cx, FIRST_ROW);
     let first = active_view(cx, &tabs, FIRST);
@@ -230,16 +233,26 @@ fn background_tab_close_keeps_the_active_editor_interactive(cx: &mut TestAppCont
     cx.update(|_, app| assert_eq!(tabs.read(app).closing.as_deref(), Some(FIRST)));
 
     append_source(cx, &second, 6, " still editable");
-    cx.update(|window, app| {
+    cx.update(|_, app| {
         let editor = second.read(app).active_editor().unwrap();
         assert_eq!(editor.read(app).value().as_str(), "Second still editable\n");
+    });
+
+    assert!(!cx.simulate_close());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        assert!(tabs.read(app).exit.is_some());
         first.update(app, |view, cx| {
             view.save_task = None;
             view.resume_navigation(window, cx);
         });
     });
     cx.run_until_parked();
-    active_view(cx, &tabs, SECOND);
+    assert!(app.update(|app| app.windows().is_empty()));
+    assert_eq!(
+        fs::read_to_string(second_source).unwrap(),
+        "Second still editable\n"
+    );
 }
 
 #[gpui::test]
