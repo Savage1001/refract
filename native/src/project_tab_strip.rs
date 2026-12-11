@@ -8,8 +8,11 @@ use gpui::{
     FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role, ScrollEvent,
     SharedString, Stateful, Window, div, point, prelude::*, px, rgb, svg, transparent_black,
 };
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_component::tooltip::Tooltip;
+use gpui_component::{
+    Icon,
+    menu::{ContextMenuExt, PopupMenuItem},
+    tooltip::Tooltip,
+};
 use std::cell::Cell;
 
 mod drag_view;
@@ -218,13 +221,16 @@ pub(super) fn project_tab_strip(
                     .context_menu(move |menu, _, _| {
                         let tabs = context_tabs.clone();
                         let rename_id = context_rename_id.clone();
-                        menu.item(PopupMenuItem::new("Rename").disabled(!enabled).on_click(
-                            move |_, window, app| {
-                                let _ = tabs.update(app, |tabs, cx| {
-                                    tabs.rename_open_project(rename_id.clone(), window, cx);
-                                });
-                            },
-                        ))
+                        menu.item(
+                            PopupMenuItem::new("Rename")
+                                .icon(Icon::empty().path("refract/pencil.svg"))
+                                .disabled(!enabled)
+                                .on_click(move |_, window, app| {
+                                    let _ = tabs.update(app, |tabs, cx| {
+                                        tabs.rename_open_project(rename_id.clone(), window, cx);
+                                    });
+                                }),
+                        )
                     }),
                 )
                 .child(
@@ -381,7 +387,7 @@ pub(super) fn project_tab_strip(
         // Leave a scrollable tab and a drag target even on very narrow windows.
         if width < 480. {
             use gpui_component::{
-                Disableable, Icon, Sizable,
+                Disableable, Sizable,
                 button::{Button, ButtonVariants},
                 popover::Popover,
             };
