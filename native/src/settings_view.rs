@@ -169,6 +169,7 @@ pub(super) struct SettingsView {
     theme_preference: ThemePreference,
     theme_focuses: [FocusHandle; 3],
     theme_thumb_slide: Option<ThemeThumbSlide>,
+    theme_hovered: Option<ThemePreference>,
     open_focus: FocusHandle,
     close_focus: FocusHandle,
     check_focus: FocusHandle,
@@ -213,6 +214,7 @@ struct SettingsDialog {
     theme_preference: ThemePreference,
     theme_focuses: [FocusHandle; 3],
     theme_thumb_slide: Option<ThemeThumbSlide>,
+    theme_hovered: Option<ThemePreference>,
     close_focus: FocusHandle,
     check_focus: FocusHandle,
     restart_focus: FocusHandle,
@@ -560,6 +562,7 @@ impl SettingsView {
                 cx.focus_handle().tab_stop(false),
             ],
             theme_thumb_slide: None,
+            theme_hovered: None,
             open_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             close_focus: cx.focus_handle().tab_stop(true),
             check_focus: cx.focus_handle().tab_stop(true),
@@ -608,6 +611,7 @@ impl SettingsView {
             theme_preference: self.theme_preference,
             theme_focuses: self.theme_focuses.clone(),
             theme_thumb_slide: self.theme_thumb_slide,
+            theme_hovered: self.theme_hovered,
             close_focus: self.close_focus.clone(),
             check_focus: self.check_focus.clone(),
             restart_focus: self.restart_focus.clone(),
@@ -1335,13 +1339,14 @@ impl SettingsDialog {
                 let segment = *segment;
                 let selected = segment == preference;
                 let focus = self.theme_focuses[index].clone();
-                let color = if selected {
+                let color = if selected || self.theme_hovered == Some(segment) {
                     palette.text
                 } else {
                     palette.muted
                 };
                 let click_library = library.clone();
                 let key_library = library.clone();
+                let hover_library = library.clone();
                 let key_focuses = self.theme_focuses.clone();
                 div()
                     .id(theme_segment_id(segment))
@@ -1362,12 +1367,23 @@ impl SettingsDialog {
                     .justify_center()
                     .cursor_pointer()
                     .text_color(rgb(color))
-                    .hover(move |style| style.text_color(rgb(palette.text)))
                     .focus_visible(move |style| style.border_color(rgb(palette.focus)))
                     .tooltip(move |window, cx| Tooltip::new(segment.label()).build(window, cx))
-                    // No explicit color: the icon inherits the segment's
-                    // text color, so hover shifts it from muted to text.
-                    .child(svg().path(theme_icon(segment)).size(px(15.)))
+                    .child(
+                        svg()
+                            .path(theme_icon(segment))
+                            .size(px(15.))
+                            .text_color(rgb(color)),
+                    )
+                    .on_hover(move |hovered, _, app| {
+                        let _ = hover_library.update(app, |library, cx| {
+                            let next = hovered.then_some(segment);
+                            if library.settings.theme_hovered != next {
+                                library.settings.theme_hovered = next;
+                                cx.notify();
+                            }
+                        });
+                    })
                     .on_click(move |_, window, app| {
                         let _ = click_library.update(app, |library, cx| {
                             library.change_theme_preference(segment, window, cx);
@@ -2186,6 +2202,7 @@ impl Library {
         });
         self.settings.theme_preference = crate::palette::theme_preference(cx);
         self.settings.theme_thumb_slide = None;
+        self.settings.theme_hovered = None;
         self.refresh_account_settings(window, cx);
         self.refresh_antigravity_connection(window, cx);
         self.settings.opencode_installed = discover_opencode_cli().is_ok();
@@ -2578,6 +2595,13 @@ impl Library {
             }
             .into();
         });
+    }
+
+    /// Focus the update-check button so the dialog scrolls it into view
+    /// for offscreen captures at sizes where Updates starts below the
+    /// fold (now that Appearance sits above it).
+    pub(super) fn focus_settings_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.settings.check_focus, cx);
     }
 }
 
@@ -3614,6 +3638,17 @@ mod tests {
         assert_eq!(thumb.left(), system.left());
         assert_eq!(thumb.top(), system.top());
 
+        // Hovering a segment marks it hovered (its icon shifts from
+        // muted to text color on the next render).
+        cx.update(|window, app| window.simulate_mouse_move(dark.center(), app));
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(
+                library.read(app).settings.dialog_contents().theme_hovered,
+                Some(ThemePreference::Dark)
+            );
+        });
+
         // Dark segment: preference, theme, palette, subtitle, and the
         // persisted record all follow the click.
         cx.simulate_click(dark.center(), Modifiers::none());
@@ -3889,5 +3924,47 @@ mod tests {
             assert_eq!(Palette::for_theme(app), Palette::dark());
         });
         assert_eq!(cx.debug_bounds("settings-theme-thumb").unwrap(), dark);
+    }
+
+    #[gpui::test]
+    fn settings_check_button_reveals_into_view_on_focus_at_capture_size(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        // The macOS offscreen fixture size: with Appearance above
+        // Updates, the version row starts near or below the fold.
+        cx.simulate_resize(gpui::size(px(900.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Connected, window, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let viewport = cx.debug_bounds("settings-scroll").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |library, cx| library.focus_settings_check(window, cx));
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        let revealed = cx.debug_bounds("check-updates").unwrap();
+        assert!(
+            revealed.top() >= viewport.top() && revealed.bottom() <= viewport.bottom(),
+            "{revealed:?} {viewport:?}"
+        );
+        cx.update(|window, app| {
+            assert!(library.read(app).settings.check_focus.is_focused(window));
+        });
     }
 }
