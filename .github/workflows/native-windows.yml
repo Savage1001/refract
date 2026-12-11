@@ -29,6 +29,10 @@ on:
 
   workflow_dispatch:
     inputs:
+      captures-only:
+        description: Run just the desktop proof
+        type: boolean
+        default: false
       sidebar-drags:
         description: Record sidebar file and folder drag animations
         type: boolean

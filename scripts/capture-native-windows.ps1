@@ -377,6 +377,184 @@ function Save-SidebarDrags([IntPtr] $Window, [Drawing.Rectangle] $Client, [doubl
     if (!(Test-Path -LiteralPath (Join-Path $Project 'sections/intro.tex'))) { throw 'Dropping outside the file list moved the folder.' }
 }
 
+# Temporary proof-branch helpers for recording project-tab drags. These reuse
+# the sidebar-drag opt-in (-CaptureSidebarDrags) and hosted-runner harness.
+
+function Find-UiaElementOnce([IntPtr] $Window, [string] $Name, [System.Windows.Automation.ControlType] $Type) {
+    $filter = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type))
+    $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    return $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $filter)
+}
+
+function Find-UiaElement([IntPtr] $Window, [string] $Name, [System.Windows.Automation.ControlType] $Type) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $element = Find-UiaElementOnce $Window $Name $Type
+        if ($element -and !$element.Current.BoundingRectangle.IsEmpty) { return $element }
+        Start-Sleep -Milliseconds 100
+    } while ($deadline.Elapsed.TotalSeconds -lt 10)
+    throw "Could not find the '$Name' control."
+}
+
+function Find-TabItemOnce([IntPtr] $Window, [string] $AutomationId, [string] $Name) {
+    $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
+    $typeFilter = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem)
+    $byAutomationId = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, $AutomationId)
+    $candidates = @(
+        [Windows.Automation.AndCondition]::new($byAutomationId, $typeFilter),
+        [Windows.Automation.AndCondition]::new(
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name), $typeFilter),
+        $byAutomationId
+    )
+    foreach ($filter in $candidates) {
+        $element = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $filter)
+        if ($element -and !$element.Current.BoundingRectangle.IsEmpty) { return $element }
+    }
+    return $null
+}
+
+function Find-TabItem([IntPtr] $Window, [string] $AutomationId, [string] $Name, [double] $TimeoutSeconds = 10) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $element = Find-TabItemOnce $Window $AutomationId $Name
+        if ($element) { return $element }
+        Start-Sleep -Milliseconds 100
+    } while ($deadline.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+    throw "Could not find the tab for '$Name' (AutomationId '$AutomationId')."
+}
+
+function Invoke-UiaElement([System.Windows.Automation.AutomationElement] $Element) {
+    $Element.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Open-SeededProjectTab([IntPtr] $Window, [string] $Name) {
+    $button = [Windows.Automation.ControlType]::Button
+    # Home keeps already-open tabs; the library button then opens (and appends) the next seeded project.
+    Invoke-UiaElement (Find-UiaElement $Window 'Home' $button)
+    Invoke-UiaElement (Find-UiaElement $Window "Open $Name" $button)
+    Start-Sleep -Milliseconds 500
+}
+
+function Get-TabOrder([IntPtr] $Window, [object[]] $Seeded, [double] $TimeoutSeconds = 10) {
+    $items = @()
+    foreach ($tab in $Seeded) {
+        $element = Find-TabItem $Window $tab.automationId $tab.name $TimeoutSeconds
+        $items += [pscustomobject] @{ name = $tab.name; left = [double] $element.Current.BoundingRectangle.Left }
+    }
+    return @($items | Sort-Object left | ForEach-Object { $_.name })
+}
+
+function Assert-TabOrder([IntPtr] $Window, [object[]] $Seeded, [string[]] $Expected, [string] $Context) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    $actual = @()
+    do {
+        try { $actual = Get-TabOrder $Window $Seeded 1 } catch { $actual = @() }
+        if (($actual -join '|') -ceq ($Expected -join '|')) { return }
+        Start-Sleep -Milliseconds 250
+    } while ($deadline.Elapsed.TotalSeconds -lt 10)
+    throw "Tab order after $Context was '$($actual -join ', ')', expected '$($Expected -join ', ')'."
+}
+
+function Test-TabSelected([IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale, [System.Collections.Hashtable] $Tab) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $element = Find-TabItemOnce $Window $Tab.automationId $Tab.name
+        if ($element) {
+            try {
+                $selection = $element.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
+                if ($selection -and $selection.Current.IsSelected) { return $true }
+            } catch { $selection = $null }
+            # Fall back to the active workspace header, whose project-name button sits below the tab strip.
+            $header = Find-UiaElementOnce $Window $Tab.name ([Windows.Automation.ControlType]::Button)
+            if ($header -and $header.Current.BoundingRectangle.Top -ge $Client.Top + 40 * $Scale) { return $true }
+        }
+        Start-Sleep -Milliseconds 200
+    } while ($deadline.Elapsed.TotalSeconds -lt 5)
+    return $false
+}
+
+function Save-TabDrag(
+    [IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale, [string] $Clip,
+    [object[]] $Seeded, [System.Collections.Hashtable] $Source, [System.Collections.Hashtable] $Neighbor,
+    [string[]] $ExpectedOrder, [string] $Direction
+) {
+    $sourceRect = (Find-TabItem $Window $Source.automationId $Source.name).Current.BoundingRectangle
+    $neighborRect = (Find-TabItem $Window $Neighbor.automationId $Neighbor.name).Current.BoundingRectangle
+    $x = $sourceRect.Left + $sourceRect.Width / 2
+    $y = $sourceRect.Top + $sourceRect.Height / 2
+    $targetX = if ($Direction -eq 'Left') { $neighborRect.Left + $neighborRect.Width * 0.25 } else { $neighborRect.Left + $neighborRect.Width * 0.75 }
+    # One diagonal gesture: the pointer also moves down, staying inside the crop, while the tab remains in the strip.
+    $targetY = $y + 28 * $Scale
+    # Record the full top bar plus a small strip of context below it.
+    $width = $Client.Width - ($Client.Width % 2)
+    $height = [int] [Math]::Min($Client.Height, [int] (120 * $Scale))
+    $height -= $height % 2
+    if ($targetY -gt $Client.Top + $height - 12 * $Scale) { $targetY = $Client.Top + $height - 12 * $Scale }
+    [RefractCaptureWindow]::SetForegroundWindow($Window) | Out-Null
+    [RefractCaptureWindow]::SetCursorPos([int] $x, [int] $y) | Out-Null
+    if (!(Test-ClientVisible $Window $Client)) { throw 'The capture window is obstructed.' }
+    $ffmpeg = (Get-Command ffmpeg.exe -ErrorAction Stop).Source
+    $video = Join-Path $OutputDirectory "$Clip.mp4"
+    $record = Start-Process $ffmpeg -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-y', '-loglevel', 'error', '-f', 'gdigrab', '-framerate', '30',
+        '-offset_x', $Client.X, '-offset_y', $Client.Y, '-video_size', "${width}x${height}",
+        '-i', 'desktop', '-t', '3', '-threads', '2', '-pix_fmt', 'yuv420p',
+        '-preset', 'ultrafast', '-movflags', '+faststart', ('"' + $video + '"')
+    )
+    Start-Sleep -Milliseconds 500
+    # Selection follows the mouse-down immediately; move diagonally down-left/right, hold to show the drag box, then release in the same gesture.
+    [RefractCaptureWindow]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    try {
+        for ($step = 1; $step -le 30; $step++) {
+            $progress = $step / 30.0
+            [RefractCaptureWindow]::SetCursorPos(
+                [int] ($x + ($targetX - $x) * $progress),
+                [int] ($y + ($targetY - $y) * $progress)) | Out-Null
+            Start-Sleep -Milliseconds 20
+        }
+        Start-Sleep -Milliseconds 700
+    } finally {
+        [RefractCaptureWindow]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    }
+    if (!$record.WaitForExit(12000) -or $record.ExitCode -ne 0 -or !(Test-Path -LiteralPath $video)) {
+        throw "Recording failed for $Clip."
+    }
+    $record.Dispose()
+    $gifWidth = [Math]::Min(720, $width)
+    & $ffmpeg -y -loglevel error -i $video -filter_complex_threads 2 -filter_complex `
+        "fps=24,scale=${gifWidth}:-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse" `
+        -loop 0 (Join-Path $OutputDirectory "$Clip.gif")
+    if ($LASTEXITCODE -ne 0) { throw "GIF encoding failed for $Clip." }
+    Assert-TabOrder $Window $Seeded $ExpectedOrder $Clip
+    if (!(Test-TabSelected $Window $Client $Scale $Source)) {
+        Write-Host "Warning: could not confirm via UI Automation that '$($Source.name)' was selected after $Clip."
+    }
+}
+
+function Save-TabDrags([IntPtr] $Window, [Drawing.Rectangle] $Client, [double] $Scale) {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    # Seeded ids/names mirror the fixture loop below that creates the first three projects.
+    $seeded = @()
+    for ($index = 0; $index -lt 3; $index++) {
+        $seeded += @{ name = $names[$index]; automationId = ('project-tab-2b98e215-1a9f-4f24-972b-{0:D12}' -f $index) }
+    }
+    # The first seeded project is already open from the workspace capture above.
+    [void] (Find-TabItem $Window $seeded[0].automationId $seeded[0].name)
+    Open-SeededProjectTab $Window $seeded[1].name
+    [void] (Find-TabItem $Window $seeded[1].automationId $seeded[1].name)
+    Open-SeededProjectTab $Window $seeded[2].name
+    [void] (Find-TabItem $Window $seeded[2].automationId $seeded[2].name)
+    Start-Sleep -Milliseconds 500
+    Assert-TabOrder $Window $seeded @($seeded[0].name, $seeded[1].name, $seeded[2].name) 'opening the seeded projects'
+    Save-TabDrag $Window $Client $Scale 'tab-drag-left' $seeded $seeded[1] $seeded[0] @($seeded[1].name, $seeded[0].name, $seeded[2].name) 'Left'
+    Save-TabDrag $Window $Client $Scale 'tab-drag-right' $seeded $seeded[1] $seeded[0] @($seeded[0].name, $seeded[1].name, $seeded[2].name) 'Right'
+}
+
 function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [string] $Theme) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.WorkingDirectory = $workspace
@@ -414,7 +592,8 @@ function Save-DesktopCaptures([string] $Executable, [string] $FixtureProfile, [s
         Save-ClientCapture $app $window $client $scale "$name-workspace" $dark ${function:Measure-Workspace}
         if ($Theme -eq 'light') {
             if ($CaptureSidebarDrags) {
-                Save-SidebarDrags $window $client $scale (Join-Path $FixtureProfile 'projects/2b98e215-1a9f-4f24-972b-000000000000')
+                # Proof branch only: reuse the sidebar-drag opt-in to record tab drags instead.
+                Save-TabDrags $window $client $scale
             }
             Invoke-DesktopAction $window create 'native-library-accessibility.json'
         }
