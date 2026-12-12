@@ -300,7 +300,7 @@ where
         .rounded_md()
         .cursor_pointer()
         .when(selected, |button| button.bg(rgb(palette.selection)))
-        .hover(move |style| style.bg(rgb(palette.selection)))
+        .hover(move |style| style.bg(rgb(palette.hover)))
         .focus_visible(move |style| {
             style.shadow(vec![BoxShadow {
                 color: rgb(palette.accent).into(),

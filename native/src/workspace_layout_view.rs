@@ -284,7 +284,7 @@ impl Library {
                         )
                         .when(!compact, |button| button.px(px(6.)).child(label))
                         .when(active, |button| button.bg(rgb(palette.selection)))
-                        .hover(move |style| style.bg(rgb(palette.selection)))
+                        .hover(move |style| style.bg(rgb(palette.hover)))
                         .focus(move |style| style.border_1().border_color(rgb(palette.focus)))
                         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -722,6 +722,16 @@ mod tests {
         });
 
         let preview = cx.debug_bounds("pane-preview").unwrap().center();
+        cx.update(|window, app| window.simulate_mouse_move(preview, app));
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let palette = Palette::for_theme(app);
+            assert_ne!(palette.hover, palette.selection);
+            assert_eq!(
+                top_opaque_quad_at(window, preview),
+                Some(rgb(palette.hover).into())
+            );
+        });
         cx.simulate_click(preview, Modifiers::none());
         cx.update(|window, app| assert!(!library.read(app).pdf_is_visible(window)));
         assert!(!PaneVisibility::read(&layout_file).preview);
