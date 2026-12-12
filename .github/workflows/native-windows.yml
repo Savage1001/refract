@@ -754,7 +754,7 @@ jobs:
               capture "$screen" 1440 900
               status=0
               changed=$(compare -metric AE "$before" "$shot" null: 2>&1) || status=$?
-              outline_pixels=$(convert "$shot" -crop 400x44+290+406 +repage -alpha off \
+              outline_pixels=$(convert "$shot" -crop 400x44+294+406 +repage -alpha off \
                 -fill black +opaque "$outline" -fill white -opaque "$outline" -format '%[fx:round(mean*w*h)]' info:)
               if (( status <= 1 && outline_pixels >= 200 )) \
                 && awk -v minimum="$minimum_change" '$1 + 0 >= minimum { changed = 1 } END { exit !changed }' <<< "$changed"; then
@@ -770,7 +770,9 @@ jobs:
           wait_for_preference codex-preferences.json '"model":"model-a"'
           before="$REFRACT_DATA_DIR/before-model-picker.png"
           import -window "$client" "$before"
-          click 725 844
+          click 740 862 # model picker trigger in the composer capsule
+          capture_picker model-picker "$before" 10000
+          click 729 844 # research row in the opened popup, shifted by the new anchor
           wait_for_preference opencode-preferences.json '"model":"opencode/research"'
           capture_picker model-picker "$before" 10000
 
@@ -782,7 +784,7 @@ jobs:
             import -window "$client" "$output/$theme-model-picker-after-${key,,}.png"
           done
           wait_for_preference codex-preferences.json '"favorites":["model-a"]'
-          click 230 452
+          click 234 452
           capture_picker model-picker-favorites "$output/$theme-model-picker.png" 200
           xdotool type --clearmodifiers --delay 25 'research model'
           capture_picker model-picker-search "$output/$theme-model-picker-favorites.png" 2000
@@ -802,11 +804,11 @@ jobs:
           for attempt in {1..24}; do
             capture assistant-math 1440 900
             # The fixture's red stripe separates the attachment from subpixel text colors.
-            convert "$shot" -crop '160x110+275+580' +repage -alpha off \
+            convert "$shot" -crop '520x170+270+660' +repage -alpha off \
               -fx 'max(0,r-max(g,b))' -threshold 30% "$mask"
             thumbnail_pixels=$(identify -format '%[fx:round(mean*w*h)]' "$mask")
-            ink=$(convert "$shot" -crop '500x80+265+692' +repage \
-              -colorspace Gray -threshold 50% "${ink_mode[@]}" -scale '1x80!' -format '%[fx:round(maxima*500)]' info:)
+            ink=$(convert "$shot" -crop '520x100+265+785' +repage \
+              -colorspace Gray -threshold 50% "${ink_mode[@]}" -scale '1x100!' -format '%[fx:round(maxima*520)]' info:)
             if (( thumbnail_pixels >= 40 && ink >= 48 )); then break; fi
             sleep 0.2
           done
@@ -816,7 +818,7 @@ jobs:
           fi
           require_redraw workspace assistant-math
           read -r thumbnail_x thumbnail_y thumbnail_width thumbnail_height < <(convert "$mask" -trim -format '%X %Y %w %h\n' info:)
-          click "$((275+thumbnail_x+thumbnail_width/2))" "$((580+thumbnail_y+thumbnail_height/2))"
+          click "$((270+thumbnail_x+thumbnail_width/2))" "$((660+thumbnail_y+thumbnail_height/2))"
           for attempt in {1..24}; do
             capture assistant-image 1440 900
             preview_pixels=$(convert "$output/$theme-assistant-image.png" -crop '500x400+470+250' +repage -alpha off \
