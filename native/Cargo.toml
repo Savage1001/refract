@@ -87,7 +87,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "gif", 
 katex-native = { version = "=0.1.1", features = ["raster"], optional = true }
 markdown = { version = "=1.0.0", optional = true }
 memmap2 = { version = "=0.9.12", optional = true }
-notify = { version = "=8.2.2", optional = true }
+notify = { version = "=9.0.0", optional = true }
 regex = "1"
 refract-latex-syntax = { path = "crates/refract-latex-syntax", optional = true }
 resvg = { version = "=0.45.1", optional = true }
