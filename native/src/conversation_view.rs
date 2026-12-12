@@ -178,7 +178,7 @@ pub(super) struct ConversationPane {
     /// messages opacity for the current slide.
     pub(super) editor_shown: Cell<bool>,
     pub(super) animated: Cell<bool>,
-    pub(super) messages_opacity: Cell<Option<f32>>,
+    pub(super) sheet_mix: Cell<f32>,
     /// Library write-lane state for the composer controls, set by the
     /// parent render alongside the slide props (a Library-only write
     /// start/finish must bust the cached pane or the composer enables
@@ -198,16 +198,6 @@ pub(super) struct ConversationPane {
     grab_width: Cell<f32>,
     grab_from: Cell<f32>,
     grab_start: Cell<Option<Instant>>,
-    /// Split↔expanded sheet morph: `sheet_k` is 1 with the floating-sheet
-    /// chrome fully on (split) and 0 flush (expanded). A flip of
-    /// `editor_shown` starts an eased transition on the executor clock so
-    /// margins/radius/rim/shadow morph with the pane slide instead of
-    /// snapping. `sheet_target` starts unset so first paint snaps to the
-    /// steady state rather than morphing on mount.
-    sheet_k: Cell<f32>,
-    sheet_from: Cell<f32>,
-    sheet_target: Cell<Option<f32>>,
-    sheet_start: Cell<Option<Instant>>,
     /// Last measured height of the middle region (history container),
     /// reported from its prepaint hook so the empty state can adapt to
     /// the real available height while the pane height changes. `Rc`
@@ -263,7 +253,7 @@ impl Default for ConversationPane {
             owner: Default::default(),
             editor_shown: Default::default(),
             animated: Default::default(),
-            messages_opacity: Default::default(),
+            sheet_mix: Default::default(),
             entry_write_busy: Default::default(),
             idle_busy: Default::default(),
             active_file_name: Default::default(),
@@ -272,10 +262,6 @@ impl Default for ConversationPane {
             grab_width: Cell::new(GRAB_REST_WIDTH),
             grab_from: Cell::new(GRAB_REST_WIDTH),
             grab_start: Default::default(),
-            sheet_k: Default::default(),
-            sheet_from: Default::default(),
-            sheet_target: Default::default(),
-            sheet_start: Default::default(),
             body_height: Default::default(),
             render_count: Default::default(),
             _theme_subscription: Default::default(),
@@ -814,8 +800,7 @@ impl ConversationPane {
             + usize::from(self.running.is_some())
     }
 
-    /// Place the anchored item at the top of the list (the list's top
-    /// padding supplies the gap above it). Two-phase, so the anchor is
+    /// Place the anchored item at the top of the list. Two-phase, so the anchor is
     /// never consumed before the first paint has had its chance to
     /// start async reply parses:
     ///
@@ -2484,50 +2469,7 @@ impl Render for ConversationPane {
             self.grab_width.set(GRAB_REST_WIDTH);
             self.grab_from.set(GRAB_REST_WIDTH);
         }
-        // Sheet-chrome morph (1 = split sheet, 0 = expanded flush),
-        // eased on the executor clock over LAYOUT_DURATION so the sheet
-        // glides with the pane slide instead of snapping chrome on/off.
-        let sheet_k = {
-            let target = if editor_shown { 1. } else { 0. };
-            let now = cx.background_executor().now();
-            let mut k = match self.sheet_target.get() {
-                None => {
-                    self.sheet_target.set(Some(target));
-                    self.sheet_k.set(target);
-                    target
-                }
-                Some(current) if current != target => {
-                    self.sheet_from.set(self.sheet_k.get());
-                    self.sheet_target.set(Some(target));
-                    self.sheet_start
-                        .set(if cx.reduce_motion() { None } else { Some(now) });
-                    if cx.reduce_motion() {
-                        self.sheet_k.set(target);
-                    }
-                    self.sheet_k.get()
-                }
-                Some(_) => self.sheet_k.get(),
-            };
-            if let Some(start) = self.sheet_start.get() {
-                if cx.reduce_motion() {
-                    self.sheet_start.set(None);
-                    k = target;
-                } else if let Some(progress) = super::workspace_motion::layout_progress(start, now)
-                {
-                    let from = self.sheet_from.get();
-                    k = from + (target - from) * progress;
-                    if window.is_visible() {
-                        window.request_animation_frame();
-                    }
-                } else {
-                    self.sheet_start.set(None);
-                    k = target;
-                }
-                self.sheet_k.set(k);
-            }
-            k
-        };
-        let messages_opacity = self.messages_opacity.get();
+        let sheet_k = self.sheet_mix.get();
         // The docked height depends on this pane's own messages, so it is
         // computed from `self` here rather than read back through the
         // Library (which would re-read this entity while it renders).
@@ -2860,9 +2802,6 @@ impl Render for ConversationPane {
             .when_some(messages_focus.clone(), |messages, focus| {
                 messages.track_focus(&focus)
             })
-            .when_some(messages_opacity, |messages, opacity| {
-                messages.opacity(opacity)
-            })
             .role(gpui::Role::Group)
             .aria_label("Conversation messages")
             .relative()
@@ -2870,12 +2809,11 @@ impl Render for ConversationPane {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .px(px(20.))
             .pt(px(2.));
         let history = match &self.history {
-            None if self.error.is_none() => history.child("Loading conversation…"),
+            None if self.error.is_none() => history.px(px(20.)).child("Loading conversation…"),
             None => history,
-            Some(history_data) if history_data.messages.is_empty() && pending.is_none() => history
+            Some(history_data) if history_data.messages.is_empty() && pending.is_none() => history.px(px(20.))
                 .when(!self.welcome_dismissed, |history| {
                     let empty_state = match empty_variant {
                         EmptyVariant::Tall => div()
@@ -3031,7 +2969,7 @@ impl Render for ConversationPane {
                                 // In expanded mode the pill sits in the
                                 // centered reading column with the messages.
                                 return div()
-                                    .mt_2()
+                                    .pt(px(12.)).pb(px(24.))
                                     .when(!pane.editor_shown.get(), |row| {
                                         row.w_full().max_w(px(600.)).mx_auto()
                                     })
@@ -3072,22 +3010,22 @@ impl Render for ConversationPane {
                             } else {
                                 element
                             };
-                            element.into_any_element()
+                            // Measure the gaps with each row. List padding is
+                            // excluded from the GPUI scrollbar range.
+                            div().w_full().pt(px(12.))
+                                .pb(px(if index + 1 == pane.message_list_item_count() { 32. } else { 4. }))
+                                .child(element).into_any_element()
                         });
                         rendered.unwrap_or_else(|_| div().id(index).into_any_element())
                     })
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
-                    // 4px here plus the message block's 8px top margin
-                    // puts an anchored prompt 12px from the viewport top,
-                    // as the old scroll-offset pass did. The bottom
-                    // padding is the tail spacer after the last item
-                    // (message or status) inside the scrollable content:
-                    // 16px beyond the last block's 8px bottom margin,
-                    // measured from the margin edge.
-                    .pt(px(4.))
-                    .pb(px(24.)),
+                    .px(px(20.)),
+                )
+                .child(
+                    super::desktop_scrollbar(&self.message_list, palette)
+                        .axis(gpui_component::scroll::ScrollbarAxis::Vertical),
                 )
                 // Subtle fade where scrolled content disappears at the
                 // top of the viewport; painted only, never hit-tested.
@@ -3135,12 +3073,13 @@ impl Render for ConversationPane {
                 .mx(px(10. * sheet_k))
                 .mb(px(10. * sheet_k))
                 .rounded(px(16. * sheet_k))
-                .min_h(px(140. * sheet_k))
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
                 .when(sheet_k > 0.001, |panel| {
                     panel
-                        .border_1()
+                        .border(px(sheet_k))
                         .border_color(rgb(palette.sheet_rim).opacity(sheet_k))
-                        .overflow_hidden()
                         .shadow(vec![BoxShadow {
                             inset: false,
                             color: rgba(palette.shadow).opacity(sheet_k).into(),
@@ -3149,11 +3088,6 @@ impl Render for ConversationPane {
                             spread_radius: px(0.),
                         }])
                 })
-                .when(editor_shown && !animated, |panel| {
-                    panel.h(px(height)).flex_none()
-                })
-                .when(animated, |panel| panel.flex_1().min_h(px(0.)))
-                .when(!editor_shown, |panel| panel.flex_1().min_h(px(0.)))
                 .child(header)
                 .children(self.error.clone().map(|error| {
                     div()
@@ -3363,15 +3297,9 @@ fn message_content(
     palette: Palette,
     view: &WeakEntity<ConversationPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    // The 8px vertical margins stay on every block: with the list's 4px
-    // top padding they keep an anchored prompt 12px from the viewport
-    // top, and the last block's bottom margin precedes the list's tail
-    // spacer. In expanded mode rows live in a centered 600px reading
-    // column; in split mode they use the full sheet width.
     let block = div()
         .id(index)
         .debug_selector(move || format!("chat-message-{index}"))
-        .my_2()
         .py(px(10.))
         .w_full()
         .when(!pane.editor_shown.get(), |block| {
@@ -4555,6 +4483,25 @@ mod tests {
             }
         };
 
+        let has_thumb = |cx: &mut gpui::VisualTestContext| {
+            let bounds = cx.debug_bounds("chat-messages").unwrap();
+            cx.update(|window, app| {
+                let scale = window.scale_factor();
+                let edge = bounds.right().scale(scale);
+                window.painted_quads().into_iter().any(|quad| {
+                    quad.bounds.right() <= edge
+                        && quad.bounds.left() >= edge - px(12.).scale(scale)
+                        && quad.bounds.top() >= bounds.top().scale(scale)
+                        && quad.bounds.bottom() <= bounds.bottom().scale(scale)
+                        && quad.bounds.size.width == px(6.).scale(scale)
+                        && quad.background.as_solid()
+                            == Some(rgb(Palette::for_theme(app).input_border).into())
+                })
+            })
+        };
+        cx.refresh().unwrap();
+        assert!(!has_thumb(cx));
+
         // 120 messages: 60 unique prompt/reply pairs.
         cx.update(|_window, app| {
             library.update(app, |view, cx| {
@@ -4595,6 +4542,8 @@ mod tests {
         cx.run_until_parked();
         settle_anchor(cx);
 
+        assert!(has_thumb(cx));
+
         // Reads back (item count, logical top item, rendered item count,
         // gap to the first item, gap to item 118, whether the last item
         // is rendered, and the gap below the last item).
@@ -4617,8 +4566,7 @@ mod tests {
                     chat.message_list.viewport_bounds(),
                 )
             });
-            // Painted gaps come from debug bounds; `bounds_for_item`
-            // reports layout-box tops without list padding.
+            // Measure painted gaps from the message blocks.
             let first_gap = cx
                 .debug_bounds("chat-message-0")
                 .map(|bounds| bounds.top() - viewport.top());
@@ -4630,8 +4578,7 @@ mod tests {
                 Box::leak(format!("chat-message-{}", count - 1).into_boxed_str());
             let last_bounds = cx.debug_bounds(last_selector);
             let last_present = last_bounds.is_some();
-            // Gap below the last item to the list viewport bottom: the
-            // list's bottom padding is the only tail spacer now.
+            // Include the final row’s tail spacer.
             let last_gap = last_bounds.map(|bounds| viewport.bottom() - bounds.bottom());
             (
                 count,
@@ -4677,6 +4624,22 @@ mod tests {
         assert_eq!(first_gap, Some(px(12.)));
         assert!(!last_rendered);
         assert!((1..40).contains(&rendered), "rendered {rendered}");
+
+        cx.update(|_, app| {
+            let list = &library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app)
+                .message_list;
+            list.scrollbar_drag_started();
+            list.set_offset_from_scrollbar(point(px(0.), -list.max_offset_for_scrollbar().y));
+            list.scrollbar_drag_ended();
+        });
+        cx.refresh().unwrap();
+        assert!(read_state(cx).6.is_some_and(|gap| gap >= px(16.)));
 
         // Scrolling to the end shows the last message with the 16px tail
         // spacer below it. Tail-following (the mechanism `show_history`
@@ -4746,7 +4709,7 @@ mod tests {
                     pane.show_history(Conversation {
                         messages: vec![
                             Message::User {
-                                text: "Short prompt".into(),
+                                text: "Short prompt\nSecond line\nThird line".into(),
                                 attachments: None,
                             },
                             Message::Assistant {
@@ -4771,6 +4734,23 @@ mod tests {
             last_gap.is_some_and(|gap| gap >= px(16.)),
             "expected the 16px tail spacer below the last message, got {last_gap:?}"
         );
+
+        assert!(!has_thumb(cx));
+        // Shrink until only 8px of the final 32px gap overflows.
+        let height = cx.debug_bounds("conversation").unwrap().size.height;
+        let resize = |cx: &mut gpui::VisualTestContext, height: Pixels| {
+            cx.update(|_, app| {
+                library.update(app, |view, cx| {
+                    view.workspace_layout
+                        .resize(Divider::Chat, f32::from(height), 900.);
+                    cx.notify();
+                })
+            });
+            cx.refresh().unwrap();
+        };
+        resize(cx, height - last_gap.unwrap() + px(24.));
+        assert!(has_thumb(cx));
+        resize(cx, height);
 
         // A long history whose latest exchange is short cannot anchor
         // the prompt 12px from the top either: layout walks up into
@@ -5134,11 +5114,35 @@ mod tests {
         // Back to split: the flush title and grab pill swap roles again.
         let show_editor = cx.debug_bounds("expand-chat").unwrap().center();
         cx.simulate_click(show_editor, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(199));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let last_frame = cx.debug_bounds("conversation").unwrap();
         settle_slide(cx);
+        assert_eq!(cx.debug_bounds("conversation").unwrap(), split);
+        assert!((last_frame.top() - split.top()).abs() <= px(1.));
+        assert!((last_frame.bottom() - split.bottom()).abs() <= px(1.));
         assert!(cx.debug_bounds("chat-title").is_none());
         assert!(cx.debug_bounds("chat-header-label").is_some());
         assert!(cx.debug_bounds("chat-grab-pill").is_some());
-        let _ = library;
+        let button = cx.debug_bounds("pane-preview").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        settle_slide(cx);
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.selection.as_mut().unwrap().build.sync_error =
+                    Some("SyncTeX unavailable".into());
+                cx.notify();
+            })
+        });
+        cx.refresh().unwrap();
+        let button = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        settle_slide(cx);
+        let with_banner = cx.debug_bounds("conversation").unwrap();
+        assert!(with_banner.top() > expanded.top());
+        assert_eq!(with_banner.bottom(), expanded.bottom());
     }
 
     #[gpui::test]
@@ -5207,6 +5211,8 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.update(|window, app| window.simulate_next_frame(app));
         cx.refresh().unwrap();
+
+        assert_eq!(cx.debug_bounds("chat-grab-pill").unwrap().size, pill.size);
 
         // Dragging far down clamps at the chat minimum height.
         let handle = cx.debug_bounds("chat-resize").unwrap().center();

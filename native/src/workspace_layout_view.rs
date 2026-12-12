@@ -1,4 +1,4 @@
-use super::{Library, Palette, Selection, workspace_motion::Surface};
+use super::{Library, Palette, Selection};
 use gpui::{
     App, Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render,
     TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
@@ -164,11 +164,6 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(selection) = &self.selection {
-            selection
-                .workspace_motion
-                .request_layout(Some(Surface::ChatMessages));
-        }
         let previous = self.workspace_layout.settings();
         self.close_workspace_tools(cx);
         self.workspace_layout.expand_chat(expanded);
@@ -378,12 +373,7 @@ impl Library {
             Divider::Chat => ("chat-resize", "Resize chat"),
         };
         let horizontal = divider == Divider::Chat;
-        let chat_highlighted = horizontal
-            && (self.chat_resize_focus.is_focused(window)
-                || self
-                    .divider_drag
-                    .as_ref()
-                    .is_some_and(|drag| drag.divider == divider));
+        let chat_highlighted = horizontal && self.chat_divider_highlighted(window);
         // Vertical dividers share the chat grab pill's eased highlight:
         // the strip fades selection → focus over LAYOUT_DURATION on
         // hover, keyboard focus, or an active drag of this divider.
@@ -393,8 +383,9 @@ impl Library {
             Divider::Chat => None,
         };
         let glow_mix = glow.as_ref().map_or(0., |glow| {
-            let focused =
-                divider == Divider::Sidebar && self.sidebar_resize_focus.is_focused(window);
+            let focused = divider == Divider::Sidebar
+                && window.last_input_was_keyboard()
+                && self.sidebar_resize_focus.is_focused(window);
             let dragging = self
                 .divider_drag
                 .as_ref()
@@ -455,7 +446,8 @@ impl Library {
                     // the framework focus style the glow rewrite
                     // dropped: focus alone, with no hover or drag,
                     // still has to show the strip.
-                    handle = handle.focus(move |style| style.opacity(1.).bg(rgb(palette.focus)));
+                    handle =
+                        handle.focus_visible(move |style| style.opacity(1.).bg(rgb(palette.focus)));
                 }
                 if let Some(glow) = glow {
                     handle = handle.on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
@@ -587,7 +579,7 @@ impl Library {
     }
 
     pub(super) fn chat_divider_highlighted(&self, window: &Window) -> bool {
-        self.chat_resize_focus.is_focused(window)
+        (window.last_input_was_keyboard() && self.chat_resize_focus.is_focused(window))
             || self
                 .divider_drag
                 .as_ref()
@@ -683,6 +675,32 @@ mod tests {
                 });
             }
         }
+        for id in ["sidebar-resize", "workspace-resize"] {
+            let start = cx.debug_bounds(id).unwrap().center();
+            cx.update(|window, app| window.simulate_mouse_move(start, app));
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            for offset in [12., 30., 0.] {
+                cx.simulate_mouse_move(
+                    point(start.x + px(offset), start.y),
+                    MouseButton::Left,
+                    Modifiers::none(),
+                );
+            }
+            cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+            cx.update(|window, app| window.simulate_mouse_move(home.center(), app));
+            cx.refresh().unwrap();
+            cx.executor().advance_clock(Duration::from_millis(220));
+            cx.update(|window, app| window.simulate_next_frame(app));
+            cx.refresh().unwrap();
+            let bounds = cx.debug_bounds(id).unwrap();
+            cx.update(|window, app| {
+                assert_ne!(
+                    top_opaque_quad_at(window, point(bounds.left() + px(1.), bounds.center().y)),
+                    Some(rgb(Palette::for_theme(app).focus).into()),
+                    "{id} after drag"
+                );
+            });
+        }
         let divider = divider_bounds.center();
         cx.update(|window, app| {
             let sample = point(divider_bounds.left() + px(1.), divider.y);
@@ -701,6 +719,7 @@ mod tests {
         let shifted = cx.debug_bounds("workspace-resize").unwrap().center();
         assert_eq!(shifted.x - divider.x, px(80.));
         cx.simulate_click(shifted, Modifiers::none());
+        cx.update(|window, app| window.simulate_mouse_move(home.center(), app));
         cx.simulate_keystrokes("left");
         cx.refresh().unwrap();
         assert_eq!(
@@ -708,10 +727,7 @@ mod tests {
             shifted.x - px(10.)
         );
 
-        // Keyboard focus alone must highlight the editor divider: move
-        // the pointer away, let any hover glow fully decay, and sample
-        // the strip the click focused. Only the focus color remains.
-        cx.update(|window, app| window.simulate_mouse_move(home.center(), app));
+        // After a keyboard nudge, focus alone must highlight the strip.
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.update(|window, app| window.simulate_next_frame(app));
         cx.refresh().unwrap();
