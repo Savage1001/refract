@@ -3,6 +3,9 @@ use super::*;
 pub(super) const PROJECT_VIEW_WIDTH: f32 = 42.;
 pub(super) const PROJECT_VIEW_HEIGHT: f32 = 30.;
 pub(super) const PROJECT_VIEW_GAP: f32 = 2.;
+const PROJECT_VIEW_PADDING: f32 = 2.;
+const PROJECT_VIEW_BORDER: f32 = 1.;
+const PROJECT_VIEW_BUTTON_RADIUS: f32 = 6.;
 pub(super) const PROJECT_DATE_WIDTH: f32 = 140.;
 pub(super) const PROJECT_ACTIONS_GAP: f32 = 16.;
 
@@ -367,10 +370,12 @@ impl Library {
         }
         let offset = position * (PROJECT_VIEW_WIDTH + PROJECT_VIEW_GAP);
         div()
-            .p(px(2.))
-            .border_1()
+            .p(px(PROJECT_VIEW_PADDING))
+            .border(px(PROJECT_VIEW_BORDER))
             .border_color(rgb(palette.border))
-            .rounded_md()
+            .rounded(px(PROJECT_VIEW_BUTTON_RADIUS
+                + PROJECT_VIEW_PADDING
+                + PROJECT_VIEW_BORDER))
             .child(
                 div()
                     .relative()
@@ -385,7 +390,7 @@ impl Library {
                             .left(px(offset))
                             .w(px(PROJECT_VIEW_WIDTH))
                             .h(px(PROJECT_VIEW_HEIGHT))
-                            .rounded_md()
+                            .rounded(px(PROJECT_VIEW_BUTTON_RADIUS))
                             .border_1()
                             .border_color(rgb(palette.input_border))
                             .bg(rgb(palette.surface))
@@ -403,8 +408,14 @@ impl Library {
         palette: Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let icon = if grid {
+            "refract/grid.svg"
+        } else {
+            "refract/list.svg"
+        };
         div()
             .id(label)
+            .group(label)
             .role(gpui::Role::Button)
             .aria_label(if grid { "Grid view" } else { "List view" })
             .aria_toggled(if self.catalog.is_grid() == grid {
@@ -415,7 +426,7 @@ impl Library {
             .debug_selector(|| label.to_owned())
             .tab_index(1)
             .cursor_pointer()
-            .rounded_md()
+            .rounded(px(PROJECT_VIEW_BUTTON_RADIUS))
             .border_1()
             .border_color(gpui::transparent_black())
             .w(px(PROJECT_VIEW_WIDTH))
@@ -423,14 +434,19 @@ impl Library {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.))
-            .text_color(rgb(palette.muted))
             .focus_visible(move |style| style.border_color(rgb(palette.muted)))
-            .hover(move |style| style.text_color(rgb(palette.text)))
-            .when(self.catalog.is_grid() == grid, |button| {
-                button.text_color(rgb(palette.text))
-            })
-            .child(label)
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(18.))
+                    .text_color(rgb(if self.catalog.is_grid() == grid {
+                        palette.text
+                    } else {
+                        palette.muted
+                    }))
+                    .id("icon")
+                    .group_hover(label, move |style| style.text_color(rgb(palette.text))),
+            )
             .on_click(cx.listener(move |library, _, window, cx| {
                 library.change_library_view(grid, window, cx);
             }))
