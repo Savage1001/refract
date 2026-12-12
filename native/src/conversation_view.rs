@@ -4,10 +4,9 @@ use super::{
 };
 use gpui::{
     App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText,
-    Subscription, Task, WeakEntity, Window, canvas, div, img, list, point, prelude::*, px, rgb,
-    rgba, svg,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit,
+    Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas,
+    div, img, list, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -406,17 +405,9 @@ impl ConversationPane {
             .items_center()
             .justify_center()
             .cursor_row_resize()
-            .on_mouse_move(cx.listener(|view, _: &MouseMoveEvent, _, cx| {
-                if !view.grab_hovered.get() {
-                    view.grab_hovered.set(true);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_exit(cx.listener(|view, _: &MouseExitEvent, _, cx| {
-                if view.grab_hovered.get() {
-                    view.grab_hovered.set(false);
-                    cx.notify();
-                }
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                view.grab_hovered.set(*hovered);
+                cx.notify();
             }))
             .child(
                 div()
@@ -5171,6 +5162,13 @@ mod tests {
             gpui::size(px(56.), px(3.)),
             "hovered pill"
         );
+
+        cx.update(|window, app| window.simulate_mouse_move(point(px(10.), px(10.)), app));
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("chat-grab-pill").unwrap().size, pill.size);
 
         // Dragging far up clamps at the chat-height maximum (65% of the
         // 900px workspace height) and keeps the pill active mid-drag.

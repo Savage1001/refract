@@ -1,7 +1,7 @@
 use super::{Library, Palette, Selection, workspace_motion::Surface};
 use gpui::{
-    App, Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, Pixels, Render, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
+    App, Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render,
+    TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::workspace_layout::{
@@ -457,23 +457,11 @@ impl Library {
                     // still has to show the strip.
                     handle = handle.focus(move |style| style.opacity(1.).bg(rgb(palette.focus)));
                 }
-                if let Some(glow) = &glow {
-                    let move_glow = glow.clone();
-                    handle =
-                        handle.on_mouse_move(cx.listener(move |_, _: &MouseMoveEvent, _, cx| {
-                            if !move_glow.hovered.get() {
-                                move_glow.hovered.set(true);
-                                cx.notify();
-                            }
-                        }));
-                    let exit_glow = glow.clone();
-                    handle =
-                        handle.on_mouse_exit(cx.listener(move |_, _: &MouseExitEvent, _, cx| {
-                            if exit_glow.hovered.get() {
-                                exit_glow.hovered.set(false);
-                                cx.notify();
-                            }
-                        }));
+                if let Some(glow) = glow {
+                    handle = handle.on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                        glow.hovered.set(*hovered);
+                        cx.notify();
+                    }));
                 }
                 handle
             })
@@ -675,6 +663,26 @@ mod tests {
         });
 
         let divider_bounds = cx.debug_bounds("workspace-resize").unwrap();
+        for id in ["sidebar-resize", "workspace-resize"] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            let sample = point(bounds.left() + px(1.), bounds.center().y);
+            for hovered in [true, false] {
+                let position = if hovered { sample } else { home.center() };
+                cx.update(|window, app| window.simulate_mouse_move(position, app));
+                cx.refresh().unwrap();
+                cx.executor().advance_clock(Duration::from_millis(200));
+                cx.update(|window, app| window.simulate_next_frame(app));
+                cx.refresh().unwrap();
+                cx.update(|window, app| {
+                    assert_eq!(
+                        top_opaque_quad_at(window, sample)
+                            == Some(rgb(Palette::for_theme(app).focus).into()),
+                        hovered,
+                        "{id} highlight"
+                    );
+                });
+            }
+        }
         let divider = divider_bounds.center();
         cx.update(|window, app| {
             let sample = point(divider_bounds.left() + px(1.), divider.y);
