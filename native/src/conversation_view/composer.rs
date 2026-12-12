@@ -603,8 +603,7 @@ impl ConversationPane {
                     .with_size(Size::XSmall)
                     .min_h(px(36.))
                     .max_h(px(if permission_pending { 36. } else { 120. }))
-                    // The input's line box already leaves space above the first line.
-                    .pb(px(8.))
+                    .py(px(4.))
                     .text_size(px(13.))
                     .line_height(gpui::relative(1.5)),
             );
@@ -621,7 +620,6 @@ impl ConversationPane {
         .size(px(28.))
         .flex_none()
         .rounded_full()
-        .mb(px(4.))
         .flex()
         .items_center()
         .justify_center()
@@ -636,7 +634,6 @@ impl ConversationPane {
         );
         let controls = div()
             .flex_none()
-            .mb(px(4.))
             .child(self.assistant_controls(can_send, palette, cx, idle_busy));
         let body = if two_row {
             div()
@@ -649,7 +646,7 @@ impl ConversationPane {
                         .items_center()
                         .gap(px(6.))
                         .px(px(8.))
-                        .pb(px(4.))
+                        .pb(px(8.))
                         .child(attach_button)
                         .child(div().flex_1())
                         .child(controls),
@@ -657,7 +654,7 @@ impl ConversationPane {
         } else {
             div()
                 .flex()
-                .items_end()
+                .items_center()
                 .gap(px(6.))
                 .px(px(8.))
                 .py(px(4.))
@@ -746,13 +743,19 @@ mod tests {
         cx.run_until_parked();
         cx.refresh().unwrap();
 
-        // Single line at desktop width: input and controls share one row
-        // (their vertical spans overlap).
+        // Single line at desktop width: every control shares the input center.
         let input = cx.debug_bounds("chat-input").unwrap();
         let send = cx.debug_bounds("send").unwrap();
-        assert!(
-            input.top() < send.bottom() && send.top() < input.bottom(),
-            "single-line composer must stay one row: input {input:?} send {send:?}"
+        let attach = cx.debug_bounds("attach").unwrap();
+        let picker = cx.debug_bounds("model-picker-trigger").unwrap();
+        for control in [attach, picker, send] {
+            assert_eq!(control.center().y, input.center().y);
+        }
+        assert_eq!(attach.size, send.size);
+        assert_eq!(input.left() - attach.right(), send.left() - picker.right());
+        assert_eq!(
+            cx.debug_bounds("new-chat").unwrap().center().y,
+            cx.debug_bounds("expand-chat").unwrap().center().y
         );
 
         // A second visual line stacks the input above the action row.
@@ -780,6 +783,10 @@ mod tests {
         cx.refresh().unwrap();
         let input = cx.debug_bounds("chat-input").unwrap();
         let attach = cx.debug_bounds("attach").unwrap();
+        assert_eq!(
+            attach.center().y,
+            cx.debug_bounds("send").unwrap().center().y
+        );
         assert!(
             input.bottom() <= attach.top() + px(1.),
             "multiline composer must stack input above actions: input {input:?} attach {attach:?}"
