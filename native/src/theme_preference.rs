@@ -1,6 +1,7 @@
+use crate::preferences::{Durability, save_json};
 use crate::{METADATA_LIMIT, read_local_file};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, io::Write, path::Path};
+use std::{io, path::Path};
 
 /// The user's persisted appearance choice: always light, always dark, or
 /// follow the operating system (the default).
@@ -30,21 +31,12 @@ impl ThemePreference {
     /// Read the preference at `path`, falling back to
     /// [`ThemePreference::System`] when it is missing or damaged.
     pub fn load(path: &Path) -> Self {
-        let root = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let root = crate::preferences::directory(path);
         read_local_file(root, path, METADATA_LIMIT)
             .ok()
             .and_then(|contents| {
-                // Editors on Windows may save the dotfile with a UTF-8
-                // BOM, which serde_json rejects; strip it so an otherwise
-                // valid record still loads instead of falling back.
-                let body: &[u8] = if contents.starts_with(b"\xef\xbb\xbf") {
-                    &contents[3..]
-                } else {
-                    &contents
-                };
+                // Some Windows editors prepend a UTF-8 BOM.
+                let body = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&contents);
                 serde_json::from_slice::<ThemePreferenceFile>(body).ok()
             })
             .map_or(Self::default(), |file| file.theme)
@@ -54,16 +46,12 @@ impl ThemePreference {
     /// preferences this skips `fsync`: losing the last change to a crash
     /// only means reopening with the previous appearance.
     pub fn save(self, path: &Path) -> io::Result<()> {
-        let root = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(root)?;
-        let mut stage = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut stage, &ThemePreferenceFile { theme: self })?;
-        stage.write_all(b"\n")?;
-        stage.flush()?;
-        stage.persist(path).map(|_| ()).map_err(|error| error.error)
+        save_json(
+            path,
+            &ThemePreferenceFile { theme: self },
+            Durability::Atomic,
+            true,
+        )
     }
 
     /// Whether this preference follows the operating system appearance.
@@ -127,6 +115,7 @@ impl ThemePreference {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn preference_path(home: &Path) -> std::path::PathBuf {
         home.join("nested").join("theme-preference.json")

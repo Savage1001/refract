@@ -12,6 +12,7 @@ pub mod codex_connection;
 pub mod comments;
 pub mod conversation;
 pub mod editor_find;
+mod file_hash;
 pub mod file_preview;
 #[cfg(any(
     feature = "desktop",
@@ -40,6 +41,8 @@ pub mod pdf_raster;
     )
 ))]
 mod pdf_test_fixture;
+mod preferences;
+mod process_output;
 pub mod profile_path;
 pub mod project_catalog;
 mod project_entries;
@@ -71,9 +74,10 @@ pub use project_management::{
     trash_project, update_project_setting,
 };
 pub(crate) use project_store::{
-    METADATA_LIMIT, SOURCE_LIMIT, is_project_id, project_directory, read_local_file,
-    read_project_entries, source_path, stage_file, valid_project_component,
+    METADATA_LIMIT, SOURCE_LIMIT, project_directory, read_local_file, read_project_entries,
+    source_path, stage_file, valid_project_component,
 };
 pub use project_store::{
-    Project, ProjectEntry, list_projects, open_local_file, project_tree, read_source, save_source,
+    Project, ProjectEntry, is_project_id, list_projects, open_local_file, project_tree,
+    read_source, save_source,
 };

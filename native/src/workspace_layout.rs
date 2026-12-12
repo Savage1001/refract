@@ -1,7 +1,8 @@
+use crate::preferences::{Durability, save_json};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs::File,
+    io::{self, Read},
     path::Path,
 };
 
@@ -97,17 +98,7 @@ impl PaneSettings {
     }
 
     pub fn save(self, path: &Path) -> io::Result<()> {
-        // Pane settings are non-critical UI preferences: atomic
-        // temp-file + persist rename, without `fsync`.
-        let root = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(root)?;
-        let mut stage = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(stage.as_file_mut(), &self)?;
-        stage.as_file_mut().flush()?;
-        stage.persist(path).map(|_| ()).map_err(|error| error.error)
+        save_json(path, &self, Durability::Atomic, false)
     }
 }
 
@@ -287,6 +278,7 @@ fn chat_min_height(viewport_height: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn splits_wide_workspaces_and_clamps_both_dividers() {

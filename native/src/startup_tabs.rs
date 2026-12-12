@@ -1,6 +1,7 @@
+use crate::preferences::{Durability, save_json};
 use crate::{METADATA_LIMIT, is_project_id, read_local_file};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io, io::Write, path::Path};
+use std::{collections::HashSet, io, path::Path};
 
 /// Persisted startup tab policy and the last session's open project tabs.
 ///
@@ -32,10 +33,7 @@ impl StartupTabs {
     /// Read the record at `path`, falling back to the defaults (closing
     /// all tabs) when it is missing or damaged.
     pub fn load(path: &Path) -> Self {
-        let root = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let root = crate::preferences::directory(path);
         read_local_file(root, path, METADATA_LIMIT)
             .ok()
             .and_then(|contents| serde_json::from_slice(&contents).ok())
@@ -50,21 +48,12 @@ impl StartupTabs {
     /// rewrote just the flag) is dropped instead of resurrecting when
     /// remembering is turned back on.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let root = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(root)?;
-        let mut stage = tempfile::NamedTempFile::new_in(root)?;
         let snapshot = if self.restore_tabs_on_startup {
-            self.clone()
+            self
         } else {
-            StartupTabs::default()
+            &Self::default()
         };
-        serde_json::to_writer(&mut stage, &snapshot)?;
-        stage.write_all(b"\n")?;
-        stage.flush()?;
-        stage.persist(path).map(|_| ()).map_err(|error| error.error)
+        save_json(path, snapshot, Durability::Atomic, true)
     }
 
     /// Resolve the saved tabs against the projects that still exist,
@@ -98,6 +87,7 @@ impl StartupTabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const FIRST: &str = "b3b9ffb5-13c0-4d22-b427-54520347684a";
     const SECOND: &str = "b3b9ffb5-13c0-4d22-b427-54520347684b";

@@ -1,3 +1,4 @@
+use crate::preferences::{Durability, save_json};
 use crate::{Project, project_entries::checked_project_directory, project_management::is_link};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -5,7 +6,7 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::Path,
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::SystemTime,
@@ -39,32 +40,13 @@ impl LibraryPreferences {
     pub fn save(self, path: &Path) -> io::Result<()> {
         // Library sort/grid choices are non-critical UI preferences:
         // atomic temp-file + persist rename, without `fsync`.
-        save_catalog_with_sync(path, &self, false)
+        save_json(path, &self, Durability::Atomic, false)
     }
 }
 
-/// Persist `value` as JSON next to `path`, atomically replacing it via a
-/// temp file in the same directory. `sync_all` fsyncs the staged file
-/// before the rename; retain it only for critical user data (project
-/// folders/metadata), never for UI preferences. Callers on the UI thread
-/// must dispatch this through the background persistence writer.
+/// Sync project folder metadata before replacing it. Call on the background writer.
 pub fn save_catalog(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    save_catalog_with_sync(path, value, true)
-}
-
-fn save_catalog_with_sync(path: &Path, value: &impl Serialize, sync_all: bool) -> io::Result<()> {
-    let root = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(root)?;
-    let mut stage = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut stage, value)?;
-    stage.flush()?;
-    if sync_all {
-        stage.as_file().sync_all()?;
-    }
-    stage.persist(path).map(|_| ()).map_err(|error| error.error)
+    save_json(path, value, Durability::Sync, false)
 }
 
 pub fn matches_query(project: &Project, query: &str) -> bool {

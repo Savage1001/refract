@@ -1,14 +1,9 @@
+use crate::preferences::{Durability, save_json};
 use crate::{METADATA_LIMIT, read_local_file};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    cmp::Ordering,
-    fs,
-    io::{self, Write},
-    path::Path,
-    time::Duration,
-};
+use std::{cmp::Ordering, io, path::Path, time::Duration};
 
 #[cfg(feature = "windows-updater")]
 mod desktop;
@@ -41,15 +36,12 @@ impl UpdateTrack {
     }
 
     pub fn save(self, profile: &Path) -> io::Result<()> {
-        fs::create_dir_all(profile)?;
-        let mut stage = tempfile::NamedTempFile::new_in(profile)?;
-        serde_json::to_writer(&mut stage, &UpdateSettings { track: self })?;
-        stage.write_all(b"\n")?;
-        stage.as_file().sync_all()?;
-        stage
-            .persist(profile.join(SETTINGS))
-            .map(|_| ())
-            .map_err(|error| error.error)
+        save_json(
+            &profile.join(SETTINGS),
+            &UpdateSettings { track: self },
+            Durability::Sync,
+            true,
+        )
     }
 }
 
@@ -211,6 +203,7 @@ fn version_order(a: &Version, b: &Version) -> Ordering {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     fn select_windows_update(
         releases: &[Release],
