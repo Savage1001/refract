@@ -59,48 +59,63 @@ pub(super) fn decode_pdf_bmp(
     let pixel_bytes = row_stride
         .checked_mul(u64::from(source_height))
         .ok_or_else(invalid)?;
+    let header_end = 14u64 + u64::from(dib_size);
     let end = (data_offset as u64)
         .checked_add(pixel_bytes)
         .ok_or_else(invalid)?;
-    if data_offset < 54 || end > bytes.len() as u64 {
+    if (data_offset as u64) < header_end || end > bytes.len() as u64 {
         return Err(invalid());
     }
     // Rows are bottom-up unless the height is negative. Copy them into
     // top-down BGRA, GPUI's render order, adding alpha for 24bpp images
     // and treating a zero alpha byte as opaque (WinRT's BMP writer can
     // leave it reserved, and PDF pages render opaque).
-    let mut bgra =
-        Vec::with_capacity((u64::from(source_width) * u64::from(source_height) * 4) as usize);
-    for row in 0..source_height {
-        let source_row = if top_down {
-            row
-        } else {
-            source_height - 1 - row
-        };
-        let start = data_offset + (source_row as usize) * (row_stride as usize);
-        let pixels = &bytes[start..start + (source_width as usize) * (bytes_per_pixel as usize)];
-        for pixel in pixels.chunks_exact(bytes_per_pixel as usize) {
-            let alpha = if bytes_per_pixel == 4 && pixel[3] != 0 {
-                pixel[3]
-            } else {
-                255
-            };
-            bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
+    let stride = row_stride as usize;
+    let bgra = if bytes_per_pixel == 4 {
+        // 32-bit BMP rows have no padding. Reuse the stream allocation
+        // instead of allocating another full page for GPUI.
+        let mut pixels = bytes;
+        pixels.copy_within(data_offset..end as usize, 0);
+        pixels.truncate(pixel_bytes as usize);
+        if !top_down {
+            let half = (source_height as usize / 2) * stride;
+            let (first, rest) = pixels.split_at_mut(half);
+            for (top, bottom) in first
+                .chunks_exact_mut(stride)
+                .zip(rest.rchunks_exact_mut(stride))
+            {
+                top.swap_with_slice(bottom);
+            }
         }
-    }
-    // WinRT's output dimensions can differ from the requested raster size.
-    // The common case fits and is already in render order; only an
-    // oversized retry result needs the thumbnail path.
-    if source_width > width || source_height > height {
-        let mut rgba =
-            RgbaImage::from_raw(source_width, source_height, bgra).ok_or_else(invalid)?;
-        // BGRA -> RGBA so the thumbnail keeps channel meaning, then
-        // `frame_image` swaps back to BGRA for GPUI.
-        to_render_order(&mut rgba);
-        let image = image::DynamicImage::ImageRgba8(rgba).thumbnail(width, height);
-        return Ok(frame_image(image.into_rgba8()));
-    }
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            if pixel[3] == 0 {
+                pixel[3] = 255;
+            }
+        }
+        pixels
+    } else {
+        let mut pixels = Vec::with_capacity(source_width as usize * source_height as usize * 4);
+        for row in 0..source_height {
+            let source_row = if top_down {
+                row
+            } else {
+                source_height - 1 - row
+            };
+            let start = data_offset + source_row as usize * stride;
+            let row = &bytes[start..start + source_width as usize * 3];
+            for &[b, g, r] in row.as_chunks::<3>().0 {
+                pixels.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        pixels
+    };
     let buffer = RgbaImage::from_raw(source_width, source_height, bgra).ok_or_else(invalid)?;
+    // Thumbnail filtering averages channels independently. Keep the BGRA
+    // order even when WinRT's second attempt still exceeds the target.
+    if source_width > width || source_height > height {
+        let image = image::DynamicImage::ImageRgba8(buffer).thumbnail(width, height);
+        return Ok(frame_image_bgra(image.into_rgba8()));
+    }
     Ok(frame_image_bgra(buffer))
 }
 
@@ -469,11 +484,53 @@ mod tests {
             ]
         );
 
+        // Bottom-up with an odd row count, including nonzero alpha.
+        let rows = bmp_bytes(1, 3, 32, &[1, 2, 3, 0, 4, 5, 6, 128, 7, 8, 9, 255]);
+        let image = decode_pdf_bmp(rows, 1, 3).unwrap();
+        assert_eq!(
+            image.as_bytes(0).unwrap(),
+            [7, 8, 9, 255, 4, 5, 6, 128, 1, 2, 3, 255]
+        );
         // 24bpp with a padded row stride: stored blue, red in BGR must
         // become BGRA blue, red with an opaque alpha channel added.
         let bottom_up = bmp_bytes(2, 1, 24, &[255, 0, 0, 0, 0, 255, 0, 0]);
         let image = decode_pdf_bmp(bottom_up, 2, 1).unwrap();
         assert_eq!(image.as_bytes(0).unwrap(), [255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn downscales_oversized_pdf_bmp_in_bgra_order() {
+        // Distinct colors + mixed zero/opaque alpha: zero alpha must become
+        // opaque before thumbnail averaging so the downscaled alpha stays 255.
+        let bmp = bmp_bytes(
+            2,
+            2,
+            32,
+            &[
+                50, 60, 70, 255, 50, 60, 70, 255, // bottom row
+                10, 20, 30, 0, 10, 20, 30, 0, // top row
+            ],
+        );
+        let image = decode_pdf_bmp(bmp, 1, 1).unwrap();
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (1, 1));
+        assert_eq!(image.as_bytes(0).unwrap(), [30, 40, 50, 255]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn validates_pixel_bounds_before_moving_pdf_rows() {
+        let mut bytes = bmp_bytes(1, 2, 32, &[1, 2, 3, 0, 4, 5, 6, 200]);
+        // A V5 header extends beyond the standard 54-byte prefix.
+        bytes[14..18].copy_from_slice(&124u32.to_le_bytes());
+        assert!(decode_pdf_bmp(bytes.clone(), 1, 2).is_err());
+        bytes.splice(54..54, [0; 84]);
+        bytes[2..6].copy_from_slice(&146u32.to_le_bytes());
+        bytes[10..14].copy_from_slice(&138u32.to_le_bytes());
+        let image = decode_pdf_bmp(bytes.clone(), 1, 2).unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), [4, 5, 6, 200, 1, 2, 3, 255]);
+        bytes.pop();
+        assert!(decode_pdf_bmp(bytes, 1, 2).is_err());
     }
 
     #[test]

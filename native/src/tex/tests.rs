@@ -42,7 +42,7 @@ impl Fixture {
             cancel,
             false,
             runner,
-            |_| {},
+            |_| None,
         )
     }
 }
@@ -57,7 +57,9 @@ fn keeps_disk_and_memory_previews_when_the_build_replaces_its_pdf() {
 
     for memory_limit in [0, original.len() as u64] {
         fs::write(&pdf, original).unwrap();
-        let snapshot = snapshot_pdf(build_file(&pdf).unwrap(), memory_limit, &cancel).unwrap();
+        let (snapshot, digest) =
+            snapshot_pdf(build_file(&pdf).unwrap(), memory_limit, &cancel).unwrap();
+        assert_eq!(&digest, blake3::hash(original).as_bytes());
         fs::remove_file(&pdf).unwrap();
         fs::write(&pdf, b"%PDF-1.4\nReplacement\n").unwrap();
 
@@ -121,7 +123,9 @@ fn captures_the_pdf_while_the_build_lock_is_held() {
         |pdf| {
             let error = lock_build_directory(&fixture.output).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-            snapshot = Some(retain_pdf_at(pdf, &cancel).unwrap());
+            let (retained, digest) = snapshot_with_digest(pdf, &cancel).unwrap();
+            snapshot = Some(retained);
+            Some(digest)
         },
     )
     .unwrap();
@@ -168,7 +172,10 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
                 )?;
                 Ok(success("rendered"))
             },
-            |path| assert!(lock_build_directory(path.parent().unwrap()).is_err()),
+            |path| {
+                assert!(lock_build_directory(path.parent().unwrap()).is_err());
+                None
+            },
         )
         .unwrap()
         .cached
@@ -188,12 +195,79 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
     assert!(!compile(false, true));
     assert!(compile(false, false));
     let cache = fixture.output.join("preview-v1.json");
+    // Only the expected content hash changes. Even a perfect metadata
+    // match must not bypass the independent check of the PDF bytes.
+    let mut saved: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    saved["pdf_hash"] = serde_json::json!(vec![0u8; 32]);
+    fs::write(&cache, saved.to_string()).unwrap();
+    assert!(!compile(false, true));
     fs::write(&cache, "invalid cache").unwrap();
     assert!(!compile(false, true));
     fs::remove_file(&cache).unwrap();
     fs::create_dir(&cache).unwrap();
     assert!(!compile(false, true));
     assert!(!compile(true, true));
+}
+
+#[test]
+fn candidate_digest_mismatch_never_publishes_stale_preview_on_failed_rebuild() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.toolchain.bin()).unwrap();
+    fs::write(fixture.toolchain.executable("pdflatex"), "engine").unwrap();
+    let cache = fixture.output.join("preview-v1.json");
+    let compile = |force, code: Option<i32>, pdf: Option<&[u8]>| {
+        let mut ran = false;
+        let (build, preview) = compile_with_preview(
+            &fixture.projects,
+            &fixture.project,
+            &fixture.toolchain,
+            &AtomicBool::new(false),
+            force,
+            |_, cancel| {
+                ran = true;
+                if let Some(pdf) = pdf {
+                    fs::write(fixture.output.join("main.pdf"), pdf)?;
+                }
+                if code == Some(0) {
+                    fs::write(fixture.output.join("main.log"), "Build log")?;
+                    fs::write(fixture.output.join("main.synctex.gz"), "Sync data")?;
+                    fs::write(fixture.output.join("main.fls"), "INPUT ./main.tex\n")?;
+                } else if code.is_none() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                let log = String::new();
+                Ok(ProcessOutput { code, log })
+            },
+        )
+        .unwrap();
+        (ran, build, preview)
+    };
+    for (code, pdf, cancelled, expected) in [
+        (
+            Some(0),
+            Some(b"%PDF-v2".as_slice()),
+            false,
+            Some(b"%PDF-v2".as_slice()),
+        ),
+        (Some(1), Some(b"%PDF-partial".as_slice()), false, None),
+        (None, None, true, None),
+    ] {
+        let (_, _, seed) = compile(true, Some(0), Some(b"%PDF-v1"));
+        assert!(matches!(seed, Some(Ok(RetainedPdf::Bytes(b))) if b.as_slice() == b"%PDF-v1"));
+        // Keep the fingerprint matching so try_reuse snapshots the stale PDF before rejecting it.
+        let mut saved: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        saved["pdf_hash"] = serde_json::json!(vec![0u8; 32]);
+        fs::write(&cache, saved.to_string()).unwrap();
+        let (ran, build, preview) = compile(false, code, pdf);
+        assert!(ran && !build.cached && build.exit_code == code && build.cancelled == cancelled);
+        assert_eq!(build.pdf.is_some(), expected.is_some());
+        assert_eq!(fixture.output.join("main.pdf").exists(), expected.is_some());
+        match (&preview, expected) {
+            (Some(Ok(RetainedPdf::Bytes(b))), Some(want)) => assert_eq!(b.as_slice(), want),
+            (None, None) => {}
+            _ => panic!("unexpected preview: {preview:?}"),
+        }
+    }
 }
 
 #[test]
@@ -258,6 +332,101 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
     compile(4, "", "Renamed", true, true, 3);
     fs::write(&aux, "Unverified auxiliary data").unwrap();
     compile(5, "", "Renamed", false, false, 2);
+}
+
+#[test]
+fn warm_outlines_require_a_verified_read_and_stable_bookmarks() {
+    enum Setup {
+        Keep,
+        WriteOutline(&'static str),
+        RemoveOutline,
+    }
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.toolchain.bin()).unwrap();
+    fs::write(fixture.toolchain.executable("pdflatex"), "engine").unwrap();
+    let outline = fixture.output.join("main.out");
+    let aux = fixture.output.join("main.aux");
+    for (edit, setup, bookmarks, warm_aux, warm_outline, expected) in [
+        ("first", Setup::Keep, Some("A"), false, false, 2),
+        ("text edit", Setup::Keep, Some("A"), true, true, 1),
+        ("rename", Setup::Keep, Some("B"), true, true, 2),
+        (
+            "after tampering",
+            Setup::WriteOutline("X"),
+            Some("B"),
+            false,
+            false,
+            2,
+        ),
+        (
+            "after deletion",
+            Setup::RemoveOutline,
+            Some("B"),
+            false,
+            false,
+            2,
+        ),
+        ("drop hyperref", Setup::Keep, None, true, true, 2),
+        (
+            "still without hyperref",
+            Setup::WriteOutline("stale"),
+            None,
+            true,
+            false,
+            1,
+        ),
+    ] {
+        match setup {
+            Setup::Keep => {}
+            Setup::WriteOutline(text) => fs::write(&outline, text).unwrap(),
+            Setup::RemoveOutline => fs::remove_file(&outline).unwrap(),
+        }
+        fs::write(fixture.dir.join("main.tex"), edit).unwrap();
+        let mut passes = 0;
+        let result = fixture
+            .build(&AtomicBool::new(false), |_, _| {
+                passes += 1;
+                if passes == 1 {
+                    assert_eq!(aux.exists(), warm_aux, "{edit}");
+                    assert_eq!(outline.exists(), warm_outline, "{edit}");
+                } else {
+                    assert!(aux.exists(), "{edit}");
+                    assert_eq!(outline.exists(), bookmarks.is_some(), "{edit}");
+                }
+                let mut recorder = String::from("INPUT main.tex\n");
+                if aux.exists() {
+                    recorder.push_str("INPUT .refract-build/main.aux\n");
+                }
+                if bookmarks.is_some() && outline.exists() {
+                    recorder.push_str("INPUT .refract-build/main.out\n");
+                }
+                recorder.push_str("OUTPUT .refract-build/main.aux\n");
+                if let Some(text) = bookmarks {
+                    recorder.push_str("OUTPUT .refract-build/main.out\n");
+                    fs::write(&outline, text)?;
+                }
+                fs::write(
+                    &aux,
+                    "\\relax\n\\newlabel{fig}{{1}{1}}\n\\gdef \\@abspage@last{1}\n",
+                )?;
+                fs::write(fixture.output.join("main.fls"), recorder)?;
+                fs::write(fixture.output.join("main.synctex.gz"), "Sync data")?;
+                fs::write(fixture.output.join("main.log"), "Build log")?;
+                fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
+                Ok(success("rendered"))
+            })
+            .unwrap();
+        assert_eq!(passes, expected, "{edit}");
+        assert_eq!(outline.exists(), bookmarks.is_some(), "{edit}");
+        assert!(result.pdf.is_some());
+    }
+    fs::write(
+        fixture.output.join("main.fls"),
+        "INPUT main.tex\nOUTPUT .refract-build/main.aux\n\
+         OUTPUT .refract-build/main.out\nINPUT .refract-build/main.out\n",
+    )
+    .unwrap();
+    assert!(recorded_pass(&fixture.dir, &fixture.output, LatexEngine::PdfLatex).is_none());
 }
 
 #[test]
@@ -407,12 +576,11 @@ fn loops_until_rerun_warnings_clear_and_stops_at_the_pass_cap() {
     assert_eq!(passes, MAX_LATEX_PASSES);
     assert!(result.pdf.is_some());
 
-    // An extra recorder OUTPUT (hyperref's main.out) makes recorded_pass
-    // return None, but the loop must still stop at the fixed point instead
-    // of running to the cap under a persistent warning. main.out lags the
-    // aux by a pass: it changes on the second pass and stabilizes on the
-    // third, so the loop owes that third pass even though the aux was
-    // already stable after the second.
+    // The recorder does not show a read of the previous bookmarks. The
+    // loop must still stop at the fixed point under a persistent warning.
+    // Hyperref's main.out changes on the second pass and stabilizes on
+    // the third, so the loop owes that third pass even though the aux
+    // was already stable after the second.
     let project = Fixture::new();
     let mut passes = 0;
     let result = project
