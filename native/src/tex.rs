@@ -49,7 +49,9 @@ const MAX_SNAPSHOT_PDF_BYTES: u64 = 512 * 1024 * 1024;
 /// The loop stops earlier when rerun warnings clear or outputs stabilize.
 const MAX_LATEX_PASSES: usize = 5;
 const PASS_OUTPUTS: [&str; 3] = ["main.pdf", "main.log", "main.fls"];
-const CONTENT_LISTS: [&str; 3] = ["main.toc", "main.lof", "main.lot"];
+// Hyperref reads the previous outline before writing a replacement. Track
+// it alongside the contents and figure lists for both warm passes and reruns.
+const CONTENT_LISTS: [&str; 4] = ["main.toc", "main.lof", "main.lot", "main.out"];
 
 const DRAFT_WRAPPER: &str = r"\PassOptionsToPackage{draft}{graphics}
 \PassOptionsToPackage{draft}{graphicx}
@@ -105,7 +107,15 @@ pub fn compile_project(
     cancel: &AtomicBool,
     force: bool,
 ) -> io::Result<BuildResult> {
-    compile_with_output(projects_dir, project, toolchain, cancel, force, |_| {})
+    compile_with_output(
+        projects_dir,
+        project,
+        toolchain,
+        cancel,
+        force,
+        run_process,
+        |_| None,
+    )
 }
 
 pub fn compile_project_with_preview(
@@ -115,10 +125,36 @@ pub fn compile_project_with_preview(
     cancel: &AtomicBool,
     force: bool,
 ) -> io::Result<(BuildResult, Option<io::Result<RetainedPdf>>)> {
+    compile_with_preview(projects_dir, project, toolchain, cancel, force, run_process)
+}
+
+fn compile_with_preview(
+    projects_dir: &Path,
+    project: &Project,
+    toolchain: &TexToolchain,
+    cancel: &AtomicBool,
+    force: bool,
+    runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
+) -> io::Result<(BuildResult, Option<io::Result<RetainedPdf>>)> {
     let mut preview = None;
-    let build = compile_with_output(projects_dir, project, toolchain, cancel, force, |path| {
-        preview = Some(retain_pdf_at(path, cancel));
-    })?;
+    let build = compile_with_output(
+        projects_dir,
+        project,
+        toolchain,
+        cancel,
+        force,
+        runner,
+        |path| {
+            preview = None;
+            let snapshot = snapshot_with_digest(path, cancel);
+            let digest = snapshot.as_ref().ok().map(|(_, digest)| *digest);
+            preview = Some(snapshot.map(|(pdf, _)| pdf));
+            digest
+        },
+    )?;
+    // A candidate snapshot can fail cache verification. Never publish it
+    // if the following rebuild failed or was cancelled.
+    let preview = preview.filter(|_| build.pdf.is_some());
     Ok((build, preview))
 }
 
@@ -128,22 +164,15 @@ fn compile_with_output(
     toolchain: &TexToolchain,
     cancel: &AtomicBool,
     force: bool,
-    capture: impl FnOnce(&Path),
+    runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
+    capture: impl FnMut(&Path) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
     let dir = checked_project_directory(projects_dir, project)?;
     let settings = read_build_settings(&dir, project)?;
-    build(
-        &dir,
-        &settings,
-        toolchain,
-        cancel,
-        force,
-        run_process,
-        capture,
-    )
+    build(&dir, &settings, toolchain, cancel, force, runner, capture)
 }
 
 pub fn save_compiled_pdf(source: &Path, destination: &Path) -> io::Result<()> {
@@ -272,13 +301,21 @@ pub fn retain_compiled_pdf(
 }
 
 fn retain_pdf_at(path: &Path, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
+    snapshot_with_digest(path, cancel).map(|(pdf, _)| pdf)
+}
+
+fn snapshot_with_digest(path: &Path, cancel: &AtomicBool) -> io::Result<(RetainedPdf, [u8; 32])> {
     if path.canonicalize()? != path {
         return Err(invalid("Invalid compiled PDF path"));
     }
     snapshot_pdf(build_file(path)?, IN_MEMORY_PDF_LIMIT, cancel)
 }
 
-fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::Result<RetainedPdf> {
+fn snapshot_pdf(
+    mut file: File,
+    memory_limit: u64,
+    cancel: &AtomicBool,
+) -> io::Result<(RetainedPdf, [u8; 32])> {
     check_preview_cancel(cancel)?;
     let length = file.metadata()?.len();
     if length > MAX_SNAPSHOT_PDF_BYTES {
@@ -291,8 +328,8 @@ fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::R
     let remaining = length
         .checked_sub(header.len() as u64)
         .ok_or_else(|| invalid("Invalid PDF data"))?;
-    // Hash while copying so file-backed snapshots carry a content digest
-    // for same-content comparisons without a second read.
+    // Both snapshot types supply the cache digest in the same pass.
+    // File-backed snapshots also keep it for same-content comparisons.
     let mut copy = |snapshot: &mut dyn Write| -> io::Result<[u8; 32]> {
         let mut digest = DigestWriter {
             inner: snapshot,
@@ -309,8 +346,8 @@ fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::R
     };
     if length <= memory_limit {
         let mut bytes = Vec::with_capacity(length as usize);
-        copy(&mut bytes)?;
-        return Ok(RetainedPdf::Bytes(Arc::new(bytes)));
+        let digest = copy(&mut bytes)?;
+        return Ok((RetainedPdf::Bytes(Arc::new(bytes)), digest));
     }
 
     // Windows' PDF renderer reopens by name. Retain the cleanup guard for
@@ -340,7 +377,8 @@ fn snapshot_pdf(mut file: File, memory_limit: u64, cancel: &AtomicBool) -> io::R
             digest,
         }
     };
-    Ok(RetainedPdf::File(Arc::new(snapshot)))
+    let digest = snapshot.digest;
+    Ok((RetainedPdf::File(Arc::new(snapshot)), digest))
 }
 
 struct DigestWriter<'a> {
@@ -386,7 +424,7 @@ pub fn disk_pdf_fixture(bytes: &[u8]) -> io::Result<RetainedPdf> {
     let mut file = tempfile::tempfile()?;
     file.write_all(bytes)?;
     file.rewind()?;
-    snapshot_pdf(file, 0, &AtomicBool::new(false))
+    snapshot_pdf(file, 0, &AtomicBool::new(false)).map(|(pdf, _)| pdf)
 }
 
 fn copy_pdf_bytes(
@@ -478,7 +516,7 @@ fn build(
     cancel: &AtomicBool,
     force: bool,
     runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
-    capture: impl FnOnce(&Path),
+    mut capture: impl FnMut(&Path) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
@@ -499,9 +537,8 @@ fn build(
     let key = build_cache::build_key(dir, settings, &executable, cancel);
     if !force
         && let Some(key) = &key
-        && let Some(result) = build_cache::try_reuse(dir, &output, key, cancel)
+        && let Some(result) = build_cache::try_reuse(dir, &output, key, cancel, &mut capture)
     {
-        capture(&output.join("main.pdf"));
         return Ok(result);
     }
     let aux = build_cache::take(dir)
@@ -516,9 +553,9 @@ fn build(
         dir, &output, &root, settings, toolchain, cancel, aux, runner,
     );
     if let Some(path) = result.as_ref().ok().and_then(|build| build.pdf.as_deref()) {
-        capture(path);
+        let digest = capture(path);
         if let (Some(key), Ok(build)) = (key, result.as_ref()) {
-            build_cache::record(dir, &output, settings, key, build, cancel);
+            build_cache::record(dir, &output, key, build, cancel, digest);
         }
     } else if result.is_err() {
         // Cleanup after a failed step is best-effort: a partial PDF another
@@ -586,8 +623,12 @@ fn execute_build(
             cancelled: false,
         },
         last_step_log: String::new(),
-        last_latex_log: String::new(),
     };
+    if let Some(previous) = previous_aux {
+        // Drop any leftover list files (for instance a stale main.out from an
+        // older build) that were not verified as part of previous_aux.
+        remove_untracked_lists(output, previous.lists)?;
+    }
     let first_pass_ok = build.latex(dir, settings.engine)?;
     let warm = previous_aux.and_then(|previous| {
         if !first_pass_ok {
@@ -642,30 +683,31 @@ fn execute_build(
     // whose reference files are unchanged from the pass before it has
     // reached a fixed point, so persistent warnings (for example a
     // permanently undefined reference) stop there instead of at the cap.
+    let warm_lists = warm.as_ref().map(|(_, pass)| pass.lists);
     let second_pass = bibliography
         || !(aux.single_pass_candidate || warm.is_some())
-        || !first_pass_complete(dir, output, settings.engine, &build.result.log, warm);
-    let minimum_additional = usize::from(second_pass) + usize::from(bibliography);
-    let mut previous_digest = reference_digest(output);
-    let mut stable = false;
-    let mut additional_passes = 0usize;
-    let mut latex_passes = 1usize;
-    while latex_passes < MAX_LATEX_PASSES {
-        if additional_passes >= minimum_additional && !needs_rerun(&build.last_latex_log) {
-            break;
+        || !first_pass_complete(dir, output, settings.engine, &build.last_step_log, warm);
+    if second_pass {
+        if let Some(lists) = warm_lists {
+            // Remove list files from the prior build that this pass stopped
+            // producing so they do not affect convergence or stay stale.
+            remove_untracked_lists(output, lists)?;
         }
-        if additional_passes >= minimum_additional && stable {
-            break;
-        }
-        remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
-        if !build.latex(dir, settings.engine)? {
-            return Ok(build.result);
-        }
-        additional_passes += 1;
-        latex_passes += 1;
-        let current_digest = reference_digest(output);
-        stable = current_digest.is_some() && current_digest == previous_digest;
-        if current_digest.is_some() {
+        let minimum_additional = 1 + usize::from(bibliography);
+        let mut previous_digest = reference_digest(output);
+        for additional_passes in 1..MAX_LATEX_PASSES {
+            remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
+            if !build.latex(dir, settings.engine)? {
+                return Ok(build.result);
+            }
+            let minimum_met = additional_passes >= minimum_additional;
+            if minimum_met && !needs_rerun(&build.last_step_log) {
+                break;
+            }
+            let current_digest = reference_digest(output);
+            if minimum_met && current_digest.is_some() && current_digest == previous_digest {
+                break;
+            }
             previous_digest = current_digest;
         }
     }
@@ -699,7 +741,6 @@ struct BuildExecution<'a, R> {
     runner: R,
     result: BuildResult,
     last_step_log: String,
-    last_latex_log: String,
 }
 
 impl<R> BuildExecution<'_, R>
@@ -708,9 +749,7 @@ where
 {
     fn latex(&mut self, dir: &Path, engine: LatexEngine) -> io::Result<bool> {
         let arguments = self.result.arguments.clone();
-        let passed = self.step(engine.name(), dir, arguments)?;
-        self.last_latex_log = self.last_step_log.clone();
-        Ok(passed)
+        self.step(engine.name(), dir, arguments)
     }
 
     fn step(
@@ -724,13 +763,13 @@ where
         command.current_dir(tool_path(dir)).args(args);
         self.environment.apply(&mut command);
         let output = (self.runner)(command, self.cancel)?;
-        self.last_step_log = output.log.clone();
         self.result.exit_code = output.code;
         if self.cancel.load(Ordering::Relaxed) && output.code.is_none() {
             self.result.cancelled = true;
         }
         self.result.log.push('\n');
         self.result.log.push_str(&output.log);
+        self.last_step_log = output.log;
         let mut trim = self.result.log.len().saturating_sub(BUILD_LOG_LIMIT);
         while !self.result.log.is_char_boundary(trim) {
             trim += 1;
@@ -976,9 +1015,19 @@ fn clear_build_outputs(output: &Path, keep_aux: bool) -> io::Result<()> {
             .chain(["main.bbl", "main.bcf"]),
     )?;
     if !keep_aux {
-        remove_outputs(output, ["main.aux"])?;
+        remove_outputs(output, std::iter::once("main.aux").chain(CONTENT_LISTS))?;
     }
     Ok(())
+}
+
+fn remove_untracked_lists(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> io::Result<()> {
+    remove_outputs(
+        output,
+        CONTENT_LISTS
+            .into_iter()
+            .zip(lists)
+            .filter_map(|(name, keep)| (!keep).then_some(name)),
+    )
 }
 
 fn remove_outputs<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
@@ -1128,6 +1177,7 @@ impl ReferenceFiles {
                 .read_to_end(&mut bytes)
                 .ok()?;
             remaining = remaining.checked_sub(count as u64)?;
+            hasher.update(name.as_bytes());
             hasher.update(blake3::hash(&bytes).as_bytes());
         }
         Some(Self {
@@ -1138,11 +1188,8 @@ impl ReferenceFiles {
 }
 
 fn reference_digest(output: &Path) -> Option<blake3::Hash> {
-    // Digest the reference files a pass actually left behind, whether or
-    // not the recorder output is simple enough for the warm/single-pass
-    // trust checks in recorded_pass (hyperref's main.out, for example,
-    // makes recorded_pass return None). Stabilization is only ever used
-    // to stop looping, never to skip the minimum passes.
+    // Include every list on disk even for complex passes that cannot be
+    // reused. The outline can change a pass later than the aux file.
     let mut lists = [false; CONTENT_LISTS.len()];
     for (present, name) in lists.iter_mut().zip(CONTENT_LISTS) {
         match output.join(name).symlink_metadata() {
@@ -1151,31 +1198,7 @@ fn reference_digest(output: &Path) -> Option<blake3::Hash> {
             Err(_) => return None,
         }
     }
-    let base = ReferenceFiles::read(output, lists)?.digest;
-    // Hyperref reads the previous pass's main.out back to build PDF
-    // outlines, so it lags the aux by one pass: an aux-stable pass whose
-    // .out still changed produced outlines from the older .out, and only
-    // the next pass would fix them. Fold .out into the digest when present.
-    match output.join("main.out").symlink_metadata() {
-        Ok(_) => {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(base.as_bytes());
-            let mut file = build_file(&output.join("main.out")).ok()?;
-            let mut remaining = 4 * 1024 * 1024u64;
-            let mut chunk = [0; 8192];
-            loop {
-                let count = file.read(&mut chunk).ok()?;
-                if count == 0 {
-                    break;
-                }
-                remaining = remaining.checked_sub(count as u64)?;
-                hasher.update(&chunk[..count]);
-            }
-            Some(hasher.finalize())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(base),
-        Err(_) => None,
-    }
+    Some(ReferenceFiles::read(output, lists)?.digest)
 }
 
 fn first_pass_complete(
@@ -1220,6 +1243,8 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
     let aux = output.join("main.aux");
     let standard = ["main.aux", "main.log", "main.pdf", "main.xdv"].map(|name| output.join(name));
     let list_paths = CONTENT_LISTS.map(|name| output.join(name));
+    let outline = output.join("main.out");
+    let mut read_outline = false;
     let mut wrote_aux = false;
     let mut read_aux = false;
     let mut lists = [false; CONTENT_LISTS.len()];
@@ -1227,6 +1252,9 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
     for line in text.lines() {
         if let Some(input) = line.strip_prefix("INPUT ") {
             let path = recorder_path(dir, input);
+            if path == outline {
+                read_outline = true;
+            }
             if path == aux && !wrote_aux {
                 read_aux = true;
             }
@@ -1257,6 +1285,11 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
             }
             if standard.contains(&path) {
                 continue;
+            }
+            // A read after the first write (e.g. rerunfilecheck) does not
+            // establish that TeX used the previous bookmarks.
+            if path == outline && !read_outline {
+                return None;
             }
             if let Some(index) = list_paths.iter().position(|list| *list == path) {
                 lists[index] = true;

@@ -10,22 +10,29 @@ use std::{
     env,
     ffi::OsString,
     fs::File,
-    io::{self, Read},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, atomic::AtomicBool},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_ENTRIES: usize = 3;
 const MAX_FILES: usize = 10_000;
-const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+// A project can contain up to 1,000 MiB of imported figures. Hashes are
+// streamed, so covering that full range costs no document-sized allocation.
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_RECORDER_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_FILE: &str = "preview-v1.json";
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
 static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new());
 
-const MAX_HASH_MEMO_ENTRIES: usize = 1024;
+// A cyclic scan larger than the memo would evict every hit before use.
+const MAX_HASH_MEMO_ENTRIES: usize = MAX_FILES;
 
 /// How long after a stamp's latest time a hash must have been recorded
 /// before a memo hit is trusted. Some filesystems report coarse
@@ -116,25 +123,26 @@ pub(super) struct BuildKey {
     executable: PathBuf,
     settings: BuildSettings,
     environment: Vec<(OsString, OsString)>,
-    files: BTreeMap<String, (FileStamp, [u8; 32])>,
+    files: Sources,
 }
 
+type Sources = BTreeMap<String, (FileStamp, [u8; 32])>;
 type Dependencies = BTreeMap<PathBuf, Dependency>;
 
 #[derive(Serialize)]
 struct Dependency {
     resolved: PathBuf,
     stamp: FileStamp,
-    /// Streaming BLAKE3 of the PDF itself. A stamp alone can be preserved
-    /// by a same-size replacement that restores timestamps; the PDF
-    /// contents cannot. Other outputs rely on their stamps.
-    content_hash: Option<[u8; 32]>,
 }
 
+// Warm passes need the engine identity and reference digest. Release the
+// project and dependency maps as soon as the disk fingerprint is stored.
 pub(super) struct CachedBuild {
-    key: BuildKey,
-    dependencies: Dependencies,
-    aux: Option<ReferenceFiles>,
+    executable: PathBuf,
+    compiler: Dependency,
+    settings: BuildSettings,
+    environment: Vec<(OsString, OsString)>,
+    aux: ReferenceFiles,
 }
 
 pub(super) fn take(dir: &Path) -> Option<CachedBuild> {
@@ -155,14 +163,14 @@ pub(super) fn remember(dir: &Path, build: CachedBuild) {
 
 impl CachedBuild {
     pub(super) fn reusable_aux(&self, output: &Path, key: &BuildKey) -> Option<ReferenceFiles> {
-        let aux = self.aux?;
-        if self.key.settings != key.settings
-            || self.key.environment != key.environment
-            || self.key.executable != key.executable
+        let aux = self.aux;
+        if self.settings != key.settings
+            || self.environment != key.environment
+            || self.executable != key.executable
         {
             return None;
         }
-        let dependency = self.dependencies.get(&key.executable)?;
+        let dependency = &self.compiler;
         if key.executable.canonicalize().ok()?.as_path() != dependency.resolved
             || file_stamp(&build_file(&dependency.resolved).ok()?).ok()? != dependency.stamp
         {
@@ -175,6 +183,8 @@ impl CachedBuild {
 #[derive(Serialize, Deserialize)]
 struct SavedPreview {
     fingerprint: String,
+    // Always verify the actual bytes, even if size and timestamps match.
+    pdf_hash: [u8; 32],
     arguments: Vec<OsString>,
     log: String,
 }
@@ -202,21 +212,31 @@ pub(super) fn try_reuse(
     output: &Path,
     key: &BuildKey,
     cancel: &AtomicBool,
+    capture: &mut impl FnMut(&Path) -> Option<[u8; 32]>,
 ) -> Option<BuildResult> {
     let file = build_file(&output.join(CACHE_FILE)).ok()?;
     if file.metadata().ok()?.len() > MAX_CACHE_BYTES {
         return None;
     }
-    let saved: SavedPreview = serde_json::from_reader(file.take(MAX_CACHE_BYTES)).ok()?;
+    let saved: SavedPreview =
+        serde_json::from_reader(BufReader::new(file.take(MAX_CACHE_BYTES))).ok()?;
     let current = dependencies(dir, output, &key.executable, cancel).ok()?;
     if saved.fingerprint != fingerprint(key, &current)? || check_preview_cancel(cancel).is_err() {
+        return None;
+    }
+    // Check stamps and source hashes first. An ordinary edit should not
+    // copy or hash the old PDF just to discover a cache miss.
+    let pdf = output.join("main.pdf");
+    if pdf_hash(&pdf, capture(&pdf), cancel)? != saved.pdf_hash
+        || check_preview_cancel(cancel).is_err()
+    {
         return None;
     }
     Some(BuildResult {
         arguments: saved.arguments,
         exit_code: Some(0),
         log: saved.log,
-        pdf: Some(output.join("main.pdf")),
+        pdf: Some(pdf),
         cached: true,
         cancelled: false,
     })
@@ -230,43 +250,52 @@ pub(super) fn forget(output: &Path) {
 pub(super) fn record(
     dir: &Path,
     output: &Path,
-    settings: &BuildSettings,
     key: BuildKey,
     build: &BuildResult,
     cancel: &AtomicBool,
+    captured_hash: Option<[u8; 32]>,
 ) {
     // The cache stores a path and stamps. The PDF itself stays on disk.
     if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
         return;
     }
-    let Ok(dependencies) = dependencies(dir, output, &key.executable, cancel) else {
+    let Ok(mut dependencies) = dependencies(dir, output, &key.executable, cancel) else {
         return;
     };
     // Verify inputs by stamp instead of rehashing the whole project: the
     // reuse check recomputes content hashes before trusting this record,
     // so a stamp-preserving edit during the build still misses there.
-    if !sources_unchanged(dir, &key) {
+    if !sources_unchanged(dir, &key, cancel) {
         return;
     }
-    if let Some(fingerprint) = fingerprint(&key, &dependencies) {
+    if let Some(fingerprint) = fingerprint(&key, &dependencies)
+        && let Some(pdf_hash) = pdf_hash(&output.join("main.pdf"), captured_hash, cancel)
+    {
         let saved = SavedPreview {
             fingerprint,
+            pdf_hash,
             arguments: build.arguments.clone(),
             log: build.log.clone(),
         };
         let _ = write_transfer(&output.join(CACHE_FILE), true, |file| {
-            serde_json::to_writer(file, &saved).map_err(io::Error::other)
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &saved).map_err(io::Error::other)?;
+            writer.flush()
         });
     }
-    let aux = recorded_pass(dir, output, settings.engine)
+    let aux = recorded_pass(dir, output, key.settings.engine)
         .filter(|pass| pass.read_aux && !uses_previous_page_count(&pass.sources).unwrap_or(true))
         .and_then(|pass| ReferenceFiles::read(output, pass.lists));
-    if aux.is_some() {
+    if let Some(aux) = aux
+        && let Some(compiler) = dependencies.remove(&key.executable)
+    {
         remember(
             dir,
             CachedBuild {
-                key,
-                dependencies,
+                executable: key.executable,
+                compiler,
+                settings: key.settings,
+                environment: key.environment,
                 aux,
             },
         );
@@ -281,9 +310,7 @@ pub(super) fn build_key(
 ) -> Option<BuildKey> {
     let environment = tracked_environment(env::vars_os());
     let entries = read_project_entries(dir, &crate::ProjectFilePath::ROOT).ok()?;
-    let mut files = BTreeMap::new();
-    let mut remaining = MAX_SOURCE_BYTES;
-    read_sources(dir, &entries, &mut files, &mut remaining, cancel).ok()?;
+    let files = read_sources(dir, &entries, cancel).ok()?;
     Some(BuildKey {
         executable: executable.to_owned(),
         settings: settings.clone(),
@@ -326,37 +353,80 @@ fn tracked_environment(
     environment
 }
 
-fn sources_unchanged(dir: &Path, key: &BuildKey) -> bool {
-    key.files.iter().all(|(path, (stamp, _))| {
-        source_path(dir, path).is_ok_and(|source| {
-            build_file(&source).is_ok_and(|file| file_stamp(&file).is_ok_and(|s| &s == stamp))
-        })
+fn sources_unchanged(dir: &Path, key: &BuildKey, cancel: &AtomicBool) -> bool {
+    if check_preview_cancel(cancel).is_err() {
+        return false;
+    }
+    let files: Vec<_> = key.files.iter().collect();
+    verify_files(&files, |&(path, (stamp, _))| {
+        check_preview_cancel(cancel)?;
+        let source = source_path(dir, path)?;
+        if &file_stamp(&build_file(&source)?)? != stamp {
+            return Err(invalid("A project input changed during compilation"));
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
+// Large documents have many independent figure reads and TeX dependency
+// probes. Bound worker threads and keep small projects serial.
+fn verify_files<T: Sync, U: Send>(
+    paths: &[T],
+    verify: impl Fn(&T) -> io::Result<U> + Sync,
+) -> io::Result<Vec<U>> {
+    if paths.len() < 32 {
+        return paths.iter().map(verify).collect();
+    }
+    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let mut chunks = paths.chunks(paths.len().div_ceil(workers));
+    let Some(first) = chunks.next() else {
+        return Ok(Vec::new());
+    };
+    let verify = &verify;
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for chunk in chunks {
+            let handle = thread::Builder::new().spawn_scoped(scope, move || {
+                chunk.iter().map(verify).collect::<io::Result<Vec<U>>>()
+            })?;
+            handles.push(handle);
+        }
+        let mut results = Vec::with_capacity(paths.len());
+        for path in first {
+            results.push(verify(path)?);
+        }
+        for handle in handles {
+            results.extend(
+                handle
+                    .join()
+                    .map_err(|_| io::Error::other("File verification failed"))??,
+            );
+        }
+        Ok(results)
     })
 }
 
-fn read_sources(
-    dir: &Path,
-    entries: &[ProjectEntry],
-    files: &mut BTreeMap<String, (FileStamp, [u8; 32])>,
-    remaining: &mut u64,
-    cancel: &AtomicBool,
-) -> io::Result<()> {
-    for entry in entries {
+fn read_sources(dir: &Path, entries: &[ProjectEntry], cancel: &AtomicBool) -> io::Result<Sources> {
+    check_preview_cancel(cancel)?;
+    let mut leaves = Vec::new();
+    collect_project_leaves(entries, &mut leaves);
+    if leaves.len() > MAX_FILES {
+        return Err(invalid("Cannot verify the project input set"));
+    }
+    let remaining = AtomicU64::new(MAX_SOURCE_BYTES);
+    let values = verify_files(&leaves, |relative| {
         check_preview_cancel(cancel)?;
-        if let Some(children) = &entry.children {
-            read_sources(dir, children, files, remaining, cancel)?;
-            continue;
-        }
-        let path = source_path(dir, &entry.path)?;
-        if files.len() == MAX_FILES || path.canonicalize()? != path {
+        let path = source_path(dir, relative)?;
+        if path.canonicalize()? != path {
             return Err(invalid("Cannot verify the project input set"));
         }
         let mut file = build_file(&path)?;
         let before = file_stamp(&file)?;
-        let hash = hash_source_file(&path, &mut file, &before, remaining, cancel)?;
-        files.insert(entry.path.to_string(), (before, hash));
-    }
-    Ok(())
+        let hash = hash_source_file(&path, &mut file, &before, &remaining, cancel)?;
+        Ok((before, hash))
+    })?;
+    Ok(leaves.into_iter().zip(values).collect())
 }
 
 /// Hash one already-open source file, reusing the memoized hash when the
@@ -370,14 +440,17 @@ fn hash_source_file(
     path: &Path,
     file: &mut File,
     before: &FileStamp,
-    remaining: &mut u64,
+    budget: &AtomicU64,
     cancel: &AtomicBool,
 ) -> io::Result<[u8; 32]> {
-    if before.size > *remaining {
-        return Err(invalid("The project is too large to cache"));
-    }
+    check_preview_cancel(cancel)?;
+    // Reserve the whole file before reading, including memo hits.
+    budget
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(before.size)
+        })
+        .map_err(|_| invalid("The project is too large to cache"))?;
     if let Some(hash) = memoized_hash(path, before) {
-        *remaining -= before.size;
         return Ok(hash);
     }
     // Timestamp the recording before the first read: a hash recorded
@@ -386,19 +459,24 @@ fn hash_source_file(
     // bytes already read could still reproduce the stamp.
     let read_started_at = SystemTime::now();
     let mut hash = blake3::Hasher::new();
-    let mut chunk = [0; 32 * 1024];
+    let mut remaining = before.size;
+    let mut chunk = [0; 64 * 1024];
     loop {
         check_preview_cancel(cancel)?;
-        let bytes = file.read(&mut chunk)?;
-        if bytes == 0 {
-            break;
-        }
-        *remaining = remaining
-            .checked_sub(bytes as u64)
-            .ok_or_else(|| invalid("The project is too large to cache"))?;
+        let bytes = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(left) = remaining.checked_sub(bytes as u64) else {
+            return Err(invalid("A project input changed during verification"));
+        };
+        remaining = left;
         hash.update(&chunk[..bytes]);
     }
-    if before != &file_stamp(file)? || before != &file_stamp(&build_file(path)?)? {
+    if remaining != 0 || before != &file_stamp(file)? || before != &file_stamp(&build_file(path)?)?
+    {
         return Err(invalid("A project input changed during verification"));
     }
     let digest = *hash.finalize().as_bytes();
@@ -420,20 +498,17 @@ fn dependencies(
     if text.len() as u64 > MAX_RECORDER_BYTES {
         return Err(invalid("The compiler dependency record is too large"));
     }
-    let pdf = output.join("main.pdf");
     let mut paths = BTreeSet::from([
         executable.to_owned(),
         recorder,
-        pdf.clone(),
+        output.join("main.pdf"),
         output.join("main.log"),
         output.join("main.synctex.gz"),
     ]);
     // Reference outputs are stamped unconditionally (when present) instead
     // of only when a later pass happens to record them as inputs: a toc
     // tampered with between builds must miss, and a toc deleted after the
-    // record changes the dependency set either way. The PDF additionally
-    // carries a content hash (see Dependency).
-    let hashed = BTreeSet::from([pdf]);
+    // record changes the dependency set either way.
     let present = |paths: &mut BTreeSet<PathBuf>, name: &str| -> io::Result<bool> {
         let path = output.join(name);
         match path.symlink_metadata() {
@@ -458,41 +533,37 @@ fn dependencies(
     if has_bcf || has_bbl {
         bibliography_dependencies(dir, output, executable, has_bcf, &mut paths)?;
     }
-    let mut saw_input = false;
+    let mut last_input = None;
     for line in text.lines().filter_map(|line| line.strip_prefix("INPUT ")) {
         check_preview_cancel(cancel)?;
-        saw_input = true;
+        // TeX often records several consecutive probes for each figure.
+        if last_input.replace(line) == Some(line) {
+            continue;
+        }
         paths.insert(recorder_path(dir, line));
         if paths.len() > MAX_FILES {
             return Err(invalid("Too many compiler dependencies"));
         }
     }
-    if !saw_input {
+    if last_input.is_none() {
         return Err(invalid("No compiler dependencies were recorded"));
     }
-    paths
-        .into_iter()
-        .map(|path| {
-            check_preview_cancel(cancel)?;
-            // System TeX distributions can use symlinks for engines and fonts.
-            // Include the target path in the stamp so a retargeted link misses.
-            let resolved = path.canonicalize()?;
-            let mut file = build_file(&resolved)?;
-            let stamp = file_stamp(&file)?;
-            let content_hash = hashed
-                .contains(&path)
-                .then(|| content_hash(&mut file, cancel))
-                .transpose()?;
-            Ok((
-                path,
-                Dependency {
-                    resolved,
-                    stamp,
-                    content_hash,
-                },
-            ))
-        })
-        .collect()
+    let paths: Vec<_> = paths.into_iter().collect();
+    let values = verify_files(&paths, |path| {
+        check_preview_cancel(cancel)?;
+        // System TeX distributions can use symlinks for engines and fonts.
+        // Include the target path in the stamp so a retargeted link misses.
+        let resolved = path.canonicalize()?;
+        let stamp = file_stamp(&build_file(&resolved)?)?;
+        Ok(Dependency { resolved, stamp })
+    })?;
+    Ok(paths.into_iter().zip(values).collect())
+}
+
+// Preview builds already hashed the exact bytes retained under the build
+// lock. Headless builds still need a bounded streaming digest.
+fn pdf_hash(path: &Path, captured: Option<[u8; 32]>, cancel: &AtomicBool) -> Option<[u8; 32]> {
+    captured.or_else(|| content_hash(&mut build_file(path).ok()?, cancel).ok())
 }
 
 fn content_hash(file: &mut File, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
@@ -940,12 +1011,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("figure.bin");
         let cancel = AtomicBool::new(false);
-        let mut remaining = MAX_SOURCE_BYTES;
+        let remaining = AtomicU64::new(MAX_SOURCE_BYTES);
 
         fs::write(&path, b"figure-v1").unwrap();
         let mut file = build_file(&path).unwrap();
         let stamp = file_stamp(&file).unwrap();
-        let first = hash_source_file(&path, &mut file, &stamp, &mut remaining, &cancel).unwrap();
+        let first = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel).unwrap();
         assert_eq!(first, *blake3::hash(b"figure-v1").as_bytes());
         assert!(file.stream_position().unwrap() > 0, "first hash must read");
 
@@ -963,10 +1034,18 @@ mod tests {
         let mut fresh = build_file(&path).unwrap();
         let fresh_stamp = file_stamp(&fresh).unwrap();
         assert_eq!(fresh_stamp, stamp);
-        let hit =
-            hash_source_file(&path, &mut fresh, &fresh_stamp, &mut remaining, &cancel).unwrap();
+        let hit = hash_source_file(&path, &mut fresh, &fresh_stamp, &remaining, &cancel).unwrap();
         assert_eq!(hit, first);
         assert_eq!(fresh.stream_position().unwrap(), 0);
+
+        // Cancellation is honored even on a settled memo hit and does not
+        // consume budget.
+        let cancelled = AtomicBool::new(true);
+        let untouched = AtomicU64::new(MAX_SOURCE_BYTES);
+        let err =
+            hash_source_file(&path, &mut fresh, &fresh_stamp, &untouched, &cancelled).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(untouched.load(Ordering::Relaxed), MAX_SOURCE_BYTES);
 
         // A changed stamp (here guaranteed by the different size) misses
         // the memo and hashes the current bytes.
@@ -975,7 +1054,7 @@ mod tests {
         let changed_stamp = file_stamp(&changed).unwrap();
         assert_ne!(changed_stamp, stamp);
         let rehashed =
-            hash_source_file(&path, &mut changed, &changed_stamp, &mut remaining, &cancel).unwrap();
+            hash_source_file(&path, &mut changed, &changed_stamp, &remaining, &cancel).unwrap();
         assert_eq!(rehashed, *blake3::hash(b"figure-v3-longer").as_bytes());
         assert_ne!(rehashed, first);
     }
@@ -1018,9 +1097,7 @@ mod tests {
             thumbnail_stamp: None,
         }];
         let cancel = AtomicBool::new(false);
-        let mut files = BTreeMap::new();
-        let mut remaining = MAX_SOURCE_BYTES;
-        read_sources(&dir, &entries, &mut files, &mut remaining, &cancel).unwrap();
+        let files = read_sources(&dir, &entries, &cancel).unwrap();
         let (stamp, hash) = files["figure.bin"].clone();
         assert_eq!(hash, *blake3::hash(b"figure-bytes").as_bytes());
         // The hash is recorded in the memo (fresh files are recorded
@@ -1035,10 +1112,44 @@ mod tests {
 
         // Second pass over the unchanged file reports the same stamp
         // and hash again.
-        let mut files = BTreeMap::new();
-        let mut remaining = MAX_SOURCE_BYTES;
-        read_sources(&dir, &entries, &mut files, &mut remaining, &cancel).unwrap();
+        let files = read_sources(&dir, &entries, &cancel).unwrap();
         assert_eq!(files["figure.bin"], (stamp, hash));
+    }
+
+    #[test]
+    fn verification_preserves_path_order_and_propagates_errors_across_batches() {
+        let paths: Vec<usize> = (0..137).collect();
+        let small = &paths[..5];
+        assert_eq!(verify_files(small, |path| Ok(*path)).unwrap(), small);
+        let values = verify_files(&paths, |path| Ok(*path)).unwrap();
+        assert_eq!(paths, values);
+        let result = verify_files(&paths, |path| {
+            if *path == 110 {
+                Err(invalid("missing figure"))
+            } else {
+                Ok(*path)
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn settled_large_figures_still_count_against_the_project_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.jpg");
+        let length = 160 * 1024 * 1024;
+        File::create(&path).unwrap().set_len(length).unwrap();
+        let mut file = build_file(&path).unwrap();
+        let stamp = file_stamp(&file).unwrap();
+        let settled = stamp.latest() + STABLE_STAMP_AGE;
+        remember_hash(path.clone(), stamp.clone(), [1; 32], settled);
+        let cancel = AtomicBool::new(false);
+        let remaining = AtomicU64::new(MAX_SOURCE_BYTES);
+        let hash = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel).unwrap();
+        assert_eq!(hash, [1; 32]);
+        assert_eq!(remaining.load(Ordering::Relaxed), MAX_SOURCE_BYTES - length);
+        let short = AtomicU64::new(length - 1);
+        assert!(hash_source_file(&path, &mut file, &stamp, &short, &cancel).is_err());
     }
 
     #[test]
@@ -1090,7 +1201,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("figure.bin");
         let cancel = AtomicBool::new(false);
-        let mut remaining = MAX_SOURCE_BYTES;
+        let remaining = AtomicU64::new(MAX_SOURCE_BYTES);
 
         fs::write(&path, b"figure-v1").unwrap();
         let mut file = build_file(&path).unwrap();
@@ -1100,7 +1211,7 @@ mod tests {
         // old file, so only reopening the path can see the swap.
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"figure-v2-longer").unwrap();
-        let error = hash_source_file(&path, &mut file, &stamp, &mut remaining, &cancel)
+        let error = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);

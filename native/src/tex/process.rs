@@ -112,6 +112,8 @@ fn error_excerpt(output: &str) -> &str {
     output[..end].trim_end()
 }
 
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 fn capture_process(
     mut command: Command,
     cancel: &AtomicBool,
@@ -139,7 +141,10 @@ fn capture_process(
             }
             match process.try_finish() {
                 Ok(Some(status)) => break Ok(status.code()),
-                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                #[cfg(windows)]
+                Ok(None) => wait_for_process_step(&process.child, timeout, started),
+                #[cfg(not(windows))]
+                Ok(None) => thread::sleep(PROCESS_POLL_INTERVAL),
                 Err(error) => {
                     process.stop();
                     break Err(error);
@@ -154,6 +159,27 @@ fn capture_process(
             .map_err(|_| io::Error::other("Compiler output reader failed"))??;
         Ok((status?, output))
     })
+}
+
+#[cfg(windows)]
+fn wait_for_process_step(child: &Child, timeout: Option<Duration>, started: Instant) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::WaitForSingleObject,
+    };
+
+    // Wake on exit without delaying cancellation checks or the step timeout.
+    let wait = timeout.map_or(PROCESS_POLL_INTERVAL, |limit| {
+        PROCESS_POLL_INTERVAL.min(limit.saturating_sub(started.elapsed()))
+    });
+    // At most 25 ms. Round a positive sub-millisecond remainder up.
+    let millis = wait.as_nanos().div_ceil(1_000_000) as u32;
+    // `child` owns a live process handle for the lifetime of this borrow.
+    let result = unsafe { WaitForSingleObject(child.as_raw_handle(), millis) };
+    if result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT {
+        thread::sleep(wait);
+    }
 }
 
 /// Shared supervised child process: one spawn/attach path for provider and
@@ -445,6 +471,26 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "the hung process tree should be killed at the timeout, not run to completion"
+        );
+    }
+
+    #[test]
+    fn running_step_stops_promptly_when_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let output = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            run_process_with_timeout(sleeping_command(30), &cancel, Duration::from_secs(20))
+        })
+        .unwrap();
+        assert_eq!(output.code, None);
+        assert!(output.log.contains("Compilation cancelled."));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "a cancelled step should stop promptly instead of waiting for timeout or completion"
         );
     }
 
