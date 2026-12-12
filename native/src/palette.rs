@@ -51,6 +51,26 @@ pub(super) struct Palette {
     pub(super) theme_thumb: u32,
     /// Sliding thumb border in the theme segmented control.
     pub(super) theme_thumb_border: u32,
+    /// Elevated floating-sheet surface (agent pane in both modes).
+    pub(super) sheet_bg: u32,
+    /// Crisp 1px rim for the sheet, grab pill, bubbles, and composer capsule.
+    pub(super) sheet_rim: u32,
+    /// Floating composer capsule / thinking pill surface.
+    pub(super) capsule_bg: u32,
+}
+
+/// Per-channel linear interpolation between two packed `0xRRGGBB` colors.
+/// `t` is clamped to `0..=1`; callers apply their own easing. Shared by
+/// [`Palette::lerp`] (theme cross-fades) and interactive highlights such
+/// as the chat grab pill and workspace dividers.
+pub(super) fn mix_color(from: u32, to: u32, t: f32) -> u32 {
+    let t = t.clamp(0., 1.);
+    let channel = |shift: u32| {
+        let from = ((from >> shift) & 0xff) as f32;
+        let to = ((to >> shift) & 0xff) as f32;
+        (from + (to - from) * t).round().clamp(0., 255.) as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 pub(super) fn project_tile_height(grid: bool) -> gpui::Pixels {
@@ -108,6 +128,9 @@ impl Palette {
             warning_surface: 0x312108,
             success: 0x86dda7,
             success_surface: 0x163222,
+            sheet_bg: 0x0f0f11,
+            sheet_rim: 0x232326,
+            capsule_bg: 0x161618,
             card: 0x0a0a0a,
             theme_track: 0x050505,
             theme_thumb: 0x1e1e1e,
@@ -140,6 +163,9 @@ impl Palette {
             warning_surface: 0xfcf4e8,
             success: 0x17683c,
             success_surface: 0xe4f4ea,
+            sheet_bg: 0xffffff,
+            sheet_rim: 0xe4e4e7,
+            capsule_bg: 0xffffff,
             card: 0xfafafa,
             theme_track: 0xededf0,
             theme_thumb: 0xffffff,
@@ -178,12 +204,7 @@ impl Palette {
     pub(super) fn lerp(from: Self, to: Self, t: f32) -> Self {
         let t = ease_out_cubic(t);
         fn mix(from: u32, to: u32, t: f32) -> u32 {
-            let channel = |shift: u32| {
-                let from = ((from >> shift) & 0xff) as f32;
-                let to = ((to >> shift) & 0xff) as f32;
-                (from + (to - from) * t).round().clamp(0., 255.) as u32
-            };
-            (channel(16) << 16) | (channel(8) << 8) | channel(0)
+            mix_color(from, to, t)
         }
         fn mix_rgba(from: u32, to: u32, t: f32) -> u32 {
             let channel = |shift: u32| {
@@ -221,6 +242,9 @@ impl Palette {
             theme_track: mix(from.theme_track, to.theme_track, t),
             theme_thumb: mix(from.theme_thumb, to.theme_thumb, t),
             theme_thumb_border: mix(from.theme_thumb_border, to.theme_thumb_border, t),
+            sheet_bg: mix(from.sheet_bg, to.sheet_bg, t),
+            sheet_rim: mix(from.sheet_rim, to.sheet_rim, t),
+            capsule_bg: mix(from.capsule_bg, to.capsule_bg, t),
         }
     }
 }

@@ -868,6 +868,9 @@ mod cache_tests {
             theme_track: 0,
             theme_thumb: 0,
             theme_thumb_border: 0,
+            sheet_bg: 0,
+            sheet_rim: 0,
+            capsule_bg: 0,
         }
     }
 

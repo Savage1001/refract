@@ -66,7 +66,10 @@ impl Library {
         let split = left && (visible.preview || selection.tool.is_some());
         let content_width = (width - sidebar_edge).max(0.);
         let content_height = f32::from(self.workspace_viewport_height(window)).max(0.);
-        let margin = if width <= 800. { 10. } else { 16. };
+        // The docked sheet's bottom inset. Must match the `mb` the
+        // conversation pane applies in split mode (10px) so the pane
+        // height handed to it is the height it actually paints.
+        let margin = 10.;
         let agent_height = if !visible.agent {
             0.
         } else if visible.editor {
@@ -89,11 +92,9 @@ impl Library {
                 0.
             },
             agent: agent_height,
-            agent_top: if visible.agent && !visible.editor {
-                margin
-            } else {
-                0.
-            },
+            // Expanded mode fills the column flush (no card inset), so
+            // the agent pane never starts below a top offset.
+            agent_top: 0.,
         };
         let pane_slide = selection.workspace_motion.pane_frame(
             visible,
@@ -160,14 +161,23 @@ impl Library {
                             let props = conversation.read(cx);
                             let entry_busy = self.entry_write_task.is_some();
                             let idle_busy = self.busy(WriteLane::PROJECT_IDLE);
+                            let active_file_name = selection
+                                .file
+                                .as_ref()
+                                .map(|file| file.name())
+                                .filter(|name| !name.is_empty())
+                                .map(gpui::SharedString::from);
+                            let previous_file_name = props.active_file_name.borrow().clone();
                             let changed = props.editor_shown.get() != visible.editor
                                 || props.animated.get() != pane_slide.is_some()
                                 || props.messages_opacity.get()
                                     != opacity.for_surface(Surface::ChatMessages)
                                 || props.entry_write_busy.get() != entry_busy
-                                || props.idle_busy.get() != idle_busy;
+                                || props.idle_busy.get() != idle_busy
+                                || previous_file_name != active_file_name;
                             props.editor_shown.set(visible.editor);
                             props.animated.set(pane_slide.is_some());
+                            *props.active_file_name.borrow_mut() = active_file_name;
                             props
                                 .messages_opacity
                                 .set(opacity.for_surface(Surface::ChatMessages));
@@ -188,9 +198,12 @@ impl Library {
                                     .w_full()
                                     .h(px((agent_height - margin).max(0.)))
                             } else {
+                                // Expanded mode fills the left column
+                                // seamlessly: the full content height, no
+                                // floating-card inset.
                                 StyleRefinement::default()
                                     .w_full()
-                                    .h(px((content_height - 2. * margin).max(0.)))
+                                    .h(px(content_height.max(0.)))
                             };
                             if pane_slide.is_some() {
                                 pane.child(

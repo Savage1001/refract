@@ -524,6 +524,12 @@ impl ReplyLayout {
                             .aria_label(source.clone())
                             .debug_selector(move || format!("assistant-formula-{part}"))
                             .w_full()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(self.palette.border))
+                            .bg(rgb(self.palette.surface))
+                            .px(px(16.))
+                            .py(px(12.))
                             .overflow_x_scroll()
                             .flex()
                             .child(

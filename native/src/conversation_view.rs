@@ -4,9 +4,10 @@ use super::{
 };
 use gpui::{
     App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit,
-    Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas,
-    div, img, list, point, prelude::*, px, rgb, rgba, svg,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText,
+    Subscription, Task, WeakEntity, Window, canvas, div, img, list, point, prelude::*, px, rgb,
+    rgba, svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -47,6 +48,38 @@ const CHAT_CARD_TOP_INSET: f32 = 10.;
 /// Extra space the message list measures above and below the viewport, so
 /// scrolling does not pop items in at the edges.
 const MESSAGE_LIST_OVERDRAW: f32 = 300.;
+/// Resting / active widths of the split-mode resize grab pill. The
+/// transition itself runs on `workspace_motion::LAYOUT_DURATION` with
+/// `layout_ease`, like every other pane animation in Refract.
+const GRAB_REST_WIDTH: f32 = 44.;
+const GRAB_ACTIVE_WIDTH: f32 = 56.;
+/// Available middle-region heights for the empty-state variants.
+const EMPTY_TALL_MIN: f32 = 210.;
+const EMPTY_COMPACT_MIN: f32 = 150.;
+
+/// Height-adaptive welcome/empty state, chosen from the measured (or
+/// estimated) height available above the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyVariant {
+    /// Badge + heading + description.
+    Tall,
+    /// Heading only.
+    Compact,
+    /// Single subtle muted heading line.
+    Ultra,
+}
+
+impl EmptyVariant {
+    fn from_height(height: f32) -> Self {
+        if height > EMPTY_TALL_MIN {
+            Self::Tall
+        } else if height >= EMPTY_COMPACT_MIN {
+            Self::Compact
+        } else {
+            Self::Ultra
+        }
+    }
+}
 
 pub(super) struct ConversationPane {
     pub(super) sidebar_open: bool,
@@ -124,6 +157,34 @@ pub(super) struct ConversationPane {
     /// stale).
     pub(super) entry_write_busy: Cell<bool>,
     pub(super) idle_busy: Cell<bool>,
+    /// Basename of the active file, handed in by the parent Library
+    /// render (which owns the selection) alongside the slide props, for
+    /// the expanded-mode Clean Flush header.
+    pub(super) active_file_name: RefCell<Option<SharedString>>,
+    /// Split-mode grab-pill hover state (focus/drag arrive separately as
+    /// `highlighted` from the Library) and its width animation: the pill
+    /// eases between the resting and active widths over
+    /// `workspace_motion::LAYOUT_DURATION`.
+    grab_hovered: Cell<bool>,
+    grab_active: Cell<bool>,
+    grab_width: Cell<f32>,
+    grab_from: Cell<f32>,
+    grab_start: Cell<Option<Instant>>,
+    /// Split↔expanded sheet morph: `sheet_k` is 1 with the floating-sheet
+    /// chrome fully on (split) and 0 flush (expanded). A flip of
+    /// `editor_shown` starts an eased transition on the executor clock so
+    /// margins/radius/rim/shadow morph with the pane slide instead of
+    /// snapping. `sheet_target` starts unset so first paint snaps to the
+    /// steady state rather than morphing on mount.
+    sheet_k: Cell<f32>,
+    sheet_from: Cell<f32>,
+    sheet_target: Cell<Option<f32>>,
+    sheet_start: Cell<Option<Instant>>,
+    /// Last measured height of the middle region (history container),
+    /// reported from its prepaint hook so the empty state can adapt to
+    /// the real available height while the pane height changes. `Rc`
+    /// because the prepaint closure is `'static`.
+    body_height: Rc<Cell<Option<f32>>>,
     /// Renders of this pane; lets tests prove pane-local notifications.
     pub(super) render_count: usize,
     /// Global theme changes bust the cached subtree (palette colors are
@@ -177,6 +238,17 @@ impl Default for ConversationPane {
             messages_opacity: Default::default(),
             entry_write_busy: Default::default(),
             idle_busy: Default::default(),
+            active_file_name: Default::default(),
+            grab_hovered: Default::default(),
+            grab_active: Default::default(),
+            grab_width: Cell::new(GRAB_REST_WIDTH),
+            grab_from: Cell::new(GRAB_REST_WIDTH),
+            grab_start: Default::default(),
+            sheet_k: Default::default(),
+            sheet_from: Default::default(),
+            sheet_target: Default::default(),
+            sheet_start: Default::default(),
+            body_height: Default::default(),
             render_count: Default::default(),
             _theme_subscription: Default::default(),
         }
@@ -194,6 +266,43 @@ impl ConversationPane {
         }
     }
 
+    /// Display title for the expanded-mode header: the saved title, else
+    /// the first prompt (mirroring the sidebar summary fallback), else a
+    /// generic new-chat label.
+    fn header_title(&self) -> String {
+        if let Some(title) = self
+            .history
+            .as_ref()
+            .and_then(|history| history.title.as_deref())
+            .filter(|title| !title.is_empty())
+        {
+            return title.to_owned();
+        }
+        if let Some(Message::User { text, .. }) = self.history.as_ref().and_then(|history| {
+            history
+                .messages
+                .iter()
+                .find(|message| matches!(message, Message::User { .. }))
+        }) {
+            let mut count = 0;
+            let title: String = text
+                .chars()
+                .take_while(|character| {
+                    count += character.len_utf16();
+                    count <= 50
+                })
+                .collect();
+            if !title.is_empty() {
+                return title;
+            }
+        }
+        if self.active.as_str() == "default" {
+            "Chat".into()
+        } else {
+            "New chat".into()
+        }
+    }
+
     pub(super) fn owner_project_sequence(&self, cx: &App) -> u64 {
         self.owner
             .as_ref()
@@ -205,45 +314,89 @@ impl ConversationPane {
             .unwrap_or(0)
     }
 
-    /// The chat-divider handle, built here because it overlays this
-    /// pane's root; drag state itself lives on the Library and the
-    /// listeners bridge to it (discrete drags, not streaming churn).
+    /// The chat-divider handle, built here because it lives in this
+    /// pane's top strip; drag state itself lives on the Library and the
+    /// listeners bridge to it (discrete drags, not streaming churn). The
+    /// pill eases between its resting and active widths/colors while
+    /// hovered, keyboard-focused, or mid-drag (`highlighted` covers the
+    /// latter two, as reported by the Library).
     fn chat_resize_handle(
         &self,
         palette: Palette,
         height: f32,
         highlighted: bool,
         focus: &FocusHandle,
+        window: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let target = if highlighted || self.grab_hovered.get() {
+            GRAB_ACTIVE_WIDTH
+        } else {
+            GRAB_REST_WIDTH
+        };
+        let active = target == GRAB_ACTIVE_WIDTH;
+        let now = cx.background_executor().now();
+        if active != self.grab_active.get() {
+            self.grab_active.set(active);
+            self.grab_from.set(self.grab_width.get());
+            self.grab_start
+                .set(if cx.reduce_motion() { None } else { Some(now) });
+        }
+        let width = if cx.reduce_motion() {
+            self.grab_width.set(target);
+            target
+        } else if let Some(start) = self.grab_start.get() {
+            if let Some(progress) = super::workspace_motion::layout_progress(start, now) {
+                if window.is_visible() {
+                    window.request_animation_frame();
+                }
+                let from = self.grab_from.get();
+                let width = from + (target - from) * progress;
+                self.grab_width.set(width);
+                width
+            } else {
+                self.grab_start.set(None);
+                self.grab_width.set(target);
+                target
+            }
+        } else {
+            self.grab_width.set(target);
+            target
+        };
+        let mix = ((width - GRAB_REST_WIDTH) / (GRAB_ACTIVE_WIDTH - GRAB_REST_WIDTH)).clamp(0., 1.);
+        let pill_color = crate::palette::mix_color(palette.sheet_rim, palette.focus, mix);
         div()
             .id("chat-resize")
             .debug_selector(|| "chat-resize".to_owned())
             .tab_index(4)
             .track_focus(focus)
-            .flex_none()
-            .absolute()
-            .top(px(-5.))
-            .left(gpui::relative(0.25))
-            .right(gpui::relative(0.25))
-            .h(px(18.))
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_row_resize()
-            .group("chat-resize")
+            .on_mouse_move(cx.listener(|view, _: &MouseMoveEvent, _, cx| {
+                if !view.grab_hovered.get() {
+                    view.grab_hovered.set(true);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_exit(cx.listener(|view, _: &MouseExitEvent, _, cx| {
+                if view.grab_hovered.get() {
+                    view.grab_hovered.set(false);
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
-                    .absolute()
-                    .top(px(8.))
-                    .left(gpui::relative(0.5))
-                    .ml(px(-23.))
-                    .w(px(46.))
-                    .h(px(2.))
-                    .rounded(px(2.))
-                    .bg(rgb(if highlighted {
-                        palette.focus
-                    } else {
-                        palette.input_border
-                    }))
-                    .group_hover("chat-resize", move |style| style.bg(rgb(palette.focus))),
+                    .debug_selector(|| "chat-grab-pill".to_owned())
+                    .flex_none()
+                    .w(px(width))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(rgb(pill_color)),
             )
             .tooltip(|window, cx| Tooltip::new("Resize chat").build(window, cx))
             .on_mouse_down(
@@ -282,6 +435,9 @@ impl ConversationPane {
                     if let Some(owner) = view.owner.clone() {
                         let _ = owner.update(cx, |library, cx| library.end_divider_drag(cx));
                     }
+                    // Rest the pill even though the drag-end itself does
+                    // not change the cached pane style.
+                    cx.notify();
                 }),
             )
             .on_mouse_up_out(
@@ -290,6 +446,7 @@ impl ConversationPane {
                     if let Some(owner) = view.owner.clone() {
                         let _ = owner.update(cx, |library, cx| library.end_divider_drag(cx));
                     }
+                    cx.notify();
                 }),
             )
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -750,6 +907,17 @@ impl ConversationPane {
                 .collect()
         }));
     }
+}
+
+/// Gradient stops for the top scroll fade: the sheet color at full
+/// alpha fading to the same RGB at zero alpha. Fading to transparent
+/// black instead would smear gray over the list in Light mode, where
+/// the sheet is white.
+fn scroll_fade_colors(palette: Palette) -> (gpui::Hsla, gpui::Hsla) {
+    (
+        rgb(palette.sheet_bg).into(),
+        rgb(palette.sheet_bg).opacity(0.).into(),
+    )
 }
 
 fn image_preview_close(focus: &FocusHandle, palette: Palette) -> impl IntoElement {
@@ -2214,6 +2382,64 @@ impl Render for ConversationPane {
         let palette = Palette::for_theme(cx);
         let editor_shown = self.editor_shown.get();
         let animated = self.animated.get();
+        // Expanded mode unmounts the grab pill without a MouseExit, so a
+        // hover started in split mode would otherwise stick at the active
+        // width forever. Clear the hover/animation state cleanly whenever
+        // the pill is not on screen.
+        if !editor_shown
+            && (self.grab_hovered.get()
+                || self.grab_active.get()
+                || self.grab_start.get().is_some())
+        {
+            self.grab_hovered.set(false);
+            self.grab_active.set(false);
+            self.grab_start.set(None);
+            self.grab_width.set(GRAB_REST_WIDTH);
+            self.grab_from.set(GRAB_REST_WIDTH);
+        }
+        // Sheet-chrome morph (1 = split sheet, 0 = expanded flush),
+        // eased on the executor clock over LAYOUT_DURATION so the sheet
+        // glides with the pane slide instead of snapping chrome on/off.
+        let sheet_k = {
+            let target = if editor_shown { 1. } else { 0. };
+            let now = cx.background_executor().now();
+            let mut k = match self.sheet_target.get() {
+                None => {
+                    self.sheet_target.set(Some(target));
+                    self.sheet_k.set(target);
+                    target
+                }
+                Some(current) if current != target => {
+                    self.sheet_from.set(self.sheet_k.get());
+                    self.sheet_target.set(Some(target));
+                    self.sheet_start
+                        .set(if cx.reduce_motion() { None } else { Some(now) });
+                    if cx.reduce_motion() {
+                        self.sheet_k.set(target);
+                    }
+                    self.sheet_k.get()
+                }
+                Some(_) => self.sheet_k.get(),
+            };
+            if let Some(start) = self.sheet_start.get() {
+                if cx.reduce_motion() {
+                    self.sheet_start.set(None);
+                    k = target;
+                } else if let Some(progress) = super::workspace_motion::layout_progress(start, now)
+                {
+                    let from = self.sheet_from.get();
+                    k = from + (target - from) * progress;
+                    if window.is_visible() {
+                        window.request_animation_frame();
+                    }
+                } else {
+                    self.sheet_start.set(None);
+                    k = target;
+                }
+                self.sheet_k.set(k);
+            }
+            k
+        };
         let messages_opacity = self.messages_opacity.get();
         // The docked height depends on this pane's own messages, so it is
         // computed from `self` here rather than read back through the
@@ -2231,7 +2457,7 @@ impl Render for ConversationPane {
                     )
                 })
             });
-        let (height, messages_focus, chat_highlighted, chat_focus) = self
+        let (height, messages_focus, chat_highlighted, chat_focus, workspace_height) = self
             .owner
             .as_ref()
             .and_then(|owner| {
@@ -2239,11 +2465,12 @@ impl Render for ConversationPane {
                     .read_with(cx, |library, _| {
                         let selection = library.selection.as_ref();
                         let viewport = window.viewport_size();
+                        let pane_height = f32::from(library.workspace_viewport_height(window));
                         let height = selection
                             .map(|_| {
                                 library.workspace_layout.chat_height(
                                     f32::from(viewport.width),
-                                    f32::from(library.workspace_viewport_height(window)),
+                                    pane_height,
                                     has_messages,
                                 )
                             })
@@ -2257,76 +2484,207 @@ impl Render for ConversationPane {
                             messages_focus,
                             library.chat_divider_highlighted(window),
                             chat_focus,
+                            pane_height,
                         )
                     })
                     .ok()
             })
-            .unwrap_or((0., None, false, cx.focus_handle()));
+            .unwrap_or((0., None, false, cx.focus_handle(), 0.));
         let entry_write_busy = self.entry_write_busy.get();
         let idle_busy = self.idle_busy.get();
         let pending = self.running.as_ref().and_then(RunningTurn::pending_message);
-        let viewport = window.viewport_size();
-        let (width, viewport_height) = (f32::from(viewport.width), f32::from(viewport.height));
-        let short = viewport_height <= 720.;
-        let margin = if width <= 800. { 10. } else { 16. };
-        let padding = if width <= 800. { 10. } else { 12. };
-        let header = div()
-            .h(px(30.))
-            .mb(px(if short { 4. } else { 8. }))
-            .flex()
+        // Height available to the middle region, for the adaptive empty
+        // state: the pane height minus the header strip and the composer
+        // footer. Outside slide animations the pane height is known
+        // exactly (the docked chat height, or the full workspace height
+        // when expanded); during a slide the last measured middle height
+        // stands in until the next paint reports the new one.
+        let header_height = if editor_shown { 34. } else { 42. };
+        let (composer_lines, composer_has_attachments) = self
+            .composer
+            .as_ref()
+            .map(|composer| {
+                (
+                    (composer.input.read(cx).value().matches('\n').count() + 1).min(6),
+                    !composer.attachments.is_empty(),
+                )
+            })
+            .unwrap_or((1, false));
+        let textarea_estimate = 36f32.max((composer_lines as f32 * 19.5 + 8.).min(128.));
+        let composer_estimate =
+            18. + 12. + textarea_estimate + if composer_has_attachments { 72. } else { 0. };
+        let panel_height = if editor_shown && !animated {
+            height
+        } else if !editor_shown && !animated {
+            workspace_height
+        } else {
+            0.
+        };
+        let estimated_body = (panel_height
+            - header_height
+            - composer_estimate
+            - if self.error.is_some() { 22. } else { 0. })
+        .max(0.);
+        // The measured middle-region height (recorded by the history
+        // prepaint hook in the empty state) always wins once available:
+        // the estimate only counts explicit newlines, so soft-wrapped
+        // drafts and error banners would pick the wrong variant, and
+        // during slides the estimate has no panel height at all.
+        let body_height = self.body_height.get().unwrap_or(estimated_body);
+        let empty_variant = EmptyVariant::from_height(body_height);
+        let expand_button = |label: &'static str,
+                             aria: &'static str,
+                             cx: &Context<Self>|
+         -> gpui::Stateful<gpui::Div> {
+            chat_button("expand-chat", palette, cx, move |view, window, cx| {
+                if let Some(owner) = view.owner.clone() {
+                    window.defer(cx, move |window, app| {
+                        let _ = owner.update(app, |library, cx| {
+                            library.expand_workspace_chat(editor_shown, window, cx)
+                        });
+                    });
+                }
+            })
+            .aria_label(aria)
             .flex_none()
+            .child(label)
+        };
+        let new_chat_button = |cx: &Context<Self>| -> gpui::Stateful<gpui::Div> {
+            chat_button("new-chat", palette, cx, |view, window, cx| {
+                if let Some(owner) = view.owner.clone() {
+                    window.defer(cx, move |window, app| {
+                        let _ = owner.update(app, |library, cx| {
+                            library.change_conversation(Change::Create, window, cx)
+                        });
+                    });
+                }
+            })
+            .aria_label("New chat")
+            .flex_none()
+            .flex()
             .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Conversation"),
-            )
-            .child(
-                chat_button("expand-chat", palette, cx, move |view, window, cx| {
-                    if let Some(owner) = view.owner.clone() {
-                        window.defer(cx, move |window, app| {
-                            let _ = owner.update(app, |library, cx| {
-                                library.expand_workspace_chat(editor_shown, window, cx)
-                            });
-                        });
-                    }
-                })
-                .aria_label(if editor_shown {
-                    "Expand chat"
-                } else {
-                    "Show editor"
-                })
-                .px_2()
-                .py_1()
-                .child(if editor_shown {
-                    "Expand chat"
-                } else {
-                    "Show editor"
-                }),
-            )
-            .child(
-                chat_button("new-chat", palette, cx, |view, window, cx| {
-                    if let Some(owner) = view.owner.clone() {
-                        window.defer(cx, move |window, app| {
-                            let _ = owner.update(app, |library, cx| {
-                                library.change_conversation(Change::Create, window, cx)
-                            });
-                        });
-                    }
-                })
-                .aria_label("New chat")
-                .size(px(26.))
-                .text_size(px(19.))
+            .justify_center()
+            .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
+            .child("+")
+        };
+        let header = if editor_shown {
+            // Split mode: a compact handle strip — quiet label, the
+            // animated grab pill in the center, pill expand + circular
+            // new-chat buttons on the right.
+            div()
+                .id("chat-header")
+                .debug_selector(|| "chat-header".into())
                 .flex()
+                .flex_none()
                 .items_center()
-                .justify_center()
-                .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
-                .child("+"),
-            );
+                .pt(px(6.))
+                .pb(px(4.))
+                .px(px(14.))
+                .child(
+                    div()
+                        .debug_selector(|| "chat-header-label".into())
+                        .w(px(104.))
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(rgb(palette.muted))
+                        .child(if has_messages { "Chat" } else { "" }),
+                )
+                .child(self.chat_resize_handle(
+                    palette,
+                    height,
+                    chat_highlighted,
+                    &chat_focus,
+                    window,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w(px(104.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.))
+                        .child(
+                            expand_button("Expand", "Expand chat", cx)
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(palette.sheet_rim))
+                                .px(px(10.))
+                                .py(px(3.))
+                                .text_size(px(10.5)),
+                        )
+                        .child(
+                            new_chat_button(cx)
+                                .size(px(24.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(palette.sheet_rim))
+                                .text_size(px(19.)),
+                        ),
+                )
+        } else {
+            // Expanded / standalone mode: the Clean Flush header — the
+            // conversation title and active file name on one baseline, no
+            // enclosing pill or status dot, with quiet ghost actions.
+            div()
+                .id("chat-header")
+                .debug_selector(|| "chat-header".into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .px(px(20.))
+                .pt(px(14.))
+                .pb(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_baseline()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .debug_selector(|| "chat-title".into())
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(13.5))
+                                .line_height(px(19.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text))
+                                .child(self.header_title()),
+                        )
+                        .children(self.active_file_name.borrow().clone().map(|name| {
+                            div()
+                                .debug_selector(|| "chat-active-file".into())
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(rgb(palette.muted))
+                                .child(name)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            expand_button("Show editor", "Show editor", cx)
+                                .rounded(px(6.))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .text_size(px(11.)),
+                        )
+                        .child(
+                            new_chat_button(cx)
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .text_size(px(18.)),
+                        ),
+                )
+        };
         self.sync_message_list();
         if self.prompt_anchor.get().is_some() {
             // Prompt anchor still pending (unpainted, or deferred on
@@ -2354,8 +2712,34 @@ impl Render for ConversationPane {
         let anchor_cell = self.prompt_anchor.clone();
         let anchor_parses = self.reply_parses.clone();
         let anchor_list = self.message_list.clone();
+        let measure_cell = self.body_height.clone();
+        let measure_view = cx.weak_entity();
+        // Only the empty-state wrapper reports its height: in every other
+        // state the first child is the message list (or a loading label),
+        // whose bounds must not pose as the empty-state measurement.
+        let measure_enabled = pending.is_none()
+            && self
+                .history
+                .as_ref()
+                .is_some_and(|history| history.messages.is_empty());
         let history = div()
-            .on_children_prepainted(move |_, window, cx| {
+            .on_children_prepainted(move |child_bounds, window, cx| {
+                // Record the real middle-region height (the list, or the
+                // empty-state container, fills it) so the empty state can
+                // re-variant in step with resize drags and pane slides.
+                if measure_enabled && let Some(bounds) = child_bounds.first().copied() {
+                    let measured = f32::from(bounds.size.height);
+                    let previous = measure_cell.get();
+                    measure_cell.set(Some(measured));
+                    if previous.is_some_and(|previous| {
+                        EmptyVariant::from_height(previous) != EmptyVariant::from_height(measured)
+                    }) {
+                        let view = measure_view.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                }
                 match anchor_cell.get() {
                     // First list paint after the initial scroll_to:
                     // item renders have run, so any async reply parse
@@ -2391,29 +2775,110 @@ impl Render for ConversationPane {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .px_1()
+            .px(px(20.))
             .pt(px(2.));
         let history = match &self.history {
             None if self.error.is_none() => history.child("Loading conversation…"),
             None => history,
             Some(history_data) if history_data.messages.is_empty() && pending.is_none() => history
                 .when(!self.welcome_dismissed, |history| {
+                    let empty_state = match empty_variant {
+                        EmptyVariant::Tall => div()
+                            .debug_selector(|| "empty-state".into())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .debug_selector(|| "empty-badge".into())
+                                    .flex_none()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(palette.sheet_rim))
+                                    .bg(rgb(palette.capsule_bg))
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.focus))
+                                    .child("Refract Assistant"),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "empty-heading".into())
+                                    .text_size(px(15.))
+                                    .line_height(px(21.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text))
+                                    .text_center()
+                                    .child("What are we working on?"),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "empty-description".into())
+                                    .max_w(px(360.))
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(rgb(palette.muted))
+                                    .text_center()
+                                    .child("Ask for derivations, LaTeX edits, or citation formatting without leaving your document."),
+                            )
+                            .into_any_element(),
+                        EmptyVariant::Compact => div()
+                            .debug_selector(|| "empty-state".into())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .debug_selector(|| "empty-heading".into())
+                                    .text_size(px(13.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text))
+                                    .text_center()
+                                    .child("What are we working on?"),
+                            )
+                            .into_any_element(),
+                        EmptyVariant::Ultra => div()
+                            .debug_selector(|| "empty-state".into())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .py(px(2.))
+                            .child(
+                                div()
+                                    .debug_selector(|| "empty-heading".into())
+                                    .text_size(px(12.))
+                                    .line_height(px(17.))
+                                    .text_color(rgb(palette.muted))
+                                    .opacity(0.72)
+                                    .text_center()
+                                    .child("What are we working on?"),
+                            )
+                            .into_any_element(),
+                    };
                     history
                         .child(
+                            // Centered in the flexible middle region above
+                            // the composer; adapts to the measured height
+                            // as the pane is resized.
                             div()
-                                .text_size(px(13.))
-                                .line_height(px(19.5))
-                                .font_weight(FontWeight::BOLD)
-                                .child("Welcome to Refract!"),
-                        )
-                        .child(
-                            div()
-                                .mt_1()
-                                .pr_6()
-                                .text_size(px(12.))
-                                .line_height(px(19.2))
-                                .text_color(rgb(palette.muted))
-                                .child("Ask about your LaTeX, research, or writing."),
+                                .flex_1()
+                                .min_h(px(0.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                // Keep the centered heading clear of the
+                                // absolute dismiss button in Ultra mode.
+                                .when(empty_variant == EmptyVariant::Ultra, |wrapper| {
+                                    wrapper.pr(px(36.))
+                                })
+                                .child(empty_state),
                         )
                         .child(
                             chat_button("dismiss-welcome", palette, cx, |view, window, cx| {
@@ -2448,7 +2913,7 @@ impl Render for ConversationPane {
                 // same set the panel observes (see `with_visible`).
                 let previews_visible = previews.visible_set();
                 history.child(
-                    list(self.message_list.clone(), move |index, _window, app| {
+                    list(self.message_list.clone(), move |index, window, app| {
                         // The list only calls this for items near the
                         // viewport. Read the pane back through the app to
                         // build each visible item from current state.
@@ -2468,9 +2933,14 @@ impl Render for ConversationPane {
                             if pane.running.is_some() && index == history_len + pending_count {
                                 // Top margin separates the status from the
                                 // preceding message block's bottom margin.
+                                // In expanded mode the pill sits in the
+                                // centered reading column with the messages.
                                 return div()
                                     .mt_2()
-                                    .child(pane.assistant_status(palette))
+                                    .when(!pane.editor_shown.get(), |row| {
+                                        row.w_full().max_w(px(600.)).mx_auto()
+                                    })
+                                    .child(pane.assistant_status(palette, Some(window), app))
                                     .into_any_element();
                             }
                             let previews = AttachmentPreviews::with_visible(
@@ -2524,13 +2994,39 @@ impl Render for ConversationPane {
                     .pt(px(4.))
                     .pb(px(24.)),
                 )
+                // Subtle fade where scrolled content disappears at the
+                // top of the viewport; painted only, never hit-tested.
+                .child(
+                    div()
+                        .debug_selector(|| "chat-scroll-fade".into())
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .right(px(0.))
+                        .h(px(24.))
+                        .bg(gpui::linear_gradient(
+                            180.,
+                            gpui::LinearColorStop {
+                                color: scroll_fade_colors(palette).0,
+                                percentage: 0.,
+                            },
+                            gpui::LinearColorStop {
+                                color: scroll_fade_colors(palette).1,
+                                percentage: 1.,
+                            },
+                        )),
+                )
             }
         };
         // As a cached view the pane is laid out at the style size without
-        // parent flex stretch, so the card sits in a full-size wrapper:
-        // the wrapper fills the column and the card's own margins apply
-        // inside it (w_full + mx on the card itself would overflow the
+        // parent flex stretch, so the sheet sits in a full-size wrapper:
+        // the wrapper fills the column and the sheet's own margins apply
+        // inside it (w_full + mx on the sheet itself would overflow the
         // bounds by the margins and shift the composer row right).
+        //
+        // Split mode is a softly elevated floating sheet (10px side and
+        // bottom margins, 16px radius, rim border); expanded mode fills
+        // the column seamlessly on the sheet surface with no card inset.
         div().w_full().h_full().flex().flex_col().child(
             previews
                 .observe(div(), self, cx)
@@ -2539,38 +3035,43 @@ impl Render for ConversationPane {
                 .relative()
                 .flex()
                 .flex_col()
-                .mx(px(margin))
-                .mb(px(margin))
-                .p(px(padding))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(palette.border))
-                .bg(rgb(palette.surface))
-                .shadow(vec![BoxShadow {
-                    inset: false,
-                    color: rgba(palette.shadow).into(),
-                    offset: point(px(0.), px(4.)),
-                    blur_radius: px(16.),
-                    spread_radius: px(0.),
-                }])
+                .min_w(px(0.))
+                .bg(rgb(palette.sheet_bg))
+                .mx(px(10. * sheet_k))
+                .mb(px(10. * sheet_k))
+                .rounded(px(16. * sheet_k))
+                .min_h(px(140. * sheet_k))
+                .when(sheet_k > 0.001, |panel| {
+                    panel
+                        .border_1()
+                        .border_color(rgb(palette.sheet_rim).opacity(sheet_k))
+                        .overflow_hidden()
+                        .shadow(vec![BoxShadow {
+                            inset: false,
+                            color: rgba(palette.shadow).opacity(sheet_k).into(),
+                            offset: point(px(0.), px(4.)),
+                            blur_radius: px(16.),
+                            spread_radius: px(0.),
+                        }])
+                })
                 .when(editor_shown && !animated, |panel| {
                     panel.h(px(height)).flex_none()
                 })
                 .when(animated, |panel| panel.flex_1().min_h(px(0.)))
-                .when(!editor_shown && !animated, |pane| {
-                    pane.flex_1().min_h(px(0.)).mt(px(margin))
-                })
+                .when(!editor_shown, |panel| panel.flex_1().min_h(px(0.)))
                 .child(header)
-                .children(
-                    self.error
-                        .clone()
-                        .map(|error| div().text_color(rgb(palette.warning)).child(error)),
-                )
+                .children(self.error.clone().map(|error| {
+                    div()
+                        .px(px(20.))
+                        .pt(px(2.))
+                        .text_color(rgb(palette.warning))
+                        .child(error)
+                }))
                 .child(history.when(self.running.is_none(), |history| {
                     // Idle: only the 1px live region lives outside
                     // the list; while running the status renders as
                     // a trailing list item (see the list closure).
-                    history.child(self.assistant_status(palette))
+                    history.child(self.assistant_status(palette, Some(window), cx))
                 }))
                 .children(self.assistant_permission(palette, cx))
                 .children(self.composer.as_ref().map(|composer| {
@@ -2583,16 +3084,7 @@ impl Render for ConversationPane {
                         entry_write_busy,
                         idle_busy,
                     )
-                }))
-                .when(editor_shown && !animated, |panel| {
-                    panel.child(self.chat_resize_handle(
-                        palette,
-                        height,
-                        chat_highlighted,
-                        &chat_focus,
-                        cx,
-                    ))
-                }),
+                })),
         )
     }
 }
@@ -2776,35 +3268,58 @@ fn message_content(
     palette: Palette,
     view: &WeakEntity<ConversationPane>,
 ) -> gpui::Stateful<gpui::Div> {
+    // The 8px vertical margins stay on every block: with the list's 4px
+    // top padding they keep an anchored prompt 12px from the viewport
+    // top, and the last block's bottom margin precedes the list's tail
+    // spacer. In expanded mode rows live in a centered 600px reading
+    // column; in split mode they use the full sheet width.
     let block = div()
         .id(index)
         .debug_selector(move || format!("chat-message-{index}"))
         .my_2()
-        .rounded(px(8.))
         .py(px(10.))
+        .w_full()
+        .when(!pane.editor_shown.get(), |block| {
+            block.max_w(px(600.)).mx_auto()
+        })
         .text_size(px(13.))
         .line_height(px(21.45));
     match message {
         Message::User { text, attachments } => block
             .role(gpui::Role::Group)
             .aria_label("You")
-            .ml_6()
-            .px_3()
-            .bg(rgb(palette.message))
-            .child(gpui::text!(id = "prompt-text", text.clone()))
-            .children(
-                attachments
-                    .as_ref()
-                    .filter(|files| !files.is_empty())
-                    .map(|files| {
-                        div().mt_2().flex().flex_wrap().gap_2().children(
-                            files
-                                .iter()
-                                .map(|file| previews.render(file, palette, view)),
-                        )
-                    }),
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .debug_selector(|| "chat-user-bubble".into())
+                    .min_w(px(0.))
+                    .max_w(gpui::relative(0.82))
+                    .rounded(px(16.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .bg(rgb(palette.selection))
+                    .border_1()
+                    .border_color(rgb(palette.sheet_rim))
+                    .shadow(vec![BoxShadow {
+                        inset: false,
+                        color: rgba(palette.shadow).into(),
+                        offset: point(px(0.), px(2.)),
+                        blur_radius: px(8.),
+                        spread_radius: px(0.),
+                    }])
+                    .child(gpui::text!(id = "prompt-text", text.clone()))
+                    .children(attachments.as_ref().filter(|files| !files.is_empty()).map(
+                        |files| {
+                            div().mt_2().flex().flex_wrap().gap_2().children(
+                                files
+                                    .iter()
+                                    .map(|file| previews.render(file, palette, view)),
+                            )
+                        },
+                    )),
             ),
-        Message::Assistant { text } => block.pr_3().child(markdown::assistant_reply(
+        Message::Assistant { text } => block.child(markdown::assistant_reply(
             index,
             pane.active.as_str().into(),
             pane.reply_parses.clone(),
@@ -2812,8 +3327,12 @@ fn message_content(
             palette,
         )),
         Message::Error { text } => block
+            .rounded(px(8.))
             .px_3()
+            .py(px(10.))
             .bg(rgb(palette.error_surface))
+            .border_1()
+            .border_color(rgb(palette.sheet_rim))
             .text_color(rgb(palette.error))
             .child(text.clone()),
         Message::Handoff { from, to, status } => {
@@ -2823,6 +3342,7 @@ fn message_content(
                 _ => "Context handoff",
             };
             block
+                .py(px(10.))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2847,6 +3367,38 @@ fn provider_name(provider: &str) -> &str {
 #[cfg(test)]
 mod reply_source_tests {
     use super::*;
+
+    #[test]
+    fn empty_variant_thresholds_match_the_adaptive_bands() {
+        assert_eq!(EmptyVariant::from_height(400.), EmptyVariant::Tall);
+        assert_eq!(EmptyVariant::from_height(211.), EmptyVariant::Tall);
+        assert_eq!(EmptyVariant::from_height(210.), EmptyVariant::Compact);
+        assert_eq!(EmptyVariant::from_height(150.), EmptyVariant::Compact);
+        assert_eq!(EmptyVariant::from_height(149.), EmptyVariant::Ultra);
+        assert_eq!(EmptyVariant::from_height(0.), EmptyVariant::Ultra);
+    }
+
+    #[test]
+    fn mix_color_blends_channels_and_clamps() {
+        assert_eq!(crate::palette::mix_color(0x102030, 0x102030, 0.5), 0x102030);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xffffff, 0.), 0x000000);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xffffff, 1.), 0xffffff);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xfe0000, 0.5), 0x7f0000);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xffffff, 2.), 0xffffff);
+    }
+
+    #[test]
+    fn scroll_fade_stays_on_the_sheet_rgb_in_both_themes() {
+        for palette in [Palette::dark(), Palette::light()] {
+            let (top, bottom) = scroll_fade_colors(palette);
+            // Same RGB on both stops; only alpha animates. Fading to
+            // transparent black would gray-smudge the Light sheet.
+            assert_eq!(top.a, 1.);
+            assert_eq!(bottom.a, 0.);
+            assert_eq!((top.h, top.s, top.l), (bottom.h, bottom.s, bottom.l));
+            assert_eq!(top, rgb(palette.sheet_bg).into());
+        }
+    }
 
     #[test]
     fn unchanged_reply_reuses_the_cached_shared_string_and_edits_recache() {
@@ -4331,5 +4883,411 @@ mod tests {
             thumbnail.is_some(),
             "history thumbnail never loaded: {thumbnail:?}"
         );
+    }
+
+    /// Open a throwaway project at desktop size and settle the initial
+    /// conversation load. Returns the Library entity.
+    fn open_test_project(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        refract_native::Project,
+        Entity<Library>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        (profile, project, library, cx)
+    }
+
+    fn settle_slide(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.update(|window, app| window.simulate_next_frame(app));
+            cx.refresh().unwrap();
+        }
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+    }
+
+    #[gpui::test]
+    fn split_sheet_and_expanded_flush_header_layouts(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+
+        // Split mode: floating sheet with 10px side margins below the
+        // editor, the docked empty-chat height, the compact handle strip,
+        // and the untouched model picker trigger in the composer.
+        assert!(cx.debug_bounds("chat-header-label").is_some());
+        assert!(cx.debug_bounds("chat-title").is_none());
+        let split = cx.debug_bounds("conversation").unwrap();
+        assert_eq!(split.size.height, px(280.));
+        // The split column is the editor-width half of the workspace
+        // (604px), less the sheet's 10px side margins.
+        assert_eq!(split.size.width, px(584.));
+        assert_eq!(split.left(), px(232. + 10.));
+        assert!(cx.debug_bounds("model-picker-trigger").is_some());
+        assert!(cx.debug_bounds("chat-grab-pill").is_some());
+
+        // Expanded mode: Clean Flush header (title + active file on one
+        // baseline, no pill around the title, no split label) and the
+        // sheet filling the whole left column with no card inset.
+        let expand = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(expand, Modifiers::none());
+        settle_slide(cx);
+        assert!(cx.debug_bounds("chat-title").is_some());
+        assert!(cx.debug_bounds("chat-active-file").is_some());
+        assert!(cx.debug_bounds("chat-header-label").is_none());
+        assert!(cx.debug_bounds("chat-grab-pill").is_none());
+        let expanded = cx.debug_bounds("conversation").unwrap();
+        // Standalone fixture: the shell sits below the 42px actions bar.
+        // With the preview still beside it, the agent column keeps the
+        // editor width (604px) but fills it flush with no card inset.
+        assert_eq!(expanded.size.height, px(858.));
+        assert_eq!(expanded.size.width, px(604.));
+        assert_eq!(expanded.left(), px(232.));
+        assert!(cx.debug_bounds("model-picker-trigger").is_some());
+
+        // Back to split: the flush title and grab pill swap roles again.
+        let show_editor = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(show_editor, Modifiers::none());
+        settle_slide(cx);
+        assert!(cx.debug_bounds("chat-title").is_none());
+        assert!(cx.debug_bounds("chat-header-label").is_some());
+        assert!(cx.debug_bounds("chat-grab-pill").is_some());
+        let _ = library;
+    }
+
+    #[gpui::test]
+    fn grab_pill_animates_on_hover_and_drag_and_height_clamps(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+
+        let pill = cx.debug_bounds("chat-grab-pill").unwrap();
+        assert_eq!(pill.size, gpui::size(px(44.), px(3.)), "resting pill");
+
+        // Hover eases the pill to its active width over ~160ms.
+        cx.simulate_mouse_move(pill.center(), gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-grab-pill").unwrap().size,
+            gpui::size(px(56.), px(3.)),
+            "hovered pill"
+        );
+
+        // Dragging far up clamps at the chat-height maximum (65% of the
+        // 900px workspace height) and keeps the pill active mid-drag.
+        let handle = cx.debug_bounds("chat-resize").unwrap().center();
+        cx.simulate_mouse_down(handle, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_move(
+            point(handle.x, handle.y - px(80.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            point(handle.x, px(20.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-grab-pill").unwrap().size.width,
+            px(56.),
+            "pill stays active while dragging"
+        );
+        assert_eq!(
+            cx.debug_bounds("conversation").unwrap().size.height,
+            px(585.)
+        );
+        cx.simulate_mouse_up(
+            point(handle.x, px(20.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+
+        // Dragging far down clamps at the chat minimum height.
+        let handle = cx.debug_bounds("chat-resize").unwrap().center();
+        cx.simulate_mouse_down(handle, gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.simulate_mouse_move(
+            point(handle.x, handle.y + px(80.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            point(handle.x, px(890.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(handle.x, px(890.)),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("conversation").unwrap().size.height,
+            px(220.)
+        );
+
+        // Keyboard focus also activates the pill, and arrow keys resize
+        // by their usual 10px step.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                window.focus(&view.chat_resize_focus, cx);
+            });
+        });
+        cx.simulate_keystrokes("up");
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-grab-pill").unwrap().size.width,
+            px(56.),
+            "focused pill"
+        );
+        assert_eq!(
+            cx.debug_bounds("conversation").unwrap().size.height,
+            px(230.)
+        );
+    }
+
+    #[gpui::test]
+    fn grab_pill_hover_resets_across_expand_collapse(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+
+        // Hover to the active width, then expand via the header button
+        // without the pointer ever leaving the handle: MouseExit never
+        // fires for the unmounted pill, so the reset must come from the
+        // mode flip itself.
+        let pill = cx.debug_bounds("chat-grab-pill").unwrap();
+        cx.simulate_mouse_move(pill.center(), gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-grab-pill").unwrap().size.width,
+            px(56.),
+            "hovered pill"
+        );
+        let pane = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone()
+        });
+        assert!(cx.update(|_, app| pane.read(app).grab_hovered.get()));
+
+        let expand = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(expand, Modifiers::none());
+        settle_slide(cx);
+        assert!(
+            !cx.update(|_, app| pane.read(app).grab_hovered.get()),
+            "expanded mode must clear the stuck hover state"
+        );
+
+        // Back in split mode the pill rests at its narrow width again
+        // instead of appearing stuck active.
+        let show_editor = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(show_editor, Modifiers::none());
+        settle_slide(cx);
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-grab-pill").unwrap().size,
+            gpui::size(px(44.), px(3.)),
+            "pill resets to resting width after collapse/expand round trip"
+        );
+        let _ = library;
+    }
+
+    #[gpui::test]
+    fn empty_state_adapts_to_available_height_without_overlapping_composer(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+
+        let set_chat_height = |cx: &mut gpui::VisualTestContext, height: f32| {
+            cx.update(|_window, app| {
+                library.update(app, |view, cx| {
+                    view.workspace_layout.resize(
+                        refract_native::workspace_layout::Divider::Chat,
+                        height,
+                        900.,
+                    );
+                    cx.notify();
+                });
+            });
+            cx.refresh().unwrap();
+            cx.refresh().unwrap();
+        };
+
+        // Tall: badge, heading, and description, clear of the composer.
+        set_chat_height(cx, 340.);
+        assert!(cx.debug_bounds("empty-badge").is_some(), "tall badge");
+        assert!(
+            cx.debug_bounds("empty-description").is_some(),
+            "tall description"
+        );
+        let heading = cx.debug_bounds("empty-heading").unwrap();
+        let composer = cx.debug_bounds("chat-composer").unwrap();
+        assert!(
+            heading.bottom() < composer.top(),
+            "tall heading above composer"
+        );
+        assert!(
+            cx.debug_bounds("empty-state").unwrap().bottom() <= composer.top(),
+            "empty state never overlaps the composer"
+        );
+
+        // Compact: heading only.
+        set_chat_height(cx, 270.);
+        assert!(
+            cx.debug_bounds("empty-badge").is_none(),
+            "compact hides badge"
+        );
+        assert!(
+            cx.debug_bounds("empty-description").is_none(),
+            "compact hides description"
+        );
+        let heading = cx.debug_bounds("empty-heading").unwrap();
+        assert!(
+            heading.bottom() < composer.top(),
+            "compact heading above composer"
+        );
+
+        // Ultra-compact: a single subtle heading line.
+        set_chat_height(cx, 220.);
+        assert!(
+            cx.debug_bounds("empty-badge").is_none(),
+            "ultra hides badge"
+        );
+        assert!(
+            cx.debug_bounds("empty-description").is_none(),
+            "ultra hides description"
+        );
+        let heading = cx.debug_bounds("empty-heading").unwrap();
+        let composer = cx.debug_bounds("chat-composer").unwrap();
+        assert!(
+            heading.bottom() <= composer.top(),
+            "ultra heading above composer"
+        );
+    }
+
+    #[gpui::test]
+    fn expanded_mode_uses_centered_reading_column_and_right_aligned_bubbles(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+
+        // Widen the agent column (it keeps the editor width beside the
+        // preview) so the 600px reading column has room to center.
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                view.workspace_layout.resize(
+                    refract_native::workspace_layout::Divider::Editor,
+                    900.,
+                    1440.,
+                );
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+
+        let expand = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(expand, Modifiers::none());
+        settle_slide(cx);
+        assert_eq!(
+            cx.debug_bounds("conversation").unwrap().size.width,
+            px(900.),
+            "expanded column width"
+        );
+
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.show_history(Conversation {
+                        messages: vec![
+                            Message::User {
+                                text: "Review the introduction please.".into(),
+                                attachments: None,
+                            },
+                            Message::Assistant {
+                                text: "The introduction is clear and well scoped.".into(),
+                            },
+                        ],
+                        ..Default::default()
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        // Both rows sit in the centered 600px reading column.
+        for (index, selector) in ["chat-message-0", "chat-message-1"].iter().enumerate() {
+            let row = cx.debug_bounds(selector).unwrap();
+            assert_eq!(row.size.width, px(600.), "reading column row {index}");
+        }
+        // The user bubble hugs the right edge of the column and never
+        // exceeds 82% of its width.
+        let row = cx.debug_bounds("chat-message-0").unwrap();
+        let bubble = cx.debug_bounds("chat-user-bubble").unwrap();
+        assert_eq!(bubble.right(), row.right(), "bubble hugs the right edge");
+        assert!(
+            bubble.size.width <= (row.size.width * 0.82) + px(1.),
+            "bubble within 82%: {bubble:?} in {row:?}"
+        );
+        assert!(bubble.size.width < row.size.width);
+        // The model picker trigger is wired exactly as before.
+        assert!(cx.debug_bounds("model-picker-trigger").is_some());
     }
 }

@@ -42,8 +42,12 @@ impl Container {
         match self {
             Self::Quote(parts) => column
                 .debug_selector(|| "assistant-math-quote".into())
-                .px(px(40.))
-                .gap(px(9.75))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(layout.palette.sheet_rim))
+                .bg(rgb(layout.palette.canvas))
+                .p(px(12.))
+                .gap(px(10.))
                 .children(layout.elements(parts, &id, list_depth, window, cx))
                 .into_any_element(),
             Self::List {
