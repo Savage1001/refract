@@ -165,7 +165,7 @@ fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, P
                 .take()
                 .ok_or_else(|| io::Error::other("Missing OpenCode output"))?;
             let output = thread::Builder::new()
-                .spawn_scoped(scope, move || read_tail(stdout, HELP_LIMIT))?;
+                .spawn_scoped(scope, move || read_bounded_tail(stdout, HELP_LIMIT))?;
             let status = process.wait_bounded(HELP_TIMEOUT, cancel)?;
             let output = output
                 .join()
@@ -315,7 +315,7 @@ fn execute_turn(
             .spawn_scoped(scope, move || read_events(stdout, messages))
             .map_err(|_| ProviderError::other("Could not start the OpenCode output reader"))?;
         let diagnostics = thread::Builder::new()
-            .spawn_scoped(scope, move || read_tail(stderr, STDERR_LIMIT))
+            .spawn_scoped(scope, move || read_bounded_tail(stderr, STDERR_LIMIT))
             .map_err(|_| ProviderError::other("Could not start the OpenCode error reader"))?;
         let turn_result = await_turn(&mut process, incoming, cancel, turn, update);
         if turn_result.is_err() {
@@ -565,10 +565,6 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), ProviderError> {
     }
 }
 
-fn read_tail(input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    read_bounded_tail(input, limit)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,12 +734,5 @@ mod tests {
         assert!(!diagnostics.contains("fixture-token"));
         assert!(!diagnostics.contains("abc123"));
         assert!(!error.message().contains("provider exploded"));
-    }
-
-    #[test]
-    fn drains_without_retaining_unbounded_diagnostics() {
-        let mut input = io::Cursor::new(b"many diagnostic bytes before the final line");
-        assert_eq!(read_tail(&mut input, 10).unwrap().as_slice(), b"final line");
-        assert_eq!(input.position(), input.get_ref().len() as u64);
     }
 }
