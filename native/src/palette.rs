@@ -4,7 +4,10 @@ use gpui_component::{
     scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode},
 };
 use refract_native::theme_preference::ThemePreference;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// How long a light ↔ dark cross-fade runs when the resolved theme changes.
 pub(super) const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(200);
@@ -40,6 +43,8 @@ pub(super) struct Palette {
     pub(super) warning_surface: u32,
     pub(super) success: u32,
     pub(super) success_surface: u32,
+    /// Settings card fill (themed surface behind section rows).
+    pub(super) card: u32,
     /// Recessed well behind the theme segmented control.
     pub(super) theme_track: u32,
     /// Sliding thumb fill in the theme segmented control.
@@ -103,6 +108,7 @@ impl Palette {
             warning_surface: 0x312108,
             success: 0x86dda7,
             success_surface: 0x163222,
+            card: 0x0a0a0a,
             theme_track: 0x050505,
             theme_thumb: 0x1e1e1e,
             theme_thumb_border: 0x333333,
@@ -134,6 +140,7 @@ impl Palette {
             warning_surface: 0xfcf4e8,
             success: 0x17683c,
             success_surface: 0xe4f4ea,
+            card: 0xfafafa,
             theme_track: 0xededf0,
             theme_thumb: 0xffffff,
             theme_thumb_border: 0xd4d4d8,
@@ -210,6 +217,7 @@ impl Palette {
             warning_surface: mix(from.warning_surface, to.warning_surface, t),
             success: mix(from.success, to.success, t),
             success_surface: mix(from.success_surface, to.success_surface, t),
+            card: mix(from.card, to.card, t),
             theme_track: mix(from.theme_track, to.theme_track, t),
             theme_thumb: mix(from.theme_thumb, to.theme_thumb, t),
             theme_thumb_border: mix(from.theme_thumb_border, to.theme_thumb_border, t),
@@ -222,10 +230,6 @@ impl Palette {
 /// interpolation — so reversing direction mid-fade stays continuous.
 #[derive(Clone, Copy)]
 pub(super) struct ThemeTransition {
-    /// The mode the fade is leaving; retained alongside `from_palette`
-    /// (which captures mid-flight interpolations) for inspection.
-    #[allow(dead_code)]
-    pub(super) from: ThemeMode,
     pub(super) from_palette: Palette,
     pub(super) to: ThemeMode,
     pub(super) started_at: Instant,
@@ -252,6 +256,9 @@ impl ThemeTransition {
 pub(super) struct ThemeState {
     preference: ThemePreference,
     transition: Option<ThemeTransition>,
+    /// The last interpolated palette written into the gpui_component
+    /// theme colors, to avoid rewriting identical values every frame.
+    applied_palette: Option<Palette>,
 }
 
 impl gpui::Global for ThemeState {}
@@ -271,6 +278,7 @@ pub(super) fn init_theme_state(cx: &mut App) {
         cx.set_global(ThemeState {
             preference: ThemePreference::System,
             transition: None,
+            applied_palette: None,
         });
     }
 }
@@ -326,23 +334,63 @@ pub(super) fn set_theme_preference(
     init_theme_state(cx);
     let target = resolved_theme_mode(preference, system_mode);
     let from_palette = Palette::for_theme(cx);
-    let from_mode = Theme::global(cx).mode;
     Theme::change(target, window, cx);
     let target_palette = Palette::for_mode(target);
     let transition = if cx.reduce_motion() || from_palette == target_palette {
         None
     } else {
         Some(ThemeTransition {
-            from: from_mode,
             from_palette,
             to: target,
             started_at: cx.background_executor().now(),
             duration: THEME_TRANSITION_DURATION,
         })
     };
-    let state = cx.global_mut::<ThemeState>();
-    state.preference = preference;
-    state.transition = transition;
+    let animating = transition.is_some();
+    {
+        let state = cx.global_mut::<ThemeState>();
+        state.preference = preference;
+        state.transition = transition;
+    }
+    if animating {
+        // Start the gpui_component colors from the palette on screen so
+        // the first painted frame after the switch is the fade origin,
+        // not the target theme.
+        apply_interpolated_theme_colors(cx, from_palette);
+    }
+}
+
+/// Cross-fade the `gpui_component` theme colors (and the editor
+/// background) to match an interpolated [`Palette`], so Select
+/// dropdowns, buttons, and the editor fade in lockstep with
+/// Palette-painted surfaces instead of snapping when the mode flips.
+/// The exact target theme is restored by `Theme::change` on settling.
+///
+/// Writes go through `Theme::global_mut` without a window refresh:
+/// this runs at the start of a render pass, which paints the new
+/// colors in the same frame. (`Theme::update` would refresh every
+/// window, re-dirtying the window mid-render and spinning frames
+/// until the fade elapses.) Token-based components keep the target
+/// tokens until settling restores them exactly via `Theme::change`.
+fn apply_interpolated_theme_colors(cx: &mut App, palette: Palette) {
+    if theme_state(cx).and_then(|state| state.applied_palette) == Some(palette) {
+        return;
+    }
+    {
+        let theme = Theme::global_mut(cx);
+        theme.colors.background = rgb(palette.surface).into();
+        theme.colors.foreground = rgb(palette.text).into();
+        theme.colors.border = rgb(palette.border).into();
+        theme.colors.input = rgb(palette.input_border).into();
+        theme.colors.muted_foreground = rgb(palette.muted).into();
+        theme.colors.popover = rgb(palette.surface).into();
+        theme.colors.popover_foreground = rgb(palette.text).into();
+        theme.colors.ring = rgb(palette.accent).into();
+        Arc::make_mut(&mut theme.highlight_theme)
+            .style
+            .editor_background = Some(rgb(palette.canvas).into());
+    }
+    cx.global_mut::<ThemeState>().applied_palette = Some(palette);
 }
 
 /// Follow a system appearance change: re-applies the theme only when the
@@ -372,37 +420,73 @@ pub(super) fn apply_theme_preference(window: Option<&mut Window>, cx: &mut App) 
         .unwrap_or_else(|| ThemeMode::from(cx.window_appearance()));
     let target = resolved_theme_mode(preference, system_mode);
     Theme::change(target, window, cx);
-    cx.global_mut::<ThemeState>().transition = None;
+    let state = cx.global_mut::<ThemeState>();
+    state.transition = None;
+    state.applied_palette = None;
 }
 
-/// Whether a cross-fade is still in flight at this instant.
+/// Whether a cross-fade is still in flight at this instant. Test-only:
+/// production callers observe [`ThemeTransitionTick`] instead.
+#[cfg(all(test, feature = "ui-tests"))]
 pub(super) fn theme_transition_active(cx: &App) -> bool {
     theme_transition(cx)
         .is_some_and(|transition| transition.is_active_at(cx.background_executor().now()))
 }
 
-/// Drive the cross-fade from a render pass: while a transition is in
-/// flight (and motion is allowed) schedule the next animation frame;
-/// once the duration has elapsed, drop the transition so the exact
-/// target palette applies and no further frames are requested. Returns
-/// whether a frame was requested. Callers that also refresh editor state
-/// can compare [`theme_transition_active`] before and after the tick.
-pub(super) fn theme_transition_tick(window: &Window, cx: &mut App) -> bool {
+/// The outcome of one [`theme_transition_tick`]: whether a frame was
+/// requested to keep the fade going, and whether this tick is the exact
+/// frame on which an elapsed transition settled (reported once).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ThemeTransitionTick {
+    pub(super) animating: bool,
+    pub(super) settled: bool,
+}
+
+/// Drive the cross-fade from a render pass, before sampling palettes:
+/// while a transition is in flight (and motion is allowed) interpolate
+/// the `gpui_component` theme colors to the current palette and
+/// schedule the next animation frame; once the duration has elapsed,
+/// drop the transition, restore the exact target theme, and report
+/// `settled` so callers can refresh theme-dependent state (editor
+/// focus tint) for the settled theme.
+pub(super) fn theme_transition_tick(window: &Window, cx: &mut App) -> ThemeTransitionTick {
+    let tick = advance_theme_transition(cx, window.is_visible());
+    if tick.animating {
+        window.request_animation_frame();
+    }
+    tick
+}
+
+/// Advance the cross-fade state machine without touching the window:
+/// interpolates theme colors while active, and on the exact frame the
+/// duration elapses (or motion is reduced / the window hidden) drops
+/// the transition and restores the exact target theme, reporting
+/// `settled` once. Split from [`theme_transition_tick`] so tests can
+/// drive it outside a render pass (`request_animation_frame` asserts
+/// paint/prepaint phase).
+pub(super) fn advance_theme_transition(cx: &mut App, window_visible: bool) -> ThemeTransitionTick {
     init_theme_state(cx);
     let Some(transition) = theme_transition(cx) else {
-        return false;
+        return ThemeTransitionTick::default();
     };
     let now = cx.background_executor().now();
-    if !transition.is_active_at(now) {
-        cx.global_mut::<ThemeState>().transition = None;
-        return false;
+    if !transition.is_active_at(now) || cx.reduce_motion() || !window_visible {
+        {
+            let state = cx.global_mut::<ThemeState>();
+            state.transition = None;
+            state.applied_palette = None;
+        }
+        Theme::change(transition.to, None, cx);
+        return ThemeTransitionTick {
+            animating: false,
+            settled: true,
+        };
     }
-    if cx.reduce_motion() || !window.is_visible() {
-        cx.global_mut::<ThemeState>().transition = None;
-        return false;
+    apply_interpolated_theme_colors(cx, Palette::for_theme(cx));
+    ThemeTransitionTick {
+        animating: true,
+        settled: false,
     }
-    window.request_animation_frame();
-    true
 }
 
 #[cfg(test)]

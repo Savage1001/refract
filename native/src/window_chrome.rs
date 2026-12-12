@@ -1,8 +1,9 @@
+use crate::Palette;
 use gpui::{
     App, Bounds, ContentMask, Hsla, IntoElement, MouseButton, Pixels, TitlebarOptions, Window,
     WindowControlArea, canvas, div, fill, point, prelude::*, px, rgb, size, transparent_black,
 };
-use gpui_component::{Theme, tooltip::Tooltip};
+use gpui_component::tooltip::Tooltip;
 #[cfg(not(test))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use refract_native::workspace_layout::WORKSPACE_HEADER_HEIGHT;
@@ -118,9 +119,11 @@ pub(super) fn overlay(window: &Window, cx: &App, library: bool) -> Option<impl I
     }
     // Follow the resolved app theme, not the OS appearance, so the caption
     // symbols stay legible when the user overrides the system appearance.
-    let dark = Theme::global(cx).mode.is_dark();
-    let symbol = rgb(if dark { 0xf1f3f7 } else { 0x27272a }).into();
-    let highlight = rgb(if dark { 0xffffff } else { 0x000000 }).into();
+    // The palette text color interpolates during a theme cross-fade, so
+    // the symbols fade with the rest of the chrome instead of snapping.
+    let palette = Palette::for_theme(cx);
+    let symbol = rgb(palette.text).into();
+    let highlight = rgb(palette.text).into();
     let toggle = if window.is_maximized() {
         CaptionButton::Restore
     } else {

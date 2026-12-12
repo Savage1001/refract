@@ -1157,8 +1157,17 @@ impl Render for ProjectTabs {
         self.clamp_search_selection(cx);
         let search_overlay = project_tab_search_overlay(self, window, cx);
         // Keep an in-flight theme cross-fade animating even while a
-        // project tab (not the home library) is on screen.
-        crate::palette::theme_transition_tick(window, cx);
+        // project tab (not the home library) is on screen; settling here
+        // restores the editor focus tint for the settled theme.
+        let tick = crate::palette::theme_transition_tick(window, cx);
+        if tick.settled {
+            let home = self.home.clone();
+            let editor_focused = home
+                .read(cx)
+                .active_editor()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+            crate::source_theme::set_editor_focus(editor_focused, cx);
+        }
         let strip = project_tab_strip(self, window, Palette::for_theme(cx), cx);
         let body = div()
             .relative()

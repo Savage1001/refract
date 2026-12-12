@@ -2469,17 +2469,22 @@ impl Render for Library {
                 self.show_toast(message, true, window, cx);
             }
         }
-        let palette = Palette::for_theme(cx);
-        // Drive any in-flight theme cross-fade; settling re-applies the
-        // editor focus tint for the settled theme.
-        let theme_was_transitioning = palette::theme_transition_active(cx);
-        palette::theme_transition_tick(window, cx);
-        if theme_was_transitioning && !palette::theme_transition_active(cx) {
+        // Drive any in-flight theme cross-fade before sampling the
+        // palette; settling restores the exact theme and re-applies the
+        // editor focus tint for it.
+        let tick = palette::theme_transition_tick(window, cx);
+        if tick.settled {
             let editor_focused = self
                 .active_editor()
                 .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
             source_theme::set_editor_focus(editor_focused, cx);
         }
+        if let Some(slide) = self.settings.theme_thumb_slide
+            && !slide.is_active_at(cx.background_executor().now(), cx.reduce_motion())
+        {
+            self.settings.theme_thumb_slide = None;
+        }
+        let palette = Palette::for_theme(cx);
         // Pure projection: expired landing/reorder motions are cleared by
         // expiry timers scheduled when they start (see
         // `schedule_landing_expiry`), thumbnails refresh on tree-change

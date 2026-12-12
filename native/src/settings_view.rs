@@ -6,9 +6,9 @@ use crate::account_settings_view::{AccountControls, AccountProfile, AccountSecti
 use crate::conversation_view::models::provider_logo;
 use crate::keybinds_catalog::{catalog as keybind_catalog, filter_catalog};
 use gpui::{
-    Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
-    SharedString, Size, Subscription, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
-    point, prelude::*, px, rgb, svg,
+    BoxShadow, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels,
+    ScrollHandle, SharedString, Size, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
+    actions, div, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Disableable, Sizable, Theme, WindowExt,
@@ -168,7 +168,7 @@ pub(super) struct SettingsView {
     _startup_subscription: Subscription,
     theme_preference: ThemePreference,
     theme_focuses: [FocusHandle; 3],
-    theme_thumb_slide: Option<ThemeThumbSlide>,
+    pub(super) theme_thumb_slide: Option<ThemeThumbSlide>,
     theme_hovered: Option<ThemePreference>,
     open_focus: FocusHandle,
     close_focus: FocusHandle,
@@ -231,8 +231,10 @@ struct SettingsDialog {
 /// A sliding-thumb movement between two theme segments, sampled during
 /// render the same way `workspace_motion` samples its slides.
 #[derive(Clone, Copy)]
-struct ThemeThumbSlide {
-    from: usize,
+pub(super) struct ThemeThumbSlide {
+    /// Fractional segment index the slide starts from: the previous
+    /// segment, or the interpolated position when reversing mid-slide.
+    from: f32,
     to: usize,
     started_at: Instant,
 }
@@ -251,10 +253,10 @@ impl ThemeThumbSlide {
         let progress = crate::palette::ease_out_cubic(
             elapsed.as_secs_f32() / crate::palette::THEME_TRANSITION_DURATION.as_secs_f32(),
         );
-        self.from as f32 + (self.to as f32 - self.from as f32) * progress
+        self.from + (self.to as f32 - self.from) * progress
     }
 
-    fn is_active_at(self, now: Instant, reduce_motion: bool) -> bool {
+    pub(super) fn is_active_at(self, now: Instant, reduce_motion: bool) -> bool {
         !reduce_motion
             && now.saturating_duration_since(self.started_at)
                 < crate::palette::THEME_TRANSITION_DURATION
@@ -395,7 +397,7 @@ impl SettingsScroll {
             .debug_selector(|| "settings-dialog".into())
             .flex()
             .flex_col()
-            .child(settings.header(library.clone(), palette, app))
+            .child(settings.header(library.clone(), palette))
             .when(keybinds_pinned, |column| {
                 column.child(
                     div()
@@ -531,7 +533,7 @@ impl SettingsView {
         } else {
             DISABLED
         };
-        Self {
+        let mut settings = Self {
             profile,
             title_controls: None,
             account,
@@ -583,6 +585,19 @@ impl SettingsView {
             work: None,
             save: None,
             dialog_is_open: false,
+        };
+        settings.sync_theme_tab_stop();
+        settings
+    }
+
+    /// Keep exactly the selected theme segment's focus handle in the
+    /// tab order (a single roving tab stop for the segmented control).
+    /// `FocusHandle::tab_stop` updates the shared focus-map entry, so
+    /// this must run whenever the preference is synced or changed.
+    fn sync_theme_tab_stop(&mut self) {
+        let selected = self.theme_preference.index();
+        for (index, focus) in self.theme_focuses.iter().enumerate() {
+            let _ = focus.clone().tab_stop(index == selected);
         }
     }
 
@@ -657,17 +672,8 @@ impl SettingsView {
 }
 
 impl SettingsDialog {
-    fn tab_switcher(
-        &self,
-        library: WeakEntity<Library>,
-        palette: Palette,
-        app: &gpui::App,
-    ) -> impl IntoElement {
-        let container_bg = if Theme::global(app).mode.is_dark() {
-            palette.canvas
-        } else {
-            palette.sidebar
-        };
+    fn tab_switcher(&self, library: WeakEntity<Library>, palette: Palette) -> impl IntoElement {
+        let container_bg = palette.card;
         let key_library = library.clone();
         let action_library = library.clone();
         let general_focus = self.general_focus.clone();
@@ -815,12 +821,7 @@ impl SettingsDialog {
             })
     }
 
-    fn header(
-        &self,
-        library: WeakEntity<Library>,
-        palette: Palette,
-        app: &gpui::App,
-    ) -> impl IntoElement {
+    fn header(&self, library: WeakEntity<Library>, palette: Palette) -> impl IntoElement {
         let switcher_library = library.clone();
         let close = move |window: &mut Window, app: &mut gpui::App| {
             let _ = library.update(app, |library, cx| {
@@ -847,7 +848,7 @@ impl SettingsDialog {
                     .flex_1()
                     .flex()
                     .justify_center()
-                    .child(self.tab_switcher(switcher_library, palette, app)),
+                    .child(self.tab_switcher(switcher_library, palette)),
             )
             .child(
                 div()
@@ -889,11 +890,7 @@ impl SettingsDialog {
         reveal: Option<ScrollEdge>,
         scroll: &ScrollHandle,
     ) -> impl IntoElement {
-        let card_color = if Theme::global(app).mode.is_dark() {
-            palette.canvas
-        } else {
-            palette.sidebar
-        };
+        let card_color = palette.card;
         let card = || {
             div()
                 .rounded(px(10.))
@@ -1014,11 +1011,7 @@ impl SettingsDialog {
         app: &gpui::App,
     ) -> impl IntoElement {
         let dark = Theme::global(app).mode.is_dark();
-        let card_color = if dark {
-            palette.canvas
-        } else {
-            palette.sidebar
-        };
+        let card_color = palette.card;
         let chip_fill: u32 = if dark { 0x18181b } else { 0xf4f4f5 };
         let query = self.keybinds_query.read(app).value().to_string();
         let sections = filter_catalog(&keybind_catalog(cfg!(target_os = "macos")), &query);
@@ -1354,7 +1347,9 @@ impl SettingsDialog {
                     .role(gpui::Role::RadioButton)
                     .aria_label(segment.label())
                     .aria_toggled(selected.into())
-                    .tab_stop(selected)
+                    // The selected segment's handle is the roving tab
+                    // stop (maintained on SettingsView); the element-level
+                    // tab_stop would be overridden by the handle's flag.
                     .track_focus(&focus)
                     .flex_none()
                     .w(THEME_SEGMENT_WIDTH)
@@ -1377,7 +1372,17 @@ impl SettingsDialog {
                     )
                     .on_hover(move |hovered, _, app| {
                         let _ = hover_library.update(app, |library, cx| {
-                            let next = hovered.then_some(segment);
+                            // Adjacent segments: a leave from the previous
+                            // segment can arrive after the next segment's
+                            // enter, so only clear when leaving the segment
+                            // that is actually marked hovered.
+                            let next = if *hovered {
+                                Some(segment)
+                            } else if library.settings.theme_hovered == Some(segment) {
+                                None
+                            } else {
+                                library.settings.theme_hovered
+                            };
                             if library.settings.theme_hovered != next {
                                 library.settings.theme_hovered = next;
                                 cx.notify();
@@ -1414,6 +1419,10 @@ impl SettingsDialog {
                     })
             })
             .collect();
+        // The thumb's drop shadow fades in with the light palette
+        // (thumb fill 0xffffff) instead of snapping with the theme mode;
+        // in dark mode the alpha is small enough to disappear.
+        let thumb_shadow_alpha = ((palette.theme_thumb >> 16) & 0xff) as f32 / 255. * 0.22;
         let thumb = div()
             .debug_selector(|| "settings-theme-thumb".into())
             .absolute()
@@ -1434,9 +1443,13 @@ impl SettingsDialog {
             .bg(rgb(palette.theme_thumb))
             .border_1()
             .border_color(rgb(palette.theme_thumb_border))
-            .when(!Theme::global(app).mode.is_dark(), |thumb| {
-                thumb.shadow_sm()
-            });
+            .shadow(vec![BoxShadow {
+                color: gpui::Hsla::from(rgb(0x000000)).opacity(thumb_shadow_alpha),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(2.),
+                spread_radius: px(0.),
+                inset: false,
+            }]);
         settings_row().child(
             settings_line()
                 .child(settings_details("Theme", subtitle, None, None, palette))
@@ -2203,6 +2216,7 @@ impl Library {
         self.settings.theme_preference = crate::palette::theme_preference(cx);
         self.settings.theme_thumb_slide = None;
         self.settings.theme_hovered = None;
+        self.settings.sync_theme_tab_stop();
         self.refresh_account_settings(window, cx);
         self.refresh_antigravity_connection(window, cx);
         self.settings.opencode_installed = discover_opencode_cli().is_ok();
@@ -2316,6 +2330,8 @@ impl Library {
 
     pub(super) fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.dialog_is_open = false;
+        self.settings.theme_hovered = None;
+        self.settings.theme_thumb_slide = None;
         self.settings.active_tab = SettingsTab::General;
         self.settings.keybinds_escape_keys = None;
         self.settings.scroll_handle = None;
@@ -2380,13 +2396,21 @@ impl Library {
         }
         let previous = self.settings.theme_preference;
         self.settings.theme_preference = preference;
+        self.settings.sync_theme_tab_stop();
+        let now = cx.background_executor().now();
         self.settings.theme_thumb_slide = if cx.reduce_motion() {
             None
         } else {
+            // Reverse mid-slide from the thumb's current interpolated
+            // position rather than the previous segment endpoint.
+            let from = self
+                .settings
+                .theme_thumb_slide
+                .map_or(previous.index() as f32, |slide| slide.offset_at(now, false));
             Some(ThemeThumbSlide {
-                from: previous.index(),
+                from,
                 to: preference.index(),
-                started_at: cx.background_executor().now(),
+                started_at: now,
             })
         };
         let system_mode = gpui_component::ThemeMode::from(window.appearance());
@@ -3965,6 +3989,292 @@ mod tests {
         );
         cx.update(|window, app| {
             assert!(library.read(app).settings.check_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn settings_theme_hover_moves_between_adjacent_segments(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        let hovered = |cx: &mut VisualTestContext| {
+            cx.refresh().unwrap();
+            cx.update(|_, app| library.read(app).settings.theme_hovered)
+        };
+        let light = cx.debug_bounds("settings-theme-light").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(light.center(), app));
+        assert_eq!(hovered(cx), Some(ThemePreference::Light));
+
+        // Moving straight from Light to Dark: Light's leave must not wipe
+        // Dark's enter.
+        let dark = cx.debug_bounds("settings-theme-dark").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(dark.center(), app));
+        assert_eq!(hovered(cx), Some(ThemePreference::Dark));
+
+        let system = cx.debug_bounds("settings-theme-system").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(system.center(), app));
+        assert_eq!(hovered(cx), Some(ThemePreference::System));
+
+        // Leaving the control entirely clears the hover mark.
+        let card = cx.debug_bounds("settings-appearance").unwrap();
+        let away = gpui::point(card.left() + px(8.), card.top() + px(8.));
+        cx.update(|window, app| window.simulate_mouse_move(away, app));
+        assert_eq!(hovered(cx), None);
+    }
+
+    #[gpui::test]
+    fn settings_theme_thumb_reversal_starts_from_current_offset(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(false);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        // Follow system (index 2) is selected; slide toward Light (0),
+        // then reverse toward Dark (1) half-way through the 200ms slide.
+        // Ease-out cubic at t=0.5 is 0.875, so the thumb sits at
+        // 2 - 2 * 0.875 = 0.25 when the reversal is captured.
+        let light = cx.debug_bounds("settings-theme-light").unwrap();
+        cx.simulate_click(light.center(), Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        let dark = cx.debug_bounds("settings-theme-dark").unwrap();
+        cx.simulate_click(dark.center(), Modifiers::none());
+        cx.update(|_, app| {
+            let slide = library
+                .read(app)
+                .settings
+                .theme_thumb_slide
+                .expect("reversal starts a new slide");
+            assert!(
+                (slide.from - 0.25).abs() < 0.06,
+                "slide starts at {}, expected near 0.25",
+                slide.from
+            );
+            assert_eq!(slide.to, ThemePreference::Dark.index());
+        });
+
+        // Once settled, the slide is cleared and the thumb rests on Dark.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert!(library.read(app).settings.theme_thumb_slide.is_none());
+        });
+        assert_eq!(cx.debug_bounds("settings-theme-thumb").unwrap(), dark);
+    }
+
+    #[gpui::test]
+    fn settings_theme_tab_reaches_selected_segment_and_skips_unselected(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        let focused_segment = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                let settings = &library.read(app).settings;
+                THEME_PREFERENCES.iter().copied().find(|preference| {
+                    settings.theme_focuses[preference.index()].is_focused(window)
+                })
+            })
+        };
+        // Tab (never window.focus) until a theme segment takes focus;
+        // only the selected segment (Follow system here) may be visited.
+        let mut visited = Vec::new();
+        for _ in 0..48 {
+            cx.simulate_keystrokes("tab");
+            cx.refresh().unwrap();
+            if let Some(preference) = focused_segment(cx) {
+                visited.push(preference);
+                break;
+            }
+        }
+        assert_eq!(visited, vec![ThemePreference::System]);
+        // The next Tab leaves the segmented control again.
+        cx.simulate_keystrokes("tab");
+        cx.refresh().unwrap();
+        assert_eq!(focused_segment(cx), None);
+    }
+
+    #[gpui::test]
+    fn settings_theme_transition_tick_reports_settled_once(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        let dark = cx.debug_bounds("settings-theme-dark").unwrap();
+        cx.simulate_click(dark.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert!(!crate::palette::theme_transition_active(app));
+            assert_eq!(Theme::global(app).mode, gpui_component::ThemeMode::Dark);
+        });
+
+        // With motion enabled, switching to Light starts a cross-fade
+        // whose gpui_component colors begin at the dark palette.
+        cx.update(|_, app| app.set_reduce_motion(false));
+        let light = cx.debug_bounds("settings-theme-light").unwrap();
+        cx.simulate_click(light.center(), Modifiers::none());
+        let first = cx.update(|_, app| crate::palette::advance_theme_transition(app, true));
+        assert!(first.animating && !first.settled);
+        cx.update(|_, app| {
+            assert!(crate::palette::theme_transition_active(app));
+            assert_eq!(
+                Theme::global(app).background,
+                rgb(Palette::dark().surface).into()
+            );
+        });
+
+        // Past the duration, the next tick settles exactly once and
+        // restores the exact target theme.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        let settled = cx.update(|_, app| crate::palette::advance_theme_transition(app, true));
+        assert!(settled.settled && !settled.animating);
+        cx.update(|_, app| {
+            assert!(!crate::palette::theme_transition_active(app));
+            assert_eq!(
+                library.read(app).settings.theme_preference,
+                ThemePreference::Light
+            );
+            assert_eq!(Theme::global(app).mode, gpui_component::ThemeMode::Light);
+            assert_eq!(
+                Theme::global(app).background,
+                rgb(Palette::light().surface).into()
+            );
+            assert_eq!(Palette::for_theme(app), Palette::light());
+        });
+        let after = cx.update(|_, app| crate::palette::advance_theme_transition(app, true));
+        assert!(!after.settled && !after.animating);
+    }
+
+    #[gpui::test]
+    fn settings_theme_card_has_no_frame_zero_flash(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+
+        // Settle on Dark first (reduced motion: exact and instant).
+        cx.update(|window, app| {
+            crate::palette::set_theme_preference(
+                app,
+                Some(window),
+                ThemePreference::Dark,
+                gpui_component::ThemeMode::Light,
+            );
+        });
+        cx.update(|_, app| {
+            assert_eq!(Palette::for_theme(app).card, Palette::dark().card);
+        });
+
+        // Switching to Light with motion enabled starts at the dark card
+        // color on frame 0 (no flash to the light card), then lerps.
+        cx.update(|_, app| app.set_reduce_motion(false));
+        cx.update(|window, app| {
+            crate::palette::set_theme_preference(
+                app,
+                Some(window),
+                ThemePreference::Light,
+                gpui_component::ThemeMode::Dark,
+            );
+        });
+        cx.update(|_, app| {
+            assert!(crate::palette::theme_transition_active(app));
+            assert_eq!(
+                Palette::for_theme(app).card,
+                Palette::dark().card,
+                "frame 0 must start from the dark card color"
+            );
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.update(|_, app| {
+            let card = Palette::for_theme(app).card;
+            let channel = (card >> 16) & 0xff;
+            assert!(
+                channel > 0x0a && channel < 0xfa,
+                "card {card:#x} should be mid-fade"
+            );
         });
     }
 }
