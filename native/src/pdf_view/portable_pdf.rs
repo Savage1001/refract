@@ -28,13 +28,24 @@ pub(super) fn read_document_metadata(
     }
 }
 
-/// Viewport page renders abort when superseded while queued, so a busy
-/// worker never rasterizes a page the preview has moved past.
-pub(super) fn raster_retained_pdf(
+/// Preview render at a previously captured cache generation (see
+/// `portable::cache_generation`): the captured generation is passed
+/// all the way through `portable::render_retained_cancellable_at` into
+/// the worker's queued-job check, so a render superseded while it
+/// waited in the background pool is answered `Interrupted` instead of
+/// dispatching at the live generation and re-caching the old document
+/// (see `raster_retained_pdf_uncancellable` for the opposite policy).
+/// No check-then-recapture happens here: a forget landing after the
+/// capture is caught by the worker because the job still carries the
+/// captured generation.
+pub(super) fn raster_retained_pdf_at_generation(
     document: &RetainedPdf,
     request: PageRequest,
+    generation: u64,
 ) -> io::Result<RasterizedPage> {
-    build_frame(portable::render_retained_cancellable(document, request)?)
+    build_frame(portable::render_retained_cancellable_at(
+        document, request, generation,
+    )?)
 }
 
 /// Asset page renders must survive the preview superseding its document,

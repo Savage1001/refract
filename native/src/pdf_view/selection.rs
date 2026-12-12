@@ -91,11 +91,17 @@ impl PdfViewport {
         }
     }
 
-    /// Keep the extracted pages needed to highlight and copy a completed selection.
+    /// Keep the extracted pages needed to highlight and copy a completed
+    /// selection, a deferred reverse SyncTeX lookup, and the text
+    /// requests those still need. Suspension cancels the in-flight text
+    /// tasks, so a dropped request would never be retried on activation:
+    /// a selected page whose extraction had not landed would stay
+    /// missing from the retained selection, and a pending reverse lookup
+    /// would never fire. Pointer state (a pending drag, an in-progress
+    /// drag selection) is still abandoned outright.
     pub(super) fn suspend_selection(&mut self) {
         self.pending_drag = None;
-        self.pending_sync = None;
-        self.text_requests.clear();
+        let pending_sync_page = self.pending_sync.map(|pending| pending.index);
         if self
             .text_selection
             .is_some_and(|selected| selected.dragging)
@@ -106,9 +112,14 @@ impl PdfViewport {
             Some(selected) => {
                 self.text_pages
                     .retain(|&index, _| selected.contains_page(index));
+                self.text_requests.retain(|&index| {
+                    selected.contains_page(index) || Some(index) == pending_sync_page
+                });
             }
             None => {
                 self.text_pages.clear();
+                self.text_requests
+                    .retain(|&index| Some(index) == pending_sync_page);
                 self.invalidate_highlight_cache();
             }
         }
@@ -457,8 +468,13 @@ mod tests {
             assert!(view.text_pages.contains_key(&0));
             assert!(!view.text_pages.contains_key(&1));
             assert!(view.pending_drag.is_none());
-            assert!(view.pending_sync.is_none());
-            assert!(view.text_requests.is_empty());
+            // The deferred reverse SyncTeX lookup is a completed
+            // double-click, not pointer state: it survives suspension
+            // with its text request so activation can retry the
+            // extraction and fire the lookup.
+            assert!(view.pending_sync.is_some_and(|pending| pending.index == 1));
+            assert_eq!(view.text_requests.len(), 1);
+            assert!(view.text_requests.contains(&1));
             assert!(view.frames.is_empty());
             assert!(view.page_tasks.is_empty());
             assert!(view.text_tasks.is_empty());
@@ -474,14 +490,76 @@ mod tests {
             view.suspend(window);
             assert!(view.text_selection.is_none());
             assert!(view.text_pages.is_empty());
+            assert!(view.pending_sync.is_some_and(|pending| pending.index == 1));
 
             // `hide` (the preview pane hidden on the active tab) still
-            // clears a completed selection and its text.
+            // clears a completed selection, its text, and the deferred
+            // reverse lookup suspension kept.
             view.text_pages.insert(0, TextPage::default());
             view.text_selection = Some(completed);
             view.hide(window);
             assert!(view.text_selection.is_none());
             assert!(view.text_pages.is_empty());
+            assert!(view.pending_sync.is_none());
+            assert!(view.text_requests.is_empty());
         });
+    }
+
+    #[test]
+    fn suspend_keeps_requests_for_retained_selection_and_pending_sync() {
+        let mut view = PdfViewport {
+            text_selection: Some(TextSelection {
+                anchor: Caret { page: 0, offset: 0 },
+                end: Caret { page: 2, offset: 5 },
+                dragging: false,
+            }),
+            ..Default::default()
+        };
+
+        // A completed selection spanning pages 0..=2 whose later pages
+        // were requested but not yet extracted when the tab switched
+        // away. The in-flight extraction is cancelled by suspension, so
+        // only the retained requests let activation retry it; a request
+        // outside the selection served dropped drag state and goes.
+        view.text_pages.insert(0, TextPage::default());
+        view.text_pages.insert(3, TextPage::default());
+        view.text_requests.insert(1);
+        view.text_requests.insert(2);
+        view.text_requests.insert(3);
+
+        view.suspend_selection();
+
+        assert!(view.text_pages.contains_key(&0));
+        assert!(!view.text_pages.contains_key(&3));
+        assert!(view.text_requests.contains(&1));
+        assert!(view.text_requests.contains(&2));
+        assert!(!view.text_requests.contains(&3));
+        assert_eq!(view.text_requests.len(), 2);
+
+        // With no selection at all, a deferred reverse lookup still
+        // keeps its page's request (and nothing else) for activation.
+        view.text_selection = None;
+        view.text_pages.insert(1, TextPage::default());
+        view.text_requests.clear();
+        view.text_requests.insert(1);
+        view.text_requests.insert(3);
+        view.pending_sync = Some(PendingSync {
+            index: 3,
+            position: PdfPosition {
+                page: 4,
+                x: 0.,
+                y: 0.,
+            },
+            x: 0.,
+            y: 0.,
+        });
+
+        view.suspend_selection();
+
+        assert!(view.pending_sync.is_some_and(|pending| pending.index == 3));
+        assert!(view.text_pages.is_empty());
+        assert!(view.text_requests.contains(&3));
+        assert!(!view.text_requests.contains(&1));
+        assert_eq!(view.text_requests.len(), 1);
     }
 }

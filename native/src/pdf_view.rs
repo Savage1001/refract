@@ -123,6 +123,10 @@ pub(super) struct PdfViewport {
     document_task: Option<Task<()>>,
     #[cfg(windows)]
     links_task: Option<Task<()>>,
+    /// Bumped by every `load_links` call; a links load owns its task slot
+    /// and result only while it is still the latest load.
+    #[cfg(windows)]
+    links_load_id: u64,
     page_tasks: HashMap<u32, PdfPageTask>,
     text_tasks: HashMap<u32, PdfTextTask>,
     /// Pages opacity for the current workspace slide, set by the parent
@@ -423,6 +427,8 @@ impl PdfViewport {
         sequence: u64,
     ) {
         // WinRT can render independently of the Hayro annotation scan.
+        self.links_load_id = self.links_load_id.wrapping_add(1);
+        let load_id = self.links_load_id;
         let document_generation = self.committed_document_generation;
         let cache_generation = cache_generation();
         let background = cx.background_executor().spawn(async move {
@@ -431,15 +437,56 @@ impl PdfViewport {
         self.links_task = Some(cx.spawn_in(window, async move |preview, cx| {
             let links = background.await;
             let _ = preview.update_in(cx, |preview, _, cx| {
-                preview.links_task = None;
-                if preview.committed_document_generation == document_generation
-                    && preview.owner_project_sequence(cx) == sequence
-                {
+                // Only the latest load owns the slot: an older load that
+                // finishes after a newer commit must neither clear the
+                // newer task nor overwrite its links.
+                if preview.links_load_id == load_id {
+                    preview.links_task = None;
+                }
+                let current_sequence = preview.owner_project_sequence(cx);
+                if preview.links_load_is_current(
+                    load_id,
+                    document_generation,
+                    sequence,
+                    current_sequence,
+                ) {
                     preview.links = links;
                     cx.notify();
                 }
             });
         }));
+    }
+
+    #[cfg(windows)]
+    fn links_load_is_current(
+        &self,
+        load_id: u64,
+        committed_document_generation: u64,
+        sequence: u64,
+        current_sequence: u64,
+    ) -> bool {
+        self.links_load_id == load_id
+            && self.committed_document_generation == committed_document_generation
+            && sequence == current_sequence
+    }
+
+    /// Whether a page render dispatched at `(generation,
+    /// document_generation)` may still be accepted: the document revision
+    /// must not have been superseded (a new compile bumps
+    /// `document_generation` before its layout commits, and renders for
+    /// the pending revision must not land in the old layout's cache),
+    /// and the viewport must be showing settled pages.
+    fn page_completion_is_current(
+        &self,
+        generation: u64,
+        document_generation: u64,
+        visible: bool,
+        sidebar_moving: bool,
+    ) -> bool {
+        visible
+            && !sidebar_moving
+            && self.generation == generation
+            && self.document_generation == document_generation
     }
 
     fn spawn_work(
@@ -464,14 +511,18 @@ impl PdfViewport {
             match work {
                 PdfWork::ReadDocument(document) => {
                     #[cfg(windows)]
-                    let (sizes, links) = (read_page_sizes(&document), Vec::new());
+                    let (sizes, links) = (
+                        read_page_sizes_at_generation(&document, cache_generation),
+                        Vec::new(),
+                    );
                     #[cfg(not(windows))]
                     let (sizes, links) = read_document_metadata(&document, cache_generation);
                     PdfUpdate::Document(document, sizes, links)
                 }
-                PdfWork::RenderPage(document, request) => {
-                    PdfUpdate::Page(request, raster_retained_pdf(&document, request))
-                }
+                PdfWork::RenderPage(document, request) => PdfUpdate::Page(
+                    request,
+                    raster_retained_pdf_at_generation(&document, request, cache_generation),
+                ),
                 PdfWork::ExtractText(document, index) => PdfUpdate::TextPage(
                     index,
                     read_retained_text(&document, index, cache_generation).unwrap_or_default(),
@@ -505,6 +556,12 @@ impl PdfViewport {
                 }
                 let visible = preview.owner_visible(window, cx);
                 let sidebar_moving = preview.owner_sidebar_moving(cx);
+                let page_current = preview.page_completion_is_current(
+                    generation,
+                    document_generation,
+                    visible,
+                    sidebar_moving,
+                );
                 let mut inserted_text: Option<u32> = None;
                 if preview.owner_project_sequence(cx) == sequence {
                     match update {
@@ -525,9 +582,7 @@ impl PdfViewport {
                                 }
                             }
                         }
-                        PdfUpdate::Page(request, frame)
-                            if visible && !sidebar_moving && preview.generation == generation =>
-                        {
+                        PdfUpdate::Page(request, frame) if page_current => {
                             preview.accept_page(request, frame, window);
                         }
                         PdfUpdate::TextPage(index, text)
@@ -698,9 +753,13 @@ impl PdfViewport {
         self.page_edit = None;
         self.page_number_motion.set(None);
         self.suspend_selection();
-        // Page jobs can be retried on activation. The in-flight document load is retained.
+        // Page jobs can be retried on activation, including pages recorded
+        // as failed before the suspension (their bitmaps are gone, so the
+        // failure must not outlive them). The in-flight document load and
+        // links load are retained.
         self.page_tasks.clear();
         self.text_tasks.clear();
+        self.failed_pages.clear();
     }
 
     pub(super) fn release(&mut self, window: &mut Window) {
@@ -1526,15 +1585,16 @@ fn render_pdf_link(
 mod windows_pdf;
 #[cfg(windows)]
 use windows_pdf::{
-    cache_generation, forget_cached_documents, raster_retained_pdf,
-    raster_retained_pdf_uncancellable, read_cached_links, read_page_sizes, read_retained_text,
+    cache_generation, forget_cached_documents, raster_retained_pdf_at_generation,
+    raster_retained_pdf_uncancellable, read_cached_links, read_page_sizes_at_generation,
+    read_retained_text,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod portable_pdf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use portable_pdf::{
-    cache_generation, forget_cached_documents, raster_retained_pdf,
+    cache_generation, forget_cached_documents, raster_retained_pdf_at_generation,
     raster_retained_pdf_uncancellable, read_document_metadata, read_retained_text,
 };
 
@@ -1621,7 +1681,11 @@ pub(super) fn forget_cached_pdf() {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn raster_retained_pdf(_: &RetainedPdf, _: PageRequest) -> io::Result<RasterizedPage> {
+fn raster_retained_pdf_at_generation(
+    _: &RetainedPdf,
+    _: PageRequest,
+    _: u64,
+) -> io::Result<RasterizedPage> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Inline PDF rendering is unavailable on this platform.",
@@ -2318,5 +2382,73 @@ mod tests {
             &view.current_page_image().unwrap(),
             &first_image
         ));
+    }
+
+    #[test]
+    fn page_completion_requires_the_current_document_generation() {
+        let view = PdfViewport {
+            generation: 3,
+            document_generation: 5,
+            ..Default::default()
+        };
+        assert!(view.page_completion_is_current(3, 5, true, false));
+        // A render for the previous layout generation is stale.
+        assert!(!view.page_completion_is_current(2, 5, true, false));
+        // A render dispatched before a new compile superseded the
+        // document must not land in the old layout's cache, even at the
+        // same layout generation: the pending revision replaces it.
+        assert!(!view.page_completion_is_current(3, 4, true, false));
+        assert!(!view.page_completion_is_current(3, 5, false, false));
+        assert!(!view.page_completion_is_current(3, 5, true, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_load_is_current_only_for_the_latest_load() {
+        let view = PdfViewport {
+            links_load_id: 2,
+            committed_document_generation: 7,
+            ..Default::default()
+        };
+        assert!(view.links_load_is_current(2, 7, 4, 4));
+        // An older load finishing after a newer commit started is stale:
+        // it must neither clear the newer task nor overwrite its links.
+        assert!(!view.links_load_is_current(1, 7, 4, 4));
+        // The committed document moved on.
+        assert!(!view.links_load_is_current(2, 6, 4, 4));
+        // The project was reopened under a new sequence.
+        assert!(!view.links_load_is_current(2, 7, 4, 5));
+    }
+
+    #[gpui::test]
+    fn suspend_clears_failed_pages_so_activation_retries_them(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let mut view = PdfViewport {
+                viewport: size(px(320. + 2. * INSET), px(100.)),
+                ..PdfViewport::default()
+            };
+            let size = PageSize {
+                width: 320.,
+                height: 480.,
+            };
+            view.set_document(Ok(vec![size; 2]), window);
+            view.accept_page(
+                view.request(0, 1.),
+                Err(io::Error::other("render failed")),
+                window,
+            );
+            assert!(view.failed_pages.contains_key(&0));
+            assert_eq!(view.next_page_to_render(), Some(1));
+
+            // Suspension releases the bitmaps; a recorded failure must
+            // not outlive them, or the page would never render again
+            // after the tab is reactivated.
+            view.suspend(window);
+            assert!(view.failed_pages.is_empty());
+            assert_eq!(view.next_page_to_render(), Some(0));
+        });
     }
 }

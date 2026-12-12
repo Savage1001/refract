@@ -244,7 +244,24 @@ pub fn render_retained_cancellable(
     document: &RetainedPdf,
     request: PageRequest,
 ) -> io::Result<Page> {
-    dispatch_render(document, request, true)
+    render_retained_cancellable_at(document, request, current_generation())
+}
+
+/// [`render_retained_cancellable`] at a previously captured cache
+/// generation (see [`cache_generation`]), matching the other `_at`
+/// reads (`read_retained_document_at`, `read_retained_text_at`): the
+/// captured generation is carried all the way into the worker's
+/// queued-job check, so a render superseded while queued aborts with
+/// `Interrupted` rather than rasterizing a page the viewport has already
+/// moved past. It is never recaptured here, so a forget landing between
+/// the caller's capture and this dispatch cannot silently re-stamp the
+/// job with the new generation and re-cache the superseded document.
+pub fn render_retained_cancellable_at(
+    document: &RetainedPdf,
+    request: PageRequest,
+    generation: u64,
+) -> io::Result<Page> {
+    dispatch_render_at(document, request, true, generation)
 }
 
 /// The live cache generation. Callers that schedule background work
@@ -348,10 +365,19 @@ fn dispatch_render(
     request: PageRequest,
     abort_if_superseded: bool,
 ) -> io::Result<Page> {
+    dispatch_render_at(document, request, abort_if_superseded, current_generation())
+}
+
+fn dispatch_render_at(
+    document: &RetainedPdf,
+    request: PageRequest,
+    abort_if_superseded: bool,
+    generation: u64,
+) -> io::Result<Page> {
     let (reply, result) = mpsc::channel();
     dispatch(Job::Render {
         document: clone_retained(document),
-        generation: current_generation(),
+        generation,
         request,
         abort_if_superseded,
         reply,
@@ -1135,6 +1161,44 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(error.to_string(), "superseded");
         assert_eq!(parse_count(&stale), parses_before);
+    }
+
+    #[test]
+    fn cancellable_render_at_captured_generation_aborts_after_forget() {
+        let _guard = pool_test_lock();
+        forget_cached_documents();
+        let stale_generation = cache_generation();
+        forget_cached_documents();
+
+        // Unparseable on purpose: the stale call must abort in the
+        // worker before any parse, which also proves the captured
+        // generation reached dispatch instead of being recaptured at
+        // the live generation (that would fail on the bytes instead).
+        // `Page` has no `Debug`/`PartialEq`, so compare via `err()`.
+        let bogus = RetainedPdf::Bytes(Arc::new(b"not a pdf captured generation probe".to_vec()));
+        let parses_before = parse_count(&bogus);
+        let result =
+            render_retained_cancellable_at(&bogus, PageRequest::project_file(0), stale_generation);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert_eq!(parse_count(&bogus), parses_before);
+
+        // At the live generation both `_at` and the two-argument
+        // wrapper attempt the render and fail only on the bytes, not
+        // on staleness.
+        let result =
+            render_retained_cancellable_at(&bogus, PageRequest::project_file(0), cache_generation());
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        let result = render_retained_cancellable(&bogus, PageRequest::project_file(0));
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
     }
 
     #[test]
