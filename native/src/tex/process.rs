@@ -1,6 +1,6 @@
+use crate::process_output::CapturedOutput;
 use std::{
-    collections::VecDeque,
-    io::{self, Read},
+    io,
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -34,7 +34,7 @@ pub(crate) fn run_process_with_timeout(
     }
     // Only a missing executable is flattened to the install hint; a timeout
     // keeps its TimedOut kind and message so a hung step is not misreported.
-    let (code, mut output) = capture_process(
+    let (code, output) = capture_process(
         command,
         cancel,
         Some(timeout),
@@ -51,7 +51,7 @@ pub(crate) fn run_process_with_timeout(
             error
         }
     })?;
-    let mut log = String::from_utf8_lossy(output.bytes.make_contiguous()).into_owned();
+    let mut log = String::from_utf8_lossy(&output.bytes).into_owned();
     if cancel.load(Ordering::Relaxed) {
         log.push_str("\nCompilation cancelled.");
     }
@@ -70,7 +70,7 @@ pub(super) fn query_process(
             "SyncTeX query cancelled",
         ));
     }
-    let (code, mut output) = capture_process(
+    let (code, output) = capture_process(
         command,
         cancel,
         Some(timeout),
@@ -90,10 +90,10 @@ pub(super) fn query_process(
         ));
     }
     match code {
-        Some(0) => Ok(output.bytes.into()),
+        Some(0) => Ok(output.bytes),
         _ => Err(io::Error::other(format!(
             "SyncTeX query failed. {}",
-            error_excerpt(&String::from_utf8_lossy(output.bytes.make_contiguous()))
+            error_excerpt(&String::from_utf8_lossy(&output.bytes))
         ))),
     }
 }
@@ -119,7 +119,7 @@ fn capture_process(
     limit: usize,
     timeout_message: &'static str,
 ) -> io::Result<(Option<i32>, CapturedOutput)> {
-    let (mut reader, writer) = io::pipe()?;
+    let (reader, writer) = io::pipe()?;
     command
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
@@ -127,7 +127,7 @@ fn capture_process(
     let mut process = ManagedProcess::spawn(command)?;
     let started = Instant::now();
     thread::scope(|scope| {
-        let output = scope.spawn(move || read_tail(&mut reader, limit));
+        let output = scope.spawn(move || CapturedOutput::read(reader, limit));
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
                 process.stop();
@@ -270,27 +270,6 @@ pub(crate) fn try_finish_process(
             Err(error.into())
         }
         Err(error) => Err(error.into()),
-    }
-}
-
-struct CapturedOutput {
-    bytes: VecDeque<u8>,
-    truncated: bool,
-}
-
-fn read_tail(reader: &mut impl Read, limit: usize) -> io::Result<CapturedOutput> {
-    let mut buffer = [0u8; 8192];
-    let mut bytes = VecDeque::new();
-    let mut truncated = false;
-    loop {
-        let count = reader.read(&mut buffer[..limit.min(8192)])?;
-        if count == 0 {
-            return Ok(CapturedOutput { bytes, truncated });
-        }
-        let discard = (bytes.len() + count).saturating_sub(limit);
-        truncated |= discard != 0;
-        bytes.drain(..discard);
-        bytes.extend(&buffer[..count]);
     }
 }
 
@@ -469,15 +448,5 @@ mod tests {
         let excerpt = error_excerpt(&text);
         assert_eq!(excerpt.len(), 499);
         assert_eq!(error_excerpt("  brief  "), "brief");
-    }
-
-    #[test]
-    fn keeps_the_tail_when_compiler_output_exceeds_the_limit() {
-        let mut bytes = vec![b'x'; PROCESS_LOG_LIMIT + 1];
-        bytes.extend_from_slice(b"final error");
-        let mut tail = read_tail(&mut bytes.as_slice(), PROCESS_LOG_LIMIT).unwrap();
-        assert_eq!(tail.bytes.len(), PROCESS_LOG_LIMIT);
-        assert!(tail.bytes.make_contiguous().ends_with(b"final error"));
-        assert!(tail.truncated);
     }
 }

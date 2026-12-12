@@ -447,12 +447,7 @@ impl Library {
     }
 
     fn resume_after_trash_write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_next_save(window, cx);
-        if self.snapshot_timer.is_none() {
-            self.start_snapshot(window, cx);
-        }
-        self.resume_navigation(window, cx);
-        cx.notify();
+        self.resume_after_write(window, cx);
     }
 }
 
@@ -608,13 +603,7 @@ mod tests {
         let source = dir.join("sections/intro.tex");
         fs::write(&source, "Introduction\n").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.open_project(project.clone(), window, cx)

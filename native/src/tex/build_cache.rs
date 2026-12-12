@@ -3,17 +3,18 @@ use super::{
     ReferenceFiles, build_file, check_preview_cancel, invalid, recorded_pass, recorder_path,
     uses_previous_page_count, write_transfer,
 };
+use crate::file_hash::{FileStamp, HashMemo, file_stamp};
 use crate::{ProjectEntry, read_project_entries, source_path};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::OsString,
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, atomic::AtomicBool},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 const MAX_ENTRIES: usize = 3;
@@ -25,81 +26,7 @@ const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
 static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new());
 
-const MAX_HASH_MEMO_ENTRIES: usize = 1024;
-
-/// How long after a stamp's latest time a hash must have been recorded
-/// before a memo hit is trusted. Some filesystems report coarse
-/// timestamps (Linux multigrain ticks, FAT's two-second resolution), so
-/// a same-size edit made inside the same tick can reproduce the whole
-/// stamp. An edit after a hash recorded at least this long after the
-/// stamp cannot land in the stamp's tick, so only then does a stamp
-/// match prove the bytes are unchanged. Fresher files simply rehash and
-/// re-record on each compile until a recording is settled.
-const STABLE_STAMP_AGE: Duration = Duration::from_secs(2);
-
-struct MemoEntry {
-    hash: [u8; 32],
-    recorded_at: SystemTime,
-}
-
-/// Bounded memo of source content hashes, one stamp and entry per
-/// path. Recording a path again overwrites its previous stamp, so
-/// stale stamps for edited files never accumulate against the bound.
-///
-/// Recomputing a build key used to re-read and re-hash every project file
-/// on every compile, which is dominated by large binary figures. A
-/// settled stamp match (see [`STABLE_STAMP_AGE`]) means the bytes are
-/// unchanged, so the remembered hash can be reused without touching the
-/// file contents.
-struct HashMemo {
-    entries: HashMap<PathBuf, (FileStamp, MemoEntry)>,
-    /// Insertion order of the paths in `entries`, oldest first, so
-    /// eviction drops the least recently inserted path. Hits and
-    /// overwrites do not reorder: access is a cyclic scan over the same
-    /// project files each compile, so promotion would only tax the
-    /// fast path it exists to serve.
-    order: VecDeque<PathBuf>,
-    capacity: usize,
-}
-
-impl HashMemo {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
-        }
-    }
-
-    fn get(&self, path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
-        let (recorded_stamp, entry) = self.entries.get(path)?;
-        if recorded_stamp != stamp {
-            return None;
-        }
-        let settled = entry
-            .recorded_at
-            .duration_since(stamp.latest())
-            .is_ok_and(|age| age >= STABLE_STAMP_AGE);
-        settled.then_some(entry.hash)
-    }
-
-    fn insert(&mut self, path: PathBuf, stamp: FileStamp, hash: [u8; 32], recorded_at: SystemTime) {
-        if !self.entries.contains_key(&path) {
-            self.order.push_back(path.clone());
-        }
-        self.entries
-            .insert(path, (stamp, MemoEntry { hash, recorded_at }));
-        while self.entries.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-    }
-}
-
-static HASH_MEMO: LazyLock<Mutex<HashMemo>> =
-    LazyLock::new(|| Mutex::new(HashMemo::with_capacity(MAX_HASH_MEMO_ENTRIES)));
+static HASH_MEMO: LazyLock<Mutex<HashMemo>> = LazyLock::new(|| Mutex::new(HashMemo::default()));
 
 fn memoized_hash(path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
     HASH_MEMO.lock().ok()?.get(path, stamp)
@@ -361,7 +288,7 @@ fn read_sources(
 
 /// Hash one already-open source file, reusing the memoized hash when the
 /// stamp captured from this handle matches a settled previous hash of
-/// the same path (see [`STABLE_STAMP_AGE`]). Newly hashed files keep the
+/// the same path (see [`crate::file_hash::STABLE_STAMP_AGE`]). Newly hashed files keep the
 /// post-read stamp verification: the open handle's stamp catches an
 /// in-place change during the read, and reopening the path catches an
 /// atomic replacement of the path (rename or directory swap) that the
@@ -742,102 +669,10 @@ fn collect_project_leaves(entries: &[ProjectEntry], leaves: &mut Vec<String>) {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
-struct FileStamp {
-    size: u64,
-    #[cfg(unix)]
-    identity: (u64, u64, u32),
-    #[cfg(unix)]
-    times: [(i64, i64); 2],
-    #[cfg(windows)]
-    identity: (u64, [u8; 16], u32),
-    #[cfg(windows)]
-    times: [i64; 3],
-}
-
-impl FileStamp {
-    /// The newest timestamp in the stamp, for settling-age checks.
-    fn latest(&self) -> SystemTime {
-        #[cfg(unix)]
-        {
-            let (seconds, nanos) = self.times.iter().max().copied().unwrap_or((0, 0));
-            if seconds <= 0 {
-                UNIX_EPOCH
-            } else {
-                UNIX_EPOCH + Duration::new(seconds as u64, nanos.clamp(0, 999_999_999) as u32)
-            }
-        }
-        #[cfg(windows)]
-        {
-            // FILETIME counts 100ns intervals since 1601-01-01.
-            const FILETIME_EPOCH_OFFSET_SECONDS: i64 = 11_644_473_600;
-            let filetime = self.times.iter().max().copied().unwrap_or(0);
-            let seconds = filetime / 10_000_000 - FILETIME_EPOCH_OFFSET_SECONDS;
-            if seconds <= 0 {
-                UNIX_EPOCH
-            } else {
-                UNIX_EPOCH + Duration::new(seconds as u64, ((filetime % 10_000_000) * 100) as u32)
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn file_stamp(file: &File) -> io::Result<FileStamp> {
-    use std::os::unix::fs::MetadataExt;
-    let info = file.metadata()?;
-    Ok(FileStamp {
-        size: info.len(),
-        identity: (info.dev(), info.ino(), info.mode()),
-        times: [
-            (info.mtime(), info.mtime_nsec()),
-            (info.ctime(), info.ctime_nsec()),
-        ],
-    })
-}
-
-#[cfg(windows)]
-fn file_stamp(file: &File) -> io::Result<FileStamp> {
-    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
-    };
-    let mut basic = MaybeUninit::<FILE_BASIC_INFO>::uninit();
-    let mut id = MaybeUninit::<FILE_ID_INFO>::uninit();
-    let handle = file.as_raw_handle();
-    // Windows initializes each buffer only when the corresponding call succeeds.
-    let (basic, id) = unsafe {
-        if GetFileInformationByHandleEx(
-            handle,
-            FileBasicInfo,
-            basic.as_mut_ptr().cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        ) == 0
-            || GetFileInformationByHandleEx(
-                handle,
-                FileIdInfo,
-                id.as_mut_ptr().cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        (basic.assume_init(), id.assume_init())
-    };
-    Ok(FileStamp {
-        size: file.metadata()?.len(),
-        identity: (
-            id.VolumeSerialNumber,
-            id.FileId.Identifier,
-            basic.FileAttributes,
-        ),
-        times: [basic.CreationTime, basic.LastWriteTime, basic.ChangeTime],
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_hash::STABLE_STAMP_AGE;
     use crate::tex::LatexEngine;
     use std::fs;
 
@@ -978,111 +813,6 @@ mod tests {
             hash_source_file(&path, &mut changed, &changed_stamp, &mut remaining, &cancel).unwrap();
         assert_eq!(rehashed, *blake3::hash(b"figure-v3-longer").as_bytes());
         assert_ne!(rehashed, first);
-    }
-
-    #[test]
-    fn hash_memo_requires_the_hash_to_be_recorded_after_the_stamp_settles() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("figure.bin");
-        fs::write(&path, b"x").unwrap();
-        let stamp = file_stamp(&build_file(&path).unwrap()).unwrap();
-        let mut memo = HashMemo::with_capacity(4);
-        // Recorded at the stamp's own instant: a same-tick edit could
-        // reproduce this stamp, so the entry must not be trusted yet.
-        memo.insert(
-            PathBuf::from("a.bin"),
-            stamp.clone(),
-            [1; 32],
-            stamp.latest(),
-        );
-        assert_eq!(memo.get(Path::new("a.bin"), &stamp), None);
-        // Recorded once settled, the same stamp is a dependable hit.
-        memo.insert(
-            PathBuf::from("a.bin"),
-            stamp.clone(),
-            [1; 32],
-            stamp.latest() + STABLE_STAMP_AGE,
-        );
-        assert_eq!(memo.get(Path::new("a.bin"), &stamp), Some([1; 32]));
-    }
-
-    #[test]
-    fn read_sources_populates_the_hash_memo_for_unchanged_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path().canonicalize().unwrap();
-        fs::write(dir.join("figure.bin"), b"figure-bytes").unwrap();
-        let entries = vec![ProjectEntry {
-            name: "figure.bin".into(),
-            path: crate::ProjectFilePath::new("figure.bin").unwrap(),
-            children: None,
-            thumbnail_stamp: None,
-        }];
-        let cancel = AtomicBool::new(false);
-        let mut files = BTreeMap::new();
-        let mut remaining = MAX_SOURCE_BYTES;
-        read_sources(&dir, &entries, &mut files, &mut remaining, &cancel).unwrap();
-        let (stamp, hash) = files["figure.bin"].clone();
-        assert_eq!(hash, *blake3::hash(b"figure-bytes").as_bytes());
-        // The hash is recorded in the memo (fresh files are recorded
-        // unsettled, so this pass only proves the recording happened).
-        assert!(
-            HASH_MEMO
-                .lock()
-                .unwrap()
-                .entries
-                .contains_key(&dir.join("figure.bin"))
-        );
-
-        // Second pass over the unchanged file reports the same stamp
-        // and hash again.
-        let mut files = BTreeMap::new();
-        let mut remaining = MAX_SOURCE_BYTES;
-        read_sources(&dir, &entries, &mut files, &mut remaining, &cancel).unwrap();
-        assert_eq!(files["figure.bin"], (stamp, hash));
-    }
-
-    #[test]
-    fn hash_memo_is_bounded_and_evicts_the_oldest_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("figure.bin");
-        fs::write(&path, b"x").unwrap();
-        let base = file_stamp(&build_file(&path).unwrap()).unwrap();
-        let stamp = |size: u64| FileStamp {
-            size,
-            ..base.clone()
-        };
-        let settled = base.latest() + Duration::from_secs(3600);
-        let mut memo = HashMemo::with_capacity(2);
-        memo.insert(PathBuf::from("a.bin"), stamp(1), [1; 32], settled);
-        memo.insert(PathBuf::from("b.bin"), stamp(2), [2; 32], settled);
-        // A hit does not protect an entry from eviction.
-        assert_eq!(memo.get(Path::new("a.bin"), &stamp(1)), Some([1; 32]));
-        memo.insert(PathBuf::from("c.bin"), stamp(3), [3; 32], settled);
-        assert_eq!(memo.get(Path::new("a.bin"), &stamp(1)), None);
-        assert_eq!(memo.get(Path::new("b.bin"), &stamp(2)), Some([2; 32]));
-        assert_eq!(memo.get(Path::new("c.bin"), &stamp(3)), Some([3; 32]));
-        assert_eq!(memo.entries.len(), 2);
-    }
-
-    #[test]
-    fn hash_memo_overwriting_a_path_replaces_its_previous_stamp() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("figure.bin");
-        fs::write(&path, b"x").unwrap();
-        let base = file_stamp(&build_file(&path).unwrap()).unwrap();
-        let stamp = |size: u64| FileStamp {
-            size,
-            ..base.clone()
-        };
-        let settled = base.latest() + Duration::from_secs(3600);
-        let mut memo = HashMemo::with_capacity(4);
-        memo.insert(PathBuf::from("a.bin"), stamp(1), [1; 32], settled);
-        memo.insert(PathBuf::from("a.bin"), stamp(2), [2; 32], settled);
-        // One entry per path: the previous stamp no longer hits and
-        // does not consume capacity.
-        assert_eq!(memo.entries.len(), 1);
-        assert_eq!(memo.get(Path::new("a.bin"), &stamp(1)), None);
-        assert_eq!(memo.get(Path::new("a.bin"), &stamp(2)), Some([2; 32]));
     }
 
     #[test]

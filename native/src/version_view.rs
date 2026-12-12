@@ -619,7 +619,7 @@ fn line_column(
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use gpui_component::Root;
+
     use refract_native::{create_project, versions::snapshot_project};
     use std::fs;
 
@@ -641,13 +641,7 @@ mod tests {
         write_files("current source", "current notes");
 
         cx.update(crate::initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(profile.path().to_path_buf(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, profile.path().to_path_buf());
         cx.simulate_resize(gpui::size(px(900.), px(650.)));
         cx.update(|window, app| {
             library.update(app, |view, cx| {

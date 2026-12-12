@@ -377,8 +377,8 @@ pub(crate) fn project_directory(projects_dir: &Path, project: &Project) -> io::R
     Ok(project_dir)
 }
 
-pub(crate) fn is_project_id(id: &str) -> bool {
-    // Accept existing project IDs, including uppercase hexadecimal digits.
+/// Accept legacy project IDs, including uppercase hexadecimal digits.
+pub fn is_project_id(id: &str) -> bool {
     id.len() == 36
         && id
             .bytes()

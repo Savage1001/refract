@@ -67,26 +67,45 @@ On first launch from an existing Refract profile, the native app imports the sav
 
 The package workflows use the release version in `../VERSION`. They build Windows x64, Apple Silicon macOS (arm64), Debian and Ubuntu, and Arch installers as pull request artifacts. Verification installs packages in disposable runners or containers. Publish the verified `Refract-native-<version>-mac-arm64.pkg` alongside the macOS disk image on GitHub Releases so installed macOS clients can download it. Windows and macOS packages bundle the dependency setup helper. Linux packages declare TeX and SyncTeX dependencies for the system package manager.
 
+## Code map
+
+Paths below are relative to `native/src/`. The library in `lib.rs` handles project data and services. The desktop binary in `main.rs` owns the GPUI views. Start with the module that owns the behavior.
+
+| Change | Where to start |
+| --- | --- |
+| App startup, project switching, closing | `main.rs` creates each `Library`. `project_tabs.rs` coordinates the home view and project views. `startup_tabs.rs` owns the saved session. |
+| Editing and saving | `source_writes.rs` queues edits and snapshots. `write_lane.rs` decides what can run. Clear the completed task before calling `resume_after_write` so pending saves, snapshots and navigation see current state. |
+| Project files and history | `project_file_path.rs` validates names. `project_store.rs` opens local files. `project_entries/` handles file operations. `versions.rs` and `versions/` handle snapshots, restore and recovery. |
+| Build and preview | `tex.rs` drives the compiler. `tex/build_cache.rs` and `versions.rs` use separate hash caches with shared file identity rules in `file_hash.rs`. `pdf_raster/` handles PDF content and `pdf_view/` handles interaction. |
+| Library display | `library_list_view.rs` builds the project list. `project_folders_view.rs` handles nesting and drag destinations. `project_thumbnails.rs` bounds background rendering and cache updates. |
+| Assistant | `assistant_launch.rs` discovers providers. `assistant_runtime/` runs turns. `assistant_protocol.rs` parses messages. `conversation.rs` stores history. `conversation_view/` owns the composer, sidebar and reply rendering. |
+| Settings | `settings_view.rs` manages state and actions. `settings_view/dialog.rs` renders controls. `async_persistence.rs` schedules writes. `preferences.rs` handles atomic JSON replacement. |
+
+For a change that crosses modules, follow callers with `rg` and check the feature gates in `lib.rs`, `main.rs` and `Cargo.toml`. If you move a file, check the path patterns in `scripts/ci_scope.py` at the repository root.
+
 ## Verification
 
-The desktop workflows exercise the library, Settings, and workspace in both themes. Linux uses private Xvfb displays, macOS captures offscreen views, and Windows verifies keyboard navigation and UI Automation on hosted runners.
+Run these commands from the repository root. The GPUI tests use simulated windows and temporary profiles. A plain `cargo test` skips tests gated on `ui-tests`.
 
-Run the project-library tests without building GPUI or opening a window.
+| Scope | Command |
+| --- | --- |
+| Core library without GPUI | `cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib` |
+| One desktop module | `cargo test --locked --manifest-path native/Cargo.toml --features ui-tests --bin refract-native -- settings_view::` |
+| All workspace crates including desktop, installer and LaTeX syntax | `cargo test --locked --manifest-path native/Cargo.toml --workspace --features ui-tests` |
+| Formatting | `cargo fmt --manifest-path native/Cargo.toml --all --check` |
+| Desktop and workspace lint | `cargo clippy --locked --manifest-path native/Cargo.toml --workspace --all-targets --features ui-tests -- -D warnings` |
+| Repository checks and script tests | `python scripts/repo_checks.py all` and `python -m unittest discover -s scripts` |
 
-```sh
-cargo test --locked --no-default-features --manifest-path native/Cargo.toml
-```
+For a single-view test, initialize GPUI with `initialize_app`, then use `test_support::mount_library`. Keep the temporary profile alive through the last assertion. Tests using the shared Windows PDF worker take `pdf_worker_test_lock` before setup. For interactions between projects, use the tab fixtures in `project_tabs/tests.rs`.
 
-Add `--features latex-syntax` to enable the `refract_native::latex_syntax` re-export in the main crate. The lexer itself now lives in the `refract-latex-syntax` workspace crate (`crates/refract-latex-syntax`), whose tests are not run by that feature-gated invocation, so run them explicitly with `cargo test --locked -p refract-latex-syntax --manifest-path native/Cargo.toml`. To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.
+Keep tests that exercise a distinct failure or user action. Prefer a table of inputs when only the data varies. Test the actual code path and assert an independent result. An ignored test can require an installed toolchain, network access or an isolated account. Check its prerequisites before running it.
 
 On macOS and Linux, add `--features portable-pdf` to exercise PDF rasterization without opening a window.
 
 The Windows job runs the native dependency helper on a fresh CI profile and verifies that the compiler finds the checksum-verified TinyTeX and SyncTeX install automatically. It runs the helper again to check reuse of the existing installation. The macOS job builds the helper and runs its fixture tests.
 
-The Windows CI job also exercises keyboard navigation through GPUI's simulated platform, using a temporary profile. The GPUI tests live in the binary crate behind the `ui-tests` feature, and a plain `cargo test` silently skips all of them (the binary has 31 tests without the feature and 102 with it, at the time of writing) while still reporting success — the feature is required to run them:
+### Generated sources and CI
 
-```sh
-cargo test --locked --bin refract-native --features ui-tests --manifest-path native/Cargo.toml
-```
+To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.
 
 CI also lints every feature set above with Clippy (`-D warnings`; see `../.github/workflows/native-windows.yml`) and checks the crate graph with the pinned `cargo-deny`/`cargo-about` tools in `../.github/workflows/supply-chain.yml`. Regenerate `licenses/THIRD-PARTY-NOTICES.txt` with the command in its header whenever `Cargo.lock` changes. Repo invariants (RF- id allocation, diff secret scan, docs links, `AGENTS.md` budget) run locally and in CI via `../scripts/repo_checks.py` (see `../.github/workflows/repo-checks.yml`).

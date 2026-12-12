@@ -268,12 +268,7 @@ impl Library {
                         Err(error) => selection.comment_error = Some(error.to_string()),
                     }
                 }
-                library.start_next_save(window, cx);
-                if library.snapshot_timer.is_none() {
-                    library.start_snapshot(window, cx);
-                }
-                library.resume_navigation(window, cx);
-                cx.notify();
+                library.resume_after_write(window, cx);
             });
         }));
         cx.notify();
@@ -739,13 +734,7 @@ mod tests {
         let project = list_projects(projects.path()).unwrap().pop().unwrap();
 
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.path().to_path_buf(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.path().to_path_buf());
         cx.update(|window, app| {
             library.update(app, |library, cx| library.open_project(project, window, cx));
         });

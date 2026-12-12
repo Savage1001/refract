@@ -729,12 +729,7 @@ impl Library {
                 if library.project_open_sequence == sequence {
                     library.complete_assistant_turn(result, window, cx);
                 }
-                library.start_next_save(window, cx);
-                if library.snapshot_timer.is_none() {
-                    library.start_snapshot(window, cx);
-                }
-                library.resume_navigation(window, cx);
-                cx.notify();
+                library.resume_after_write(window, cx);
             });
         }));
         cx.notify();

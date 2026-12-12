@@ -491,7 +491,7 @@ fn character_column(line: &str, utf16_column: usize) -> u32 {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::{Root, initialize_app};
+    use crate::initialize_app;
     use gpui::{EntityInputHandler, Modifiers, TestAppContext};
     use refract_native::{ProjectFilePath, create_project};
     use std::fs;
@@ -508,13 +508,7 @@ mod tests {
         fs::create_dir(&archive).unwrap();
         fs::write(&chapter, "Unrelated line\r\n𐐀 A.b axb\r\n").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });
@@ -643,13 +637,7 @@ mod tests {
         fs::write(dir.join("main.tex"), "hello needle world\n").unwrap();
         fs::write(dir.join("other.tex"), "other\n").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });

@@ -5,10 +5,11 @@ from pathlib import Path
 import sys
 
 
+GRAPH = (
+    "native/Cargo.toml", "native/*/Cargo.toml", "native/Cargo.lock", "rust-toolchain.toml",
+)
 SHARED = (
-    "native/Cargo.toml", "native/*/Cargo.toml", "native/Cargo.lock",
-    "native/build.rs", "native/src/lib.rs", ".cargo/*", "native/.cargo/*",
-    "rust-toolchain.toml",
+    *GRAPH, "native/build.rs", "native/src/lib.rs", ".cargo/*", "native/.cargo/*",
 )
 PROJECT_STORE = ("native/src/project_store.rs", "native/src/project_store/*")
 LATEX = (
@@ -16,18 +17,20 @@ LATEX = (
     "native/src/latex_syntax.rs",
 )
 TEX = (
-    "native/src/http_client.rs", "native/src/tex.rs", "native/src/tex/*",
+    "native/src/http_client.rs", "native/src/file_hash.rs", "native/src/process_output.rs",
+    "native/src/tex.rs", "native/src/tex/*",
     "native/crates/refract-installer/*",
     "test/fixtures/parity-document.tex",
 )
-UPDATER = ("native/src/updates.rs", "native/src/updates/*", "native/src/instance.rs")
+UPDATER = ("native/src/preferences.rs", "native/src/updates.rs", "native/src/updates/*", "native/src/instance.rs")
 ACCOUNT = (
     "native/src/codex_account.rs", "native/src/codex_account/*",
     "native/src/managed_codex.rs", "native/src/managed_codex/*",
     "native/src/assistant_*", "native/src/codex_connection.rs",
-    "native/src/http_client.rs", "native/src/profile_path.rs",
+    "native/src/http_client.rs", "native/src/process_output.rs", "native/src/profile_path.rs",
 )
 VISUAL = (
+    "native/src/source_writes.rs", "native/src/test_support.rs", "native/src/preferences.rs",
     "native/src/main.rs", "native/src/*view.rs", "native/src/*view/*",
     "native/src/*_layout*", "native/src/*_motion*", "native/src/pdf_*",
     "native/src/editor_*", "native/src/conversation*",
@@ -51,6 +54,7 @@ PACKAGE = (
 
 def scope(paths, full=False):
     paths = tuple(paths)
+
     def changed(*patterns):
         return any(fnmatchcase(path, pattern) for path in paths for pattern in patterns)
 
@@ -61,10 +65,7 @@ def scope(paths, full=False):
     package = full or shared or changed(*PACKAGE, *TEX, *UPDATER)
     visual = desktop or changed(*VISUAL)
     policy = full or changed(".github/workflows/supply-chain.yml", "scripts/ci_scope.py")
-    graph = changed(
-        "native/Cargo.toml", "native/*/Cargo.toml", "native/Cargo.lock",
-        "rust-toolchain.toml",
-    )
+    graph = changed(*GRAPH)
     return {
         "visual": visual,
         "library": desktop or changed("native/src/legacy_profile*", *PROJECT_STORE, *LATEX),
