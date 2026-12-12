@@ -389,12 +389,7 @@ impl Library {
                     }
                 }
                 library.refresh_file_thumbnails(window, cx);
-                library.start_next_save(window, cx);
-                if library.snapshot_timer.is_none() {
-                    library.start_snapshot(window, cx);
-                }
-                library.resume_navigation(window, cx);
-                cx.notify();
+                library.resume_after_write(window, cx);
             });
         }));
         cx.notify();
@@ -467,12 +462,7 @@ impl Library {
                     }
                 }
                 library.refresh_file_thumbnails(window, cx);
-                library.start_next_save(window, cx);
-                if library.snapshot_timer.is_none() {
-                    library.start_snapshot(window, cx);
-                }
-                library.resume_navigation(window, cx);
-                cx.notify();
+                library.resume_after_write(window, cx);
             });
         }));
         cx.notify();
@@ -512,7 +502,7 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::TestAppContext;
-    use gpui_component::Root;
+
     use refract_native::create_project;
     use std::fs;
 
@@ -525,13 +515,7 @@ mod tests {
         let project = create_project(&projects, "Paper").unwrap();
         let folder = projects.join(&project.id);
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx))
         });

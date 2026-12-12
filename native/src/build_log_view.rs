@@ -658,7 +658,7 @@ mod tests {
     use super::*;
     use crate::{WorkspaceTool, initialize_app};
     use gpui::{Modifiers, TestAppContext};
-    use gpui_component::Root;
+
     use refract_native::{Project, create_project, tex::BuildResult};
     use std::{fs, io, path::Path, sync::atomic::AtomicBool};
 
@@ -707,13 +707,7 @@ mod tests {
         )
         .unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.test_compiler = Some(fixture_compile);
@@ -787,13 +781,7 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.test_compiler = Some(fixture_compile_long);

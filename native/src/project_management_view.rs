@@ -808,13 +808,7 @@ mod tests {
             create_project(&projects, &format!("Paper {index}")).unwrap();
         }
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.run_until_parked();
         cx.update(|_, app| {
             library.update(app, |view, cx| {
@@ -845,13 +839,7 @@ mod tests {
         let projects = profile.path().join("projects");
         let original = create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.run_until_parked();
         cx.update(|window, app| {
             let focus = library.read(app).project_focus[&original.id]
@@ -901,13 +889,7 @@ mod tests {
         let original = create_project(&projects, "Paper").unwrap();
         create_project(&projects, "Other project").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.run_until_parked();
         cx.update(|window, app| {
             let focus = library.read(app).project_focus[&original.id]
@@ -961,13 +943,7 @@ mod tests {
         let projects = profile.path().join("projects");
         let original = create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.run_until_parked();
 
         // Choosing Duplicate for a project open in a tab is blocked
@@ -1028,13 +1004,7 @@ mod tests {
         let projects = profile.path().join("projects");
         let original = create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.run_until_parked();
 
         // Choosing Delete for a project open in a tab is blocked
@@ -1107,13 +1077,7 @@ mod tests {
         let original = create_project(&projects, "Paper").unwrap();
         let other = create_project(&projects, "Other project").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.run_until_parked();
         cx.update(|window, app| {
             let focus = library.read(app).project_focus[&original.id]
@@ -1198,13 +1162,7 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.run_until_parked();
         cx.update(|window, app| {
             library.update(app, |library, cx| {
