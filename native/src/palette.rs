@@ -115,7 +115,7 @@ impl Palette {
             border: 0x191919,
             input_border: 0x1e1e1e,
             form_border: 0x646464,
-            hover: 0x141414,
+            hover: 0x262626,
             selection: 0x1a1b1b,
             message: 0x141414,
             accent: 0x346bf1,
@@ -150,7 +150,7 @@ impl Palette {
             border: 0xe4e4e7,
             input_border: 0xd4d4d8,
             form_border: 0xd4d4d8,
-            hover: 0xf4f4f5,
+            hover: 0xe9e9ec,
             selection: 0xf4f4f5,
             message: 0xf4f4f5,
             accent: 0x1b4ed8,
@@ -537,6 +537,13 @@ pub(super) fn advance_theme_transition(cx: &mut App, window_visible: bool) -> Th
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_is_distinct_from_selection_in_both_themes() {
+        for palette in [Palette::dark(), Palette::light()] {
+            assert_ne!(palette.hover, palette.selection);
+        }
+    }
 
     #[test]
     fn lerp_endpoints_match_the_source_palettes() {

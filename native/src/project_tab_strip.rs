@@ -4,9 +4,9 @@ use crate::{
     project_tabs::ProjectTabs,
 };
 use gpui::{
-    AccessibleAction, Animation, AnimationExt as _, BoxShadow, ClickEvent, Context, Div,
-    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role, ScrollEvent,
-    SharedString, Stateful, Window, div, point, prelude::*, px, rgb, svg, transparent_black,
+    AccessibleAction, Animation, AnimationExt as _, ClickEvent, Context, Div, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role, ScrollEvent, SharedString,
+    Stateful, Window, div, point, prelude::*, px, rgb, svg, transparent_black,
 };
 use gpui_component::{
     Icon,
@@ -540,17 +540,8 @@ fn tab_control(
                 .cursor_pointer()
                 .hover(move |style| style.bg(rgb(palette.hover)).text_color(rgb(palette.text)))
                 .active(move |style| style.bg(rgb(palette.selection)))
-                .focus_visible(move |style| {
-                    style
-                        .border_color(rgb(palette.focus))
-                        .shadow(vec![BoxShadow {
-                            color: rgb(palette.focus).into(),
-                            offset: point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(1.),
-                            inset: false,
-                        }])
-                })
+                // A solid shadow shows through the transparent tab title on keyboard activation.
+                .focus_visible(move |style| style.border_color(rgb(palette.focus)))
                 // GPUI turns Enter and Space on a focused control into
                 // keyboard clicks; report those (and accessibility
                 // activation) as non-pointer so callers can keep mouse

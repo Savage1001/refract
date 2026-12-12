@@ -572,7 +572,7 @@ impl Library {
                             .when(index == menu.selected, |option| {
                                 option.bg(rgb(palette.selection))
                             })
-                            .hover(move |style| style.bg(rgb(palette.selection)))
+                            .hover(move |style| style.bg(rgb(palette.hover)))
                             .child(format!("\\{}", command.name))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.accept_command(index, window, cx);
