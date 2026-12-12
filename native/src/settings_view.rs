@@ -210,6 +210,7 @@ pub(super) struct SettingsView {
     downloading: Option<u8>,
     updater: Option<DesktopUpdater>,
     prepared: Option<PreparedUpdate>,
+    pub(super) update_toast: Option<String>,
     work: Option<UpdateWork>,
     save: Option<Task<()>>,
     dialog_is_open: bool,
@@ -499,6 +500,12 @@ impl SettingsScroll {
     }
 }
 
+pub(super) enum UpdateCheck {
+    Current,
+    Unchanged(String),
+    Ready(PreparedUpdate),
+}
+
 struct UpdateWork {
     cancel: Arc<AtomicBool>,
     _task: Task<()>,
@@ -511,6 +518,24 @@ impl Drop for UpdateWork {
 }
 
 impl SettingsView {
+    pub(super) fn finish_update_check(&mut self, result: std::io::Result<UpdateCheck>) {
+        self.message = match result {
+            Ok(UpdateCheck::Ready(update)) => {
+                let version = update.candidate().version().to_string();
+                self.update_toast = Some(version.clone());
+                self.prepared = Some(update);
+                format!("{version} is ready to install.")
+            }
+            Ok(UpdateCheck::Unchanged(version)) => format!("{version} is ready to install."),
+            Ok(UpdateCheck::Current) => {
+                self.prepared = None;
+                self.update_toast = None;
+                "Up to date · Checked automatically every 10 min".into()
+            }
+            Err(error) => format!("{error}. Updates will retry in 10 minutes."),
+        };
+    }
+
     pub(super) fn new(
         projects_dir: &Path,
         account_profile: Option<AccountProfile>,
@@ -615,6 +640,7 @@ impl SettingsView {
             downloading: None,
             updater,
             prepared: None,
+            update_toast: None,
             work: None,
             save: None,
             dialog_is_open: false,
@@ -2466,6 +2492,7 @@ impl Library {
                     Ok(()) => {
                         library.settings.track = track;
                         library.settings.prepared = None;
+                        library.settings.update_toast = None;
                         library.settings.work = None;
                         library.check_updates(window, cx);
                     }
@@ -2582,19 +2609,21 @@ impl Library {
         self.settings.message = "Checking GitHub releases…".into();
         self.settings.downloading = None;
         let track = self.settings.track;
-        let prepared = self.settings.prepared.take();
+        // Keep the installer available to the toast during periodic checks.
+        let prepared = self
+            .settings
+            .prepared
+            .as_ref()
+            .map(|update| update.candidate().clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let (progress, updates) = async_channel::bounded(102);
         let operation = cx.background_executor().spawn(async move {
             let Some(candidate) = updater.check(track, &worker_cancel)? else {
-                return Ok(None);
+                return Ok(UpdateCheck::Current);
             };
-            if prepared
-                .as_ref()
-                .is_some_and(|prepared| prepared.candidate() == &candidate)
-            {
-                return Ok(prepared);
+            if prepared.as_ref() == Some(&candidate) {
+                return Ok(UpdateCheck::Unchanged(candidate.version().to_string()));
             }
             let name = candidate.version().to_string();
             let size = candidate.size() as f64;
@@ -2608,7 +2637,7 @@ impl Library {
                 .download(candidate, &worker_cancel, |percent| {
                     let _ = progress.try_send((None, percent));
                 })
-                .map(Some)
+                .map(UpdateCheck::Ready)
         });
         self.settings.work = Some(UpdateWork {
             cancel,
@@ -2616,6 +2645,10 @@ impl Library {
                 while let Ok((label, percent)) = updates.recv().await {
                     let _ = library.update_in(cx, |library, _, cx| {
                         if let Some(label) = label {
+                            // A different candidate supersedes the old installer even
+                            // if its download subsequently fails.
+                            library.settings.prepared = None;
+                            library.settings.update_toast = None;
                             library.settings.message = label;
                         }
                         library.settings.downloading = Some(percent);
@@ -2627,21 +2660,68 @@ impl Library {
                     let settings = &mut library.settings;
                     settings.work = None;
                     settings.downloading = None;
-                    settings.message = match result {
-                        Ok(Some(update)) => {
-                            let version = update.candidate().version().to_string();
-                            settings.prepared = Some(update);
-                            format!("{version} is ready to install.")
-                        }
-                        Ok(None) => "Up to date · Checked automatically every 10 min".into(),
-                        Err(error) => format!("{error}. Updates will retry in 10 minutes."),
-                    };
+                    settings.finish_update_check(result);
                     library.resume_navigation(window, cx);
                     cx.notify();
                 });
             }),
         });
         cx.notify();
+    }
+
+    pub(super) fn update_toast(home: &Entity<Self>, app: &gpui::App) -> Option<Div> {
+        let version = home.read(app).settings.update_toast.as_ref()?;
+        let palette = Palette::for_theme(app);
+        let restart = home.downgrade();
+        let dismiss = home.downgrade();
+        Some(
+            div()
+                .absolute()
+                .top(px(16.))
+                .right(px(16.))
+                .occlude()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .p(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(palette.input_border))
+                .bg(rgb(palette.surface))
+                .shadow_md()
+                .text_size(px(13.))
+                .text_color(rgb(palette.text))
+                .child(format!("Refract {version} is ready"))
+                .child(
+                    settings_button("toast-restart-update", palette)
+                        .label(INSTALL_UPDATE)
+                        .on_click(move |_, window, app| {
+                            let _ = restart
+                                .update(app, |library, cx| library.restart_for_update(window, cx));
+                        }),
+                )
+                .child(
+                    Button::new("dismiss-update")
+                        .debug_selector(|| "dismiss-update".into())
+                        .ghost()
+                        .cursor_pointer()
+                        .size(px(22.))
+                        .px(px(0.))
+                        .accessibility_label("Dismiss update notification")
+                        .child(
+                            svg()
+                                .path("refract/close.svg")
+                                .size(px(12.))
+                                .text_color(rgb(palette.sidebar_muted)),
+                        )
+                        .on_click(move |_, _, app| {
+                            let _ = dismiss.update(app, |library, cx| {
+                                library.settings.update_toast = None;
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
     }
 
     fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2661,6 +2741,7 @@ impl Library {
             self.abort_tabbed_exit(window, cx);
             return;
         };
+        self.settings.update_toast = None;
         match installer.launch() {
             Ok(()) => window.remove_window(),
             Err(error) => {

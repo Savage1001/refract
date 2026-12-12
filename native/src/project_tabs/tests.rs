@@ -2278,3 +2278,39 @@ fn aborting_window_exit_keeps_a_still_open_active_tab_active(cx: &mut TestAppCon
     active_view(cx, &tabs, SECOND);
     cx.update(|_, app| assert!(tabs.read(app).exit.is_none()));
 }
+
+#[gpui::test]
+fn update_toast_survives_time_and_tab_changes_until_dismissed(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    let home = cx.update(|_, app| tabs.read(app).home.clone());
+    let ready = |cx: &mut VisualTestContext, version: &str| {
+        cx.update(|_, app| {
+            home.update(app, |view, cx| {
+                view.settings.update_toast = Some(version.into());
+                cx.notify();
+            })
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("toast-restart-update").is_some());
+    };
+    ready(cx, "0.4.4");
+    click(cx, FIRST_ROW);
+    cx.executor().advance_clock(Duration::from_secs(1200));
+    cx.run_until_parked();
+    click(cx, "dismiss-update");
+    cx.update(|_, app| {
+        home.update(app, |view, cx| {
+            view.settings
+                .finish_update_check(Ok(crate::settings_view::UpdateCheck::Unchanged(
+                    "0.4.4".into(),
+                )));
+            cx.notify();
+        })
+    });
+    click(cx, "project-tabs-home");
+    assert!(cx.debug_bounds("toast-restart-update").is_none());
+    ready(cx, "0.4.5");
+}
