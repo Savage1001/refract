@@ -1612,23 +1612,8 @@ impl SettingsDialog {
             });
         let row = settings_row().debug_selector(|| "settings-version-row".into());
         let row = if self.restart_visible {
-            let accent = rgb(palette.accent);
-            let hover = rgb(palette.accent_hover);
-            let foreground = rgb(0xffffff);
-            let restart_button = settings_button("restart-update", palette)
-                .label(INSTALL_UPDATE)
-                .custom(
-                    ButtonCustomVariant::new(app)
-                        .color(accent.into())
-                        .foreground(foreground.into())
-                        .hover(hover.into())
-                        .active(hover.into()),
-                )
+            let restart_button = update_button("restart-update", palette, app)
                 .track_focus(&self.restart_focus)
-                .bg(accent)
-                .border_color(accent)
-                .text_color(foreground)
-                .font_weight(FontWeight::SEMIBOLD)
                 .disabled(!self.restart_available)
                 .when(!self.restart_available, |button| {
                     button.opacity(0.45).cursor_default()
@@ -1911,6 +1896,25 @@ pub(super) fn settings_progress(percent: u8, palette: Palette) -> Div {
                 ),
         )
         .child(format!("{percent}%"))
+}
+
+fn update_button(id: &'static str, palette: Palette, app: &gpui::App) -> Button {
+    let accent = rgb(palette.accent);
+    let hover = rgb(palette.accent_hover);
+    let foreground = rgb(0xffffff);
+    settings_button(id, palette)
+        .label(INSTALL_UPDATE)
+        .custom(
+            ButtonCustomVariant::new(app)
+                .color(accent.into())
+                .foreground(foreground.into())
+                .hover(hover.into())
+                .active(hover.into()),
+        )
+        .bg(accent)
+        .border_color(accent)
+        .text_color(foreground)
+        .font_weight(FontWeight::SEMIBOLD)
 }
 
 pub(super) fn settings_button(id: &'static str, palette: Palette) -> Button {
@@ -2693,12 +2697,12 @@ impl Library {
                 .text_color(rgb(palette.text))
                 .child(format!("Refract {version} is ready"))
                 .child(
-                    settings_button("toast-restart-update", palette)
-                        .label(INSTALL_UPDATE)
-                        .on_click(move |_, window, app| {
+                    update_button("toast-restart-update", palette, app).on_click(
+                        move |_, window, app| {
                             let _ = restart
                                 .update(app, |library, cx| library.restart_for_update(window, cx));
-                        }),
+                        },
+                    ),
                 )
                 .child(
                     Button::new("dismiss-update")
