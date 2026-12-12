@@ -215,9 +215,7 @@ impl Library {
                     }
                     library.schedule_snapshot(window, cx);
                 }
-                if library.save_debounce_timer.is_none() {
-                    library.start_next_save(window, cx);
-                }
+                library.start_next_save(window, cx);
                 if library.snapshot_timer.is_none() {
                     library.start_snapshot(window, cx);
                 }

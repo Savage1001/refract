@@ -134,6 +134,11 @@ impl HashMemo {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+
     pub(crate) fn get(&self, path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
         let entry = self.entries.get(path)?;
         if &entry.stamp != stamp {

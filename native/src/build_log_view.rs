@@ -658,7 +658,6 @@ mod tests {
     use super::*;
     use crate::{WorkspaceTool, initialize_app};
     use gpui::{Modifiers, TestAppContext};
-
     use refract_native::{Project, create_project, tex::BuildResult};
     use std::{fs, io, path::Path, sync::atomic::AtomicBool};
 

@@ -1,4 +1,4 @@
-use crate::preferences::{Durability, save_json};
+use crate::preferences::{Durability, TrailingNewline, save_json};
 use crate::{METADATA_LIMIT, read_local_file};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ impl UpdateTrack {
             &profile.join(SETTINGS),
             &UpdateSettings { track: self },
             Durability::Sync,
-            true,
+            TrailingNewline::Yes,
         )
     }
 }

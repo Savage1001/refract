@@ -3,7 +3,7 @@
 use serde::Serialize;
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::Path,
 };
 
@@ -12,6 +12,11 @@ pub(crate) enum Durability {
     Atomic,
     // Flush critical records to disk before replacing the old file.
     Sync,
+}
+
+pub(crate) enum TrailingNewline {
+    Yes,
+    No,
 }
 
 pub(crate) fn directory(path: &Path) -> &Path {
@@ -24,16 +29,19 @@ pub(crate) fn save_json(
     path: &Path,
     value: &impl Serialize,
     durability: Durability,
-    trailing_newline: bool,
+    trailing_newline: TrailingNewline,
 ) -> io::Result<()> {
     let root = directory(path);
     fs::create_dir_all(root)?;
     let mut stage = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut stage, value)?;
-    if trailing_newline {
-        stage.write_all(b"\n")?;
+    {
+        let mut writer = BufWriter::new(&mut stage);
+        serde_json::to_writer(&mut writer, value)?;
+        if matches!(trailing_newline, TrailingNewline::Yes) {
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
     }
-    stage.flush()?;
     if matches!(durability, Durability::Sync) {
         stage.as_file().sync_all()?;
     }

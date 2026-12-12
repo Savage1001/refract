@@ -1371,7 +1371,7 @@ mod tests {
     ) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        use crate::{Root, initialize_app};
+        use crate::initialize_app;
         use gpui::px;
         use refract_native::{conversation::create_conversation, create_project};
 
@@ -1380,14 +1380,8 @@ mod tests {
         let project = create_project(&projects, "Paper").unwrap();
         let chat = create_conversation(&projects, &project).unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        let library = library.unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.open_project(project.clone(), window, cx)

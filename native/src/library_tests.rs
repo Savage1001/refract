@@ -146,13 +146,7 @@ fn exit_rechecks_write_gates_after_the_persistence_drain(cx: &mut TestAppContext
     let projects = profile.path().join("projects");
     cx.update(initialize_app);
     let app_cx = cx.clone();
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(app.clone());
-        Root::new(app, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.run_until_parked();
     cx.update(|window, app| {
         library.update(app, |library, cx| {
@@ -193,13 +187,7 @@ fn failed_persistence_write_keeps_the_window_open_at_exit(cx: &mut TestAppContex
     fs::create_dir(&folders_path).unwrap();
     cx.update(initialize_app);
     let app_cx = cx.clone();
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(app.clone());
-        Root::new(app, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.run_until_parked();
     cx.update(|window, app| {
         library.update(app, |library, cx| {
@@ -536,13 +524,7 @@ fn exit_after_discarding_unsaved_changes_closes_without_reprompting(cx: &mut Tes
     let project = refract_native::create_project(&projects, "Paper").unwrap();
     cx.update(initialize_app);
     let app_cx = cx.clone();
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(app.clone());
-        Root::new(app, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.update(|window, app| library.update(app, |view, cx| view.open_project(project, window, cx)));
     cx.run_until_parked();
     // Mark the open editor unsaved without triggering an autosave.
@@ -599,13 +581,7 @@ fn failed_window_state_write_does_not_block_exit(cx: &mut TestAppContext) {
     fs::create_dir(&maximized_path).unwrap();
     cx.update(initialize_app);
     let app_cx = cx.clone();
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(app.clone());
-        Root::new(app, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.run_until_parked();
     cx.update(|window, app| {
         library.update(app, |view, cx| {
@@ -813,10 +789,7 @@ fn library_exposes_search_and_project_actions_to_accesskit(cx: &mut TestAppConte
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     cx.update(initialize_app);
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| Library::new(projects, window, cx));
-        Root::new(app, window, cx)
-    });
+    let (_, cx) = crate::test_support::mount_library(cx, projects);
     cx.run_until_parked();
     cx.refresh().unwrap();
     cx.update(|window, _| {
@@ -858,13 +831,7 @@ fn closing_waits_for_project_writes(cx: &mut TestAppContext) {
         initialize_app(app);
         quit_when_last_window_closes(app, instance);
     });
-    let mut library = None;
-    let (_, view) = cx.add_window_view(|window, cx| {
-        let app = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(app.clone());
-        Root::new(app, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, view) = crate::test_support::mount_library(cx, projects);
     view.update(|window, app| {
         library.update(app, |library, cx| {
             library.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
@@ -950,16 +917,9 @@ fn first_file_tab_starts_at_the_source_pane_left_edge(cx: &mut TestAppContext) {
     let project = refract_native::create_project(&projects, "File tabs").unwrap();
 
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.update(|window, app| {
-        library
-            .unwrap()
-            .update(app, |view, cx| view.open_project(project, window, cx));
+        library.update(app, |view, cx| view.open_project(project, window, cx));
     });
     cx.run_until_parked();
     cx.refresh().unwrap();

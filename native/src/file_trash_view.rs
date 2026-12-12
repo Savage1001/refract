@@ -167,7 +167,7 @@ impl Library {
             let _ = library.update_in(cx, |library, window, cx| {
                 library.entry_write_task = None;
                 library.finish_entry_delete(&id, result, window, cx);
-                library.resume_after_trash_write(window, cx);
+                library.resume_after_write(window, cx);
             });
         }));
     }
@@ -402,7 +402,7 @@ impl Library {
                 {
                     dialog.focus_row(index, window, cx);
                 }
-                library.resume_after_trash_write(window, cx);
+                library.resume_after_write(window, cx);
             });
         }));
         cx.notify();
@@ -444,10 +444,6 @@ impl Library {
             self.open_file(open, window, cx);
         }
         self.refresh_file_thumbnails(window, cx);
-    }
-
-    fn resume_after_trash_write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.resume_after_write(window, cx);
     }
 }
 

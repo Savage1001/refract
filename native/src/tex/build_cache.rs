@@ -853,6 +853,7 @@ mod tests {
         let mut file = build_file(&path).unwrap();
         let stamp = file_stamp(&file).unwrap();
         let first = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel).unwrap();
+        assert!(HASH_MEMO.lock().unwrap().contains(&path));
         assert_eq!(first, *blake3::hash(b"figure-v1").as_bytes());
         assert!(file.stream_position().unwrap() > 0, "first hash must read");
 

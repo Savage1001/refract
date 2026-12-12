@@ -619,7 +619,6 @@ fn line_column(
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-
     use refract_native::{create_project, versions::snapshot_project};
     use std::fs;
 

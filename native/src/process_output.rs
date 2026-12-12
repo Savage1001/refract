@@ -16,7 +16,10 @@ impl CapturedOutput {
         let mut tail = VecDeque::new();
         let mut truncated = false;
         loop {
-            let count = input.read(&mut buffer)?;
+            let count = match input.read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             if count == 0 {
                 return Ok(Self {
                     bytes: tail.into(),
@@ -34,6 +37,27 @@ impl CapturedOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_an_interrupted_read() {
+        struct InterruptedOnce(Option<&'static [u8]>);
+
+        impl Read for InterruptedOnce {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                match &mut self.0 {
+                    Some(bytes) => bytes.read(buffer),
+                    None => {
+                        self.0 = Some(b"done");
+                        Err(io::ErrorKind::Interrupted.into())
+                    }
+                }
+            }
+        }
+
+        let output = CapturedOutput::read(InterruptedOnce(None), 4).unwrap();
+        assert_eq!(output.bytes, b"done");
+        assert!(!output.truncated);
+    }
 
     #[test]
     fn drains_the_pipe_and_reports_only_actual_truncation() {

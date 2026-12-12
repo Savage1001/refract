@@ -1,7 +1,7 @@
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
     process::ExitStatus,
     sync::Mutex,
@@ -249,10 +249,6 @@ fn redact_bearer_tokens(text: &str) -> String {
     }
     result.push_str(&text[cursor..]);
     result
-}
-
-pub(crate) fn read_bounded_tail(input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    Ok(crate::process_output::CapturedOutput::read(input, limit)?.bytes)
 }
 
 pub(crate) fn bounded_tail_text(bytes: &[u8], limit: usize) -> String {

@@ -1,4 +1,4 @@
-use crate::preferences::{Durability, save_json};
+use crate::preferences::{Durability, TrailingNewline, save_json};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -98,7 +98,7 @@ impl PaneSettings {
     }
 
     pub fn save(self, path: &Path) -> io::Result<()> {
-        save_json(path, &self, Durability::Atomic, false)
+        save_json(path, &self, Durability::Atomic, TrailingNewline::No)
     }
 }
 

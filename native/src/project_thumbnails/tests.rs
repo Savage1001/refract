@@ -584,6 +584,34 @@ fn worker_reports_a_missing_pdf_and_stops_after_cancellation(cx: &mut TestAppCon
 }
 
 #[test]
+fn scan_ignores_stale_results_and_discards_pending_work_at_capacity() {
+    let profile = tempfile::tempdir().unwrap();
+    let project = create_project(profile.path(), "Project").unwrap();
+    let (mut scan, jobs) = ThumbnailScan::new(vec![project.clone(); QUEUE_LOOKAHEAD + 3]);
+    let mut batch = Vec::new();
+    let (first, _) = jobs.try_recv().unwrap();
+    scan.accept((first, None), &mut batch);
+    scan.accept((first, None), &mut batch);
+    assert!(scan.pending.is_empty());
+
+    let thumbnail = fake_thumbnail(&project);
+    for i in 1..MAX_ENTRIES {
+        scan.entries.insert(i.to_string(), thumbnail.clone());
+    }
+    let (last, _) = jobs.try_recv().unwrap();
+    let (later, _) = jobs.try_recv().unwrap();
+    scan.accept((later, None), &mut batch);
+    assert!(scan.pending.contains_key(&later));
+    assert!(!jobs.is_closed());
+    scan.accept((last, Some((project.id, thumbnail))), &mut batch);
+    assert_eq!(scan.entries.len(), MAX_ENTRIES);
+    assert!(jobs.is_closed());
+    assert!(scan.pending.is_empty());
+    scan.accept((later, None), &mut batch);
+    assert!(scan.pending.is_empty());
+}
+
+#[test]
 fn scan_limits_outstanding_jobs_and_counts_successes_in_display_order() {
     let profile = tempfile::tempdir().unwrap();
     let projects: Vec<_> = (0..MAX_ENTRIES + QUEUE_LOOKAHEAD + 2)

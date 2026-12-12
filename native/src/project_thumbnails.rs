@@ -412,6 +412,7 @@ impl Library {
                         })
                         .is_err()
                 {
+                    guard.store(true, Ordering::Relaxed);
                     break;
                 }
                 if scan.entries.len() == MAX_ENTRIES || guard.load(Ordering::Relaxed) {
@@ -551,6 +552,9 @@ impl ThumbnailScan {
     }
 
     fn accept(&mut self, (seq, outcome): ThumbnailOutcome, batch: &mut Vec<(String, Thumbnail)>) {
+        if seq < self.next || self.entries.len() == MAX_ENTRIES {
+            return;
+        }
         self.pending.insert(seq, outcome);
         let start = self.next;
         while self.entries.len() < MAX_ENTRIES {
@@ -563,7 +567,10 @@ impl ThumbnailScan {
                 batch.push((id, thumbnail));
             }
         }
-        if self.entries.len() < MAX_ENTRIES {
+        if self.entries.len() == MAX_ENTRIES {
+            self.jobs.close();
+            self.pending.clear();
+        } else {
             self.enqueue(self.next - start);
         }
     }

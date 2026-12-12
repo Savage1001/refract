@@ -1,4 +1,4 @@
-use crate::preferences::{Durability, save_json};
+use crate::preferences::{Durability, TrailingNewline, save_json};
 use crate::{METADATA_LIMIT, is_project_id, read_local_file};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, io, path::Path};
@@ -53,7 +53,7 @@ impl StartupTabs {
         } else {
             &Self::default()
         };
-        save_json(path, snapshot, Durability::Atomic, true)
+        save_json(path, snapshot, Durability::Atomic, TrailingNewline::Yes)
     }
 
     /// Resolve the saved tabs against the projects that still exist,

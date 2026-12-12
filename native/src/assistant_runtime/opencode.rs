@@ -2,7 +2,8 @@ use super::{CANCEL_POLL, REPLY_LIMIT, TurnDeadline, cancelled};
 use crate::{
     assistant_launch::OpenCodeCli,
     assistant_protocol::{OpenCodeEvent, OpenCodeEventKind, OpenCodeEvents, ToolConnection},
-    provider_error::{ProviderError, ProviderErrorKind, diagnostics_text, read_bounded_tail},
+    process_output::CapturedOutput,
+    provider_error::{ProviderError, ProviderErrorKind, diagnostics_text},
     tex::process::ManagedProcess,
 };
 use serde_json::{Map, Value, json};
@@ -164,8 +165,9 @@ fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, P
                 .stdout
                 .take()
                 .ok_or_else(|| io::Error::other("Missing OpenCode output"))?;
-            let output = thread::Builder::new()
-                .spawn_scoped(scope, move || read_bounded_tail(stdout, HELP_LIMIT))?;
+            let output = thread::Builder::new().spawn_scoped(scope, move || {
+                CapturedOutput::read(stdout, HELP_LIMIT).map(|output| output.bytes)
+            })?;
             let status = process.wait_bounded(HELP_TIMEOUT, cancel)?;
             let output = output
                 .join()
@@ -315,7 +317,9 @@ fn execute_turn(
             .spawn_scoped(scope, move || read_events(stdout, messages))
             .map_err(|_| ProviderError::other("Could not start the OpenCode output reader"))?;
         let diagnostics = thread::Builder::new()
-            .spawn_scoped(scope, move || read_bounded_tail(stderr, STDERR_LIMIT))
+            .spawn_scoped(scope, move || {
+                CapturedOutput::read(stderr, STDERR_LIMIT).map(|output| output.bytes)
+            })
             .map_err(|_| ProviderError::other("Could not start the OpenCode error reader"))?;
         let turn_result = await_turn(&mut process, incoming, cancel, turn, update);
         if turn_result.is_err() {

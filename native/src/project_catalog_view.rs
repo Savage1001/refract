@@ -373,7 +373,6 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::TestAppContext;
-
     use refract_native::{create_project, list_projects, rename_project, trash_project};
     use std::time::Duration;
 

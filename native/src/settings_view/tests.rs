@@ -34,10 +34,7 @@ fn settings_opens_at_its_centered_position_with_motion_enabled(cx: &mut TestAppC
         crate::initialize_app(app);
         app.set_reduce_motion(false);
     });
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
-        Root::new(view, window, cx)
-    });
+    let (_, cx) = crate::test_support::mount_library(cx, profile.path().join("projects"));
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
     cx.refresh().unwrap();
     let trigger = cx.debug_bounds("settings").unwrap();
@@ -60,10 +57,7 @@ fn settings_button_shows_restored_focus_only_for_keyboard_input(cx: &mut TestApp
         crate::initialize_app(app);
         app.set_reduce_motion(true);
     });
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
-        Root::new(view, window, cx)
-    });
+    let (_, cx) = crate::test_support::mount_library(cx, profile.path().join("projects"));
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
     cx.refresh().unwrap();
     let trigger = cx.debug_bounds("settings").unwrap();
@@ -1375,10 +1369,7 @@ fn settings_theme_card_has_no_frame_zero_flash(cx: &mut TestAppContext) {
         crate::initialize_app(app);
         app.set_reduce_motion(true);
     });
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
-        Root::new(view, window, cx)
-    });
+    let (_, cx) = crate::test_support::mount_library(cx, profile.path().join("projects"));
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
     cx.refresh().unwrap();
 

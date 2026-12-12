@@ -3,7 +3,8 @@ use crate::{
         CodexEvent, CodexEventKind, CodexItemKind, CodexMessage, CodexMessages, CodexRequest,
         CodexResult, CodexServerRequest, CodexThreadOptions,
     },
-    provider_error::{diagnostics_text, read_bounded_tail},
+    process_output::CapturedOutput,
+    provider_error::diagnostics_text,
     tex::process::ManagedProcess,
 };
 
@@ -248,7 +249,8 @@ impl CodexServerHandle {
                 thread::Builder::new()
                     .name("refract-codex-stderr".into())
                     .spawn(move || {
-                        read_bounded_tail(stderr_pipe, crate::provider_error::DIAGNOSTICS_LIMIT)
+                        CapturedOutput::read(stderr_pipe, crate::provider_error::DIAGNOSTICS_LIMIT)
+                            .map(|output| output.bytes)
                     })
                     .map_err(|_| ProviderError::other("Could not start the Codex error reader"))?,
             );

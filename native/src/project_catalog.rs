@@ -1,4 +1,4 @@
-use crate::preferences::{Durability, save_json};
+use crate::preferences::{Durability, TrailingNewline, save_json};
 use crate::{Project, project_entries::checked_project_directory, project_management::is_link};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -40,13 +40,13 @@ impl LibraryPreferences {
     pub fn save(self, path: &Path) -> io::Result<()> {
         // Library sort/grid choices are non-critical UI preferences:
         // atomic temp-file + persist rename, without `fsync`.
-        save_json(path, &self, Durability::Atomic, false)
+        save_json(path, &self, Durability::Atomic, TrailingNewline::No)
     }
 }
 
 /// Sync project folder metadata before replacing it. Call on the background writer.
 pub fn save_catalog(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    save_json(path, value, Durability::Sync, false)
+    save_json(path, value, Durability::Sync, TrailingNewline::No)
 }
 
 pub fn matches_query(project: &Project, query: &str) -> bool {

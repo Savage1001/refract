@@ -727,7 +727,6 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::{Focusable, TestAppContext};
-    use gpui_component::Root;
 
     #[gpui::test]
     fn outlines_the_project_actions_button_only_while_hovered(cx: &mut TestAppContext) {
@@ -737,10 +736,7 @@ mod tests {
         let projects = profile.path().join("projects");
         create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            Root::new(view, window, cx)
-        });
+        let (_, cx) = crate::test_support::mount_library(cx, projects);
         cx.run_until_parked();
         cx.refresh().unwrap();
         let button = cx.debug_bounds("project-actions-toggle").unwrap();
@@ -775,10 +771,7 @@ mod tests {
         let projects = profile.path().join("projects");
         create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            Root::new(view, window, cx)
-        });
+        let (_, cx) = crate::test_support::mount_library(cx, projects);
         cx.run_until_parked();
         cx.refresh().unwrap();
         let button = cx.debug_bounds("project-actions-toggle").unwrap();

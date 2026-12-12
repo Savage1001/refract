@@ -1,4 +1,4 @@
-use crate::preferences::{Durability, save_json};
+use crate::preferences::{Durability, TrailingNewline, save_json};
 use crate::{METADATA_LIMIT, read_local_file};
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
@@ -50,7 +50,7 @@ impl ThemePreference {
             path,
             &ThemePreferenceFile { theme: self },
             Durability::Atomic,
-            true,
+            TrailingNewline::Yes,
         )
     }
 

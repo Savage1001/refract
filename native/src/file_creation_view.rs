@@ -502,7 +502,6 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::TestAppContext;
-
     use refract_native::create_project;
     use std::fs;
 

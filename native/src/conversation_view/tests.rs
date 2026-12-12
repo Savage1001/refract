@@ -340,14 +340,8 @@ fn opens_existing_chats_and_creates_and_renames_a_conversation(cx: &mut TestAppC
     )
     .unwrap();
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-    let library = library.unwrap();
     cx.update(|window, app| {
         library.update(app, |view, cx| {
             view.open_project(project.clone(), window, cx);
@@ -905,14 +899,8 @@ fn virtualized_list_renders_only_visible_messages(cx: &mut TestAppContext) {
     let projects = profile.path().join("projects");
     let project = create_project(&projects, "Paper").unwrap();
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-    let library = library.unwrap();
     cx.update(|window, app| {
         library.update(app, |view, cx| {
             view.open_project(project.clone(), window, cx)
@@ -1264,14 +1252,8 @@ fn prompt_anchor_survives_first_paint_and_reapplies_after_parses_land(cx: &mut T
     let projects = profile.path().join("projects");
     let project = create_project(&projects, "Paper").unwrap();
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-    let library = library.unwrap();
     cx.update(|window, app| {
         library.update(app, |view, cx| {
             view.open_project(project.clone(), window, cx)
@@ -1429,14 +1411,8 @@ fn history_image_attachments_load_thumbnails_in_the_virtualized_list(cx: &mut Te
     let projects = profile.path().join("projects");
     let project = create_project(&projects, "Paper").unwrap();
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-    let library = library.unwrap();
     cx.update(|window, app| {
         library.update(app, |view, cx| {
             view.open_project(project.clone(), window, cx)
@@ -1503,14 +1479,8 @@ fn open_test_project(
     let projects = profile.path().join("projects");
     let project = create_project(&projects, "Paper").unwrap();
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-    let library = library.unwrap();
     cx.update(|window, app| {
         library.update(app, |view, cx| {
             view.open_project(project.clone(), window, cx)
