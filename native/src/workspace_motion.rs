@@ -27,7 +27,7 @@ pub(super) struct PaneSizes {
     pub(super) left: f32,
     pub(super) editor: f32,
     pub(super) agent: f32,
-    pub(super) agent_top: f32,
+    pub(super) sheet_mix: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -46,7 +46,7 @@ impl PaneSlide {
             left: mix(self.from.left, self.to.left),
             editor: mix(self.from.editor, self.to.editor),
             agent: mix(self.from.agent, self.to.agent),
-            agent_top: mix(self.from.agent_top, self.to.agent_top),
+            sheet_mix: mix(self.from.sheet_mix, self.to.sheet_mix),
         })
     }
 }
@@ -159,7 +159,6 @@ pub(super) enum Surface {
     Shell,
     Tools,
     PdfPages,
-    ChatMessages,
 }
 
 #[derive(Clone, Copy)]
@@ -408,14 +407,12 @@ impl WorkspaceMotion {
             Surface::Shell => true,
             Surface::Tools => selection.tool.is_some(),
             Surface::PdfPages => panes.preview && pdf_ready,
-            Surface::ChatMessages => panes.agent,
         };
         let keyboard_focused = |surface| {
             let focus = match surface {
                 Surface::Shell => &self.shell_focus,
                 Surface::Tools => &self.tools_focus,
                 Surface::PdfPages => &self.pdf_focus,
-                Surface::ChatMessages => &self.chat_messages_focus,
             };
             window.last_input_was_keyboard() && focus.contains_focused(window, cx)
         };
@@ -460,19 +457,19 @@ mod tests {
             left: 500.,
             editor: 400.,
             agent: 300.,
-            agent_top: 0.,
+            sheet_mix: 1.,
         };
         let full_preview = PaneSizes {
             left: 0.,
             editor: 0.,
             agent: 0.,
-            agent_top: 0.,
+            sheet_mix: 0.,
         };
         let full_agent = PaneSizes {
             left: 1000.,
             editor: 0.,
             agent: 700.,
-            agent_top: 16.,
+            sheet_mix: 0.,
         };
 
         assert_eq!(timeline.frame(both, split, wide, start), None);

@@ -66,6 +66,13 @@ impl Library {
         let split = left && (visible.preview || selection.tool.is_some());
         let content_width = (width - sidebar_edge).max(0.);
         let content_height = f32::from(self.workspace_viewport_height(window)).max(0.);
+        // Standalone test windows host the actions bar inside the workspace.
+        #[cfg(test)]
+        let content_height = if self.tab.is_none() {
+            (content_height - WORKSPACE_HEADER_HEIGHT).max(0.)
+        } else {
+            content_height
+        };
         // The docked sheet's bottom inset. Must match the `mb` the
         // conversation pane applies in split mode (10px) so the pane
         // height handed to it is the height it actually paints.
@@ -92,9 +99,7 @@ impl Library {
                 0.
             },
             agent: agent_height,
-            // Expanded mode fills the column flush (no card inset), so
-            // the agent pane never starts below a top offset.
-            agent_top: 0.,
+            sheet_mix: if visible.editor { 1. } else { 0. },
         };
         let pane_slide = selection.workspace_motion.pane_frame(
             visible,
@@ -149,14 +154,7 @@ impl Library {
                             }
                         })
                         .when(visible.agent || sizes.agent > 0., |pane| {
-                            // Hand the slide props to the conversation pane
-                            // entity (the Library render owns the timeline)
-                            // and render it as a cached child view: the
-                            // backend reuses the subtree until the pane is
-                            // notified, so streaming tokens re-render only
-                            // the pane. A prop change (slide opacity in
-                            // particular, which the cache key cannot see)
-                            // busts the cache explicitly.
+                            // Invalidate the cached pane when its sheet styling changes.
                             let conversation = &selection.conversation;
                             let props = conversation.read(cx);
                             let entry_busy = self.entry_write_task.is_some();
@@ -170,55 +168,27 @@ impl Library {
                             let previous_file_name = props.active_file_name.borrow().clone();
                             let changed = props.editor_shown.get() != visible.editor
                                 || props.animated.get() != pane_slide.is_some()
-                                || props.messages_opacity.get()
-                                    != opacity.for_surface(Surface::ChatMessages)
+                                || props.sheet_mix.get() != sizes.sheet_mix
                                 || props.entry_write_busy.get() != entry_busy
                                 || props.idle_busy.get() != idle_busy
                                 || previous_file_name != active_file_name;
                             props.editor_shown.set(visible.editor);
                             props.animated.set(pane_slide.is_some());
                             *props.active_file_name.borrow_mut() = active_file_name;
-                            props
-                                .messages_opacity
-                                .set(opacity.for_surface(Surface::ChatMessages));
+                            props.sheet_mix.set(sizes.sheet_mix);
                             props.entry_write_busy.set(entry_busy);
                             props.idle_busy.set(idle_busy);
                             if changed {
                                 gpui::App::notify(cx, conversation.entity_id());
                             }
-                            // The cached style must give the pane a definite
-                            // size: fill the slide wrapper while animating,
-                            // else the docked height (editor shown) or the
-                            // remaining column height (chat only), matching
-                            // the root div's own h/flex classes in its render.
-                            let conversation_style = if pane_slide.is_some() {
-                                StyleRefinement::default().size_full()
-                            } else if visible.editor {
-                                StyleRefinement::default()
-                                    .w_full()
-                                    .h(px((agent_height - margin).max(0.)))
-                            } else {
-                                // Expanded mode fills the left column
-                                // seamlessly: the full content height, no
-                                // floating-card inset.
-                                StyleRefinement::default()
-                                    .w_full()
-                                    .h(px(content_height.max(0.)))
-                            };
-                            if pane_slide.is_some() {
-                                pane.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_h(px(0.))
-                                        .h(px(sizes.agent))
-                                        .pt(px(sizes.agent_top))
-                                        .overflow_hidden()
-                                        .child(conversation.clone().cached(conversation_style)),
-                                )
-                            } else {
-                                pane.child(conversation.clone().cached(conversation_style))
-                            }
+                            // Include the bottom margin in the same slot throughout the slide
+                            // and at rest so the editor never gains a final 10px on release.
+                            let style = StyleRefinement::default()
+                                .w_full()
+                                .h(px(sizes.agent))
+                                .max_h_full()
+                                .flex_none();
+                            pane.child(conversation.clone().cached(style))
                         }),
                 )
             })
