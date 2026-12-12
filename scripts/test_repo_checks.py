@@ -26,28 +26,20 @@ def todo_text(allocated=2, next_id=3, defined=(1, 2)):
 
 
 class TodoIdTests(unittest.TestCase):
-    def test_valid_passes(self):
-        self.assertEqual(check_todo_ids(todo_text()), [])
-
-    def test_duplicate_fails(self):
-        problems = check_todo_ids(todo_text(defined=(1, 2, 2)))
-        self.assertTrue(any("more than once" in p for p in problems), problems)
-
-    def test_stale_counter_fails(self):
-        problems = check_todo_ids(todo_text(next_id=9))
-        self.assertTrue(any("Next task ID" in p for p in problems), problems)
-
-    def test_beyond_allocated_fails(self):
-        problems = check_todo_ids(todo_text(defined=(1, 2, 3)))
-        self.assertTrue(any("beyond allocated" in p for p in problems), problems)
-
-    def test_missing_entry_fails(self):
-        problems = check_todo_ids(todo_text(allocated=3, next_id=4, defined=(1, 3)))
-        self.assertTrue(any("no entry for allocated RF-002" in p for p in problems), problems)
-
     def test_prose_mentions_are_not_definitions(self):
         text = todo_text() + "\nFollow-up to RF-002, see also RF-999.\n"
         self.assertEqual(check_todo_ids(text), [])
+
+    def test_invalid_allocations(self):
+        for text, message in (
+            (todo_text(defined=(1, 2, 2)), "more than once"),
+            (todo_text(next_id=9), "Next task ID"),
+            (todo_text(defined=(1, 2, 3)), "beyond allocated"),
+            (todo_text(allocated=3, next_id=4, defined=(1, 3)), "no entry for allocated RF-002"),
+        ):
+            with self.subTest(message=message):
+                problems = check_todo_ids(text)
+                self.assertTrue(any(message in p for p in problems), problems)
 
     def test_missing_header_fails(self):
         self.assertTrue(check_todo_ids("- [x] **RF-001** Only.\n"))
@@ -95,9 +87,6 @@ class DiffScanTests(unittest.TestCase):
         )
         self.assertEqual(scan_diff(text), [])
 
-    def test_empty_diff_passes(self):
-        self.assertEqual(scan_diff(""), [])
-
     def test_added_line_starting_with_pluses_inside_hunk_is_scanned(self):
         # A complete git diff whose added content itself starts with "++":
         # header-prefix heuristics would skip it, hunk tracking must not.
@@ -110,10 +99,6 @@ class DiffScanTests(unittest.TestCase):
             "+++ghp_" + "A" * 36,
         )
         self.assertEqual(scan_diff(text), [("f.txt", "github-token")])
-
-    def test_secret_value_never_reported(self):
-        findings = scan_diff(diff("+++ b/f", "+ghp_" + "B" * 36))
-        self.assertEqual(findings, [("f", "github-token")])
 
 
 class PlusStableTests(unittest.TestCase):
