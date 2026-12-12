@@ -112,7 +112,11 @@ impl Comment {
         let quote: Vec<u16> = self.quote.encode_utf16().collect();
         if let Some(anchor) = &self.anchor
             && units.get(anchor.start..anchor.end) == Some(quote.as_slice())
-            && format!("{:x}", Sha256::digest(text.as_bytes())) == anchor.source_hash
+            && Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                == anchor.source_hash
         {
             return Some(anchor.start..anchor.end);
         }
@@ -201,7 +205,10 @@ pub(crate) fn plan_edit(
         .count();
     let old_end = before_units.len() - suffix_len;
     let delta = after_units.len() as isize - before_units.len() as isize;
-    let hash = format!("{:x}", Sha256::digest(after.as_bytes()));
+    let hash = Sha256::digest(after.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
 
     update_anchors(metadata, file, |comment, anchor| {
         let selection = comment
@@ -466,7 +473,7 @@ mod tests {
             "id": "one", "file": "main.tex", "quote": "item", "text": "Clarify this",
             "anchor": {
                 "start": 15, "end": 19, "prefix": "Start context: ", "suffix": " and rest",
-                "sourceHash": format!("{:x}", Sha256::digest(text.as_bytes())), "status": "attached",
+                "sourceHash": Sha256::digest(text.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(), "status": "attached",
             }
         })).unwrap();
         assert_eq!(comment.source_position(text), Some((0, 15)));

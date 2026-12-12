@@ -181,7 +181,13 @@ fn download(
         staged.write_all(&buffer[..count])?;
         digest.update(&buffer[..count]);
     }
-    if format!("{:x}", digest.finalize()) != checksum {
+    if digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        != checksum
+    {
         return Err(io::Error::other(
             "OpenCode download checksum verification failed",
         ));
@@ -205,7 +211,10 @@ mod tests {
 
     #[test]
     fn download_rejects_an_archive_with_the_wrong_checksum() {
-        let checksum = format!("{:x}", Sha256::digest(b"expected"));
+        let checksum = Sha256::digest(b"expected")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let cancel = AtomicBool::new(false);
         assert!(download(b"expected".as_slice(), io::sink(), &checksum, &cancel).is_ok());
         assert!(download(b"changed".as_slice(), io::sink(), &checksum, &cancel).is_err());

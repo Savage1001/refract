@@ -6425,7 +6425,7 @@ name = "refract-installer"
 version = "0.1.0"
 dependencies = [
  "dunce",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tempfile",
  "windows-sys 0.61.2",
  "zed-reqwest",
@@ -6484,7 +6484,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "subtle",
  "sys-locale",
  "tempfile",

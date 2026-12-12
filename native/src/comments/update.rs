@@ -130,7 +130,10 @@ fn new_comment(
                     "The selected text has changed. Select it again.",
                 ));
             }
-            let hash = format!("{:x}", Sha256::digest(source.as_bytes()));
+            let hash = Sha256::digest(source.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
             let anchor = make_anchor(&units, selection.range, &hash)?;
             (selection.quote, Some(anchor))
         }

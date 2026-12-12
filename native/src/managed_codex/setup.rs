@@ -144,7 +144,14 @@ fn download(
             progress(RuntimeProgress::Downloading(percent));
         }
     }
-    if total != asset.bytes || format!("{:x}", digest.finalize()) != asset.sha256 {
+    if total != asset.bytes
+        || digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            != asset.sha256
+    {
         return Err(checksum_error());
     }
     file.sync_all()

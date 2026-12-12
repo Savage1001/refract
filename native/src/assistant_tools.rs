@@ -558,7 +558,10 @@ struct SourceFile {
 
 impl SourceFile {
     fn hash(&self) -> String {
-        format!("{:x}", Sha256::digest(self.content.as_bytes()))
+        Sha256::digest(self.content.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     }
 
     fn excerpt(&self, offset: usize, limit: usize) -> Value {
