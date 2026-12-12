@@ -231,16 +231,21 @@ function Measure-Workspace([Drawing.Bitmap] $Bitmap, [double] $Scale, [bool] $Da
     # Focused-tab indicator uses Palette.focus: 0x79a8ff dark, 0x1b4ed8 light.
     $focusColor = if ($Dark) { @(121, 168, 255) } else { @(27, 78, 216) }
     $focusRingPixels = 0
+    $focusFillPixels = 0
     for ($y = [int] (2 * $Scale); $y -lt [int] (($tabStripHeight - 2) * $Scale); $y++) {
-        if ($y -ge 12 * $Scale -and $y -lt 36 * $Scale) { continue }
+        # Include both edges of the 28px title at y=8..35. A solid focus
+        # shadow behind the transparent title would also fill its center.
+        $interior = $y -ge 12 * $Scale -and $y -lt 32 * $Scale
         for ($x = [int] (84 * $Scale); $x -lt [int] (284 * $Scale); $x++) {
             $color = $Bitmap.GetPixel($x, $y)
             if ([Math]::Abs($color.R - $focusColor[0]) -le 5 -and
                 [Math]::Abs($color.G - $focusColor[1]) -le 5 -and
-                [Math]::Abs($color.B - $focusColor[2]) -le 5) { $focusRingPixels++ }
+                [Math]::Abs($color.B - $focusColor[2]) -le 5) {
+                if ($interior) { $focusFillPixels++ } else { $focusRingPixels++ }
+            }
         }
     }
-    if ($focusRingPixels -lt 250 * $Scale * $Scale) { return }
+    if ($focusRingPixels -lt 250 * $Scale * $Scale -or $focusFillPixels -gt 250 * $Scale * $Scale) { return }
     $scrollbarPixels = Measure-Scrollbar $Bitmap $Scale $Dark 138 380
     return @{ title = $title; source = $source; thumbnailPixels = $thumbnailPixels; scrollbarPixels = $scrollbarPixels; focusRingPixels = $focusRingPixels }
 }
