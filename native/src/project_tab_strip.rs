@@ -11,6 +11,7 @@ use gpui::{
 use gpui_component::{
     Icon,
     menu::{ContextMenuExt, PopupMenuItem},
+    scroll::ScrollbarAxis,
     tooltip::Tooltip,
 };
 use std::cell::Cell;
@@ -275,6 +276,19 @@ pub(super) fn project_tab_strip(
         .h_full()
         .overflow_hidden()
         .child(projects)
+        // Keep the track clear of the Windows resize border and the thumb above the selection underline.
+        .child(
+            crate::desktop_scrollbar(&tabs.scroll, palette)
+                .axis(ScrollbarAxis::Horizontal)
+                .styles(|styles| {
+                    styles.track(|track| track.width(px(6.))).thumb(|thumb| {
+                        thumb
+                            .bg(rgb(palette.sidebar_muted))
+                            .width(px(3.))
+                            .inset(px(2.))
+                    })
+                }),
+        )
         .when_some(drag, |viewport, drag| {
             viewport
                 .child(drag.preview(tabs, palette))

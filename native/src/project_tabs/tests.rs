@@ -1645,7 +1645,9 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
     let add = cx.debug_bounds("project-tabs-open").unwrap();
 
     cx.update(|window, app| {
-        tabs.update(app, |tabs, cx| tabs.activate(Some(last), window, cx));
+        tabs.update(app, |tabs, cx| {
+            tabs.activate(Some(last.clone()), window, cx)
+        });
     });
     cx.refresh().unwrap();
     cx.update(|_, app| {
@@ -1680,6 +1682,22 @@ fn project_tabs_keep_their_widths_and_scroll_between_fixed_controls(cx: &mut Tes
     });
     assert_eq!(cx.debug_bounds("project-tabs-home"), Some(home));
     assert_eq!(cx.debug_bounds("project-tabs-open"), Some(add));
+
+    // Clicking the track below the tab labels scrolls without activating a tab.
+    let (track, before) = cx.update(|_, app| {
+        let scroll = &tabs.read(app).scroll;
+        (
+            scroll.bounds().bottom_left() + point(px(3.), -px(3.)),
+            scroll.offset().x,
+        )
+    });
+    cx.simulate_click(track, Modifiers::none());
+    cx.refresh().unwrap();
+    cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert!(tabs.scroll.offset().x > before);
+        assert_eq!(tabs.active.as_ref(), Some(&last));
+    });
 
     // A lifted tab can be wider than the viewport. Its preview must not
     // grow the scroll range when positioned at the far end of the strip.
