@@ -140,13 +140,16 @@ actions!(settings_keybinds, [ClearKeybindsFilter]);
 
 pub(super) fn init(cx: &mut gpui::App) {
     // The dialog layer binds Enter to its Confirm action, which
-    // dispatches before key handlers; owning Enter/Space in the tab
-    // switcher's context keeps activation on the focused tab. The
-    // theme segmented control and keybinds clear buttons need the
-    // same treatment: a plain button or key-down handler never sees
-    // Enter (the dialog's default Confirm would close Settings
-    // instead of activating the control).
+    // dispatches before key handlers; Settings has no primary confirm
+    // action, so owning Enter as NoAction on the Settings dialog
+    // context keeps dialog Confirm from closing Settings when Enter is
+    // pressed on inner controls (plain settings_button buttons,
+    // key-down handlers, or the single-line Keybinds filter input
+    // whose Enter propagates). Deeper control contexts (tab switcher,
+    // theme segments, keybinds clear buttons, Input, Select, List)
+    // retain precedence.
     cx.bind_keys([
+        gpui::KeyBinding::new("enter", gpui::NoAction, Some("RefractSettingsDialog")),
         gpui::KeyBinding::new("enter", ActivateSettingsTab, Some("RefractSettingsTabs")),
         gpui::KeyBinding::new("space", ActivateSettingsTab, Some("RefractSettingsTabs")),
         gpui::KeyBinding::new("enter", ActivateThemeSegment, Some("RefractSettingsTheme")),
@@ -422,6 +425,7 @@ impl SettingsScroll {
         let filter_library = library.clone();
         div()
             .debug_selector(|| "settings-dialog".into())
+            .key_context("RefractSettingsDialog")
             .flex()
             .flex_col()
             .child(settings.header(library.clone(), palette))
@@ -2394,6 +2398,7 @@ impl Library {
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.input_border))
                 .close_button(false)
+                .on_ok(|_, _, _| false)
                 .content(move |content, window, app| {
                     // Build the dialog projection from the live settings on
                     // every render; there is no stored copy to resync.
@@ -4700,5 +4705,187 @@ mod tests {
             assert_eq!(settings.active_tab, SettingsTab::Keybinds);
             assert_eq!(settings.dialog_contents().theme_hovered, None);
         });
+    }
+
+    #[gpui::test]
+    fn settings_enter_on_check_updates_and_keybinds_filter_keeps_dialog_open(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        use gpui::{KeyUpEvent, Keystroke};
+
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Connected, window, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        let press_enter = |cx: &mut VisualTestContext| {
+            let os = cx.update(|_, cx| cx.platform_info().os);
+            let keystroke = Keystroke::parse_with_os("enter", os).unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke });
+            cx.refresh().unwrap();
+        };
+
+        // Focused settings_button ("Check for updates") must not close
+        // Settings via dialog Confirm on Enter.
+        cx.update(|window, app| {
+            let check_focus = {
+                let settings = &library.read(app).settings;
+                assert!(settings.updater.is_none());
+                settings.check_focus.clone()
+            };
+            window.focus(&check_focus, app);
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("check-updates").is_some());
+        press_enter(cx);
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+        cx.update(|window, app| {
+            let settings = &library.read(app).settings;
+            assert!(settings.dialog_open());
+            assert!(settings.check_focus.is_focused(window));
+        });
+
+        // Switch to Keybinds and focus the filter input: pressing Enter
+        // propagates from the single-line Input and must not close
+        // Settings (both when empty and with a query).
+        let keybinds_tab = cx.debug_bounds("settings-tab-keybinds").unwrap();
+        cx.simulate_click(keybinds_tab.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let filter = cx.debug_bounds("settings-keybinds-filter").unwrap();
+        cx.simulate_click(filter.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let assert_filter_open = |cx: &mut VisualTestContext, expected: &str| {
+            assert!(cx.debug_bounds("dialog-0").is_some());
+            assert!(cx.debug_bounds("settings-dialog").is_some());
+            cx.update(|window, app| {
+                let settings = &library.read(app).settings;
+                assert!(settings.dialog_open());
+                assert_eq!(settings.active_tab, SettingsTab::Keybinds);
+                assert_eq!(settings.keybinds_query.read(app).value(), expected);
+                assert!(
+                    settings
+                        .keybinds_query
+                        .read(app)
+                        .focus_handle(app)
+                        .is_focused(window)
+                );
+            });
+        };
+        assert_filter_open(cx, "");
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        assert_filter_open(cx, "");
+
+        cx.simulate_input("reopen");
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        assert_filter_open(cx, "reopen");
+
+        // Enter still reaches inner controls such as the header close
+        // button rather than being swallowed by an unconditional veto.
+        cx.update(|window, app| {
+            let focus = library.read(app).settings.close_focus.clone();
+            window.focus(&focus, app);
+        });
+        cx.refresh().unwrap();
+        press_enter(cx);
+        cx.update(|_, app| {
+            assert!(!library.read(app).settings.dialog_open());
+        });
+        assert!(cx.debug_bounds("settings-dialog").is_none());
+    }
+
+    #[gpui::test]
+    fn settings_button_enter_activates_on_click_inside_settings_dialog(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        use gpui::{KeyUpEvent, Keystroke};
+
+        struct MockHost;
+        impl Render for MockHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| MockHost);
+            Root::new(host, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(800.), px(600.)));
+        cx.refresh().unwrap();
+
+        let clicks = Rc::new(Cell::new(0));
+        let button_focus = cx.update(|_, app| app.focus_handle().tab_stop(true));
+        cx.update(|window, app| {
+            let focus = button_focus.clone();
+            let count = clicks.clone();
+            window.open_dialog(app, move |dialog, _, app| {
+                let focus = focus.clone();
+                let count = count.clone();
+                let palette = Palette::for_theme(app);
+                dialog
+                    .close_button(false)
+                    .on_ok(|_, _, _| false)
+                    .content(move |content, _, _| {
+                        let focus = focus.clone();
+                        let count = count.clone();
+                        let button = settings_button("mock-settings-button", palette)
+                            .label("Check for updates")
+                            .track_focus(&focus)
+                            .on_click(move |_, _, _| count.set(count.get() + 1));
+                        content.child(div().key_context("RefractSettingsDialog").child(button))
+                    })
+            });
+        });
+        cx.refresh().unwrap();
+        cx.update(|window, app| window.focus(&button_focus, app));
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        assert!(cx.debug_bounds("mock-settings-button").is_some());
+
+        let os = cx.update(|_, cx| cx.platform_info().os);
+        let keystroke = Keystroke::parse_with_os("enter", os).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.refresh().unwrap();
+
+        assert_eq!(clicks.get(), 1);
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        cx.update(|window, _| assert!(button_focus.is_focused(window)));
     }
 }
