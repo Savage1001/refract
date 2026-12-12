@@ -9319,6 +9319,7 @@ SOFTWARE.
 MIT License (MIT)
 Crates:
 - ashpd 0.13.13
+- ashpd 0.14.3
 License text:
 --------------------------------------------------------------------------------
 MIT License
