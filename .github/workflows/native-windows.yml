@@ -782,7 +782,7 @@ jobs:
             import -window "$client" "$output/$theme-model-picker-after-${key,,}.png"
           done
           wait_for_preference codex-preferences.json '"favorites":["model-a"]'
-          click 232 454
+          click 234 475 # center of the model picker's Favorites star
           capture_picker model-picker-favorites "$output/$theme-model-picker.png" 200
           xdotool type --clearmodifiers --delay 25 'research model'
           capture_picker model-picker-search "$output/$theme-model-picker-favorites.png" 2000
