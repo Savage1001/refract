@@ -63,7 +63,10 @@ impl AccountWorkspace {
         fs::create_dir_all(profile)?;
         let account = profile.join("codex-account");
         let workspaces = account.join("workspaces");
-        let account_key = format!("{:x}", Sha256::digest(client_id.as_bytes()));
+        let account_key = Sha256::digest(client_id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let home = workspaces.join(&account_key);
         for destination in [&account, &workspaces, &home] {
             ensure_account_directory(destination)?;
@@ -231,7 +234,10 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let id = "synthetic-client";
         let workspace = AccountWorkspace::prepare(profile.path(), id).unwrap();
-        let key = format!("{:x}", Sha256::digest(id.as_bytes()));
+        let key = Sha256::digest(id.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         assert_eq!(workspace.key(), key);
         let home = profile
             .path()

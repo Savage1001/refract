@@ -258,7 +258,14 @@ fn copy_verified(
             last_percent = percent;
         }
     }
-    if read != candidate.size || format!("{:x}", digest.finalize()) != candidate.sha256 {
+    if read != candidate.size
+        || digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            != candidate.sha256
+    {
         return Err(io::Error::other(
             "Update installer checksum or size mismatch",
         ));
@@ -317,7 +324,10 @@ mod tests {
             version: Version::new(1, 0, 0),
             asset_name: "Refract-Native-Setup-1.0.0.exe".into(),
             size: contents.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(contents)),
+            sha256: Sha256::digest(contents)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
         };
         let cancel = AtomicBool::new(false);
         let mut output = Vec::new();

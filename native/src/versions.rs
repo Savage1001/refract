@@ -638,7 +638,13 @@ fn verify_version_archive(version: &Version, archive: &mut ZipArchive<File>) -> 
             ));
         }
     }
-    if format!("{:x}", legacy.finalize()) != version.digest {
+    if legacy
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        != version.digest
+    {
         return Err(integrity_error(&version.id, "digest mismatch".into()));
     }
     Ok(())
@@ -672,7 +678,12 @@ fn matches_v2_digest(
                 .map_err(|error| integrity_error(&version.id, format!("invalid entry: {error}")))?,
         );
     }
-    Ok(format!("{:x}", digest.finalize()) == version.digest)
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        == version.digest)
 }
 
 fn valid_version_path(name: &str) -> bool {
@@ -1250,7 +1261,11 @@ fn snapshot_project_inner(
         digest.update(serde_json::to_vec(&(name, fingerprint.0, &fingerprint.1))?);
         fingerprints.push(fingerprint);
     }
-    let digest = format!("{:x}", digest.finalize());
+    let digest = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     if let Some(latest) = versions.first().filter(|latest| latest.digest == digest)
         && version_folder(&folder, false)?
             .join(format!("{}.zip", latest.id))
@@ -2498,7 +2513,11 @@ mod tests {
             legacy.update(bytes);
         }
         let mut v1 = version.clone();
-        v1.digest = format!("{:x}", legacy.finalize());
+        v1.digest = legacy
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         fs::write(
             folder
                 .join(".refract-versions")
@@ -2552,7 +2571,11 @@ mod tests {
             ));
             digest.update(bytes);
         }
-        version.digest = format!("{:x}", digest.finalize());
+        version.digest = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         version.directories = None;
         version.root_file = None;
         fs::write(

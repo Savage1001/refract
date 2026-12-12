@@ -169,10 +169,12 @@ impl Release {
                 self.unique_asset(&marker).is_some_and(|asset| {
                     asset.size == contents.len() as u64
                         && asset.sha256().is_some_and(|checksum| {
-                            checksum.eq_ignore_ascii_case(&format!(
-                                "{:x}",
-                                Sha256::digest(contents.as_bytes())
-                            ))
+                            checksum.eq_ignore_ascii_case(
+                                &Sha256::digest(contents.as_bytes())
+                                    .iter()
+                                    .map(|byte| format!("{byte:02x}"))
+                                    .collect::<String>(),
+                            )
                         })
                 })
             })
@@ -300,14 +302,26 @@ mod tests {
         canonical.assets.push(Asset {
             name: marker.clone(),
             size: contents.len() as u64,
-            digest: Some(format!("sha256:{:x}", Sha256::digest(b"unrelated asset"))),
+            digest: Some(format!(
+                "sha256:{}",
+                Sha256::digest(b"unrelated asset")
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            )),
         });
         let pick = |release: &Release| {
             select_windows_update(std::slice::from_ref(release), UpdateTrack::Stable, &current)
         };
         assert!(pick(&canonical).is_none());
 
-        let checksum = format!("sha256:{:x}", Sha256::digest(contents.as_bytes()));
+        let checksum = format!(
+            "sha256:{}",
+            Sha256::digest(contents.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
         canonical.assets[1].digest = Some(checksum.clone());
         let update = pick(&canonical).unwrap();
         assert_eq!(update.asset_name, "Refract-Setup-2.0.0.exe");

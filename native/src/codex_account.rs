@@ -285,9 +285,12 @@ impl CodexConnection {
 
 fn warm_discriminator_for(account_key: &str, executable: &Path, access_token: &str) -> String {
     format!(
-        "codex-account:{account_key}:{}:{:x}",
+        "codex-account:{account_key}:{}:{}",
         executable.display(),
         Sha256::digest(access_token.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
     )
 }
 

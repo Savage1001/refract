@@ -93,7 +93,11 @@ fn copy_verified(mut input: impl Read, mut file: impl Write, expected: &str) -> 
         digest.update(&buffer[..count]);
         file.write_all(&buffer[..count])?;
     }
-    let actual = format!("{:x}", digest.finalize());
+    let actual = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     if actual != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -172,7 +176,10 @@ mod tests {
     #[test]
     fn only_accepts_a_matching_archive_checksum() {
         let bytes = b"test archive";
-        let checksum = format!("{:x}", Sha256::digest(bytes));
+        let checksum = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let mut copied = Vec::new();
         copy_verified(bytes.as_slice(), &mut copied, &checksum).unwrap();
         assert_eq!(copied, bytes);

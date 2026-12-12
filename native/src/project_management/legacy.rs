@@ -120,7 +120,12 @@ fn project_identity(index: usize, name: &str, source: &str) -> (String, String) 
     id.copy_from_slice(&hash[..16]);
     id[6] = (id[6] & 0x0f) | 0x80;
     id[8] = (id[8] & 0x3f) | 0x80;
-    (Uuid::from_bytes(id).to_string(), format!("{hash:x}"))
+    (
+        Uuid::from_bytes(id).to_string(),
+        hash.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>(),
+    )
 }
 
 fn matches_import(target: &Path, id: &str, fingerprint: &str) -> io::Result<bool> {

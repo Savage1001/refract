@@ -169,7 +169,13 @@ fn download(
             progress(format!("Downloading Antigravity CLI… {amount}{unit}"));
         }
     }
-    if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(checksum) {
+    if !digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        .eq_ignore_ascii_case(checksum)
+    {
         return Err(io::Error::other(
             "Antigravity CLI checksum verification failed",
         ));
@@ -191,7 +197,10 @@ mod tests {
     #[test]
     fn reports_download_progress_and_checks_the_payload() {
         let payload = b"Antigravity";
-        let checksum = format!("{:x}", Sha512::digest(payload));
+        let checksum = Sha512::digest(payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let cancel = AtomicBool::new(false);
         let mut staged = Vec::new();
         let mut events = Vec::new();
