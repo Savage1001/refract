@@ -160,10 +160,26 @@ impl Controls {
                     .iter()
                     .find(|(provider, _)| provider.as_str() == selected.provider)
                     .and_then(|(_, picker)| picker.read(cx).title_label())
-                    .unwrap_or_else(|| selected.model.clone())
+                    .unwrap_or_else(|| pending_model_label(&selected.model))
             },
         );
     }
+}
+
+fn pending_model_label(id: &str) -> String {
+    id.split(['-', '_'])
+        .filter(|word| !word.is_empty())
+        .map(title_case)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn pending_title_model_matches_gemini_catalog_label() {
+    assert_eq!(
+        pending_model_label("gemini-4-hydrogen"),
+        "Gemini 4 Hydrogen"
+    );
 }
 
 impl Fields {
