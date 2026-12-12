@@ -33,6 +33,19 @@ struct LaneState {
     running: bool,
 }
 
+/// Critical failures across every Library sharing one writer, keyed by
+/// a serial that bumps on every failure. Best-effort writes (whose
+/// error callbacks only log) never enter this state, so they can never
+/// block exit. Exit draining snapshots `serial` and compares it after
+/// `drain`, catching failures noted by sibling tab Libraries as well
+/// as its own; `pending` carries the messages to toast once on the
+/// visible Library.
+#[derive(Default)]
+struct CriticalErrors {
+    serial: u64,
+    pending: Vec<String>,
+}
+
 /// Serialized background persistence, keyed by target path.
 ///
 /// Preference and layout writes used to run synchronously (including
@@ -48,6 +61,7 @@ pub(crate) struct AsyncPersistence {
     lanes: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<LaneState>>>>>,
     /// Futures waiting in `drain`, woken when a lane goes idle.
     drain_waiters: Arc<Mutex<Vec<Waker>>>,
+    critical_errors: Arc<Mutex<CriticalErrors>>,
 }
 
 impl AsyncPersistence {
@@ -65,6 +79,47 @@ impl AsyncPersistence {
             let state = lane.lock().expect("persistence lane");
             state.running || state.pending.is_some()
         })
+    }
+
+    /// Record a critical failure (one a Library surfaces as a toast via
+    /// `note_persistence_error`). Every clone of this writer shares the
+    /// queue and serial counter, so any visible Library render or exit
+    /// drain sees failures noted by sibling tabs.
+    pub(crate) fn note_critical_error(&self, message: String) {
+        let mut errors = self
+            .critical_errors
+            .lock()
+            .expect("persistence critical errors");
+        errors.serial = errors.serial.wrapping_add(1);
+        errors.pending.push(message);
+    }
+
+    pub(crate) fn critical_error_serial(&self) -> u64 {
+        self.critical_errors
+            .lock()
+            .expect("persistence critical errors")
+            .serial
+    }
+
+    pub(crate) fn has_critical_errors(&self) -> bool {
+        !self
+            .critical_errors
+            .lock()
+            .expect("persistence critical errors")
+            .pending
+            .is_empty()
+    }
+
+    /// Take every pending critical error in note order, exactly once.
+    pub(crate) fn take_critical_errors(&self) -> Vec<String> {
+        let mut errors = self
+            .critical_errors
+            .lock()
+            .expect("persistence critical errors");
+        if errors.pending.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut errors.pending)
     }
 
     /// Whether no lane has a running or queued write.
