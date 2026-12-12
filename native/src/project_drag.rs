@@ -200,7 +200,7 @@ impl Pickup {
         } else {
             1.
         };
-        let eased = ease_out(t);
+        let eased = crate::palette::ease_out_cubic(t);
         let attached = point(px(10.), px(10.));
         let scale = 0.73 + 0.27 * eased;
         let origin = cursor + attached * eased;
@@ -330,7 +330,7 @@ impl DragLanding {
     ) -> AnyElement {
         let t = progress(self.start, now, LANDING_SECONDS);
         window.request_animation_frame();
-        let eased = ease_out(t);
+        let eased = crate::palette::ease_out_cubic(t);
         let interpolate = |from: Pixels, to: Pixels| from + (to - from) * eased;
         let bounds = Bounds::new(
             point(
@@ -357,8 +357,4 @@ fn drag_card_size(scale: f32) -> Size<Pixels> {
 
 fn progress(start: Instant, now: Instant, seconds: f32) -> f32 {
     (now.saturating_duration_since(start).as_secs_f32() / seconds).min(1.)
-}
-
-fn ease_out(t: f32) -> f32 {
-    1. - (1. - t).powi(3)
 }

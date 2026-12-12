@@ -1,11 +1,12 @@
 use crate::{
     open_local_file,
+    preferences::{Durability, TrailingNewline, save_json},
     project_management::{has_one_link, is_link},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs::File,
     io::{self, Read},
     path::Path,
 };
@@ -170,16 +171,9 @@ pub fn save_assistant_preferences(
     preferences: &AssistantPreferences,
 ) -> io::Result<()> {
     preferences.validate(connection)?;
-    fs::create_dir_all(profile)?;
     let path = profile.join(connection.file_name());
     open_preferences(profile, &path)?;
-    let mut staged = tempfile::NamedTempFile::new_in(profile)?;
-    serde_json::to_writer(staged.as_file_mut(), preferences)?;
-    staged.as_file().sync_all()?;
-    staged
-        .persist(path)
-        .map(|_| ())
-        .map_err(|error| error.error)
+    save_json(&path, preferences, Durability::Sync, TrailingNewline::No)
 }
 
 fn open_preferences(profile: &Path, path: &Path) -> io::Result<Option<File>> {
@@ -205,6 +199,7 @@ fn invalid_preferences() -> io::Error {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn reads_existing_profiles_and_keeps_connection_preferences_separate() {
@@ -228,8 +223,9 @@ mod tests {
         account.fast_mode = None;
         save_assistant_preferences(&profile, AssistantConnection::CodexAccount, &account).unwrap();
         let account_path = profile.join("codex-account-preferences.json");
-        let stored: serde_json::Value =
-            serde_json::from_slice(&fs::read(account_path).unwrap()).unwrap();
+        let bytes = fs::read(account_path).unwrap();
+        assert!(!bytes.ends_with(b"\n"));
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             stored,
             json!({"model":"model-a", "reasoningEffort":"max", "favorites":["model-b", "model-a"]})

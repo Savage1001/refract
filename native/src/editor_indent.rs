@@ -143,8 +143,8 @@ fn restore_selection(
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::{Library, Root, initialize_app};
-    use gpui::{AppContext, TestAppContext};
+    use crate::initialize_app;
+    use gpui::TestAppContext;
     use gpui_component::input::Position;
     use refract_native::create_project;
     use std::{fs, time::Duration};
@@ -162,13 +162,7 @@ mod tests {
         fs::write(&file, original).unwrap();
 
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });

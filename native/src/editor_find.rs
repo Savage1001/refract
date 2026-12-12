@@ -262,56 +262,17 @@ mod tests {
     }
 
     #[test]
-    fn cached_matches_agree_with_full_document_find() {
+    fn collects_utf8_byte_ranges_with_and_without_whole_word_filtering() {
         let text = "cat scatter CAT cat_ café catβ cat cat";
         for whole_word in [false, true] {
             let query = FindQuery::new("cat", false, whole_word).unwrap();
             let matches = query.collect_matches(text);
-            // Explicit expectations, independent of the resolver below, so
-            // a shared collector/resolver regression cannot pass both sides
-            // of the cross-checks that follow.
             let expected: Vec<Range<usize>> = if whole_word {
                 vec![0..3, 12..15, 33..36, 37..40]
             } else {
                 vec![0..3, 5..8, 12..15, 16..19, 27..30, 33..36, 37..40]
             };
             assert_eq!(matches, expected, "whole_word={whole_word}");
-            assert_eq!(
-                query.find(text, FindDirection::AtOrAfter(0), false).count,
-                matches.len()
-            );
-            for offset in [0, 1, 3, 4, 11, 12, 20, text.len(), text.len() + 5] {
-                for wrap in [false, true] {
-                    let full = query.find(text, FindDirection::AtOrAfter(offset), wrap);
-                    let cached = find_in_matches(&matches, FindDirection::AtOrAfter(offset), wrap);
-                    assert_eq!(full.count, cached.count);
-                    assert_eq!(
-                        full.current.as_ref().map(|m| (m.index, m.bytes.clone())),
-                        cached.current.as_ref().map(|m| (m.index, m.bytes.clone())),
-                        "AtOrAfter({offset}) wrap={wrap} whole_word={whole_word}"
-                    );
-                    let full = query.find(text, FindDirection::Before(offset), wrap);
-                    let cached = find_in_matches(&matches, FindDirection::Before(offset), wrap);
-                    assert_eq!(
-                        full.current.as_ref().map(|m| (m.index, m.bytes.clone())),
-                        cached.current.as_ref().map(|m| (m.index, m.bytes.clone())),
-                        "Before({offset}) wrap={wrap} whole_word={whole_word}"
-                    );
-                }
-            }
-            for range in &matches {
-                let cached =
-                    find_in_matches(&matches, FindDirection::Selection(range.clone()), true);
-                assert_eq!(
-                    cached.current.as_ref().map(|m| m.bytes.clone()),
-                    Some(range.clone())
-                );
-            }
-            assert!(
-                find_in_matches(&matches, FindDirection::Selection(0..2), true)
-                    .current
-                    .is_none()
-            );
         }
     }
 

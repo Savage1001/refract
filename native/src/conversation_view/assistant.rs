@@ -729,12 +729,7 @@ impl Library {
                 if library.project_open_sequence == sequence {
                     library.complete_assistant_turn(result, window, cx);
                 }
-                library.start_next_save(window, cx);
-                if library.snapshot_timer.is_none() {
-                    library.start_snapshot(window, cx);
-                }
-                library.resume_navigation(window, cx);
-                cx.notify();
+                library.resume_after_write(window, cx);
             });
         }));
         cx.notify();
@@ -1130,7 +1125,7 @@ impl ConversationPane {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::{Root, initialize_app};
+    use crate::initialize_app;
     use gpui::{Focusable, TestAppContext, VisualTestContext};
     use refract_native::{conversation::load_conversation_draft, create_project};
 
@@ -1155,14 +1150,8 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        let library = library.unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.open_project(project.clone(), window, cx)
@@ -1266,14 +1255,8 @@ mod tests {
         )
         .unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        let library = library.unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.open_project(project.clone(), window, cx)
@@ -1373,14 +1356,8 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        let library = library.unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.open_project(project.clone(), window, cx)

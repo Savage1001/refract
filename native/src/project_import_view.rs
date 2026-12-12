@@ -352,13 +352,7 @@ mod tests {
         }
         drop(zip.finish().unwrap());
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
         cx.run_until_parked();
 
         let inspect = |view: &mut Library, window: &mut Window, cx: &mut Context<Library>| {

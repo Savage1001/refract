@@ -1,8 +1,7 @@
 use std::{
-    collections::VecDeque,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
     process::ExitStatus,
     sync::Mutex,
@@ -250,21 +249,6 @@ fn redact_bearer_tokens(text: &str) -> String {
     }
     result.push_str(&text[cursor..]);
     result
-}
-
-/// Keep only the last `limit` bytes of a stream, draining the rest.
-pub(crate) fn read_bounded_tail(mut input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    let mut buffer = [0; 8192];
-    let mut bytes = VecDeque::new();
-    loop {
-        let count = input.read(&mut buffer[..limit.min(8192)])?;
-        if count == 0 {
-            return Ok(bytes.into());
-        }
-        let discard = (bytes.len() + count).saturating_sub(limit);
-        bytes.drain(..discard);
-        bytes.extend(&buffer[..count]);
-    }
 }
 
 pub(crate) fn bounded_tail_text(bytes: &[u8], limit: usize) -> String {
@@ -546,14 +530,5 @@ mod tests {
         let error = ProviderError::other("failure");
         assert!(append_provider_diagnostic(profile.path(), "codex", &error).is_err());
         assert_eq!(fs::read_to_string(unrelated).unwrap(), "original");
-    }
-
-    #[test]
-    fn bounded_tail_reader_keeps_only_the_last_bytes() {
-        let mut input = io::Cursor::new(b"many diagnostic bytes before the final line");
-        assert_eq!(
-            read_bounded_tail(&mut input, 10).unwrap().as_slice(),
-            b"final line"
-        );
     }
 }

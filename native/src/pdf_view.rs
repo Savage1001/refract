@@ -1840,7 +1840,6 @@ mod tests {
     use super::*;
     use crate::{asset_image, initialize_app};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use gpui_component::Root;
     use refract_native::{
         Project, create_project,
         tex::{BuildResult, disk_pdf_fixture},
@@ -1908,14 +1907,8 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Animated preview").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.simulate_resize(size(px(1440.), px(900.)));
-        let library = library.unwrap();
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.test_compiler = Some(compile_then_fail);
@@ -1980,13 +1973,7 @@ mod tests {
         )
         .unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.test_compiler = Some(compile_then_fail);
@@ -2134,13 +2121,7 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Cold text preview").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.test_compiler = Some(compile_then_fail);

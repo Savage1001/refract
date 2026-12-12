@@ -1007,7 +1007,7 @@ pub(super) fn extend_editor_selection(
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::{Root, initialize_app};
+    use crate::initialize_app;
     use gpui::{Modifiers, TestAppContext};
     use refract_native::{ProjectFilePath, create_project};
     use std::fs;
@@ -1025,13 +1025,7 @@ mod tests {
         )
         .unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });
@@ -1137,13 +1131,7 @@ mod tests {
         fs::write(dir.join("main.tex"), "needle one\nneedle two\n").unwrap();
         fs::write(dir.join("other.tex"), "needle needle needle\n").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });
@@ -1260,13 +1248,7 @@ mod tests {
         fs::write(dir.join("main.tex"), "needle one\nneedle two\n").unwrap();
         fs::write(dir.join("other.tex"), "other\n").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx));
         });
