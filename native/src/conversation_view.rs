@@ -2588,6 +2588,9 @@ impl Render for ConversationPane {
             })
             .aria_label(aria)
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .child(label)
         };
         let new_chat_button = |cx: &Context<Self>| -> gpui::Stateful<gpui::Div> {
@@ -2606,7 +2609,12 @@ impl Render for ConversationPane {
             .items_center()
             .justify_center()
             .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
-            .child("+")
+            .child(
+                svg()
+                    .path("refract/plus.svg")
+                    .size(px(16.))
+                    .text_color(rgb(palette.muted)),
+            )
         };
         let header = if editor_shown {
             // Split mode: a compact handle strip — quiet label, the
@@ -2653,7 +2661,7 @@ impl Render for ConversationPane {
                                 .border_1()
                                 .border_color(rgb(palette.sheet_rim))
                                 .px(px(10.))
-                                .py(px(3.))
+                                .h(px(24.))
                                 .text_size(px(10.5)),
                         )
                         .child(
@@ -2661,8 +2669,7 @@ impl Render for ConversationPane {
                                 .size(px(24.))
                                 .rounded_full()
                                 .border_1()
-                                .border_color(rgb(palette.sheet_rim))
-                                .text_size(px(19.)),
+                                .border_color(rgb(palette.sheet_rim)),
                         ),
                 )
         } else {
@@ -2715,15 +2722,10 @@ impl Render for ConversationPane {
                             expand_button("Show editor", "Show editor", cx)
                                 .rounded(px(6.))
                                 .px(px(10.))
-                                .py(px(4.))
+                                .h(px(28.))
                                 .text_size(px(11.)),
                         )
-                        .child(
-                            new_chat_button(cx)
-                                .size(px(28.))
-                                .rounded(px(6.))
-                                .text_size(px(18.)),
-                        ),
+                        .child(new_chat_button(cx).size(px(28.)).rounded(px(6.))),
                 )
         };
         self.sync_message_list();

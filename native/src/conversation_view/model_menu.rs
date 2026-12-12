@@ -1781,7 +1781,7 @@ impl ConversationPane {
             .gap(px(7.))
             .min_w(px(0.))
             .max_w(px(310.))
-            .min_h(px(32.))
+            .min_h(px(28.))
             .px(px(8.))
             .rounded(px(6.))
             .text_size(px(12.))
