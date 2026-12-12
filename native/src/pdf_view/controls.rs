@@ -179,7 +179,11 @@ impl Library {
             let sidebar_moving = selection.sidebar_slide.get().is_some();
             let sequence = self.project_open_sequence;
             selection.build.preview.update(cx, |preview, cx| {
-                preview.resize_pages(zoom, window);
+                if matches!(zoom, Zoom::Percentage(_)) {
+                    preview.resize_pages(zoom, window);
+                } else {
+                    preview.change_fit_zoom(zoom, window, cx);
+                }
                 preview.start_frame(window, cx, visible, sidebar_moving, sequence);
                 cx.notify();
             });
@@ -191,20 +195,9 @@ impl Library {
         let Some(selection) = &self.selection else {
             return;
         };
-        let preview = selection.build.preview.clone();
-        let fit = preview.read(cx).fit_page_zoom();
+        let fit = selection.build.preview.read(cx).fit_page_zoom();
         if let Some(zoom) = fit {
-            let visible = self.pdf_is_visible(window);
-            let sidebar_moving = selection.sidebar_slide.get().is_some();
-            let sequence = self.project_open_sequence;
-            preview.update(cx, |preview, cx| {
-                let page = preview.page;
-                preview.resize_pages(zoom, window);
-                preview.go_to_page(page, window);
-                preview.start_frame(window, cx, visible, sidebar_moving, sequence);
-                cx.notify();
-            });
-            cx.notify();
+            self.change_pdf_zoom(zoom, window, cx);
         }
     }
 
@@ -811,6 +804,110 @@ mod tests {
             pdf: Some(path),
             cancelled: false,
         })
+    }
+
+    #[gpui::test]
+    fn fit_buttons_animate_pdf_page_width_in_both_directions(cx: &mut TestAppContext) {
+        use crate::workspace_motion::LAYOUT_DURATION;
+
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let snapshot = |_: &mut Window, app: &mut App| {
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
+            (
+                preview.layout.pages[0].width,
+                preview.frames[&0].raster.image.clone(),
+            )
+        };
+        let (width, bitmap) = cx.update(snapshot);
+        let page = cx.debug_bounds("pdf-fit-page").unwrap().center();
+        cx.simulate_click(page, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.update(snapshot).0, width);
+
+        cx.executor().advance_clock(LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let (shrinking, scaled_bitmap) = cx.update(snapshot);
+        assert!(shrinking < width);
+        assert!(std::sync::Arc::ptr_eq(&bitmap, &scaled_bitmap));
+
+        let fit_width = cx.debug_bounds("pdf-fit-width").unwrap().center();
+        cx.simulate_click(fit_width, Modifiers::none());
+        cx.refresh().unwrap();
+        assert_eq!(cx.update(snapshot).0, shrinking);
+        cx.executor().advance_clock(LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let growing = cx.update(snapshot).0;
+        assert!(shrinking < growing && growing < width);
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(cx.update(snapshot).0, width);
+
+        cx.simulate_click(page, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
+            let offset = preview.scroll.offset();
+            preview
+                .scroll
+                .set_offset(point(offset.x, offset.y - px(42.)));
+        });
+        cx.executor().advance_clock(LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
+            assert_eq!(
+                preview.layout.pages[0].width,
+                preview.request(0, 1.).width.unwrap()
+            );
+            assert_eq!(preview.scroll.offset().y, px(-42.));
+        });
     }
 
     #[gpui::test]

@@ -22,6 +22,7 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
+    time::Instant,
 };
 
 mod controls;
@@ -73,10 +74,22 @@ impl Zoom {
     }
 }
 
+struct FitZoomMotion {
+    start: Instant,
+    from: f32,
+    page: u32,
+    page_y: f32,
+    screen_y: f32,
+    target_y: f32,
+    left: f32,
+    offset: Point<Pixels>,
+}
+
 #[derive(Default)]
 pub(super) struct PdfViewport {
     page: u32,
     zoom: Zoom,
+    fit_zoom_motion: Option<FitZoomMotion>,
     fit_indicator: Cell<Option<FitIndicator>>,
     sizes: Vec<PageSize>,
     links: Vec<Vec<PdfLink>>,
@@ -390,6 +403,7 @@ impl PdfViewport {
             jobs.push(PdfWork::ReadDocument(document));
         } else if visible
             && !sidebar_moving
+            && self.fit_zoom_motion.is_none()
             && let Some(document) = self.document.clone()
         {
             // Visible pages first; nearby prefetch pages only
@@ -731,6 +745,7 @@ impl PdfViewport {
 
 impl PdfViewport {
     pub(super) fn hide(&mut self, window: &mut Window) {
+        self.finish_fit_zoom(window);
         // Release the backend's cached parse with the bitmaps; showing the
         // preview again reopens the document.
         forget_cached_documents();
@@ -748,6 +763,7 @@ impl PdfViewport {
 
     /// Release offscreen bitmaps without clearing a completed selection.
     fn suspend(&mut self, window: &mut Window) {
+        self.finish_fit_zoom(window);
         self.release(window);
         self.measurement.set(None);
         self.page_edit = None;
@@ -1020,6 +1036,7 @@ impl PdfViewport {
         });
         match document {
             Ok((sizes, layout)) => {
+                self.fit_zoom_motion = None;
                 self.generation = self.generation.wrapping_add(1);
                 self.text_pages.clear();
                 self.text_requests.clear();
@@ -1062,6 +1079,7 @@ impl PdfViewport {
     }
 
     fn go_to_page(&mut self, index: u32, window: &mut Window) {
+        self.finish_fit_zoom(window);
         if let Some(slot) = self.layout.pages.get(index as usize) {
             self.scroll_to(-f32::from(self.scroll.offset().x), slot.top - INSET);
             self.update_visible(window);
@@ -1070,6 +1088,7 @@ impl PdfViewport {
     }
 
     fn resize_pages(&mut self, zoom: Zoom, window: &mut Window) {
+        self.fit_zoom_motion = None;
         if self.sizes.is_empty() {
             self.zoom = zoom;
             return;
@@ -1110,6 +1129,91 @@ impl PdfViewport {
         }
     }
 
+    fn change_fit_zoom(&mut self, zoom: Zoom, window: &mut Window, cx: &Context<Self>) {
+        if self.zoom == zoom && self.fit_zoom_motion.is_some() {
+            return;
+        }
+        let page = self.page;
+        if !cx.reduce_motion()
+            && window.is_visible()
+            && let Some(slot) = self.layout.pages.get(page as usize)
+        {
+            let offset = self.scroll.offset();
+            let center = f32::from(self.viewport.height) / 2.;
+            let page_top = slot.top + f32::from(offset.y);
+            let (page_y, screen_y, target_y) = if matches!(zoom, Zoom::FitPage(_)) {
+                (0., page_top, INSET)
+            } else {
+                ((center - page_top) / slot.height, center, center)
+            };
+            let from = self.layout.pages[0].width;
+            let target = self.page_width() * f32::from(zoom.percentage()) / 100.;
+            if from != target || screen_y != target_y {
+                self.zoom = zoom;
+                self.fit_zoom_motion = Some(FitZoomMotion {
+                    start: cx.background_executor().now(),
+                    from,
+                    page,
+                    page_y,
+                    screen_y,
+                    target_y,
+                    left: -f32::from(offset.x),
+                    offset,
+                });
+                self.generation = self.generation.wrapping_add(1);
+                self.failed_pages.clear();
+                return;
+            }
+        }
+        self.resize_pages(zoom, window);
+        if matches!(zoom, Zoom::FitPage(_)) {
+            self.go_to_page(page, window);
+        }
+    }
+
+    fn sample_fit_zoom(&mut self, progress: f32, window: &mut Window) {
+        let request = self.request(0, window.scale_factor());
+        let motion = self.fit_zoom_motion.as_mut().unwrap();
+        // Carry user scrolling into the remaining frames.
+        let scroll_y = f32::from(self.scroll.offset().y - motion.offset.y);
+        motion.screen_y += scroll_y;
+        motion.target_y += scroll_y;
+        let target = request.width.unwrap();
+        let width = if progress == 1. {
+            target
+        } else {
+            motion.from + (target - motion.from) * progress
+        };
+        let request = PageRequest {
+            width: Some(width),
+            ..request
+        };
+        match PageStack::new(&self.sizes, f32::from(self.viewport.width), request) {
+            Ok(layout) => {
+                let slot = &layout.pages[motion.page as usize];
+                let screen_y = motion.screen_y + (motion.target_y - motion.screen_y) * progress;
+                let top = slot.top + motion.page_y * slot.height - screen_y;
+                let left = motion.left * (1. - progress);
+                self.layout = layout;
+                self.scroll_to(left, top);
+                self.fit_zoom_motion.as_mut().unwrap().offset = self.scroll.offset();
+                self.update_visible(window);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn finish_fit_zoom(&mut self, window: &mut Window) {
+        if self.fit_zoom_motion.is_some() {
+            self.sample_fit_zoom(1., window);
+            let motion = self.fit_zoom_motion.take().unwrap();
+            self.update_visible(window);
+            if matches!(self.zoom, Zoom::FitPage(_)) && motion.target_y == INSET {
+                self.page = motion.page;
+            }
+        }
+    }
+
     fn update_visible(&mut self, window: &mut Window) {
         let top = -f32::from(self.scroll.offset().y);
         let height = f32::from(self.viewport.height);
@@ -1119,10 +1223,11 @@ impl PdfViewport {
         }
         // Keep the existing cache through the slide. The visible range and its
         // per-page budget can change while raster work is paused.
-        if self
-            .measurement
-            .get()
-            .is_some_and(|frame| frame.sidebar_moving)
+        if self.fit_zoom_motion.is_some()
+            || self
+                .measurement
+                .get()
+                .is_some_and(|frame| frame.sidebar_moving)
         {
             return;
         }
@@ -1159,6 +1264,7 @@ impl PdfViewport {
         if !self.center_sync || self.loading_document {
             return false;
         }
+        self.finish_fit_zoom(window);
         let Some(position) = self.last_sync else {
             return false;
         };
@@ -1356,6 +1462,36 @@ impl PdfViewport {
 
 impl Render for PdfViewport {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(motion) = &self.fit_zoom_motion {
+            let before = (motion.page, self.zoom.percentage());
+            let progress = crate::workspace_motion::layout_progress(
+                motion.start,
+                cx.background_executor().now(),
+            );
+            if let Some(progress) = progress.filter(|_| !cx.reduce_motion() && window.is_visible())
+            {
+                self.sample_fit_zoom(progress, window);
+                window.request_animation_frame();
+            } else {
+                self.finish_fit_zoom(window);
+                // This offset has already been applied to the page layout and
+                // visible range. Prepaint only needs to report a new change.
+                if let Some(mut measurement) = self.measurement.get() {
+                    measurement.offset = self.scroll.offset();
+                    self.measurement.set(Some(measurement));
+                }
+                let view = cx.weak_entity();
+                window.defer(cx, move |window, app| {
+                    let _ = view.update(app, |view, cx| {
+                        view.notify_owner_toolbar_changed(before, cx);
+                        let visible = view.owner_visible(window, cx);
+                        let sidebar_moving = view.owner_sidebar_moving(cx);
+                        let sequence = view.owner_project_sequence(cx);
+                        view.start_frame(window, cx, visible, sidebar_moving, sequence);
+                    });
+                });
+            }
+        }
         self.render_count += 1;
         let palette = Palette::for_theme(cx);
         // Slow-changing workspace inputs are read from the owning Library;
@@ -1377,7 +1513,6 @@ impl Render for PdfViewport {
             .flatten();
         let sidebar_moving = self.sidebar_moving.get();
         let sync_input_ready = self.sync_input_ready.get();
-        let _ = window;
         self.body(palette, sync_input_ready, sidebar_moving, pdf_focus, cx)
     }
 }
