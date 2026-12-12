@@ -1264,9 +1264,58 @@ impl Library {
             .is_some_and(|selection| !selection.conversation.read(cx).pending_changes.is_empty())
     }
 
+    pub(super) fn capture_new_chat(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control
+            && modifiers.shift
+            && !modifiers.alt
+            && !modifiers.platform
+            && event.keystroke.key.eq_ignore_ascii_case("o")
+            && self.is_active_tab()
+            && self.selection.as_ref().is_some_and(|selection| {
+                self.displayed_panes(selection, f32::from(window.viewport_size().width))
+                    .agent
+            })
+            && !window.has_active_dialog(cx)
+            && !self.busy(WriteLane::DRAFTS_ONLY)
+            && !self.has_pending_navigation()
+            && !self.preparing_exit()
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            if !event.is_held {
+                self.change_conversation(Change::Create, window, cx);
+            }
+        }
+    }
+
+    fn block_chat_switch(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.conversation.read(cx).running.is_some())
+        {
+            self.show_toast(
+                "Wait for the agent to finish before switching chats.",
+                true,
+                window,
+                cx,
+            );
+            return true;
+        }
+        false
+    }
+
     fn change_conversation(&mut self, change: Change, window: &Window, cx: &mut Context<Self>) {
         let writable = !self.busy(WriteLane::PROJECT_READY) && !self.has_pending_navigation();
-        if self.selection.is_none() {
+        if self.selection.is_none()
+            || (matches!(change, Change::Create) && self.block_chat_switch(window, cx))
+        {
             return;
         }
         if !matches!(change, Change::Generated { .. })
@@ -2120,7 +2169,10 @@ impl Library {
             }))
             .child(
                 chat_button("open-chat", palette, cx, move |library, window, cx| {
-                    if !cx.has_active_drag() && library.entry_write_task.is_none() {
+                    if !cx.has_active_drag()
+                        && (active || !library.block_chat_switch(window, cx))
+                        && library.entry_write_task.is_none()
+                    {
                         library.load_chat(open.clone(), true, window, cx);
                     }
                 })
@@ -2220,6 +2272,14 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.conversation.read(cx).active == id)
+            && self.block_chat_switch(window, cx)
+        {
+            return;
+        }
         let sequence = self.project_open_sequence;
         let answer = crate::prompt_view::open(
             window,
