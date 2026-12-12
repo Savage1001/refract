@@ -1243,6 +1243,7 @@ impl Render for ProjectTabs {
             .flex_1()
             .min_h_0()
             .child(self.active_view().clone())
+            .children(Library::update_toast(&self.home, cx))
             .when(self.blocks_active_input(), |body| {
                 body.child(div().absolute().inset_0().occlude())
             });
