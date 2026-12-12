@@ -33,7 +33,7 @@ pub(super) struct CommentDrafts {
     new_comment_size: Rc<CommentInputSize>,
     scroll: ScrollHandle,
     replies: HashMap<String, ReplyDraft>,
-    _watch_search: Subscription,
+    _watch_search: Option<Subscription>,
 }
 
 struct ReplyDraft {
@@ -59,20 +59,37 @@ impl Default for CommentInputSize {
 impl CommentDrafts {
     fn new(window: &mut Window, cx: &mut Context<Library>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search comments"));
-        let watch_search = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
         let new_comment = cx.new(|cx| TextareaState::new(window, cx).placeholder("Add a comment"));
-        Self {
+        let mut drafts = Self {
             search,
             new_comment,
             new_comment_size: Rc::default(),
             scroll: ScrollHandle::new(),
             replies: HashMap::new(),
-            _watch_search: watch_search,
+            _watch_search: None,
+        };
+        drafts.attach_search_watch(cx);
+        drafts
+    }
+
+    /// Subscribe search changes to the owning `Library`. Re-attached
+    /// to the new library when stashed drafts are restored into a
+    /// reopened tab, so the watch never points at a closed library.
+    fn attach_search_watch(&mut self, cx: &mut Context<Library>) {
+        if self._watch_search.is_none() {
+            let search = self.search.clone();
+            self._watch_search = Some(cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
         }
+    }
+
+    /// Drop the watch that notifies the owning `Library`, before the
+    /// drafts are stashed away from a closing tab.
+    fn detach_search_watch(&mut self) {
+        self._watch_search = None;
     }
 }
 
@@ -86,6 +103,33 @@ impl Library {
             .or_insert_with(|| CommentDrafts::new(window, cx));
         self.load_comments(cx);
         cx.notify();
+    }
+
+    /// Remove a project's drafts, detaching the search watch from
+    /// this library so a closed tab's callback cannot fire into it.
+    /// The caller stashes the drafts for the session; nothing is
+    /// written to disk.
+    pub(super) fn take_comment_drafts(&mut self, project_id: &str) -> Option<CommentDrafts> {
+        let mut drafts = self.comment_drafts.remove(project_id)?;
+        drafts.detach_search_watch();
+        Some(drafts)
+    }
+
+    /// Restore stashed drafts into a reopened tab's library,
+    /// re-attaching the search watch to this library. Existing
+    /// drafts win if this library somehow already has some.
+    pub(super) fn restore_comment_drafts(
+        &mut self,
+        project_id: String,
+        mut drafts: CommentDrafts,
+        cx: &mut Context<Self>,
+    ) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.comment_drafts.entry(project_id)
+        {
+            drafts.attach_search_watch(cx);
+            entry.insert(drafts);
+        }
     }
 
     fn toggle_reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -824,5 +868,139 @@ mod tests {
                 assert_eq!(comments[0].replies[0].text, "Added the assumptions.");
             });
         }
+    }
+
+    #[gpui::test]
+    fn drafts_survive_project_tab_close_and_reopen(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let projects = tempfile::tempdir().unwrap();
+        let id = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let folder = projects.path().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join(".refract.json"),
+            serde_json::json!({"id":id,"name":"Paper"}).to_string(),
+        )
+        .unwrap();
+        fs::write(folder.join("main.tex"), "Result\n").unwrap();
+        let project = list_projects(projects.path()).unwrap().pop().unwrap();
+
+        cx.update(initialize_app);
+        let mut tabs_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                crate::project_tabs::ProjectTabs::new(projects.path().to_path_buf(), window, cx)
+            });
+            tabs_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs_entity.unwrap();
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        let first_view = cx.update(|_, app| {
+            let tabs = tabs.read(app);
+            assert_eq!(tabs.projects.len(), 1);
+            tabs.projects[0].view.clone()
+        });
+        cx.update(|window, app| {
+            first_view.update(app, |view, cx| {
+                view.select_workspace_tool(crate::WorkspaceTool::Comments, window, cx);
+                view.toggle_reply("comment-1", window, cx);
+                let drafts = view.comment_drafts.get_mut(id).unwrap();
+                drafts
+                    .search
+                    .update(cx, |input, cx| input.set_value("needle", window, cx));
+                drafts.new_comment.update(cx, |input, cx| {
+                    input.set_value("unsent comment", window, cx)
+                });
+                drafts.replies["comment-1"]
+                    .input
+                    .update(cx, |input, cx| input.set_value("unsent reply", window, cx));
+            });
+        });
+        let (search_id, new_comment_id, reply_id) = cx.update(|_, app| {
+            let drafts = &first_view.read(app).comment_drafts[id];
+            (
+                drafts.search.entity_id(),
+                drafts.new_comment.entity_id(),
+                drafts.replies["comment-1"].input.entity_id(),
+            )
+        });
+
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.close_project(id, window, cx));
+        });
+        cx.run_until_parked();
+        let stashed = cx.update(|_, app| {
+            let tabs = tabs.read(app);
+            assert!(tabs.projects.is_empty());
+            let drafts = tabs
+                .comment_drafts
+                .get(id)
+                .expect("drafts stashed on close");
+            assert!(
+                drafts._watch_search.is_none(),
+                "closed library's watch detached"
+            );
+            (
+                drafts.search.read(app).value().to_string(),
+                drafts.new_comment.read(app).value().to_string(),
+                drafts.replies["comment-1"]
+                    .input
+                    .read(app)
+                    .value()
+                    .to_string(),
+            )
+        });
+        assert_eq!(
+            stashed,
+            (
+                "needle".to_owned(),
+                "unsent comment".to_owned(),
+                "unsent reply".to_owned()
+            )
+        );
+
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.reopen_closed_project_tab(window, cx));
+        });
+        cx.run_until_parked();
+        let reopened = cx.update(|_, app| {
+            let tabs = tabs.read(app);
+            assert_eq!(tabs.projects.len(), 1);
+            let reopened = tabs.projects[0].view.clone();
+            assert_ne!(
+                reopened.entity_id(),
+                first_view.entity_id(),
+                "reopen creates a new library view"
+            );
+            assert!(!tabs.comment_drafts.contains_key(id), "stash drained");
+            reopened
+        });
+        cx.update(|window, app| {
+            reopened.update(app, |view, cx| {
+                view.select_workspace_tool(crate::WorkspaceTool::Comments, window, cx);
+                let drafts = view.comment_drafts.get(id).expect("drafts restored");
+                assert!(
+                    drafts._watch_search.is_some(),
+                    "watch re-attached to reopened library"
+                );
+                assert_eq!(drafts.search.entity_id(), search_id);
+                assert_eq!(drafts.search.read(cx).value().as_str(), "needle");
+                assert_eq!(drafts.new_comment.entity_id(), new_comment_id);
+                assert_eq!(
+                    drafts.new_comment.read(cx).value().as_str(),
+                    "unsent comment"
+                );
+                let reply = &drafts.replies["comment-1"];
+                assert!(reply.expanded);
+                assert_eq!(reply.input.entity_id(), reply_id);
+                assert_eq!(reply.input.read(cx).value().as_str(), "unsent reply");
+            });
+        });
     }
 }

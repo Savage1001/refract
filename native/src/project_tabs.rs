@@ -1,6 +1,7 @@
 use crate::{
     Library, Navigation, Palette,
     async_persistence::AsyncPersistence,
+    comments_view::CommentDrafts,
     editor_views::EditorViews,
     project_tab_search::{ProjectTabSearch, project_tab_search_overlay},
     project_tab_strip::{TabDrag, project_tab_strip},
@@ -171,6 +172,10 @@ pub(super) struct ProjectTabs {
     pub(super) active: Option<String>,
     pub(super) scroll: ScrollHandle,
     pending_layouts: HashMap<String, crate::PaneSettings>,
+    /// Session-only comment/reply drafts of closed project tabs, keyed
+    /// by project id, restored when the project is reopened in a new
+    /// tab library. In memory only; never persisted.
+    pub(super) comment_drafts: HashMap<String, CommentDrafts>,
     pub(super) tab_drag: TabDrag,
     pub(super) tab_search: Option<ProjectTabSearch>,
     _tab_drag_keys: Subscription,
@@ -264,6 +269,7 @@ impl ProjectTabs {
             projects_dir,
             persistence,
             pending_layouts: HashMap::new(),
+            comment_drafts: HashMap::new(),
             editor_views,
             home,
             home_focus: cx.focus_handle().tab_stop(true).tab_index(0),
@@ -355,12 +361,32 @@ impl ProjectTabs {
     /// recorded; enabling it captures the tabs open at that moment.
     /// Writes are suppressed while restoring at launch and while the
     /// window is exiting, so teardown closing every tab cannot erase
-    /// the session being remembered. Failures are logged only: this
-    /// best-effort record must not block window exit.
+    /// the session being remembered; drafts settling during the exit
+    /// republish through [`Self::persist_startup_tabs_for_exit`].
+    /// Failures are logged only: this best-effort record must not block
+    /// window exit.
     pub(super) fn persist_startup_tabs(&mut self, cx: &mut Context<Self>) {
         if self.restoring_tabs || self.exit.is_some() {
             return;
         }
+        self.enqueue_startup_tabs(cx);
+    }
+
+    /// Publish the remembered tabs while the window is exiting, after
+    /// a draft has settled. A draft promoted by the exit was excluded
+    /// from the pre-exit record as a draft, and a discarded draft may
+    /// have moved the selection, so queue the surviving non-draft tabs
+    /// in their current order with the current selection. Teardown
+    /// does not remove the other tabs, so this cannot erase them.
+    /// Nothing is published while remembering is off.
+    fn persist_startup_tabs_for_exit(&mut self, cx: &mut Context<Self>) {
+        if self.restoring_tabs || !self.startup_tabs.restore_tabs_on_startup {
+            return;
+        }
+        self.enqueue_startup_tabs(cx);
+    }
+
+    fn enqueue_startup_tabs(&mut self, cx: &mut Context<Self>) {
         if self.startup_tabs.restore_tabs_on_startup {
             let open: Vec<String> = self
                 .projects
@@ -703,13 +729,15 @@ impl ProjectTabs {
         } else {
             &self.home_focus
         };
-        // While the search picker is open, switching tabs (for
-        // example, the next tab becoming active when the picker
-        // closes the active one) must not steal focus from its input.
-        if let Some(search) = &self.tab_search {
-            let input_focus = search.query.read(cx).focus_handle(cx);
-            window.focus(&input_focus, cx);
-        } else {
+        // Focus the tab handle before activating the tab below so a
+        // visible editor Find on the incoming tab can still reclaim
+        // focus from it (the normal tab-switch restoration). While
+        // the search picker is open, focus its input only after
+        // activation: set_tab_active(true) would otherwise let the
+        // incoming tab's visible Find steal focus from the picker,
+        // for example when closing the active tab from the picker
+        // falls back to a tab whose Find is still open.
+        if self.tab_search.is_none() {
             window.focus(focus, cx);
         }
         if changed {
@@ -718,6 +746,10 @@ impl ProjectTabs {
                 view.set_tab_active(true, window, cx);
             });
             self.persist_startup_tabs(cx);
+        }
+        if let Some(search) = &self.tab_search {
+            let input_focus = search.query.read(cx).focus_handle(cx);
+            window.focus(&input_focus, cx);
         }
         cx.notify();
     }
@@ -772,6 +804,10 @@ impl ProjectTabs {
         cx: &mut Context<Self>,
     ) {
         let id = project.id.clone();
+        // An open project supersedes its closed-tab entry.
+        self.closed_tabs.retain(|closed| closed.id != id);
+        // As in `activate`, don't reveal while closing/dialog; still attach.
+        let reveal = reveal && self.can_switch() && !window.has_active_dialog(cx);
         if self.projects.iter().any(|tab| tab.id == id) {
             if reveal {
                 self.set_active(Some(id), window, cx);
@@ -809,12 +845,18 @@ impl ProjectTabs {
             is_draft,
         };
         let pending = self.pending_layouts.remove(&id);
+        let stashed_drafts = self.comment_drafts.remove(&id);
         match insert_at {
             Some(index) => self.projects.insert(index.min(self.projects.len()), tab),
             None => self.projects.push(tab),
         }
         if reveal {
             self.set_active(Some(id), window, cx);
+        }
+        if let Some(drafts) = stashed_drafts {
+            view.update(cx, |view, cx| {
+                view.restore_comment_drafts(project.id.clone(), drafts, cx);
+            });
         }
         view.update(cx, |view, cx| {
             view.open_project(project, window, cx);
@@ -942,6 +984,13 @@ impl ProjectTabs {
             view.warm_pool.shutdown();
             view.release_project(window, cx)
         });
+        let was_active = self.active.as_deref() == Some(tab.id.as_str());
+        let keyboard_focus = tab.view.read(cx).keyboard_focus;
+        if was_active {
+            // Already removed from `projects`, so deactivate here.
+            tab.view
+                .update(cx, |view, cx| view.set_tab_active(false, window, cx));
+        }
         let mut closed_id = None;
         if !tab.is_draft
             && let Some(project) = project
@@ -957,7 +1006,7 @@ impl ProjectTabs {
             }
             cx.notify();
         });
-        if self.active.as_deref() == Some(tab.id.as_str()) {
+        if was_active {
             let next = self
                 .projects
                 .get(index)
@@ -968,10 +1017,18 @@ impl ProjectTabs {
                 })
                 .map(|tab| tab.id.clone());
             self.set_active(next, window, cx);
+            // `set_active` took Home's mode; restore the closing tab's.
+            self.active_view().update(cx, |view, cx| {
+                view.keyboard_focus = keyboard_focus;
+                cx.notify();
+            });
         } else if had_focus {
             self.set_active(self.active.clone(), window, cx);
         }
         if let Some(id) = closed_id {
+            if let Some(drafts) = tab.view.update(cx, |view, _| view.take_comment_drafts(&id)) {
+                self.comment_drafts.insert(id.clone(), drafts);
+            }
             self.closed_tabs.push_back(ClosedProjectTab { id, index });
             while self.closed_tabs.len() > MAX_CLOSED_TABS {
                 self.closed_tabs.pop_front();
@@ -1037,7 +1094,8 @@ impl ProjectTabs {
                             tabs.remove_project_tab(index, window, cx);
                         }
                         // A promoted draft becomes a remembered tab;
-                        // persist_startup_tabs stays quiet during exit.
+                        // persist_startup_tabs stays quiet during exit,
+                        // so the exit path below republishes it.
                         tabs.persist_startup_tabs(cx);
                     }
                     Ok(None) => {
@@ -1059,6 +1117,12 @@ impl ProjectTabs {
                     }
                 }
                 if tabs.exit.is_some() {
+                    // The settled draft may have been promoted (it was
+                    // excluded from the pre-exit record) or discarded
+                    // (removing it may have moved the selection), so
+                    // republish the surviving non-draft tabs before
+                    // advancing the exit.
+                    tabs.persist_startup_tabs_for_exit(cx);
                     tabs.advance_exit(window, cx);
                 }
                 cx.notify();
@@ -1132,11 +1196,16 @@ impl ProjectTabs {
 
     pub(super) fn abort_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.exit = None;
-        if self.active.is_none() && !self.projects.is_empty() {
+        if !self.projects.is_empty() {
             // An edited draft may have become a project during the exit.
             self.persist_startup_tabs(cx);
         }
-        self.set_active(None, window, cx);
+        // Only fall back to Home when no tab is active any more. A tab
+        // that is still open (for example an edited draft promoted
+        // during the exit, which is not removed) keeps activation.
+        if self.active_index().is_none() {
+            self.set_active(None, window, cx);
+        }
     }
 }
 
@@ -1409,6 +1478,7 @@ impl Library {
             if active && tab.is_home() {
                 self.refresh_project_edits(cx);
                 self.refresh_project_thumbnails(window, cx);
+                self.present_pending_project_import_choice(window, cx);
             }
         }
         if active {

@@ -52,7 +52,15 @@ pub(super) fn project_tab_strip(
     let scroll = tabs.scroll.clone();
     let projects = div()
         .on_children_prepainted(move |_, window, app| {
+            let last_focus =
+                window.use_keyed_state("project-tab-list-focus", app, |_, _| Cell::new(None));
             if dragging {
+                // Drag auto-scroll moves the strip without changing the
+                // focused tab's unscrolled bounds, so the stored state
+                // would still compare equal after the drag and a tab
+                // scrolled offscreen would never be revealed. Forget the
+                // state so the first post-drag prepaint re-reveals it.
+                last_focus.read(app).replace(None);
                 return;
             }
             let viewport = scroll.bounds();
@@ -60,8 +68,6 @@ pub(super) fn project_tab_strip(
                 Some((scroll.bounds_for_item(index)?, close_focused))
             });
             let state = (focused_project, focused_tab, viewport);
-            let last_focus =
-                window.use_keyed_state("project-tab-list-focus", app, |_, _| Cell::new(None));
             if last_focus.read(app).replace(Some(state)) == Some(state) {
                 return;
             }
@@ -69,15 +75,14 @@ pub(super) fn project_tab_strip(
             // Reveal focus after a focus or layout change. Scrolling alone can move it offscreen.
             if let Some((tab, close_focused)) = focused_tab {
                 let offset = scroll.offset();
-                let visible_width = tab.size.width.min(viewport.size.width);
-                let left = if close_focused {
-                    tab.right() - visible_width
-                } else {
-                    tab.left()
-                };
-                let min_offset = viewport.left() - left;
-                let max_offset = min_offset + (viewport.size.width - visible_width);
-                let x = offset.x.clamp(min_offset, max_offset);
+                let x = focused_reveal_offset_x(
+                    viewport.left(),
+                    viewport.size.width,
+                    tab.left(),
+                    tab.size.width,
+                    close_focused,
+                    offset.x,
+                );
                 if x != offset.x {
                     scroll.set_offset(point(x, offset.y));
                     window.defer(app, |window, _| window.refresh());
@@ -126,6 +131,10 @@ pub(super) fn project_tab_strip(
             if tabs.can_switch() {
                 window.prevent_default();
                 cx.stop_propagation();
+                // A keyboard takeover ends any mouse drag, like the other
+                // keyboard tab operations, instead of leaving a dormant
+                // press that later moves would resurrect.
+                tabs.cancel_tab_drag(window, cx);
                 tabs.cycle_project_tab(forward, window, cx);
             }
         }))
@@ -462,6 +471,31 @@ pub(super) fn project_tab_strip(
     })
 }
 
+/// The scroll offset that reveals a focused tab in the strip.
+///
+/// The tab is revealed by the edge holding focus: its left edge for the
+/// label, or the edge that puts its close button in view when the close
+/// button is focused. A tab wider than the viewport aligns that edge
+/// with the viewport instead of scrolling past it.
+fn focused_reveal_offset_x(
+    viewport_left: gpui::Pixels,
+    viewport_width: gpui::Pixels,
+    tab_left: gpui::Pixels,
+    tab_width: gpui::Pixels,
+    close_focused: bool,
+    offset_x: gpui::Pixels,
+) -> gpui::Pixels {
+    let visible_width = tab_width.min(viewport_width);
+    let left = if close_focused {
+        tab_left + tab_width - visible_width
+    } else {
+        tab_left
+    };
+    let min_offset = viewport_left - left;
+    let max_offset = min_offset + (viewport_width - visible_width);
+    offset_x.clamp(min_offset, max_offset)
+}
+
 fn tab_frame() -> Div {
     div()
         .flex()
@@ -531,4 +565,56 @@ fn tab_control(
                         accessible_tabs.update(app, |tabs, cx| activate(tabs, window, cx, None));
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The viewport below spans x=100..300.
+
+    #[test]
+    fn reveal_keeps_a_visible_tab_at_the_current_offset() {
+        // Painted at 200..280 under offset -50, inside the viewport,
+        // whichever edge holds focus.
+        assert_eq!(
+            focused_reveal_offset_x(px(100.), px(200.), px(250.), px(80.), false, px(-50.)),
+            px(-50.)
+        );
+        assert_eq!(
+            focused_reveal_offset_x(px(100.), px(200.), px(250.), px(80.), true, px(-50.)),
+            px(-50.)
+        );
+    }
+
+    #[test]
+    fn reveal_scrolls_just_enough_for_an_offscreen_right_tab() {
+        // Unscrolled 400..480: align its right edge with the viewport's.
+        assert_eq!(
+            focused_reveal_offset_x(px(100.), px(200.), px(400.), px(80.), false, px(0.)),
+            px(-180.)
+        );
+    }
+
+    #[test]
+    fn reveal_scrolls_back_for_an_offscreen_left_tab() {
+        assert_eq!(
+            focused_reveal_offset_x(px(100.), px(200.), px(100.), px(80.), false, px(-500.)),
+            px(0.)
+        );
+    }
+
+    #[test]
+    fn reveal_aligns_the_focused_edge_of_a_tab_wider_than_the_viewport() {
+        // Label focus aligns the left edge with the viewport's left.
+        assert_eq!(
+            focused_reveal_offset_x(px(100.), px(200.), px(300.), px(350.), false, px(0.)),
+            px(-200.)
+        );
+        // Close-button focus aligns the right edge with the viewport's right.
+        assert_eq!(
+            focused_reveal_offset_x(px(100.), px(200.), px(300.), px(350.), true, px(0.)),
+            px(-350.)
+        );
+    }
 }

@@ -949,6 +949,7 @@ fn select_editor_bytes(
     let focused = window.focused(cx);
     let editor_focus = editor.read(cx).focus_handle(cx);
     let start = bytes.start;
+    let end = bytes.end;
     let position = editor.read(cx).text().offset_to_position(start);
     // Only the matched text is read back (to count characters for the
     // deferred selection extension), never the whole document.
@@ -976,7 +977,15 @@ fn select_editor_bytes(
         if !root.contains(&editor_focus, window) {
             window.draw(app).clear(app);
         }
-        extend_editor_selection(&editor_focus, characters, window, app);
+        if root.contains(&editor_focus, window) {
+            extend_editor_selection(&editor_focus, characters, window, app);
+        } else if let Some(editor) = editor.upgrade() {
+            // The editor is not in the rendered frame (its file or
+            // project tab was switched away before this defer ran), so
+            // dispatching SelectRight would go nowhere. Set the range
+            // directly so the match is selected when the editor returns.
+            editor.update(app, |editor, cx| editor.set_selected_range(start..end, cx));
+        }
     });
 }
 
@@ -1236,6 +1245,67 @@ mod tests {
                 vec![7..13]
             );
             assert_eq!(view.editor_find.matches, vec![0..6, 7..13, 14..20, 22..28]);
+        });
+    }
+
+    #[gpui::test]
+    fn find_seek_selection_survives_switching_files_before_the_deferred_extension(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let dir = projects.join(&project.id);
+        fs::write(dir.join("main.tex"), "needle one\nneedle two\n").unwrap();
+        fs::write(dir.join("other.tex"), "other\n").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        let main_editor = cx.update(|window, app| {
+            let state = library.read(app).active_editor().unwrap();
+            state.update(app, |editor, cx| editor.focus(window, cx));
+            state
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        cx.simulate_input("needle");
+        // Seek to the second match and switch files in the same update,
+        // so the seek's deferred selection extension runs against a
+        // frame where main.tex is no longer rendered (the same shape as
+        // a project-tab switch before the defer).
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                assert_eq!(view.editor_find.status, "1 / 2");
+                view.navigate_find(false, window, cx);
+                view.open_file(ProjectFilePath::new("other.tex").unwrap(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            main_editor.update(app, |editor, cx| {
+                let range = editor.selected_text_range(false, window, cx).unwrap().range;
+                assert_eq!(range, 11..17);
+                assert_eq!(
+                    editor
+                        .text_for_range(range, &mut None, window, cx)
+                        .as_deref(),
+                    Some("needle")
+                );
+            });
         });
     }
 }

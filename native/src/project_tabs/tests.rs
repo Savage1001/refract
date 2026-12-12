@@ -1,6 +1,6 @@
 mod workspace;
 
-use super::ProjectTabs;
+use super::{ProjectTabs, WindowExit};
 use crate::{Library, Navigation, initialize_app, synctex_view::SyncResult};
 use gpui::{
     AppContext as _, Entity, Focusable as _, KeyUpEvent, Keystroke, Modifiers, MouseButton,
@@ -1292,6 +1292,92 @@ fn search_picker_closing_the_active_tab_keeps_input_focus_and_keys_working(
 }
 
 #[gpui::test]
+fn search_picker_closing_beta_keeps_picker_focus_over_alphas_visible_find(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, tabs, cx, projects) = mount_with_open_projects(cx, &["Alpha", "Beta"], 2);
+    let alpha = projects[0].id.clone();
+    let beta = projects[1].id.clone();
+
+    // Open editor Find on Alpha, then switch away and back: with no
+    // picker open, returning to Alpha restores focus to its Find.
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.activate(Some(alpha.clone()), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let alpha_view = active_view(cx, &tabs, &alpha);
+    cx.update(|_, app| assert!(alpha_view.read(app).editor_find.visible));
+    let alpha_find_focus = cx.update(|window, app| window.focused(app).expect("Alpha Find query"));
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.activate(Some(beta.clone()), window, cx);
+        });
+    });
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.activate(Some(alpha.clone()), window, cx);
+        });
+    });
+    cx.refresh().unwrap();
+    cx.update(|window, _app| assert!(alpha_find_focus.is_focused(window)));
+
+    // Switch to Beta, open the tab search there, and close Beta from
+    // the picker. Alpha becomes active underneath, and activating it
+    // would normally restore its still-visible Find.
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.activate(Some(beta.clone()), window, cx);
+        });
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    cx.update(|window, app| {
+        let search = tabs.read(app).tab_search.as_ref().unwrap();
+        assert!(search.query.read(app).focus_handle(app).is_focused(window));
+    });
+
+    let close = cx
+        .debug_bounds("project-tab-search-close-1")
+        .expect("Beta row close button");
+    cx.simulate_click(close.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+    assert_eq!(project_order(cx, &tabs), vec![alpha.clone()]);
+    active_view(cx, &tabs, &alpha);
+    // The picker keeps focus instead of Alpha's restored Find, whose
+    // visible state is preserved for when the picker closes.
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        let search = tabs.tab_search.as_ref().unwrap();
+        assert!(search.query.read(app).focus_handle(app).is_focused(window));
+        assert!(!alpha_find_focus.is_focused(window));
+        assert!(alpha_view.read(app).editor_find.visible);
+    });
+
+    // Typing and Enter still go to the picker with Alpha alone left.
+    cx.simulate_input("Alp");
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_none());
+    active_view(cx, &tabs, &alpha);
+}
+
+#[gpui::test]
 fn search_picker_blocks_tab_actions_behind_the_overlay(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
@@ -1973,4 +2059,204 @@ fn enabling_remembering_persists_the_current_tabs(cx: &mut TestAppContext) {
     assert_eq!(saved.open_tab_ids, [FIRST]);
     assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
     cx.update(|_, app| assert!(tabs.read(app).restore_tabs_on_startup()));
+}
+
+#[gpui::test]
+fn closing_active_tab_preserves_keyboard_focus_and_deactivates_its_view(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    open_fixture_tabs(cx, &tabs);
+    let second = active_view(cx, &tabs, SECOND);
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes("ctrl-tab");
+    let first = active_view(cx, &tabs, FIRST);
+    cx.update(|_, app| assert!(first.read(app).keyboard_focus));
+
+    let close_tab = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert_eq!(project_order(cx, &tabs), vec![SECOND.to_owned()]);
+    let second_after = active_view(cx, &tabs, SECOND);
+    assert_eq!(second_after.entity_id(), second.entity_id());
+    cx.update(|window, app| {
+        assert!(
+            second.read(app).keyboard_focus,
+            "a keyboard close must keep keyboard mode on the next tab"
+        );
+        assert!(second.read(app).is_active_tab());
+        assert!(
+            !first.read(app).is_active_tab(),
+            "the closed tab's view must be deactivated"
+        );
+        let second_tab = tabs
+            .read(app)
+            .projects
+            .iter()
+            .find(|tab| tab.id == SECOND)
+            .unwrap();
+        assert!(second_tab.focus.is_focused(window));
+    });
+
+    // Closing the last project hands Home the same keyboard mode.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert!(project_order(cx, &tabs).is_empty());
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        assert!(tabs.active.is_none());
+        assert!(tabs.home.read(app).keyboard_focus);
+        assert!(tabs.home_focus.is_focused(window));
+        assert!(!second.read(app).is_active_tab());
+    });
+}
+
+#[gpui::test]
+fn reopening_a_project_from_home_supersedes_its_closed_tab_entry(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    open_fixture_tabs(cx, &tabs);
+
+    let (close_tab, reopen_tab) = if cfg!(target_os = "macos") {
+        ("cmd-w", "cmd-shift-t")
+    } else {
+        ("ctrl-w", "ctrl-shift-t")
+    };
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(close_tab);
+    cx.run_until_parked();
+    assert_eq!(project_order(cx, &tabs), vec![FIRST.to_owned()]);
+    active_view(cx, &tabs, FIRST);
+
+    // Reopen Second from Home instead of through the reopen shortcut.
+    click(cx, "project-tabs-home");
+    click(cx, SECOND_ROW);
+    active_view(cx, &tabs, SECOND);
+    click(cx, FIRST_TAB);
+    active_view(cx, &tabs, FIRST);
+
+    // The closed-tab entry was superseded by the Home reopen, so the
+    // shortcut is a no-op rather than re-activating the open tab.
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(reopen_tab);
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    active_view(cx, &tabs, FIRST);
+    cx.update(|_, app| assert!(tabs.read(app).closed_tabs.is_empty()));
+}
+
+#[gpui::test]
+fn search_closed_row_does_not_activate_while_a_background_tab_is_closing(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, tabs, cx, projects) =
+        mount_with_open_projects(cx, &["Alpha", "Beta", "Gamma"], 2);
+    let [alpha, beta, gamma] = projects
+        .iter()
+        .map(|project| project.id.clone())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let alpha_view = cx.update(|_, app| {
+        tabs.read(app)
+            .projects
+            .iter()
+            .find(|tab| tab.id == alpha)
+            .unwrap()
+            .view
+            .clone()
+    });
+
+    // Make Alpha's close hang on a pending save, so it stays pending
+    // while the picker is used.
+    cx.update(|window, app| {
+        alpha_view.update(app, |view, cx| {
+            view.save_task = Some(cx.spawn_in(window, async |_, _| {
+                std::future::pending::<()>().await;
+            }));
+        });
+    });
+    cx.refresh().unwrap();
+    cx.simulate_keystrokes(search_shortcut());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-search-dialog").is_some());
+
+    let alpha_close = cx
+        .debug_bounds("project-tab-search-close-0")
+        .expect("Alpha row close button");
+    cx.simulate_click(alpha_close.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.closing.as_deref(), Some(alpha.as_str()));
+        assert_eq!(tabs.active.as_deref(), Some(beta.as_str()));
+        let search = tabs.tab_search.as_ref().unwrap();
+        assert!(search.query.read(app).focus_handle(app).is_focused(window));
+    });
+
+    // Gamma is a closed project: clicking its row must not activate
+    // it while Alpha's close is still pending.
+    cx.simulate_input("amm");
+    cx.refresh().unwrap();
+    let gamma_row = search_row_bounds(cx, 0).expect("closed Gamma row");
+    cx.simulate_click(gamma_row.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![alpha.clone(), beta.clone(), gamma.clone()]
+    );
+    active_view(cx, &tabs, &beta);
+    cx.update(|_, app| assert_eq!(tabs.read(app).closing.as_deref(), Some(alpha.as_str())));
+
+    // Let Alpha finish closing in the background; Beta stays active.
+    cx.update(|window, app| {
+        alpha_view.update(app, |view, cx| {
+            view.save_task = None;
+            view.resume_navigation(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(project_order(cx, &tabs), vec![beta.clone(), gamma.clone()]);
+    active_view(cx, &tabs, &beta);
+}
+
+#[gpui::test]
+fn aborting_window_exit_keeps_a_still_open_active_tab_active(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let (_profile, projects_dir) = projects_fixture();
+    let (tabs, cx) = mount(cx, projects_dir);
+    open_fixture_tabs(cx, &tabs);
+
+    // Simulate reaching the abort path with a tab still open (for
+    // example an edited draft promoted during the exit).
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.exit = Some(WindowExit {
+                navigation: Navigation::CloseWindow,
+                remaining: std::collections::VecDeque::new(),
+            });
+            tabs.abort_exit(window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        project_order(cx, &tabs),
+        vec![FIRST.to_owned(), SECOND.to_owned()]
+    );
+    active_view(cx, &tabs, SECOND);
+    cx.update(|_, app| assert!(tabs.read(app).exit.is_none()));
 }

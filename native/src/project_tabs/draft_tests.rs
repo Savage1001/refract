@@ -243,3 +243,57 @@ fn a_stale_library_read_keeps_the_new_name_of_a_published_draft(cx: &mut TestApp
         });
     });
 }
+
+#[gpui::test]
+fn window_close_remembers_promoted_draft_alongside_mixed_drafts(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let normal = refract_native::create_project(&projects, "Existing").unwrap();
+    let app = cx.clone();
+    let (tabs, cx) = mount(cx, &projects);
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.open_project(normal.clone(), window, cx);
+            tabs.set_restore_tabs_on_startup(true, cx);
+        });
+    });
+    cx.run_until_parked();
+    click_add(cx);
+    click_add(cx);
+    let order: Vec<String> = cx.update(|_, app| {
+        tabs.read(app)
+            .projects
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect()
+    });
+    assert_eq!(order.len(), 3);
+    assert_eq!(order[0], normal.id);
+    let untouched = order[1].clone();
+    let edited_id = order[2].clone();
+    let edited = active_library(&tabs, cx);
+    cx.update(|window, app| {
+        let editor = edited.read(app).active_editor().unwrap();
+        editor.update(app, |editor, cx| editor.focus(window, cx));
+    });
+    cx.simulate_input("% promoted on window close");
+    cx.update(|_, app| assert!(edited.read(app).save_debounce_timer.is_some()));
+    assert!(!cx.simulate_close());
+    cx.run_until_parked();
+
+    assert!(app.update(|app| app.windows().is_empty()));
+    assert!(!projects.join(&untouched).exists());
+    let catalog = refract_native::list_projects(&projects).unwrap();
+    assert_eq!(catalog.len(), 2);
+    // The edited draft was promoted during the exit, after the last
+    // pre-exit record excluded it as a draft: it must be remembered in
+    // tab order and stay selected, while the discarded draft is absent.
+    let saved = refract_native::startup_tabs::StartupTabs::load(
+        &refract_native::profile_path::Profile::from_projects_dir(&projects).startup_tabs_file(),
+    );
+    assert!(saved.restore_tabs_on_startup);
+    assert_eq!(saved.open_tab_ids, [normal.id, edited_id.clone()]);
+    assert_eq!(saved.active_tab_id.as_deref(), Some(edited_id.as_str()));
+}

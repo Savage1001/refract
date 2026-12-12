@@ -49,19 +49,37 @@ impl Profile {
     /// Discover the active profile from the environment, mirroring the
     /// historical `projects_dir` resolution.
     pub fn discover() -> Option<Self> {
-        if let Some(profile) = env::var_os("REFRACT_DATA_DIR").filter(|path| !path.is_empty()) {
+        Self::discover_from(|name| env::var_os(name))
+    }
+
+    /// Environment lookup for [`Profile::discover`], split out so tests
+    /// can exercise explicit launch paths without mutating the process
+    /// environment. Empty values are treated as unset on every path:
+    /// an empty `APPDATA` or `HOME` would otherwise yield a profile
+    /// relative to the working directory, silently changing with
+    /// where the app happens to be launched from.
+    fn discover_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Self> {
+        if let Some(profile) = get("REFRACT_DATA_DIR").filter(|path| !path.is_empty()) {
             return Some(Self::new(PathBuf::from(profile)));
         }
         if cfg!(target_os = "windows") {
-            return env::var_os("APPDATA").map(|dir| Self::new(PathBuf::from(dir).join("Refract")));
+            return get("APPDATA")
+                .filter(|path| !path.is_empty())
+                .map(|dir| Self::new(PathBuf::from(dir).join("Refract")));
         }
         let config_dir = if cfg!(target_os = "macos") {
-            env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+            get("HOME")
+                .filter(|path| !path.is_empty())
+                .map(|home| PathBuf::from(home).join("Library/Application Support"))
         } else {
-            env::var_os("XDG_CONFIG_HOME")
+            get("XDG_CONFIG_HOME")
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+                .or_else(|| {
+                    get("HOME")
+                        .filter(|path| !path.is_empty())
+                        .map(|home| PathBuf::from(home).join(".config"))
+                })
         };
         config_dir.map(|dir| Self::new(unix_profile_dir(&dir)))
     }
@@ -158,9 +176,12 @@ fn contents(profile: &Path) -> ProfileContents {
         "antigravity-preferences.json",
         "update-settings.json",
         ".refract-native-library.json",
+        ".refract-native-project-folders.json",
         ".refract-native-startup-tabs.json",
         ".refract-native-theme-preference.json",
+        ".refract-native-thumbnails.json",
         ".refract-native-workspace.json",
+        ".refract-native-workspaces",
         ".refract-native-outline-height",
     ]
     .iter()
@@ -230,6 +251,16 @@ mod tests {
             root.path().join(THEME_PREFERENCE_FILE)
         );
         assert_eq!(
+            profile.startup_tabs_file(),
+            root.path().join(STARTUP_TABS_FILE)
+        );
+        assert_eq!(
+            profile.project_workspace_layout_file("b3b9ffb5-13c0-4d22-b427-54520347684a"),
+            root.path()
+                .join(PROJECT_WORKSPACE_LAYOUTS_DIR)
+                .join("b3b9ffb5-13c0-4d22-b427-54520347684a.json")
+        );
+        assert_eq!(
             profile.window_maximized_file(),
             root.path().join(WINDOW_MAXIMIZED_FILE)
         );
@@ -253,5 +284,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(preferred_profile(&default, &alternate), alternate);
+    }
+
+    #[test]
+    fn keeps_a_profile_whose_only_evidence_is_a_newer_preference_file() {
+        // Every dotfile persisted in the profile counts as evidence
+        // when choosing between the lowercase and capitalized
+        // spellings; a profile holding only one of the newer files
+        // must not lose to an empty directory.
+        for marker in [
+            ".refract-native-project-folders.json",
+            ".refract-native-startup-tabs.json",
+            ".refract-native-theme-preference.json",
+            ".refract-native-thumbnails.json",
+        ] {
+            let config = tempfile::tempdir().unwrap();
+            let default = config.path().join("default");
+            let alternate = config.path().join("alternate");
+            fs::create_dir(&default).unwrap();
+            fs::create_dir(&alternate).unwrap();
+            fs::write(alternate.join(marker), "{}").unwrap();
+            assert_eq!(
+                preferred_profile(&default, &alternate),
+                alternate,
+                "{marker}"
+            );
+        }
+
+        // Per-project workspace layouts live in their own directory;
+        // the directory alone is evidence of a used profile.
+        let config = tempfile::tempdir().unwrap();
+        let default = config.path().join("default");
+        let alternate = config.path().join("alternate");
+        fs::create_dir(&default).unwrap();
+        fs::create_dir_all(alternate.join(PROJECT_WORKSPACE_LAYOUTS_DIR)).unwrap();
+        fs::write(
+            alternate
+                .join(PROJECT_WORKSPACE_LAYOUTS_DIR)
+                .join("b3b9ffb5-13c0-4d22-b427-54520347684a.json"),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(preferred_profile(&default, &alternate), alternate);
+    }
+
+    #[test]
+    fn discover_treats_empty_environment_values_as_unset() {
+        let empty = Some(std::ffi::OsString::new());
+        assert_eq!(Profile::discover_from(|_| empty.clone()), None);
+    }
+
+    #[test]
+    fn discover_prefers_an_explicit_refract_data_dir() {
+        let explicit = std::ffi::OsString::from("/explicit/profile");
+        let profile = Profile::discover_from(|name| {
+            if name == "REFRACT_DATA_DIR" {
+                Some(explicit.clone())
+            } else {
+                Some(std::ffi::OsString::from("/somewhere/else"))
+            }
+        })
+        .unwrap();
+        assert_eq!(profile.dir(), Path::new("/explicit/profile"));
+        assert_eq!(
+            profile.projects_dir(),
+            Path::new("/explicit/profile/projects")
+        );
+        assert_eq!(
+            profile.startup_tabs_file(),
+            Path::new("/explicit/profile").join(STARTUP_TABS_FILE)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn discover_uses_appdata_when_no_explicit_profile_is_set() {
+        let appdata = tempfile::tempdir().unwrap();
+        let appdata_value = std::ffi::OsString::from(appdata.path());
+        let profile = Profile::discover_from(|name| {
+            if name == "APPDATA" {
+                Some(appdata_value.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert_eq!(profile.dir(), appdata.path().join("Refract").as_path());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn discover_uses_the_config_home_when_no_explicit_profile_is_set() {
+        let config = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let xdg = std::ffi::OsString::from(config.path());
+        let home_value = std::ffi::OsString::from(home.path());
+        let profile = Profile::discover_from(|name| match name {
+            "XDG_CONFIG_HOME" if !cfg!(target_os = "macos") => Some(xdg.clone()),
+            "HOME" => Some(home_value.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let expected = if cfg!(target_os = "macos") {
+            home.path().join("Library/Application Support/refract")
+        } else {
+            config.path().join("refract")
+        };
+        assert_eq!(profile.dir(), expected.as_path());
     }
 }
