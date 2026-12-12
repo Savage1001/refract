@@ -211,9 +211,13 @@ impl WorkspaceLayout {
         } else {
             232.
         };
+        // The 150px sidebar minimum must not exceed the viewport itself
+        // on very narrow windows.
+        let minimum = 150f32.min(viewport.max(0.));
+        let maximum = (viewport * 0.4).floor().max(minimum);
         self.sidebar_width
             .unwrap_or(default)
-            .clamp(150., (viewport * 0.4).floor().max(150.))
+            .clamp(minimum, maximum)
     }
 
     pub fn editor_width(&self, viewport: f32) -> f32 {
@@ -222,10 +226,13 @@ impl WorkspaceLayout {
 
     pub fn editor_width_at_sidebar(&self, viewport: f32, sidebar_width: f32) -> f32 {
         let width = viewport - sidebar_width;
-        self.editor_width.unwrap_or(width * 0.5).clamp(
-            MIN_EDITOR_WIDTH,
-            (width - PDF_CLEARANCE).max(MIN_EDITOR_WIDTH),
-        )
+        // The 300px editor minimum must not exceed the width left by
+        // the sidebar, or the editor (and its resize divider) is pushed
+        // off-screen on narrow windows.
+        let minimum = MIN_EDITOR_WIDTH.min(width.max(0.));
+        self.editor_width
+            .unwrap_or(width * 0.5)
+            .clamp(minimum, (width - PDF_CLEARANCE).max(minimum))
     }
 
     pub fn chat_height(&self, width: f32, height: f32, has_messages: bool) -> f32 {
@@ -247,13 +254,18 @@ impl WorkspaceLayout {
     pub fn resize(&mut self, divider: Divider, length: f32, viewport: f32) {
         match divider {
             Divider::Sidebar => {
-                let maximum = (viewport * 0.4).floor().max(150.);
-                self.sidebar_width = Some(length.clamp(150., maximum));
+                // Match the read-side clamps in
+                // `expanded_sidebar_width` so a drag at a tiny viewport
+                // cannot store a width the next read must override.
+                let minimum = 150f32.min(viewport.max(0.));
+                let maximum = (viewport * 0.4).floor().max(minimum);
+                self.sidebar_width = Some(length.clamp(minimum, maximum));
             }
             Divider::Editor => {
-                let maximum =
-                    (viewport - self.sidebar_width(viewport) - PDF_CLEARANCE).max(MIN_EDITOR_WIDTH);
-                self.editor_width = Some(length.clamp(MIN_EDITOR_WIDTH, maximum));
+                let available = viewport - self.sidebar_width(viewport);
+                let minimum = MIN_EDITOR_WIDTH.min(available.max(0.));
+                let maximum = (available - PDF_CLEARANCE).max(minimum);
+                self.editor_width = Some(length.clamp(minimum, maximum));
             }
             Divider::Chat => {
                 let minimum = chat_min_height(viewport);
@@ -265,7 +277,11 @@ impl WorkspaceLayout {
 }
 
 fn chat_min_height(viewport_height: f32) -> f32 {
-    if viewport_height <= 720. { 190. } else { 220. }
+    let minimum: f32 = if viewport_height <= 720. { 190. } else { 220. };
+    // On short windows the minimum must leave room for the editor
+    // above the chat: at least the 100px reserve `resize` applies at
+    // its maximum, and never more than the viewport itself.
+    minimum.min((viewport_height - 100.).max(0.))
 }
 
 #[cfg(test)]
@@ -370,5 +386,30 @@ mod tests {
         let restored = WorkspaceLayout::from_settings(PaneSettings::read(&path));
         assert!(restored.visible(900.).preview);
         assert_eq!(restored.visible(1440.), layout.panes);
+    }
+
+    #[test]
+    fn small_viewports_keep_minimum_panes_inside_the_window() {
+        // The sidebar minimum is capped at the viewport width itself.
+        let mut layout = WorkspaceLayout::default();
+        assert_eq!(layout.sidebar_width(120.), 120.);
+        layout.resize(Divider::Sidebar, 900., 120.);
+        assert_eq!(layout.sidebar_width(120.), 120.);
+
+        // The editor minimum is capped at the width the sidebar leaves.
+        let layout = WorkspaceLayout::default();
+        assert_eq!(layout.editor_width_at_sidebar(400., 300.), 100.);
+        let mut layout = WorkspaceLayout::default();
+        layout.resize(Divider::Editor, 10000., 400.);
+        assert_eq!(layout.editor_width(400.), 240.);
+
+        // The chat minimum leaves at least 100px for the editor, even
+        // on windows far shorter than the usual breakpoints.
+        let mut layout = WorkspaceLayout::default();
+        assert_eq!(layout.chat_height(900., 250., false), 150.);
+        assert_eq!(layout.chat_height(900., 250., true), 150.);
+        layout.resize(Divider::Chat, 10000., 250.);
+        assert_eq!(layout.chat_height(900., 250., true), 150.);
+        assert!((layout.chat_height(900., 90., false) - 49.5).abs() < 0.001);
     }
 }

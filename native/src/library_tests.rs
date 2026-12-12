@@ -68,7 +68,12 @@ fn rapid_preference_writes_serialize_and_persist_the_latest(cx: &mut TestAppCont
         !refract_native::project_catalog::LibraryPreferences::read(&path).grid,
         "third serialized write must overwrite the second"
     );
-    cx.update(|_, app| assert!(library.read(app).pending_persistence_errors.is_empty()));
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert_eq!(library.persistence.critical_error_serial(), 0);
+        assert!(!library.persistence.has_critical_errors());
+        assert!(library.toasts.is_empty());
+    });
 }
 
 #[gpui::test]
@@ -254,6 +259,298 @@ fn failed_persistence_write_keeps_the_window_open_at_exit(cx: &mut TestAppContex
     });
     cx.run_until_parked();
     app_cx.update(|app| assert!(app.windows().is_empty()));
+}
+
+#[gpui::test]
+fn failed_persistence_write_in_another_tab_keeps_the_window_open_at_exit(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    // Block the target (a directory squatting on the file path) so the
+    // other Library's background write fails.
+    let blocked = profile.path().join("blocked-workspace-panes.json");
+    fs::create_dir_all(profile.path()).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    // A second Library sharing Home's writer, as a project tab does in
+    // a tabbed window.
+    let other = cx.update(|window, app| {
+        let shared = library.read(app).persistence.clone();
+        app.new(|cx| {
+            Library::new_view(
+                projects.clone(),
+                shared,
+                Rc::default(),
+                None,
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    // The other Library enqueues a critical workspace-pane write (the
+    // same routing `save_panes` uses) that fails on the blocked path.
+    cx.update(|_, app| {
+        other.update(app, |library, cx| {
+            let path = blocked.clone();
+            let work_path = blocked.clone();
+            library.persistence.enqueue(
+                cx,
+                path,
+                "Couldn’t save the visible workspace panes.",
+                move || fs::write(&work_path, "panes"),
+                |_, _| {},
+                |library, cx, message| library.note_persistence_error(message, cx),
+            );
+        });
+    });
+    // Home exits, draining the shared writer the other Library failed on.
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert_eq!(
+            app.windows().len(),
+            1,
+            "other tab's failed write must keep the window open"
+        );
+        let library = library.read(app);
+        assert_eq!(
+            library.persistence.critical_error_serial(),
+            1,
+            "the other Library's failure must bump the shared critical serial"
+        );
+        assert!(
+            !library.persistence.has_critical_errors(),
+            "the shared critical error queue must be drained into Home's toast"
+        );
+        assert_eq!(
+            library
+                .toasts
+                .iter()
+                .filter(|toast| toast.message.contains("visible workspace panes"))
+                .count(),
+            1,
+            "other tab's failure must toast once on Home: {:?}",
+            library
+                .toasts
+                .iter()
+                .map(|toast| toast.message.clone())
+                .collect::<Vec<_>>()
+        );
+    });
+
+    // The abort happened once and the shared queue was consumed, so a
+    // retry of the close proceeds.
+    fs::remove_dir(&blocked).unwrap();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert!(app.windows().is_empty(), "retry after abort must close"));
+}
+
+#[gpui::test]
+fn failed_persistence_write_while_home_is_hidden_keeps_window_open_with_visible_toast(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let first = refract_native::create_project(&projects, "First").unwrap();
+    let second = refract_native::create_project(&projects, "Second").unwrap();
+    let blocked = profile.path().join("blocked-workspace-panes.json");
+    fs::create_dir_all(profile.path()).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    cx.update(|app| {
+        initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let app_cx = cx.clone();
+    let mut tabs = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| ProjectTabs::new(projects.clone(), window, cx));
+        tabs = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let tabs = tabs.unwrap();
+    cx.run_until_parked();
+
+    let first_id = first.id.clone();
+    let second_id = second.id.clone();
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.open_project(first, window, cx);
+            tabs.open_project(second, window, cx);
+            tabs.activate(Some(second_id.clone()), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let (first_tab, second_tab) = cx.update(|_, app| {
+        let tabs = tabs.read(app);
+        assert_eq!(tabs.active.as_deref(), Some(second_id.as_str()));
+        assert!(!tabs.home.read(app).is_active_tab());
+        let first_tab = tabs
+            .projects
+            .iter()
+            .find(|tab| tab.id == first_id)
+            .unwrap()
+            .view
+            .clone();
+        let second_tab = tabs
+            .projects
+            .iter()
+            .find(|tab| tab.id == second_id)
+            .unwrap()
+            .view
+            .clone();
+        (first_tab, second_tab)
+    });
+
+    cx.update(|window, app| {
+        first_tab.update(app, |library, cx| {
+            let path = blocked.clone();
+            let work_path = blocked.clone();
+            library.persistence.enqueue(
+                cx,
+                path,
+                "Couldn’t save the visible workspace panes.",
+                move || fs::write(&work_path, "panes"),
+                |_, _| {},
+                |library, cx, message| library.note_persistence_error(message, cx),
+            );
+        });
+        tabs.update(app, |tabs, cx| {
+            tabs.request_exit(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    app_cx.update(|app| {
+        assert_eq!(
+            app.windows().len(),
+            1,
+            "failed write in another tab must keep the tabbed window open"
+        );
+        let tabs_state = tabs.read(app);
+        assert_eq!(
+            tabs_state.active.as_deref(),
+            Some(second_id.as_str()),
+            "aborted exit must keep the active project tab visible"
+        );
+        assert!(
+            tabs_state.home.read(app).toasts.is_empty(),
+            "toast must not be stranded on hidden Home"
+        );
+        let home = tabs_state.home.read(app);
+        assert_eq!(home.persistence.critical_error_serial(), 1);
+        assert!(!home.persistence.has_critical_errors());
+        let visible = second_tab.read(app);
+        assert_eq!(
+            visible
+                .toasts
+                .iter()
+                .filter(|toast| toast.message.contains("visible workspace panes"))
+                .count(),
+            1,
+            "other tab's failure must toast once on the visible tab: {:?}",
+            visible
+                .toasts
+                .iter()
+                .map(|toast| toast.message.clone())
+                .collect::<Vec<_>>()
+        );
+    });
+
+    fs::remove_dir(&blocked).unwrap();
+    cx.update(|window, app| {
+        tabs.update(app, |tabs, cx| {
+            tabs.request_exit(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| assert!(app.windows().is_empty(), "retry after abort must close"));
+}
+
+#[gpui::test]
+fn best_effort_persistence_failure_in_another_tab_does_not_block_exit(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let blocked = profile.path().join("blocked-workspace-panes.json");
+    fs::create_dir_all(profile.path()).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    cx.update(initialize_app);
+    let app_cx = cx.clone();
+    let mut library = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+        library = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let library = library.unwrap();
+    let other = cx.update(|window, app| {
+        let shared = library.read(app).persistence.clone();
+        app.new(|cx| {
+            Library::new_view(
+                projects.clone(),
+                shared,
+                Rc::default(),
+                None,
+                None,
+                window,
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    // A best-effort write (log-only error callback, like the theme and
+    // startup-tabs preferences) fails through the shared writer.
+    cx.update(|_, app| {
+        other.update(app, |library, cx| {
+            let path = blocked.clone();
+            let work_path = blocked.clone();
+            library.persistence.enqueue(
+                cx,
+                path,
+                "Couldn’t save the visible workspace panes.",
+                move || fs::write(&work_path, "panes"),
+                |_, _| {},
+                |_, _, message| eprintln!("{message}"),
+            );
+        });
+    });
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.request_navigation(Navigation::CloseWindow, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    app_cx.update(|app| {
+        assert!(
+            app.windows().is_empty(),
+            "best-effort failure must not block exit"
+        );
+        assert_eq!(
+            other.read(app).persistence.critical_error_serial(),
+            0,
+            "best-effort writes must never enter the critical serial"
+        );
+    });
 }
 
 #[gpui::test]

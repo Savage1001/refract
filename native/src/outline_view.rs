@@ -424,7 +424,7 @@ impl OutlinePane {
         cx.notify();
     }
 
-    fn finish_outline_resize(&mut self, cx: &mut Context<Self>) {
+    fn finish_outline_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(height) = self.height {
             // Non-critical preference: persist off the UI thread through
             // the serialized writer (latest-write-wins per path), and
@@ -446,7 +446,54 @@ impl OutlinePane {
                     }
                 },
             );
+            self.sync_height_to_tabs(height, window, cx);
         }
+    }
+
+    /// Carry a completed resize to every other tab's pane in memory.
+    /// Tabs share one preference file but each pane read it only at
+    /// construction, so siblings otherwise keep the height they started
+    /// with. The value travels directly instead of being reread from
+    /// disk: a sibling's queued save predates this completed resize,
+    /// and the shared lane supersedes it or queues this write behind
+    /// it, so disk converges to `height` and no read can regress
+    /// behind a pending write. Deferred like `toggle`, which can also
+    /// run nested inside a Library update.
+    fn sync_height_to_tabs(&self, height: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner.clone() else {
+            return;
+        };
+        window.defer(cx, move |window, app| {
+            let _ = owner.update(app, |library, cx| {
+                let Some(tab) = &library.tab else {
+                    return;
+                };
+                tab.defer(window, cx, move |tabs, _, cx| {
+                    let views = std::iter::once(tabs.home.clone())
+                        .chain(tabs.projects.iter().map(|tab| tab.view.clone()))
+                        .collect::<Vec<_>>();
+                    for view in views {
+                        view.update(cx, |library, cx| {
+                            library.outline.update(cx, |pane, cx| {
+                                pane.apply_synced_height(height, cx);
+                            });
+                        });
+                    }
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    /// Adopt another tab's completed height. A pane mid-drag keeps its
+    /// own height: its drag anchor would be disrupted, and completing
+    /// that drag rebroadcasts its height to every tab.
+    fn apply_synced_height(&mut self, height: Pixels, cx: &mut Context<Self>) {
+        if self.resize.is_some() || self.height == Some(height) {
+            return;
+        }
+        self.height = Some(height);
+        cx.notify();
     }
 
     /// Schedule background re-rasterization of every formula whose cached
@@ -833,21 +880,21 @@ impl OutlinePane {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|pane, _, _, cx| {
+                cx.listener(|pane, _, window, cx| {
                     if pane.resize.take().is_some() {
-                        pane.finish_outline_resize(cx);
+                        pane.finish_outline_resize(window, cx);
                     }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|pane, _, _, cx| {
+                cx.listener(|pane, _, window, cx| {
                     if pane.resize.take().is_some() {
-                        pane.finish_outline_resize(cx);
+                        pane.finish_outline_resize(window, cx);
                     }
                 }),
             )
-            .on_key_down(cx.listener(|pane, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
                 let delta = match event.keystroke.key.as_str() {
                     "up" => px(10.),
                     "down" => px(-10.),
@@ -855,7 +902,7 @@ impl OutlinePane {
                 };
                 let height = pane.scroll.bounds().size.height;
                 pane.resize_outline(height + delta, cx);
-                pane.finish_outline_resize(cx);
+                pane.finish_outline_resize(window, cx);
                 cx.stop_propagation();
             }))
     }
@@ -1067,7 +1114,7 @@ fn write_height(path: &Path, height: Pixels) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::{Root, initialize_app, workspace_motion::LAYOUT_DURATION};
-    use gpui::{Modifiers, TestAppContext};
+    use gpui::{Modifiers, TestAppContext, size};
     use gpui_component::input::Position;
     use refract_native::create_project;
 
@@ -1391,5 +1438,132 @@ mod tests {
         cx.simulate_click(opened.center(), Modifiers::none());
         cx.refresh().unwrap();
         assert!(cx.debug_bounds("outline-list").is_none());
+    }
+
+    #[gpui::test]
+    fn outline_height_syncs_to_other_tabs_without_disrupting_a_drag(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let first = create_project(&projects, "First").unwrap();
+        let second = create_project(&projects, "Second").unwrap();
+        let source = (1..=40)
+            .map(|index| format!("\\section{{Section {index}}}\n"))
+            .collect::<String>();
+        for project in [&first, &second] {
+            fs::write(projects.join(&project.id).join("main.tex"), &source).unwrap();
+        }
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut tabs_view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+            crate::project_tabs::ProjectTabs::guard_window_close(&view, window, cx);
+            tabs_view = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        let tabs = tabs_view.unwrap();
+        for project in [first.clone(), second.clone()] {
+            cx.update(|window, app| {
+                tabs.update(app, |tabs, cx| {
+                    tabs.attach_project(project, false, true, window, cx);
+                });
+            });
+            cx.run_until_parked();
+        }
+        cx.refresh().unwrap();
+        let (home_pane, first_pane, second_pane) = cx.update(|_, app| {
+            let tabs = tabs.read(app);
+            let pane = |id: &str| {
+                tabs.projects
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .unwrap()
+                    .view
+                    .read(app)
+                    .outline
+                    .clone()
+            };
+            (
+                tabs.home.read(app).outline.clone(),
+                pane(&first.id),
+                pane(&second.id),
+            )
+        });
+        // A completed resize reaches every tab, including Home, which
+        // previously kept the height read at construction.
+        cx.update(|_, app| {
+            first_pane.update(app, |pane, _| pane.height = Some(px(120.)));
+            second_pane.update(app, |pane, _| pane.height = Some(px(200.)));
+            home_pane.update(app, |pane, _| pane.height = Some(px(90.)));
+        });
+        cx.update(|window, app| {
+            first_pane.update(app, |pane, cx| pane.finish_outline_resize(window, cx));
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(second_pane.read(app).height, Some(px(120.)));
+            assert_eq!(home_pane.read(app).height, Some(px(120.)));
+        });
+        // A pane mid-drag is not overwritten; its own completion will
+        // rebroadcast when it finishes.
+        cx.update(|_, app| {
+            first_pane.update(app, |pane, _| pane.height = Some(px(150.)));
+            second_pane.update(app, |pane, _| {
+                pane.height = Some(px(200.));
+                pane.resize = Some((px(0.), px(200.)));
+            });
+        });
+        cx.update(|window, app| {
+            first_pane.update(app, |pane, cx| pane.finish_outline_resize(window, cx));
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let second = second_pane.read(app);
+            assert_eq!(second.height, Some(px(200.)));
+            assert!(second.resize.is_some());
+        });
+        // Pending saves keep completion order: the sibling's queued
+        // save lands first, then the later completed resize replaces
+        // it on disk and in every tab.
+        cx.update(|_, app| {
+            second_pane.update(app, |pane, _| {
+                pane.resize = None;
+                pane.height = Some(px(180.));
+            });
+        });
+        cx.update(|window, app| {
+            second_pane.update(app, |pane, cx| pane.finish_outline_resize(window, cx));
+        });
+        cx.update(|_, app| {
+            first_pane.update(app, |pane, _| pane.height = Some(px(160.)));
+        });
+        cx.update(|window, app| {
+            first_pane.update(app, |pane, cx| pane.finish_outline_resize(window, cx));
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(first_pane.read(app).height, Some(px(160.)));
+            assert_eq!(second_pane.read(app).height, Some(px(160.)));
+            assert_eq!(home_pane.read(app).height, Some(px(160.)));
+        });
+        assert_eq!(
+            read_height(
+                &refract_native::profile_path::Profile::from_projects_dir(&projects)
+                    .outline_height_file()
+            ),
+            Some(px(160.))
+        );
     }
 }

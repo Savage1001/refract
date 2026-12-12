@@ -1674,7 +1674,15 @@ impl Library {
         if let Some(path) = source {
             self.open_file(path, window, cx);
             if let Some(comment) = pending_comment {
-                let editor = self.active_editor();
+                // An inactive tab must not jump (or focus a hidden
+                // editor) yet: restoring the pending comment lets
+                // activation apply it, like a jump deferred while the
+                // tab was inactive.
+                let editor = if self.is_active_tab() {
+                    self.active_editor()
+                } else {
+                    None
+                };
                 let selection = self.selection.as_mut().unwrap();
                 if let Some(editor) = editor {
                     selection.comment_status = Self::jump_to_comment(&editor, &comment, window, cx);
@@ -2646,5 +2654,122 @@ mod tests {
             list_projects(&projects).unwrap()[0].root_file(),
             "paper.tex"
         );
+    }
+
+    #[gpui::test]
+    fn move_finishing_in_an_inactive_tab_defers_its_comment_jump(cx: &mut TestAppContext) {
+        use crate::project_tabs::ProjectTabs;
+        use gpui::size;
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let first = create_project(&projects, "First").unwrap();
+        let second = create_project(&projects, "Second").unwrap();
+        let folder = projects.join(&first.id);
+        fs::write(folder.join("notes.tex"), "Move this source").unwrap();
+        fs::create_dir(folder.join("archive")).unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| ProjectTabs::new(projects.clone(), window, cx));
+            ProjectTabs::guard_window_close(&view, window, cx);
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        let tabs = tabs.unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(first.clone(), window, cx);
+                tabs.open_project_in_background(second.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let first_view = cx.update(|_, app| {
+            tabs.read(app)
+                .projects
+                .iter()
+                .find(|tab| tab.id == first.id)
+                .unwrap()
+                .view
+                .clone()
+        });
+        let (_cancel, release) =
+            cx.update(|_, app| first_view.update(app, |view, cx| view.hold_test_build(cx)));
+        cx.update(|window, app| {
+            first_view.update(app, |view, cx| {
+                view.open_file(ProjectFilePath::new("notes.tex").unwrap(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        // A pending comment whose quote is no longer in the file: jumping
+        // to it focuses the editor, so applying it while this tab is
+        // inactive would steal focus into a hidden editor.
+        let comment: refract_native::comments::Comment =
+            serde_json::from_value(serde_json::json!({
+                "id": "pending", "file": "notes.tex", "quote": "absent", "text": "Review",
+                "anchor": {
+                    "start": 5, "end": 11, "prefix": "Move ", "suffix": " source",
+                    "sourceHash": "", "status": "attached",
+                }
+            }))
+            .unwrap();
+        cx.update(|window, app| {
+            first_view.update(app, |view, cx| {
+                view.selection.as_mut().unwrap().pending_comment = Some(comment.clone());
+                let entry =
+                    ProjectEntryMove::new("notes.tex", "archive/notes.tex", ProjectEntryKind::File)
+                        .unwrap();
+                let drop = EntryDrop {
+                    bounds: Bounds::default(),
+                    landing: None,
+                };
+                view.start_entry_move(entry, Some(drop), window, cx)
+                    .unwrap();
+            });
+        });
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.activate(Some(second.id.clone()), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            first_view.update(app, |view, _cx| {
+                view.build_task = None;
+                release.close();
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let view = first_view.read(app);
+            let selection = view.selection.as_ref().unwrap();
+            assert_eq!(selection.file.as_deref(), Some("archive/notes.tex"));
+            assert!(
+                selection.pending_comment.is_some(),
+                "an inactive tab must defer the comment jump until it is active again"
+            );
+            let editor = view.active_editor().unwrap();
+            assert!(!editor.read(app).focus_handle(app).is_focused(window));
+        });
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.activate(Some(first.id.clone()), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let view = first_view.read(app);
+            let selection = view.selection.as_ref().unwrap();
+            assert!(selection.pending_comment.is_none());
+            assert!(selection.comment_status.is_some());
+            let editor = view.active_editor().unwrap();
+            assert!(editor.read(app).focus_handle(app).is_focused(window));
+        });
     }
 }

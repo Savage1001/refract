@@ -44,7 +44,11 @@ impl StartupTabs {
 
     /// Atomically replace the record at `path`. Like the other UI
     /// preferences this skips `fsync`: losing the last tab change to a
-    /// crash only means reopening with slightly older tabs.
+    /// crash only means reopening with slightly older tabs. While
+    /// remembering is off only the switch is stored, so a stale tab
+    /// list left in the record (by an older build, or by a caller that
+    /// rewrote just the flag) is dropped instead of resurrecting when
+    /// remembering is turned back on.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let root = path
             .parent()
@@ -52,7 +56,12 @@ impl StartupTabs {
             .unwrap_or(Path::new("."));
         fs::create_dir_all(root)?;
         let mut stage = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut stage, self)?;
+        let snapshot = if self.restore_tabs_on_startup {
+            self.clone()
+        } else {
+            StartupTabs::default()
+        };
+        serde_json::to_writer(&mut stage, &snapshot)?;
         stage.write_all(b"\n")?;
         stage.flush()?;
         stage.persist(path).map(|_| ()).map_err(|error| error.error)
@@ -61,8 +70,13 @@ impl StartupTabs {
     /// Resolve the saved tabs against the projects that still exist,
     /// preserving order: malformed and duplicate IDs are dropped, IDs
     /// whose projects are gone are dropped, and a selection pointing at
-    /// a dropped tab falls back to the home tab (`None`).
+    /// a dropped tab falls back to the home tab (`None`). While
+    /// remembering is off the plan is always empty, regardless of any
+    /// stale IDs still present in the record.
     pub fn plan(&self, available: &[String]) -> RestoredTabs {
+        if !self.restore_tabs_on_startup {
+            return RestoredTabs::default();
+        }
         let available: HashSet<&str> = available.iter().map(String::as_str).collect();
         let mut seen = HashSet::new();
         let open: Vec<String> = self
@@ -162,5 +176,32 @@ mod tests {
             ..StartupTabs::default()
         };
         assert_eq!(tabs.plan(&available()).active, None);
+    }
+
+    #[test]
+    fn plan_is_empty_while_remembering_is_off() {
+        // A record left over from an enabled session (or rewritten with
+        // only the flag changed) must not reopen tabs once the user has
+        // turned remembering off.
+        let tabs = StartupTabs {
+            restore_tabs_on_startup: false,
+            open_tab_ids: vec![FIRST.to_owned(), SECOND.to_owned()],
+            active_tab_id: Some(FIRST.to_owned()),
+        };
+        assert_eq!(tabs.plan(&available()), RestoredTabs::default());
+    }
+
+    #[test]
+    fn save_keeps_only_the_switch_while_remembering_is_off() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("startup-tabs.json");
+        StartupTabs {
+            restore_tabs_on_startup: false,
+            open_tab_ids: vec![FIRST.to_owned()],
+            active_tab_id: Some(FIRST.to_owned()),
+        }
+        .save(&path)
+        .unwrap();
+        assert_eq!(StartupTabs::load(&path), StartupTabs::default());
     }
 }

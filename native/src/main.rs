@@ -241,14 +241,6 @@ struct Library {
     /// A failed folder write restores this, not the optimistic pre-edit
     /// state, so the UI never diverges from disk.
     last_persisted_project_folders: ProjectFolders,
-    /// Failures from background persistence writes, drained into error
-    /// toasts by the next render (the only place with a `Window`).
-    pending_persistence_errors: Vec<String>,
-    /// Monotonic count of persistence failures. Exit draining captures
-    /// this before waiting and aborts teardown if it moved: by drain
-    /// time a render may already have drained the queue above into
-    /// toasts, so emptiness alone does not prove nothing failed.
-    persistence_error_serial: u64,
     toasts: Vec<Toast>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
@@ -629,7 +621,8 @@ impl Library {
         let outline_dir = projects_dir.clone();
         // One writer shared with the outline pane, so the exit drain in
         // `navigate` also awaits pending outline-height writes (their
-        // per-job callbacks keep reporting to the right entity).
+        // per-job callbacks keep reporting to the right entity) and sees
+        // their failures in the writer's shared critical-error queue.
         let outline_persistence = persistence.clone();
         let outline = cx.new(move |cx| {
             OutlinePane::new(&outline_dir, outline_owner.clone(), outline_persistence, cx)
@@ -716,8 +709,6 @@ impl Library {
             save_debounce_timer: None,
             persistence,
             last_persisted_project_folders,
-            pending_persistence_errors: Vec::new(),
-            persistence_error_serial: 0,
             toasts: Vec::new(),
             save_queue: VecDeque::new(),
             build_task: None,
@@ -1708,12 +1699,20 @@ impl Library {
         }));
     }
 
-    /// Record a background persistence failure. Render drains these into
+    /// Record a background persistence failure on the shared writer. The
+    /// next visible render (or exit drain) surfaces queued messages as
     /// error toasts, since reporting happens without a `Window` at hand.
     pub(crate) fn note_persistence_error(&mut self, message: String, cx: &mut Context<Self>) {
-        self.persistence_error_serial = self.persistence_error_serial.wrapping_add(1);
-        self.pending_persistence_errors.push(message);
+        // Best-effort writes never reach here (they only log), so they
+        // can never block exit.
+        self.persistence.note_critical_error(message);
         cx.notify();
+    }
+
+    fn drain_persistence_errors(&mut self, window: &Window, cx: &mut Context<Self>) {
+        for message in self.persistence.take_critical_errors() {
+            self.show_toast(message, true, window, cx);
+        }
     }
 
     fn show_toast(
@@ -2318,26 +2317,45 @@ impl Library {
                 // still alive then, so failures can still be toasted.
                 let persistence = self.persistence.clone();
                 let exit = navigation.clone();
-                let errors_before = self.persistence_error_serial;
+                // The shared serial covers every Library sharing this
+                // writer: in a tabbed window the drain also waits on
+                // project tabs' lanes, and their failures are noted on
+                // the same shared state. Best-effort writes never
+                // enter it.
+                let errors_before = self.persistence.critical_error_serial();
                 self.exit_task = Some(cx.spawn_in(window, async move |library, cx| {
                     persistence.drain().await;
                     let _ = library.update_in(cx, |library, window, cx| {
                         library.exit_task = None;
-                        if library.persistence_error_serial != errors_before
-                            || !library.pending_persistence_errors.is_empty()
+                        if library.persistence.critical_error_serial() != errors_before
+                            || library.persistence.has_critical_errors()
                         {
-                            // A write failed (e.g. project folders): keep
-                            // the window open so the toast actually renders
+                            // A write failed (e.g. project folders, or a
+                            // project tab's panes/outline): keep the
+                            // window open so the toast actually renders
                             // and the user can retry instead of the error
                             // flashing unseen as the window disappears.
-                            for message in
-                                std::mem::take(&mut library.pending_persistence_errors)
-                            {
-                                library.show_toast(message, true, window, cx);
+                            // Drain onto the visible Library only: if
+                            // Home is hidden behind an active project
+                            // tab, abort through `tab` and drain onto
+                            // the active view so the toast is never
+                            // stranded on an off-screen Home.
+                            if library.is_active_tab() {
+                                library.drain_persistence_errors(window, cx);
+                                library.abort_tabbed_exit(window, cx);
+                            } else if let Some(tab) = &library.tab {
+                                tab.defer(window, cx, |tabs, window, cx| {
+                                    tabs.abort_exit(window, cx);
+                                    tabs.active_view().update(cx, |view, cx| {
+                                        view.drain_persistence_errors(window, cx);
+                                    });
+                                    cx.notify();
+                                });
                             }
-                            // The exit is aborted, so anything queued
-                            // behind it must resume instead of stranding.
-                            library.abort_tabbed_exit(window, cx);
+                            // The exit is aborted (once: the shared
+                            // queue is drained and retry snapshots the
+                            // bumped serial), so anything queued behind
+                            // it must resume instead of stranding.
                             library.resume_navigation(window, cx);
                             cx.notify();
                             return;
@@ -2469,11 +2487,9 @@ impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_count += 1;
         // Background persistence failures arrive without a Window; surface
-        // them here, where toasts can be shown.
-        if !self.pending_persistence_errors.is_empty() {
-            for message in std::mem::take(&mut self.pending_persistence_errors) {
-                self.show_toast(message, true, window, cx);
-            }
+        // them here on the visible Library, where toasts can be shown.
+        if self.is_active_tab() {
+            self.drain_persistence_errors(window, cx);
         }
         // Drive any in-flight theme cross-fade before sampling the
         // palette; settling restores the exact theme and re-applies the

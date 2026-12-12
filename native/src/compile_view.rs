@@ -110,7 +110,14 @@ impl WorkspaceBuild {
 
 impl Library {
     pub(super) fn start_queued_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy(WriteLane::PROJECT_IDLE) || window.has_active_dialog(cx) {
+        // A window dialog blocks only the active tab's build: the dialog
+        // belongs to that tab (or Home), while an inactive tab's queued
+        // build is background work already gated by its own lanes above.
+        // Blocking it would strand the queued build, since activating the
+        // tab again does not retry it.
+        if self.busy(WriteLane::PROJECT_IDLE)
+            || (self.is_active_tab() && window.has_active_dialog(cx))
+        {
             return;
         }
         // GPUI tests use a fixture compiler so opening a project never launches TeX.
@@ -805,5 +812,82 @@ mod tests {
             })
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn inactive_tab_build_is_not_blocked_by_another_tabs_dialog(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let alpha = create_project(&projects, "Alpha").unwrap();
+        let beta = create_project(&projects, "Beta").unwrap();
+        let beta_id = beta.id.clone();
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(alpha, window, cx);
+                tabs.open_project(beta, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let beta_view = cx.update(|_, app| {
+            tabs.read(app)
+                .projects
+                .iter()
+                .find(|tab| tab.id == beta_id)
+                .expect("beta tab")
+                .view
+                .clone()
+        });
+        // Both tabs opened before any fixture compiler was installed, so
+        // their initial queued builds have not run yet.
+        cx.update(|_, app| {
+            beta_view.update(app, |view, _| {
+                view.test_compiler = Some(fixture_compile);
+            });
+        });
+        // Open a dialog in the active tab's window.
+        cx.update(|window, app| {
+            let _answer = crate::prompt_view::open(window, app, "Sorting", None, "OK", None);
+            assert!(window.has_active_dialog(app));
+        });
+        // The inactive tab's resume must still start its queued build: the
+        // dialog belongs to the active tab, and nothing would retry the
+        // inactive tab's build when it is activated again.
+        cx.update(|window, app| {
+            beta_view.update(app, |view, cx| {
+                assert!(!view.is_active_tab());
+                assert!(view.selection.as_ref().unwrap().build.queued);
+                view.start_queued_build(window, cx);
+                assert!(view.build_task.is_some());
+                assert!(!view.selection.as_ref().unwrap().build.queued);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert!(
+                beta_view
+                    .read(app)
+                    .selection
+                    .as_ref()
+                    .unwrap()
+                    .build
+                    .pdf()
+                    .is_some()
+            );
+        });
+        cx.update(|window, app| {
+            window.close_dialog(app);
+            assert!(!window.has_active_dialog(app));
+        });
     }
 }

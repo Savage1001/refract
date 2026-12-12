@@ -165,6 +165,11 @@ impl Library {
             self.write_imported_projects(archive, roots, sequence, window, cx);
             return;
         }
+        if sequence != self.project_open_sequence {
+            // A project was opened from Home while the archive was being
+            // inspected, superseding this import choice.
+            return;
+        }
         let first = choices[0].clone();
         if archive.can_import_all() {
             choices.push(RootChoice::All);
@@ -176,9 +181,24 @@ impl Library {
         });
         self.import_draft = Some(ImportDraft {
             archive,
-            root: root.clone(),
+            root,
             sequence,
         });
+        // Only show the choice while Home is visible. If inspection
+        // finished after the user switched to another tab, the draft
+        // stays pending and is presented when Home becomes active again
+        // (see present_pending_project_import_choice).
+        if self.is_active_tab() {
+            self.open_import_choice_dialog(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_import_choice_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.import_draft.as_ref() else {
+            return;
+        };
+        let root = draft.root.clone();
         let library = cx.weak_entity();
         let focus = root.clone();
         let confirm_focus = cx.focus_handle();
@@ -220,6 +240,32 @@ impl Library {
             focus.update(app, |root, cx| root.focus(window, cx));
         });
         cx.notify();
+    }
+
+    /// Present a multi-root import choice whose inspection finished
+    /// while Home was hidden behind another tab. The pending draft is
+    /// kept until Home becomes active again, unless opening a project
+    /// from Home (which bumps the open sequence) superseded it.
+    pub(super) fn present_pending_project_import_choice(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_active_tab() || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(sequence) = self.import_draft.as_ref().map(|draft| draft.sequence) else {
+            return;
+        };
+        if sequence != self.project_open_sequence {
+            self.import_draft = None;
+            cx.notify();
+            return;
+        }
+        if self.preparing_exit() {
+            return;
+        }
+        self.open_import_choice_dialog(window, cx);
     }
 
     fn submit_project_import(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -285,7 +331,7 @@ impl Library {
 mod tests {
     use super::*;
     use crate::initialize_app;
-    use gpui::TestAppContext;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
     use gpui_component::Root;
     use std::{fs::File, io::Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
@@ -348,6 +394,106 @@ mod tests {
                 .expect("import should open the selected document");
             assert_eq!(selection.project.root_file(), "second.tex");
             assert_eq!(selection.file.as_deref(), Some("second.tex"));
+        });
+        assert_eq!(list_projects(&projects).unwrap().len(), 1);
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        cx.refresh().unwrap();
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn multi_root_choice_waits_until_home_is_active_again(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        const PROJECT_ID: &str = "b3b9ffb5-13c0-4d22-b427-54520347684a";
+        const PROJECT_ROW: &str = "project-created-b3b9ffb5-13c0-4d22-b427-54520347684a";
+        const PROJECT_TAB: &str = "project-tab-b3b9ffb5-13c0-4d22-b427-54520347684a";
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project_dir = projects.join(PROJECT_ID);
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join(".refract.json"),
+            serde_json::json!({"id": PROJECT_ID, "name": "First", "created": "2026-01-01T00:00:00Z"})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(project_dir.join("main.tex"), "First\n").unwrap();
+        let path = profile.path().join("papers.zip");
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        for name in ["first.tex", "second.tex"] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(br"\documentclass{article}").unwrap();
+        }
+        drop(zip.finish().unwrap());
+
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut tabs_entity = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| crate::ProjectTabs::new(projects.clone(), window, cx));
+            crate::ProjectTabs::guard_window_close(&view, window, cx);
+            tabs_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        let tabs = tabs_entity.unwrap();
+        let home = cx.update(|_, app| tabs.read(app).home.clone());
+
+        // Hide Home behind the fixture project's tab, then let the
+        // inspection finish: no dialog opens over the project tab, but
+        // the choice is kept pending instead of being dropped.
+        click(cx, PROJECT_ROW);
+        cx.update(|window, app| {
+            home.update(app, |view, cx| {
+                let archive = ProjectArchive::open(&path).unwrap();
+                let sequence = view.project_open_sequence;
+                view.import_inspected_archive(archive, sequence, window, cx);
+            });
+            assert!(!window.has_active_dialog(app));
+            assert!(home.read(app).import_draft.is_some());
+        });
+        click(cx, "project-tabs-home");
+        cx.update(|window, app| {
+            assert!(window.has_active_dialog(app));
+            assert!(home.read(app).import_draft.is_some());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            assert!(home.read(app).import_draft.is_none());
+        });
+        assert_eq!(list_projects(&projects).unwrap().len(), 1);
+
+        // A choice superseded while Home was hidden (the open sequence
+        // moved on) is not presented on return.
+        click(cx, PROJECT_TAB);
+        cx.update(|window, app| {
+            home.update(app, |view, cx| {
+                let archive = ProjectArchive::open(&path).unwrap();
+                let sequence = view.project_open_sequence;
+                view.import_inspected_archive(archive, sequence, window, cx);
+            });
+            assert!(!window.has_active_dialog(app));
+            assert!(home.read(app).import_draft.is_some());
+        });
+        cx.update(|_, app| {
+            home.update(app, |view, _| {
+                view.project_open_sequence = view.project_open_sequence.wrapping_add(1);
+            });
+        });
+        click(cx, "project-tabs-home");
+        cx.update(|window, app| {
+            assert!(!window.has_active_dialog(app));
+            assert!(home.read(app).import_draft.is_none());
         });
         assert_eq!(list_projects(&projects).unwrap().len(), 1);
     }

@@ -22,6 +22,11 @@ pub(super) struct ProjectTabSearch {
     pub(super) query: Entity<InputState>,
     pub(super) focus: FocusHandle,
     pub(super) selected: usize,
+    /// Id of the row at `selected`, tracked so the selection follows
+    /// its project when rows change around it (see
+    /// [`selection_for_rows`]); `None` until the first clamp adopts
+    /// the row at the numeric index.
+    pub(super) selected_id: Option<String>,
     pub(super) scroll: ScrollHandle,
     pub(super) previous_focus: Option<FocusHandle>,
     _query_changes: Subscription,
@@ -53,44 +58,72 @@ impl ProjectSearchRow {
     }
 }
 
+/// Folded lowercase shared by filtering ([`search_project_rows`]) and
+/// highlighting ([`match_range`]), so a row that passes the filter
+/// always highlights. Lowercasing is per character, except that the
+/// Greek final sigma `ς` folds to `σ`: `Σ` lowercases to `σ` per
+/// character but to `ς` word-finally under whole-string lowering,
+/// which made matches depend on the query's casing and on what
+/// followed the sigma in the name (an uppercase `ΟΣ` prefix did not
+/// match `ΟΣΑ`, and a typed `οδος` matched `ΟΔΟΣ` with no highlight).
+fn folded_lowercase(text: &str) -> String {
+    text.chars()
+        .flat_map(|ch| {
+            ch.to_lowercase()
+                .map(|lower| if lower == 'ς' { 'σ' } else { lower })
+        })
+        .collect()
+}
+
 /// Build the flattened result rows for a query. An empty query lists
 /// only the open tabs, in strip order. A typed query searches by
 /// case-insensitive substring across open tabs first (strip order),
 /// then across closed library projects (library order), never listing
-/// the same project id twice.
+/// the same project id twice. A project that is already open is never
+/// relisted as a closed library project, even when the library copy's
+/// name matches but the open tab's does not.
 pub(super) fn search_project_rows(
     query: &str,
     open_tabs: &[(String, String)],
     library_projects: &[(String, String)],
 ) -> Vec<ProjectSearchRow> {
-    let term = query.trim().to_lowercase();
-    if term.is_empty() {
-        return open_tabs
-            .iter()
-            .map(|(id, name)| ProjectSearchRow::Open {
-                id: id.clone(),
-                name: name.clone(),
-            })
-            .collect();
-    }
-    let mut seen: HashSet<&str> = HashSet::new();
+    let term = folded_lowercase(query.trim());
+    let mut listed: HashSet<&str> = HashSet::new();
     let mut rows = Vec::new();
+    if term.is_empty() {
+        for (id, name) in open_tabs {
+            if listed.insert(id.as_str()) {
+                rows.push(ProjectSearchRow::Open {
+                    id: id.clone(),
+                    name: name.clone(),
+                });
+            }
+        }
+        return rows;
+    }
     for (id, name) in open_tabs {
-        if name.to_lowercase().contains(&term) {
-            seen.insert(id);
+        if !listed.contains(id.as_str()) && folded_lowercase(name).contains(&term) {
+            listed.insert(id.as_str());
             rows.push(ProjectSearchRow::Open {
                 id: id.clone(),
                 name: name.clone(),
             });
         }
     }
+    // Every open id is excluded from the closed section, matched or not.
+    let open_ids: HashSet<&str> = open_tabs.iter().map(|(id, _)| id.as_str()).collect();
     for (id, name) in library_projects {
-        if seen.insert(id.as_str()) && name.to_lowercase().contains(&term) {
-            rows.push(ProjectSearchRow::Closed {
-                id: id.clone(),
-                name: name.clone(),
-            });
+        if open_ids.contains(id.as_str())
+            || listed.contains(id.as_str())
+            || !folded_lowercase(name).contains(&term)
+        {
+            continue;
         }
+        listed.insert(id.as_str());
+        rows.push(ProjectSearchRow::Closed {
+            id: id.clone(),
+            name: name.clone(),
+        });
     }
     rows
 }
@@ -120,12 +153,20 @@ pub(super) fn list_position(rows: &[ProjectSearchRow], searching: bool, flat: us
 }
 
 /// Byte range of the query inside `name`, for highlighting the match.
-/// Matching is case-insensitive over the trimmed query. The search
-/// runs over lowered characters mapped back to their original byte
-/// ranges, so a match always lands on whole characters of `name`
-/// even when lowercasing changes a character's byte length.
+/// Matching is case-insensitive over the trimmed query, folded
+/// exactly as in [`search_project_rows`] (see [`folded_lowercase`]).
+/// The search runs over lowered characters mapped back to their
+/// original byte ranges, so a match always lands on whole characters
+/// of `name` even when lowercasing changes a character's byte length.
 pub(super) fn match_range(name: &str, query: &str) -> Option<Range<usize>> {
-    let term: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
+    let term: Vec<char> = query
+        .trim()
+        .chars()
+        .flat_map(|ch| {
+            ch.to_lowercase()
+                .map(|lower| if lower == 'ς' { 'σ' } else { lower })
+        })
+        .collect();
     if term.is_empty() {
         return None;
     }
@@ -133,7 +174,8 @@ pub(super) fn match_range(name: &str, query: &str) -> Option<Range<usize>> {
         .char_indices()
         .flat_map(|(start, ch)| {
             let end = start + ch.len_utf8();
-            ch.to_lowercase().map(move |lower| (start, end, lower))
+            ch.to_lowercase()
+                .map(move |lower| (start, end, if lower == 'ς' { 'σ' } else { lower }))
         })
         .collect();
     lowered
@@ -141,6 +183,27 @@ pub(super) fn match_range(name: &str, query: &str) -> Option<Range<usize>> {
         .position(|window| window.iter().map(|(_, _, ch)| *ch).eq(term.iter().copied()))
         .map(|start| (lowered[start].0, lowered[start + term.len() - 1].1))
         .map(|(start, end)| start..end)
+}
+
+/// Reconcile a selection with the current rows. The tracked
+/// `selected_id` wins when its row still exists, so removing or
+/// inserting a row above the selection does not silently retarget
+/// it; a missing id (or no id) falls back to clamping the numeric
+/// index, and an empty list selects nothing (index 0).
+pub(super) fn selection_for_rows(
+    selected: usize,
+    selected_id: Option<&str>,
+    rows: &[ProjectSearchRow],
+) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    if let Some(id) = selected_id
+        && let Some(position) = rows.iter().position(|row| row.id() == id)
+    {
+        return position;
+    }
+    selected.min(rows.len() - 1)
 }
 
 /// Move a selection within `len` rows with wrap-around. A stale index
@@ -196,13 +259,15 @@ impl ProjectTabs {
     }
 
     pub(super) fn clamp_search_selection(&mut self, cx: &App) {
-        let len = self.search_rows(cx).len();
+        let rows = self.search_rows(cx);
         if let Some(search) = &mut self.tab_search {
-            search.selected = if len == 0 {
-                0
-            } else {
-                search.selected.min(len - 1)
-            };
+            let selected =
+                selection_for_rows(search.selected, search.selected_id.as_deref(), &rows);
+            search.selected = selected;
+            let selected_id = rows.get(selected).map(|row| row.id());
+            if search.selected_id.as_deref() != selected_id {
+                search.selected_id = selected_id.map(|id| id.to_owned());
+            }
         }
     }
 
@@ -250,6 +315,7 @@ impl ProjectTabs {
             if matches!(event, InputEvent::Change) {
                 if let Some(search) = &mut tabs.tab_search {
                     search.selected = 0;
+                    search.selected_id = None;
                     search.scroll.set_offset(point(px(0.), px(0.)));
                 }
                 cx.notify();
@@ -260,6 +326,7 @@ impl ProjectTabs {
             query: query.clone(),
             focus: cx.focus_handle(),
             selected,
+            selected_id: None,
             scroll: ScrollHandle::new(),
             previous_focus,
             _query_changes: query_changes,
@@ -330,6 +397,9 @@ impl ProjectTabs {
     }
 
     fn move_search_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        // Reconcile by tracked id first, so a row change since the
+        // last render cannot retarget the wrap-around starting point.
+        self.clamp_search_selection(cx);
         let rows = self.search_rows(cx);
         let searching = self
             .tab_search
@@ -340,10 +410,12 @@ impl ProjectTabs {
         };
         let Some(selected) = wrap_selection(search.selected, rows.len(), forward) else {
             search.selected = 0;
+            search.selected_id = None;
             cx.notify();
             return;
         };
         search.selected = selected;
+        search.selected_id = rows.get(selected).map(|row| row.id().to_owned());
         search
             .scroll
             .scroll_to_item(list_position(&rows, searching, selected));
@@ -366,6 +438,27 @@ impl ProjectTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A row captured at render time can be stale by activation
+        // time (its tab closed or its library project vanished while
+        // the picker was open). Keep the picker open and re-clamp to
+        // the fresh rows instead of dismissing it without activating
+        // anything.
+        let closed_project = match &row {
+            ProjectSearchRow::Closed { id, .. } => match &self.home.read(cx).projects {
+                Some(Ok(projects)) => projects.iter().find(|project| &project.id == id).cloned(),
+                _ => None,
+            },
+            ProjectSearchRow::Open { .. } => None,
+        };
+        let stale = match &row {
+            ProjectSearchRow::Open { id, .. } => !self.projects.iter().any(|tab| &tab.id == id),
+            ProjectSearchRow::Closed { .. } => closed_project.is_none(),
+        };
+        if stale {
+            self.clamp_search_selection(cx);
+            cx.notify();
+            return;
+        }
         // Confirming a row dismisses the picker without restoring
         // the pre-picker focus first: activation below moves focus
         // straight to the selected tab, with no churn in between.
@@ -382,13 +475,9 @@ impl ProjectTabs {
                     self.activate(Some(id), window, cx);
                 }
             }
-            ProjectSearchRow::Closed { id, .. } => {
-                let project = match &self.home.read(cx).projects {
-                    Some(Ok(projects)) => projects.iter().find(|project| project.id == id).cloned(),
-                    _ => None,
-                };
+            ProjectSearchRow::Closed { .. } => {
                 self.tab_search = None;
-                if let Some(project) = project {
+                if let Some(project) = closed_project {
                     self.attach_project(project, false, true, window, cx);
                 }
             }
@@ -510,6 +599,7 @@ fn search_row_element(
         ProjectSearchRow::Closed { .. } => div().into_any_element(),
     };
     let click_row = row.clone();
+    let hover_id = row.id().to_owned();
     div()
         .id(SharedString::from(format!("project-tab-search-row-{flat}")))
         .debug_selector(move || format!("project-tab-search-row-{flat}"))
@@ -530,9 +620,11 @@ fn search_row_element(
         .on_mouse_move(
             cx.listener(move |tabs, _event: &MouseMoveEvent, _window, cx| {
                 if let Some(search) = &mut tabs.tab_search
-                    && search.selected != flat
+                    && (search.selected != flat
+                        || search.selected_id.as_deref() != Some(hover_id.as_str()))
                 {
                     search.selected = flat;
+                    search.selected_id = Some(hover_id.clone());
                     cx.notify();
                 }
             }),
@@ -912,6 +1004,37 @@ mod tests {
     }
 
     #[test]
+    fn open_projects_are_never_relisted_as_closed() {
+        // The library copy's name matches but the open tab's does
+        // not: the already-open project must not reappear as a
+        // closed row (only the genuinely closed "2" does).
+        let open = pairs(&[("1", "Alpha")]);
+        let library = pairs(&[("1", "Alpine"), ("2", "Alpine")]);
+        assert_eq!(
+            search_project_rows("Alpine", &open, &library),
+            vec![ProjectSearchRow::Closed {
+                id: "2".into(),
+                name: "Alpine".into()
+            }]
+        );
+        // Duplicate open ids list once, in both query modes.
+        let dup_open = pairs(&[("1", "Alpha"), ("1", "Beta")]);
+        assert_eq!(search_project_rows("", &dup_open, &[]).len(), 1);
+        assert_eq!(search_project_rows("a", &dup_open, &[]).len(), 1);
+        // A non-matching first library entry with an id must not
+        // block a later matching entry with the same id, and the
+        // id still lists only once.
+        let dup_library = pairs(&[("3", "Beta"), ("3", "Gamma"), ("3", "Gamma")]);
+        assert_eq!(
+            search_project_rows("amm", &[], &dup_library),
+            vec![ProjectSearchRow::Closed {
+                id: "3".into(),
+                name: "Gamma".into()
+            }]
+        );
+    }
+
+    #[test]
     fn section_headers_follow_the_match_mix() {
         let open = |id: &str| ProjectSearchRow::Open {
             id: id.into(),
@@ -969,6 +1092,23 @@ mod tests {
     }
 
     #[test]
+    fn greek_sigma_matches_regardless_of_case_or_position() {
+        // Whole-string lowering turns a word-final Σ into ς, so
+        // filtering and highlighting used to disagree, and an
+        // uppercase sigma-terminated prefix failed against a name
+        // whose sigma is medial. All sigma variants fold together.
+        let open = pairs(&[("1", "ΟΣΑ")]);
+        assert_eq!(search_project_rows("ΟΣ", &open, &[]).len(), 1);
+        assert_eq!(search_project_rows("οσ", &open, &[]).len(), 1);
+        let open = pairs(&[("1", "ΟΔΟΣ")]);
+        assert_eq!(search_project_rows("οδος", &open, &[]).len(), 1);
+        assert_eq!(match_range("ΟΔΟΣ", "οδος"), Some(0..8));
+        assert_eq!(match_range("ΟΣΑ", "ΟΣ"), Some(0..4));
+        assert_eq!(match_range("ΟΔΟΣΑ", "οδος"), Some(0..8));
+        assert_eq!(match_range("ΣΣ", "σς"), Some(0..4));
+    }
+
+    #[test]
     fn wrap_selection_wraps_and_clamps() {
         assert_eq!(wrap_selection(0, 3, true), Some(1));
         assert_eq!(wrap_selection(2, 3, true), Some(0));
@@ -976,5 +1116,30 @@ mod tests {
         assert_eq!(wrap_selection(9, 3, true), Some(0));
         assert_eq!(wrap_selection(9, 3, false), Some(1));
         assert_eq!(wrap_selection(0, 0, true), None);
+    }
+
+    #[test]
+    fn selection_for_rows_tracks_the_selected_id() {
+        let open = |id: &str| ProjectSearchRow::Open {
+            id: id.into(),
+            name: id.into(),
+        };
+        let (a, b, c) = (open("a"), open("b"), open("c"));
+        // Removing the row above the selection keeps it on "c".
+        assert_eq!(selection_for_rows(2, Some("c"), &[b.clone(), c.clone()]), 1);
+        // Inserting a row above it shifts the selection with it.
+        assert_eq!(
+            selection_for_rows(0, Some("c"), &[a.clone(), b.clone(), c.clone()]),
+            2
+        );
+        // Removing the selected row itself clamps to the new last row.
+        assert_eq!(
+            selection_for_rows(2, Some("c"), std::slice::from_ref(&b)),
+            0
+        );
+        assert_eq!(selection_for_rows(1, Some("b"), &[a.clone(), c.clone()]), 1);
+        // Without a tracked id the numeric index clamps as before.
+        assert_eq!(selection_for_rows(9, None, &[a, b, c]), 2);
+        assert_eq!(selection_for_rows(5, Some("gone"), &[]), 0);
     }
 }

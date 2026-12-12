@@ -135,14 +135,35 @@ enum SettingsTab {
 }
 
 actions!(settings_tabs, [ActivateSettingsTab]);
+actions!(settings_theme, [ActivateThemeSegment]);
+actions!(settings_keybinds, [ClearKeybindsFilter]);
 
 pub(super) fn init(cx: &mut gpui::App) {
     // The dialog layer binds Enter to its Confirm action, which
-    // dispatches before key handlers; owning Enter/Space in the tab
-    // switcher's context keeps activation on the focused tab.
+    // dispatches before key handlers; Settings has no primary confirm
+    // action, so owning Enter as NoAction on the Settings dialog
+    // context keeps dialog Confirm from closing Settings when Enter is
+    // pressed on inner controls (plain settings_button buttons,
+    // key-down handlers, or the single-line Keybinds filter input
+    // whose Enter propagates). Deeper control contexts (tab switcher,
+    // theme segments, keybinds clear buttons, Input, Select, List)
+    // retain precedence.
     cx.bind_keys([
+        gpui::KeyBinding::new("enter", gpui::NoAction, Some("RefractSettingsDialog")),
         gpui::KeyBinding::new("enter", ActivateSettingsTab, Some("RefractSettingsTabs")),
         gpui::KeyBinding::new("space", ActivateSettingsTab, Some("RefractSettingsTabs")),
+        gpui::KeyBinding::new("enter", ActivateThemeSegment, Some("RefractSettingsTheme")),
+        gpui::KeyBinding::new("space", ActivateThemeSegment, Some("RefractSettingsTheme")),
+        gpui::KeyBinding::new(
+            "enter",
+            ClearKeybindsFilter,
+            Some("RefractSettingsKeybindsClear"),
+        ),
+        gpui::KeyBinding::new(
+            "space",
+            ClearKeybindsFilter,
+            Some("RefractSettingsKeybindsClear"),
+        ),
     ]);
 }
 
@@ -179,6 +200,8 @@ pub(super) struct SettingsView {
     _keybinds_subscription: Subscription,
     general_focus: FocusHandle,
     keybinds_focus: FocusHandle,
+    keybinds_clear_focus: FocusHandle,
+    keybinds_empty_clear_focus: FocusHandle,
     scroll_handle: Option<ScrollHandle>,
     keybinds_escape_keys: Option<Subscription>,
     install_version: String,
@@ -199,6 +222,8 @@ struct SettingsDialog {
     keybinds_query: Entity<InputState>,
     general_focus: FocusHandle,
     keybinds_focus: FocusHandle,
+    keybinds_clear_focus: FocusHandle,
+    keybinds_empty_clear_focus: FocusHandle,
     account: AccountSection,
     antigravity_sign_in_focus: FocusHandle,
     antigravity_action: Option<AntigravityAction>,
@@ -301,7 +326,7 @@ struct SettingsScroll {
 
 #[derive(Clone, PartialEq)]
 enum ScrollEdge {
-    Top,
+    AccountSelector,
     AccountAction(FocusHandle),
     Antigravity,
     OpenCode,
@@ -310,6 +335,7 @@ enum ScrollEdge {
     Startup,
     Track,
     Updates,
+    KeybindsEmptyClear,
 }
 
 impl SettingsScroll {
@@ -323,7 +349,14 @@ impl SettingsScroll {
         app: &gpui::App,
     ) -> impl IntoElement {
         let focused_edge = if self.account_focus.is_focused(window) {
-            Some(ScrollEdge::Top)
+            // The Codex selector is no longer at the top of the dialog
+            // (Appearance and Startup sit above AI Providers), so it
+            // needs a reveal like every other edge instead of a reset
+            // to offset (0, 0), which left the initially focused
+            // selector clipped below the fold in short windows.
+            Some(ScrollEdge::AccountSelector)
+        } else if settings.keybinds_empty_clear_focus.is_focused(window) {
+            Some(ScrollEdge::KeybindsEmptyClear)
         } else if let Some(focus) = settings.account.focused_action(window) {
             Some(ScrollEdge::AccountAction(focus.clone()))
         } else if settings.antigravity_sign_in_focus.is_focused(window) {
@@ -377,9 +410,6 @@ impl SettingsScroll {
         let reveal = (focus_changed || !unchanged_viewport)
             .then_some(focused_edge)
             .flatten();
-        if reveal == Some(ScrollEdge::Top) {
-            self.handle.set_offset(point(px(0.), px(0.)));
-        }
         let reserve_gutter =
             !cfg!(target_os = "macos") && unchanged_viewport && self.handle.max_offset().y > px(0.);
         let gutter = if reserve_gutter {
@@ -395,6 +425,7 @@ impl SettingsScroll {
         let filter_library = library.clone();
         div()
             .debug_selector(|| "settings-dialog".into())
+            .key_context("RefractSettingsDialog")
             .flex()
             .flex_col()
             .child(settings.header(library.clone(), palette))
@@ -574,6 +605,8 @@ impl SettingsView {
             _keybinds_subscription: keybinds_subscription,
             general_focus: cx.focus_handle().tab_stop(true),
             keybinds_focus: cx.focus_handle().tab_stop(true),
+            keybinds_clear_focus: cx.focus_handle().tab_stop(true),
+            keybinds_empty_clear_focus: cx.focus_handle().tab_stop(true),
             scroll_handle: None,
             keybinds_escape_keys: None,
             install_version: installed_version().to_string(),
@@ -608,6 +641,8 @@ impl SettingsView {
             keybinds_query: self.keybinds_query.clone(),
             general_focus: self.general_focus.clone(),
             keybinds_focus: self.keybinds_focus.clone(),
+            keybinds_clear_focus: self.keybinds_clear_focus.clone(),
+            keybinds_empty_clear_focus: self.keybinds_empty_clear_focus.clone(),
             account: self.account.section(),
             antigravity_sign_in_focus: self.antigravity_sign_in_focus.clone(),
             antigravity_action: self.antigravity_work.as_ref().map(|work| work.action),
@@ -664,7 +699,7 @@ impl SettingsView {
     pub(super) fn ready_to_exit(&self) -> bool {
         self.work.is_none()
             && self.save.is_none()
-            && !self.account.busy()
+            && !self.account.local_work_pending()
             && self.antigravity_work.is_none()
             && self.antigravity_refresh.is_none()
             && self.opencode_work.is_none()
@@ -789,6 +824,9 @@ impl SettingsDialog {
             .aria_label(label)
             .aria_selected(active)
             .track_focus(focus)
+            // Without this a focused-but-inactive tab is invisible:
+            // the active styling shows selection, not keyboard focus.
+            .focus_visible(move |style| style.border_color(rgb(palette.focus)))
             .flex_none()
             .flex()
             .items_center()
@@ -905,7 +943,12 @@ impl SettingsDialog {
         };
         if self.active_tab == SettingsTab::Keybinds {
             return self
-                .keybinds_contents(library, palette, app)
+                .keybinds_contents(
+                    library,
+                    palette,
+                    app,
+                    reveal_scroll(reveal, ScrollEdge::KeybindsEmptyClear, scroll),
+                )
                 .into_any_element();
         }
         div()
@@ -934,10 +977,11 @@ impl SettingsDialog {
             .child(settings_section(
                 "AI PROVIDERS",
                 card()
-                    .child(
+                    .child(reveal_control(
                         self.account
                             .contents(library.clone(), palette, account_reveal),
-                    )
+                        reveal_scroll(reveal, ScrollEdge::AccountSelector, scroll),
+                    ))
                     .child(settings_divider(palette))
                     .child(self.antigravity_row(
                         library.clone(),
@@ -1009,6 +1053,7 @@ impl SettingsDialog {
         library: WeakEntity<Library>,
         palette: Palette,
         app: &gpui::App,
+        scroll: Option<ScrollHandle>,
     ) -> impl IntoElement {
         let dark = Theme::global(app).mode.is_dark();
         let card_color = palette.card;
@@ -1016,7 +1061,6 @@ impl SettingsDialog {
         let query = self.keybinds_query.read(app).value().to_string();
         let sections = filter_catalog(&keybind_catalog(cfg!(target_os = "macos")), &query);
         if sections.is_empty() {
-            let clear_library = library.clone();
             div()
                 .id("settings-keybinds-empty")
                 .debug_selector(|| "settings-keybinds-empty".into())
@@ -1036,28 +1080,16 @@ impl SettingsDialog {
                         .text_color(rgb(palette.muted))
                         .child(format!("No keybinds matching \"{}\"", query.trim())),
                 )
-                .child(
-                    div()
-                        .id("settings-keybinds-clear-filter")
-                        .debug_selector(|| "settings-keybinds-clear-filter".into())
-                        .role(gpui::Role::Button)
-                        .aria_label("Clear filter")
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(palette.input_border))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.text))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(rgb(palette.selection)))
-                        .child("Clear filter")
-                        .on_click(move |_, window, app| {
-                            let _ = clear_library.update(app, |library, cx| {
-                                library.clear_keybinds_filter(window, cx);
-                            });
-                        }),
-                )
+                .child(reveal_control(
+                    keybinds_clear_button(
+                        "settings-keybinds-clear-filter",
+                        &self.keybinds_empty_clear_focus,
+                        library,
+                        palette,
+                    )
+                    .label("Clear filter"),
+                    scroll,
+                ))
                 .into_any_element()
         } else {
             div()
@@ -1093,7 +1125,6 @@ impl SettingsDialog {
     ) -> impl IntoElement {
         let dark = Theme::global(app).mode.is_dark();
         let query = self.keybinds_query.read(app).value().to_string();
-        let clear_library = library.clone();
         div()
             .id("settings-keybinds-filter")
             .debug_selector(|| "settings-keybinds-filter".into())
@@ -1128,32 +1159,20 @@ impl SettingsDialog {
                 ),
             )
             .when(!query.is_empty(), |bar| {
-                let clear_library = clear_library.clone();
                 bar.child(
-                    div()
-                        .id("settings-keybinds-clear")
-                        .debug_selector(|| "settings-keybinds-clear".into())
-                        .role(gpui::Role::Button)
-                        .aria_label("Clear filter")
-                        .flex_none()
-                        .size(px(22.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(rgb(palette.muted))
-                        .hover(move |style| {
-                            style
-                                .bg(rgb(palette.selection))
-                                .text_color(rgb(palette.text))
-                        })
-                        .child(svg().path("refract/close.svg").size(px(12.)))
-                        .on_click(move |_, window, app| {
-                            let _ = clear_library.update(app, |library, cx| {
-                                library.clear_keybinds_filter(window, cx);
-                            });
-                        }),
+                    keybinds_clear_button(
+                        "settings-keybinds-clear",
+                        &self.keybinds_clear_focus,
+                        library,
+                        palette,
+                    )
+                    .accessibility_label("Clear filter")
+                    .flex_none()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .px(px(0.))
+                    .text_color(rgb(palette.muted))
+                    .child(svg().path("refract/close.svg").size(px(12.))),
                 )
             })
     }
@@ -1396,15 +1415,23 @@ impl SettingsDialog {
                     })
                     .on_key_down(move |event: &KeyDownEvent, window, app| {
                         let modifiers = event.keystroke.modifiers;
-                        if modifiers.control || modifiers.alt || modifiers.platform {
+                        if modifiers.control
+                            || modifiers.alt
+                            || modifiers.platform
+                            || modifiers.shift
+                        {
                             return;
                         }
+                        // Enter/Space select through the track's
+                        // ActivateThemeSegment action (see `init`):
+                        // the dialog's Confirm action dispatches
+                        // before this bubble-phase handler and would
+                        // otherwise close Settings on Enter.
                         let target = match event.keystroke.key.as_str() {
                             "right" | "down" => Some(segment.shifted(true)),
                             "left" | "up" => Some(segment.shifted(false)),
                             "home" => Some(ThemePreference::Light),
                             "end" => Some(ThemePreference::System),
-                            "enter" | "space" => Some(segment),
                             _ => None,
                         };
                         let Some(target) = target else {
@@ -1450,6 +1477,8 @@ impl SettingsDialog {
                 spread_radius: px(0.),
                 inset: false,
             }]);
+        let theme_action_library = library.clone();
+        let theme_action_focuses = self.theme_focuses.clone();
         settings_row().child(
             settings_line()
                 .child(settings_details("Theme", subtitle, None, None, palette))
@@ -1458,8 +1487,22 @@ impl SettingsDialog {
                         div()
                             .id("settings-theme")
                             .debug_selector(|| "settings-theme".into())
+                            .key_context("RefractSettingsTheme")
                             .role(gpui::Role::RadioGroup)
                             .aria_label("Theme")
+                            .on_action(move |_: &ActivateThemeSegment, window, cx| {
+                                let Some(index) = theme_action_focuses
+                                    .iter()
+                                    .position(|focus| focus.is_focused(window))
+                                else {
+                                    return;
+                                };
+                                cx.stop_propagation();
+                                let preference = THEME_PREFERENCES[index];
+                                let _ = theme_action_library.update(cx, |library, cx| {
+                                    library.change_theme_preference(preference, window, cx);
+                                });
+                            })
                             .relative()
                             .flex_none()
                             .h(THEME_TRACK_HEIGHT)
@@ -1856,6 +1899,33 @@ pub(super) fn settings_button(id: &'static str, palette: Palette) -> Button {
         .cursor_pointer()
 }
 
+/// A Keybinds filter-clear button whose context owns Enter/Space ahead
+/// of the dialog layer's `Confirm` action so activating it clears the
+/// query and returns focus to the filter input instead of closing Settings.
+fn keybinds_clear_button(
+    id: &'static str,
+    focus: &FocusHandle,
+    library: WeakEntity<Library>,
+    palette: Palette,
+) -> Button {
+    let click_library = library.clone();
+    let action_library = library;
+    settings_button(id, palette)
+        .key_context("RefractSettingsKeybindsClear")
+        .track_focus(focus)
+        .on_click(move |_, window, app| {
+            let _ = click_library.update(app, |library, cx| {
+                library.clear_keybinds_filter(window, cx);
+            });
+        })
+        .on_action(move |_: &ClearKeybindsFilter, window, cx| {
+            cx.stop_propagation();
+            let _ = action_library.update(cx, |library, cx| {
+                library.clear_keybinds_filter(window, cx);
+            });
+        })
+}
+
 pub(super) fn settings_select<D: SelectDelegate + 'static>(
     id: &'static str,
     label: &'static str,
@@ -1949,8 +2019,26 @@ impl Library {
         self.settings.opencode_work = None;
         match result {
             Ok(()) => {
+                // Installing replaces the button with a static status,
+                // so a keyboard user focused on it would lose focus
+                // entirely; hand focus to the next control instead.
+                let install_focused = self.settings.opencode_install_focus.is_focused(window);
                 self.settings.opencode_installed = true;
                 self.refresh_open_tabs_provider_models(Provider::OpenCode, window, cx);
+                if install_focused
+                    && self.settings.dialog_is_open
+                    && self.settings.active_tab == SettingsTab::General
+                {
+                    let target = self
+                        .settings
+                        .title_controls
+                        .as_ref()
+                        .map(|controls| controls.focus().clone())
+                        .or_else(|| Some(self.settings.track_select.read(cx).focus_handle(cx)));
+                    if let Some(target) = target {
+                        window.focus(&target, cx);
+                    }
+                }
             }
             Err(error) => {
                 self.settings.opencode_error = Some(format!("Could not install OpenCode. {error}"));
@@ -2191,6 +2279,12 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.settings.active_tab = tab;
+        if tab != SettingsTab::General {
+            // The appearance row unmounts with no hover-leave event,
+            // so a stale hovered segment would otherwise stay tinted
+            // when the General tab comes back.
+            self.settings.theme_hovered = None;
+        }
         self.reset_settings_scroll();
         cx.notify();
     }
@@ -2200,6 +2294,11 @@ impl Library {
             .keybinds_query
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.reset_settings_scroll();
+        // Both clear controls unmount once the query is empty (the
+        // empty-state button is replaced by the list); leave focus
+        // in the filter input the user was working in.
+        let focus = self.settings.keybinds_query.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -2299,6 +2398,7 @@ impl Library {
                 .bg(rgb(palette.surface))
                 .border_color(rgb(palette.input_border))
                 .close_button(false)
+                .on_ok(|_, _, _| false)
                 .content(move |content, window, app| {
                     // Build the dialog projection from the live settings on
                     // every render; there is no stored copy to resync.
@@ -2734,7 +2834,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn settings_tabs_from_codex_connection_to_a_clipped_account_action(cx: &mut TestAppContext) {
+    fn settings_tabs_from_codex_connection_to_an_account_action(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
@@ -2756,10 +2856,14 @@ mod tests {
         cx.refresh().unwrap();
         cx.refresh().unwrap();
         let viewport = cx.debug_bounds("settings-scroll").unwrap();
-        let action = cx.debug_bounds("continue-with-chatgpt").unwrap();
+        // Opening focuses the Codex selector, which the redesign moved
+        // below Appearance and Startup; at this height it starts below
+        // the fold, so opening must reveal it (and its row) instead of
+        // resetting the scroll to the top with the focus out of view.
+        let selector = cx.debug_bounds("settings-codex-connection").unwrap();
         assert!(
-            action.bottom() > viewport.bottom(),
-            "{action:?} {viewport:?}"
+            selector.top() >= viewport.top() && selector.bottom() <= viewport.bottom(),
+            "{selector:?} {viewport:?}"
         );
         cx.simulate_keystrokes("tab");
         cx.refresh().unwrap();
@@ -4276,5 +4380,512 @@ mod tests {
                 "card {card:#x} should be mid-fade"
             );
         });
+    }
+
+    #[gpui::test]
+    fn settings_theme_enter_selects_focused_segment_without_closing(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        // Focus Dark without selecting it; Shift+Right is not a
+        // selection shortcut and must leave the preference alone.
+        cx.update(|window, app| {
+            let focus = library.read(app).settings.theme_focuses[1].clone();
+            window.focus(&focus, app);
+        });
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("shift-right");
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(
+                crate::palette::theme_preference(app),
+                ThemePreference::System
+            );
+        });
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+
+        // Enter selects the focused segment. Before the key-context
+        // action, the dialog layer's Confirm action dispatched first
+        // and closed Settings instead.
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(crate::palette::theme_preference(app), ThemePreference::Dark);
+            assert_eq!(
+                library.read(app).settings.theme_preference,
+                ThemePreference::Dark
+            );
+        });
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+
+        // Enter on the already-selected segment is a no-op, not a close.
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(crate::palette::theme_preference(app), ThemePreference::Dark);
+        });
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+    }
+
+    #[gpui::test]
+    fn settings_tab_buttons_show_keyboard_focus(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        // Tab (never window.focus) until the General tab takes focus.
+        let mut focused = false;
+        for _ in 0..48 {
+            cx.simulate_keystrokes("tab");
+            cx.refresh().unwrap();
+            focused = cx
+                .update(|window, app| library.read(app).settings.general_focus.is_focused(window));
+            if focused {
+                break;
+            }
+        }
+        assert!(focused, "Tab never reached the General tab button");
+        cx.refresh().unwrap();
+        let tab = cx.debug_bounds("settings-tab-general").unwrap();
+        cx.update(|window, app| {
+            let scaled = tab.scale(window.scale_factor());
+            let focus = gpui::Hsla::from(rgb(Palette::for_theme(app).focus));
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.border_color == focus
+                        && quad.bounds.intersect(&scaled).size.width
+                            > px(0.).scale(window.scale_factor())
+                        && quad.bounds.intersect(&scaled).size.height
+                            > px(0.).scale(window.scale_factor())
+                }),
+                "focused tab button paints no focus border: {tab:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn settings_opencode_install_completion_moves_focus_to_title_picker(cx: &mut TestAppContext) {
+        if !opencode_install_supported() {
+            return;
+        }
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings(window, cx);
+                library.settings.opencode_installed = false;
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-opencode-install").is_some());
+
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                let focus = library.settings.opencode_install_focus.clone();
+                window.focus(&focus, cx);
+                library.finish_opencode_install(Ok(()), window, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("settings-opencode-install").is_none());
+        cx.update(|window, app| {
+            let settings = &library.read(app).settings;
+            assert!(
+                settings
+                    .title_controls
+                    .as_ref()
+                    .unwrap()
+                    .focus()
+                    .is_focused(window),
+                "focus must move on when the Install button unmounts"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn settings_keybinds_clear_controls_are_keyboard_operable(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        use gpui::Focusable as _;
+
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let keybinds_tab = cx.debug_bounds("settings-tab-keybinds").unwrap();
+        cx.simulate_click(keybinds_tab.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let filter = cx.debug_bounds("settings-keybinds-filter").unwrap();
+        cx.simulate_click(filter.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let assert_input_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                let query = library.read(app).settings.keybinds_query.clone();
+                assert!(query.read(app).focus_handle(app).is_focused(window));
+            });
+        };
+        assert_input_focused(cx);
+
+        // Both the pinned × and the empty state's Clear filter button are
+        // reachable by Tab and handle Enter and Space without closing
+        // Settings, returning focus to the filter input.
+        for key in ["enter", "space"] {
+            cx.simulate_input("reopen");
+            cx.refresh().unwrap();
+            assert!(cx.debug_bounds("settings-keybinds-clear").is_some());
+            cx.simulate_keystrokes("tab");
+            cx.refresh().unwrap();
+            cx.update(|window, app| {
+                assert!(
+                    library
+                        .read(app)
+                        .settings
+                        .keybinds_clear_focus
+                        .is_focused(window)
+                );
+            });
+            cx.simulate_keystrokes(key);
+            cx.refresh().unwrap();
+            assert!(cx.debug_bounds("dialog-0").is_some());
+            assert_input_focused(cx);
+            cx.update(|_, app| {
+                assert!(
+                    library
+                        .read(app)
+                        .settings
+                        .keybinds_query
+                        .read(app)
+                        .value()
+                        .is_empty()
+                );
+            });
+
+            cx.simulate_input("zzzz");
+            cx.refresh().unwrap();
+            assert!(cx.debug_bounds("settings-keybinds-clear-filter").is_some());
+            cx.simulate_keystrokes("tab");
+            cx.refresh().unwrap();
+            cx.simulate_keystrokes("tab");
+            cx.refresh().unwrap();
+            cx.update(|window, app| {
+                assert!(
+                    library
+                        .read(app)
+                        .settings
+                        .keybinds_empty_clear_focus
+                        .is_focused(window)
+                );
+            });
+            cx.simulate_keystrokes(key);
+            cx.refresh().unwrap();
+            assert!(cx.debug_bounds("dialog-0").is_some());
+            assert!(cx.debug_bounds("settings-keybind-project.new").is_some());
+            assert_input_focused(cx);
+            cx.update(|_, app| {
+                assert!(
+                    library
+                        .read(app)
+                        .settings
+                        .keybinds_query
+                        .read(app)
+                        .value()
+                        .is_empty()
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn settings_theme_hover_clears_when_switching_to_keybinds(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.refresh().unwrap();
+        let trigger = cx.debug_bounds("settings").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        let dark = cx.debug_bounds("settings-theme-dark").unwrap();
+        cx.update(|window, app| window.simulate_mouse_move(dark.center(), app));
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            assert_eq!(
+                library.read(app).settings.dialog_contents().theme_hovered,
+                Some(ThemePreference::Dark)
+            );
+        });
+
+        // Keyboard-switching tabs unmounts the appearance row without
+        // a hover-leave event; the hovered mark must not survive it.
+        cx.update(|window, app| {
+            let focus = library.read(app).settings.general_focus.clone();
+            window.focus(&focus, app);
+        });
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("right");
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let settings = &library.read(app).settings;
+            assert_eq!(settings.active_tab, SettingsTab::Keybinds);
+            assert_eq!(settings.dialog_contents().theme_hovered, None);
+        });
+    }
+
+    #[gpui::test]
+    fn settings_enter_on_check_updates_and_keybinds_filter_keeps_dialog_open(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        use gpui::{KeyUpEvent, Keystroke};
+
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(profile.path().join("projects"), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |library, cx| {
+                library.open_settings_fixture(SettingsFixture::Connected, window, cx);
+            });
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        let press_enter = |cx: &mut VisualTestContext| {
+            let os = cx.update(|_, cx| cx.platform_info().os);
+            let keystroke = Keystroke::parse_with_os("enter", os).unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke });
+            cx.refresh().unwrap();
+        };
+
+        // Focused settings_button ("Check for updates") must not close
+        // Settings via dialog Confirm on Enter.
+        cx.update(|window, app| {
+            let check_focus = {
+                let settings = &library.read(app).settings;
+                assert!(settings.updater.is_none());
+                settings.check_focus.clone()
+            };
+            window.focus(&check_focus, app);
+        });
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("check-updates").is_some());
+        press_enter(cx);
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        assert!(cx.debug_bounds("settings-dialog").is_some());
+        cx.update(|window, app| {
+            let settings = &library.read(app).settings;
+            assert!(settings.dialog_open());
+            assert!(settings.check_focus.is_focused(window));
+        });
+
+        // Switch to Keybinds and focus the filter input: pressing Enter
+        // propagates from the single-line Input and must not close
+        // Settings (both when empty and with a query).
+        let keybinds_tab = cx.debug_bounds("settings-tab-keybinds").unwrap();
+        cx.simulate_click(keybinds_tab.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let filter = cx.debug_bounds("settings-keybinds-filter").unwrap();
+        cx.simulate_click(filter.center(), Modifiers::none());
+        cx.refresh().unwrap();
+        let assert_filter_open = |cx: &mut VisualTestContext, expected: &str| {
+            assert!(cx.debug_bounds("dialog-0").is_some());
+            assert!(cx.debug_bounds("settings-dialog").is_some());
+            cx.update(|window, app| {
+                let settings = &library.read(app).settings;
+                assert!(settings.dialog_open());
+                assert_eq!(settings.active_tab, SettingsTab::Keybinds);
+                assert_eq!(settings.keybinds_query.read(app).value(), expected);
+                assert!(
+                    settings
+                        .keybinds_query
+                        .read(app)
+                        .focus_handle(app)
+                        .is_focused(window)
+                );
+            });
+        };
+        assert_filter_open(cx, "");
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        assert_filter_open(cx, "");
+
+        cx.simulate_input("reopen");
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.refresh().unwrap();
+        assert_filter_open(cx, "reopen");
+
+        // Enter still reaches inner controls such as the header close
+        // button rather than being swallowed by an unconditional veto.
+        cx.update(|window, app| {
+            let focus = library.read(app).settings.close_focus.clone();
+            window.focus(&focus, app);
+        });
+        cx.refresh().unwrap();
+        press_enter(cx);
+        cx.update(|_, app| {
+            assert!(!library.read(app).settings.dialog_open());
+        });
+        assert!(cx.debug_bounds("settings-dialog").is_none());
+    }
+
+    #[gpui::test]
+    fn settings_button_enter_activates_on_click_inside_settings_dialog(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        use gpui::{KeyUpEvent, Keystroke};
+
+        struct MockHost;
+        impl Render for MockHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| MockHost);
+            Root::new(host, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(800.), px(600.)));
+        cx.refresh().unwrap();
+
+        let clicks = Rc::new(Cell::new(0));
+        let button_focus = cx.update(|_, app| app.focus_handle().tab_stop(true));
+        cx.update(|window, app| {
+            let focus = button_focus.clone();
+            let count = clicks.clone();
+            window.open_dialog(app, move |dialog, _, app| {
+                let focus = focus.clone();
+                let count = count.clone();
+                let palette = Palette::for_theme(app);
+                dialog
+                    .close_button(false)
+                    .on_ok(|_, _, _| false)
+                    .content(move |content, _, _| {
+                        let focus = focus.clone();
+                        let count = count.clone();
+                        let button = settings_button("mock-settings-button", palette)
+                            .label("Check for updates")
+                            .track_focus(&focus)
+                            .on_click(move |_, _, _| count.set(count.get() + 1));
+                        content.child(div().key_context("RefractSettingsDialog").child(button))
+                    })
+            });
+        });
+        cx.refresh().unwrap();
+        cx.update(|window, app| window.focus(&button_focus, app));
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        assert!(cx.debug_bounds("mock-settings-button").is_some());
+
+        let os = cx.update(|_, cx| cx.platform_info().os);
+        let keystroke = Keystroke::parse_with_os("enter", os).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.refresh().unwrap();
+
+        assert_eq!(clicks.get(), 1);
+        assert!(cx.debug_bounds("dialog-0").is_some());
+        cx.update(|window, _| assert!(button_focus.is_focused(window)));
     }
 }

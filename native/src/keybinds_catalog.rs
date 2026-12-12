@@ -117,12 +117,55 @@ fn token_aliases(token: KeyToken) -> Vec<String> {
         KeyToken::Space => vec!["space".into()],
         KeyToken::Escape => vec!["esc".into(), "escape".into()],
         KeyToken::F3 => vec!["f3".into()],
-        KeyToken::PageUp => vec!["pgup".into(), "pageup".into()],
-        KeyToken::PageDown => vec!["pgdn".into(), "pagedown".into()],
-        KeyToken::ArrowLeft => vec!["left".into(), "←".into()],
-        KeyToken::ArrowRight => vec!["right".into(), "→".into()],
-        KeyToken::Text(text) => vec![text.to_lowercase()],
+        KeyToken::PageUp => vec!["pgup".into(), "pageup".into(), "page up".into()],
+        KeyToken::PageDown => vec!["pgdn".into(), "pagedown".into(), "page down".into()],
+        KeyToken::ArrowLeft => {
+            vec![
+                "left".into(),
+                "arrowleft".into(),
+                "arrow left".into(),
+                "←".into(),
+            ]
+        }
+        KeyToken::ArrowRight => {
+            vec![
+                "right".into(),
+                "arrowright".into(),
+                "arrow right".into(),
+                "→".into(),
+            ]
+        }
+        KeyToken::Text(text) => {
+            let lowered = text.to_lowercase();
+            let hyphenated = lowered.replace('–', "-");
+            if hyphenated == lowered {
+                vec![lowered]
+            } else {
+                vec![lowered, hyphenated]
+            }
+        }
     }
+}
+
+/// All `separator`-joined combinations picking one alias per token.
+/// Chords have at most three tokens with at most four aliases each,
+/// so this stays small.
+fn alias_combinations(per_token: &[Vec<String>], separator: &str) -> Vec<String> {
+    let mut combinations = vec![String::new()];
+    for aliases in per_token {
+        let mut next = Vec::with_capacity(combinations.len() * aliases.len());
+        for prefix in &combinations {
+            for alias in aliases {
+                if prefix.is_empty() {
+                    next.push(alias.clone());
+                } else {
+                    next.push(format!("{prefix}{separator}{alias}"));
+                }
+            }
+        }
+        combinations = next;
+    }
+    combinations
 }
 
 fn bindings_alias_text(bindings: &[&[KeyToken]]) -> String {
@@ -153,6 +196,34 @@ fn bindings_alias_text(bindings: &[&[KeyToken]]) -> String {
         for aliases in &per_token {
             text.push_str(&aliases.join(" "));
             text.push(' ');
+        }
+        // Every typed-name combination for the chord
+        // (`cmd+option+right`, `shift+return`, `command shift a`),
+        // not just the primary spellings, plus the Ctrl spelling of
+        // a Command chord (see the primary-variant handling above).
+        for separator in ["+", " "] {
+            for combination in alias_combinations(&per_token, separator) {
+                text.push_str(&combination);
+                text.push(' ');
+            }
+        }
+        if chord.contains(&KeyToken::Command) {
+            let ctrl_per_token: Vec<Vec<String>> = chord
+                .iter()
+                .map(|token| {
+                    if *token == KeyToken::Command {
+                        token_aliases(KeyToken::Control)
+                    } else {
+                        token_aliases(*token)
+                    }
+                })
+                .collect();
+            for separator in ["+", " "] {
+                for combination in alias_combinations(&ctrl_per_token, separator) {
+                    text.push_str(&combination);
+                    text.push(' ');
+                }
+            }
         }
     }
     text
@@ -188,13 +259,23 @@ fn entry(
 /// (for example `Cmd+Option+→` for the next tab on macOS).
 pub(super) fn catalog(macos: bool) -> Vec<KeybindSection> {
     use KeyToken::*;
+    // Ctrl+Tab and Ctrl+PgUp/PgDn cycle on every platform in
+    // project_tabs::init; macOS additionally binds Cmd+Option+arrows.
     let next_tab: &[&[KeyToken]] = if macos {
-        &[&[Control, Tab], &[Command, Alt, ArrowRight]]
+        &[
+            &[Control, Tab],
+            &[Control, PageDown],
+            &[Command, Alt, ArrowRight],
+        ]
     } else {
         &[&[Control, Tab], &[Control, PageDown]]
     };
     let previous_tab: &[&[KeyToken]] = if macos {
-        &[&[Control, Shift, Tab], &[Command, Alt, ArrowLeft]]
+        &[
+            &[Control, Shift, Tab],
+            &[Control, PageUp],
+            &[Command, Alt, ArrowLeft],
+        ]
     } else {
         &[&[Control, Shift, Tab], &[Control, PageUp]]
     };
@@ -444,7 +525,19 @@ mod tests {
         );
         assert_eq!(
             find(&macos, "project.next").chords,
-            vec![vec!["⌃", "Tab"], vec!["⌘", "⌥", "→"]]
+            vec![vec!["⌃", "Tab"], vec!["⌃", "PgDn"], vec!["⌘", "⌥", "→"]]
+        );
+        assert_eq!(
+            find(&windows, "project.previous").chords,
+            vec![vec!["Ctrl", "Shift", "Tab"], vec!["Ctrl", "PgUp"]]
+        );
+        assert_eq!(
+            find(&macos, "project.previous").chords,
+            vec![
+                vec!["⌃", "⇧", "Tab"],
+                vec!["⌃", "PgUp"],
+                vec!["⌘", "⌥", "←"]
+            ]
         );
         assert_eq!(
             find(&windows, "editor.commands").chords,
@@ -524,11 +617,11 @@ mod tests {
                 pageup.contains(&"project.move_left"),
                 "macos={macos}: pageup in {pageup:?}"
             );
-            // Previous binds PgUp on Windows/Linux but not on macOS
-            // (Cmd+Option+Left instead), matching project_tabs::init.
-            assert_eq!(
+            // PgUp/PgDn cycle on every platform in project_tabs::init
+            // (the ctrl-pageup/ctrl-pagedown bindings are unconditional);
+            // macOS additionally binds Cmd+Option+Left/Right.
+            assert!(
                 pageup.contains(&"project.previous"),
-                !macos,
                 "macos={macos}: pageup in {pageup:?}"
             );
             assert!(
@@ -539,11 +632,73 @@ mod tests {
                 ids_for("pagedown").contains(&"project.move_right"),
                 "macos={macos}: pagedown"
             );
+            assert!(
+                ids_for("pagedown").contains(&"project.next"),
+                "macos={macos}: pagedown"
+            );
             let option = ids_for("option");
             assert_eq!(
                 option.contains(&"project.next"),
                 macos,
                 "macos={macos}: option only exists in the macOS chords"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_alias_combinations_match() {
+        for macos in [false, true] {
+            let sections = catalog(macos);
+            let ids_for = |query: &str| {
+                filter_catalog(&sections, query)
+                    .iter()
+                    .flat_map(|section| section.entries.iter().map(|entry| entry.id))
+                    .collect::<Vec<_>>()
+            };
+            // Long typed names combine with the rest of the chord.
+            assert!(
+                ids_for("command+shift+a").contains(&"project.search"),
+                "macos={macos}: command+shift+a"
+            );
+            assert!(
+                ids_for("shift+return").contains(&"find.previous"),
+                "macos={macos}: shift+return"
+            );
+            assert!(
+                ids_for("shift+return").contains(&"chat.new_line"),
+                "macos={macos}: shift+return"
+            );
+            assert!(
+                ids_for("page down").contains(&"project.move_right"),
+                "macos={macos}: page down"
+            );
+            assert!(
+                ids_for("page down").contains(&"project.next"),
+                "macos={macos}: page down"
+            );
+            // Hyphen ranges match the en-dash display ranges.
+            assert!(
+                ids_for("ctrl+1-8").contains(&"project.jump"),
+                "macos={macos}: ctrl+1-8"
+            );
+            assert!(
+                ids_for("cmd+1-8").contains(&"project.jump"),
+                "macos={macos}: cmd+1-8"
+            );
+            assert!(
+                ids_for("ctrl+1\u{2013}9").contains(&"chat.quick_select_model"),
+                "macos={macos}: ctrl+1-9 (en dash)"
+            );
+            // Cmd+Option+arrows are macOS-only next/previous chords.
+            assert_eq!(
+                ids_for("cmd+option+right").contains(&"project.next"),
+                macos,
+                "macos={macos}: cmd+option+right"
+            );
+            assert_eq!(
+                ids_for("cmd+option+left").contains(&"project.previous"),
+                macos,
+                "macos={macos}: cmd+option+left"
             );
         }
     }

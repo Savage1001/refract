@@ -4,12 +4,14 @@ use super::{
     new_metadata, persist_project_metadata, publish_blank_project, read_local_file,
     read_project_metadata,
 };
+use crate::project_entries::rename_without_replacement;
 use serde_json::{Map, Value};
 use std::{fs, io, path::Path};
 
 const DRAFT: &str = "tabDraft";
 const DISCARD_PREFIX: &str = ".refract-tab-discard-";
 const CLEANUP_PREFIX: &str = ".refract-tab-cleanup-";
+const PRESERVED_PREFIX: &str = ".refract-tab-preserved-";
 
 /// Create a working project that stays out of the library until it has edits.
 pub fn create_tab_project(projects_dir: &Path) -> io::Result<Project> {
@@ -114,6 +116,7 @@ pub fn recover_tab_projects(projects_dir: &Path) -> io::Result<Vec<String>> {
         }
     }
     warnings.sort();
+    warnings.dedup();
     Ok(warnings)
 }
 
@@ -123,7 +126,11 @@ fn recover_project(
     id: &str,
     staged: bool,
 ) -> io::Result<Option<Project>> {
-    let info = folder.symlink_metadata()?;
+    let info = match folder.symlink_metadata() {
+        Ok(info) => info,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if !info.is_dir() || is_link(&info) {
         return Ok(None);
     }
@@ -132,13 +139,67 @@ fn recover_project(
         result => result?,
     };
     if staged {
-        move_project(folder, &root.join(id), id)?;
+        move_staged_into_place(folder, &root.join(id), id)?;
     }
     if project.is_tab_draft() {
         finalize_tab_project(root, &project)
     } else {
         Ok(staged.then_some(project))
     }
+}
+
+/// Move a staged project into place at startup. If a writer recreated an
+/// empty or build-only placeholder at the destination while the project
+/// was detached, preserve that placeholder under a reserved sibling name
+/// (without replacing anything) so the staged project can move in; any
+/// other existing destination is left untouched and reported. If moving
+/// the staged project then fails, the placeholder is named back only
+/// when the destination is still absent, so nothing is overwritten.
+fn move_staged_into_place(source: &Path, target: &Path, id: &str) -> io::Result<()> {
+    match move_project(source, target, id) {
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && is_empty_or_build_only_placeholder(target) =>
+        {
+            let preserved = target.with_file_name(format!("{PRESERVED_PREFIX}{}", id));
+            rename_without_replacement(target, &preserved)?;
+            match move_project(source, target, id) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = rename_without_replacement(&preserved, target);
+                    Err(error)
+                }
+            }
+        }
+        result => result,
+    }
+}
+
+fn is_empty_or_build_only_placeholder(path: &Path) -> bool {
+    let Ok(info) = path.symlink_metadata() else {
+        return false;
+    };
+    if !info.is_dir() || is_link(&info) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name().to_str() != Some(".refract-build") {
+            return false;
+        }
+        let Ok(info) = entry.path().symlink_metadata() else {
+            return false;
+        };
+        if !info.is_dir() || is_link(&info) {
+            return false;
+        }
+    }
+    true
 }
 
 fn read_project(folder: &Path, id: &str) -> io::Result<(Project, Vec<u8>)> {
@@ -420,5 +481,100 @@ mod tests {
         assert!(!cleanup.exists());
         assert!(list_projects(root.path()).unwrap().is_empty());
         assert!(list_deleted_projects(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_restores_a_staged_draft_when_a_build_only_placeholder_took_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let edited = create_tab_project(root.path()).unwrap();
+        let folder = checked_project_directory(root.path(), &edited).unwrap();
+        fs::write(folder.join("main.tex"), "edited source").unwrap();
+        let staged = folder.with_file_name(format!("{DISCARD_PREFIX}{}", edited.id));
+        move_project(&folder, &staged, &edited.id).unwrap();
+        fs::create_dir_all(folder.join(".refract-build")).unwrap();
+        fs::write(folder.join(".refract-build/main.pdf"), "output").unwrap();
+
+        let warnings = recover_tab_projects(root.path()).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("Recovered tab project"),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("main.tex")).unwrap(),
+            "edited source"
+        );
+        let preserved = folder.with_file_name(format!("{PRESERVED_PREFIX}{}", edited.id));
+        assert_eq!(
+            fs::read_to_string(preserved.join(".refract-build/main.pdf")).unwrap(),
+            "output"
+        );
+        assert_eq!(list_projects(root.path()).unwrap().len(), 1);
+        assert_eq!(list_projects(root.path()).unwrap()[0].id, edited.id);
+    }
+
+    #[test]
+    fn startup_discards_a_staged_untouched_draft_behind_a_build_only_placeholder() {
+        let root = tempfile::tempdir().unwrap();
+        let draft = create_tab_project(root.path()).unwrap();
+        let folder = checked_project_directory(root.path(), &draft).unwrap();
+        let staged = folder.with_file_name(format!("{DISCARD_PREFIX}{}", draft.id));
+        move_project(&folder, &staged, &draft.id).unwrap();
+        fs::create_dir_all(folder.join(".refract-build")).unwrap();
+        fs::write(folder.join(".refract-build/main.pdf"), "output").unwrap();
+
+        assert!(recover_tab_projects(root.path()).unwrap().is_empty());
+        assert!(!folder.exists());
+        assert!(!staged.exists());
+        let preserved = folder.with_file_name(format!("{PRESERVED_PREFIX}{}", draft.id));
+        assert_eq!(
+            fs::read_to_string(preserved.join(".refract-build/main.pdf")).unwrap(),
+            "output"
+        );
+        assert!(list_projects(root.path()).unwrap().is_empty());
+        assert!(list_deleted_projects(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_keeps_a_staged_draft_and_a_non_placeholder_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let edited = create_tab_project(root.path()).unwrap();
+        let folder = checked_project_directory(root.path(), &edited).unwrap();
+        fs::write(folder.join("main.tex"), "edited source").unwrap();
+        let staged = folder.with_file_name(format!("{DISCARD_PREFIX}{}", edited.id));
+        move_project(&folder, &staged, &edited.id).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("notes.txt"), "keep me").unwrap();
+
+        let warnings = recover_tab_projects(root.path()).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&edited.id), "{warnings:?}");
+        assert_eq!(
+            fs::read_to_string(staged.join("main.tex")).unwrap(),
+            "edited source"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(list_projects(root.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_reports_duplicate_live_and_staged_drafts_once_and_keeps_both_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let draft = create_tab_project(root.path()).unwrap();
+        let folder = checked_project_directory(root.path(), &draft).unwrap();
+        let staged = folder.with_file_name(format!("{DISCARD_PREFIX}{}", draft.id));
+        fs::create_dir(&staged).unwrap();
+        fs::copy(folder.join(".refract.json"), staged.join(".refract.json")).unwrap();
+        fs::copy(folder.join("main.tex"), staged.join("main.tex")).unwrap();
+
+        let warnings = recover_tab_projects(root.path()).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&draft.id), "{warnings:?}");
+        assert!(folder.join(".refract.json").exists());
+        assert!(staged.join(".refract.json").exists());
+        assert!(list_projects(root.path()).unwrap().is_empty());
     }
 }

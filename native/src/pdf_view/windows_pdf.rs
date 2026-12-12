@@ -165,11 +165,23 @@ enum HayroJob {
     },
 }
 
+#[cfg(test)]
 pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize>> {
+    read_page_sizes_at_generation(document, cache_generation())
+}
+
+/// Page sizes at a previously captured cache generation (see
+/// `cache_generation`): a read superseded while it waited to dispatch is
+/// answered scoped instead of re-caching its document under the new
+/// generation.
+pub(super) fn read_page_sizes_at_generation(
+    document: &RetainedPdf,
+    generation: u64,
+) -> io::Result<Vec<PageSize>> {
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::PageSizes {
         key: RetainedKey::from_retained(document),
-        generation: CACHE_GENERATION.load(Ordering::Acquire),
+        generation,
         reply,
     })?;
     result
@@ -177,11 +189,24 @@ pub(super) fn read_page_sizes(document: &RetainedPdf) -> io::Result<Vec<PageSize
         .map_err(|_| io::Error::other("The Windows PDF worker stopped unexpectedly."))?
 }
 
+#[cfg(test)]
 pub(super) fn raster_retained_pdf(
     document: &RetainedPdf,
     request: PageRequest,
 ) -> io::Result<RasterizedPage> {
-    dispatch_render(document, request, true)
+    raster_retained_pdf_at_generation(document, request, cache_generation())
+}
+
+/// Preview render at a previously captured cache generation: superseded
+/// while it waited in the background pool, it is answered `Interrupted`
+/// (see `raster_retained_pdf_uncancellable` for the opposite policy)
+/// instead of entering the worker at the new generation.
+pub(super) fn raster_retained_pdf_at_generation(
+    document: &RetainedPdf,
+    request: PageRequest,
+    generation: u64,
+) -> io::Result<RasterizedPage> {
+    dispatch_render(document, request, true, generation)
 }
 
 /// Like `raster_retained_pdf`, but a cache forget does not abort the
@@ -192,18 +217,19 @@ pub(super) fn raster_retained_pdf_uncancellable(
     document: &RetainedPdf,
     request: PageRequest,
 ) -> io::Result<RasterizedPage> {
-    dispatch_render(document, request, false)
+    dispatch_render(document, request, false, cache_generation())
 }
 
 fn dispatch_render(
     document: &RetainedPdf,
     request: PageRequest,
     abort_if_superseded: bool,
+    generation: u64,
 ) -> io::Result<RasterizedPage> {
     let (reply, result) = mpsc::channel();
     dispatch(PdfJob::Render {
         key: RetainedKey::from_retained(document),
-        generation: CACHE_GENERATION.load(Ordering::Acquire),
+        generation,
         abort_if_superseded,
         request,
         reply,
@@ -416,7 +442,15 @@ fn hayro_worker_loop(receiver: mpsc::Receiver<HayroJob>, cache_generation: &Atom
             } => {
                 let result =
                     with_cached_pdf(&mut cache, key, generation, cache_generation, |pdf| {
-                        Ok(document_links_from_pdf(pdf))
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            document_links_from_pdf(pdf)
+                        }))
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Could not read links from the PDF",
+                            )
+                        })
                     });
                 let _ = reply.send(result);
             }
@@ -1506,6 +1540,71 @@ mod tests {
         let again = read_retained_text(&retained, 0, cache_generation()).unwrap();
         assert_eq!(again.text(0..again.len()), "First page");
         assert_eq!(parses(), baseline + 2);
+        forget_cached_documents();
+    }
+
+    fn two_page_retained() -> RetainedPdf {
+        let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
+        let objects: [String; _] = [
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << >> /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << >> /Contents 5 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        RetainedPdf::Bytes(Arc::new(crate::pdf_test_fixture::document(&objects)))
+    }
+
+    #[test]
+    fn superseded_page_size_read_does_not_recache_the_document() {
+        let _guard = forget_test_lock();
+        let retained = two_page_retained();
+        forget_cached_documents();
+        let generation = cache_generation();
+        // Sync with the worker and cache the document at this generation.
+        read_page_sizes(&retained).unwrap();
+
+        // A forget lands before the captured-generation read dispatch:
+        // it is answered scoped and must cache nothing.
+        forget_cached_documents();
+        assert_eq!(
+            read_page_sizes_at_generation(&retained, generation)
+                .unwrap()
+                .len(),
+            2
+        );
+        let opens = || DOCUMENT_OPEN_COUNT.load(Ordering::SeqCst);
+        let before = opens();
+        read_page_sizes(&retained).unwrap();
+        assert_eq!(opens(), before + 1, "superseded read recached the document");
+        let before = opens();
+        read_page_sizes(&retained).unwrap();
+        assert_eq!(
+            opens(),
+            before,
+            "current-generation read should hit the cache"
+        );
+        forget_cached_documents();
+    }
+
+    #[test]
+    fn superseded_preview_render_is_interrupted_at_its_captured_generation() {
+        let _guard = forget_test_lock();
+        let retained = two_page_retained();
+        forget_cached_documents();
+        let generation = cache_generation();
+        read_page_sizes(&retained).unwrap();
+
+        forget_cached_documents();
+        let frame =
+            raster_retained_pdf_at_generation(&retained, PageRequest::project_file(0), generation);
+        assert_eq!(
+            frame.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        // A render at the current generation still succeeds.
+        let frame = raster_retained_pdf(&retained, PageRequest::project_file(0)).unwrap();
+        assert_eq!(frame.current, 0);
         forget_cached_documents();
     }
 }

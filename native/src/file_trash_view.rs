@@ -216,7 +216,9 @@ impl Library {
             }
         }
         self.refresh_file_thumbnails(window, cx);
-        window.focus(&self.deleted_files_focus, cx);
+        if self.is_active_tab() {
+            window.focus(&self.deleted_files_focus, cx);
+        }
     }
 
     pub(super) fn deleted_files_button(
@@ -690,6 +692,48 @@ mod tests {
             let view = library.read(app);
             assert!(view.deleted_files_dialog.is_none());
             assert!(view.deleted_files_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn finishing_a_delete_on_an_inactive_tab_does_not_steal_focus(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        fs::write(projects.join(&project.id).join("junk.tex"), "Junk\n").unwrap();
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| crate::ProjectTabs::new(projects.clone(), window, cx));
+            crate::ProjectTabs::guard_window_close(&view, window, cx);
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
+        cx.run_until_parked();
+        let tabs = tabs.unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.open_project(project.clone(), window, cx);
+                tabs.activate(None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let first = cx.update(|_, app| tabs.read(app).projects[0].view.clone());
+        let record =
+            trash_project_entry(&projects, &project, "junk.tex", ProjectEntryKind::File).unwrap();
+        let tree = project_tree(&projects, &project).unwrap();
+        cx.update(|window, app| {
+            let home_focus = tabs.read(app).home_focus.clone();
+            window.focus(&home_focus, app);
+            first.update(app, |view, cx| {
+                assert!(!view.is_active_tab());
+                view.finish_entry_delete(&project.id, Ok((record, Ok(tree))), window, cx);
+                assert!(!view.deleted_files_focus.is_focused(window));
+            });
+            assert!(home_focus.is_focused(window));
         });
     }
 }

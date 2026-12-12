@@ -84,8 +84,21 @@ enum AccountEvent {
     OpenBrowser(String),
 }
 
+/// Releases the shared busy flag when the owning work ends, including
+/// when its tab is closed before the completion update can run.
+struct AccountBusyGuard {
+    busy: Arc<AtomicBool>,
+}
+
+impl Drop for AccountBusyGuard {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
 struct AccountWork {
     cancel: Arc<AtomicBool>,
+    _busy_guard: AccountBusyGuard,
     _task: Task<()>,
 }
 
@@ -97,6 +110,9 @@ impl Drop for AccountWork {
 
 #[derive(Clone)]
 pub(super) struct AccountProfile {
+    /// Shared by every tab: clones of this profile (home to each project
+    /// tab) all point at the same flag.
+    busy_flag: Arc<AtomicBool>,
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     path: PathBuf,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -106,11 +122,25 @@ pub(super) struct AccountProfile {
 impl AccountProfile {
     fn new(profile: &Path) -> Self {
         Self {
+            busy_flag: Arc::new(AtomicBool::new(false)),
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             path: profile.to_path_buf(),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             service: Arc::new(CodexAccount::new(profile.to_path_buf())),
         }
+    }
+
+    fn busy(&self) -> bool {
+        self.busy_flag.load(Ordering::Acquire)
+    }
+
+    fn try_claim_busy(&self) -> Option<AccountBusyGuard> {
+        self.busy_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| AccountBusyGuard {
+                busy: self.busy_flag.clone(),
+            })
     }
 
     fn status(&self) -> io::Result<AccountDisplay> {
@@ -203,6 +233,28 @@ impl AccountProfile {
     }
 }
 
+/// Snapshot of account activity for one tab: work this tab owns
+/// (`local`) and work any tab sharing the profile owns (`shared`).
+/// Display and duplicate-action prevention use both; exit waits only
+/// on `local`, because another tab's completion wakes only its
+/// owning library, so a non-owning tab waiting on `shared` could
+/// hang forever.
+#[derive(Clone, Copy)]
+struct AccountBusyState {
+    local: bool,
+    shared: bool,
+}
+
+impl AccountBusyState {
+    fn displayed_busy(&self) -> bool {
+        self.local || self.shared
+    }
+
+    fn blocks_exit(&self) -> bool {
+        self.local
+    }
+}
+
 pub(super) struct AccountControls {
     profile: AccountProfile,
     selector: Entity<SelectState<Vec<ModeChoice>>>,
@@ -274,8 +326,22 @@ impl AccountControls {
         self.selector.read(app).focus_handle(app)
     }
 
+    fn busy_state(&self) -> AccountBusyState {
+        AccountBusyState {
+            local: self.work.is_some(),
+            shared: self.profile.busy(),
+        }
+    }
+
+    /// Shared across tabs sharing this profile: disables the account
+    /// controls and prevents duplicate actions.
     pub(super) fn busy(&self) -> bool {
-        self.work.is_some()
+        self.busy_state().displayed_busy()
+    }
+
+    /// Work owned by this tab only; the only account work exit waits on.
+    pub(super) fn local_work_pending(&self) -> bool {
+        self.busy_state().blocks_exit()
     }
 
     pub(super) fn cancel_setup(&self) {
@@ -293,7 +359,7 @@ impl AccountControls {
             display: self.display.clone(),
             message: self.message.clone(),
             percent: self.percent,
-            busy: self.work.is_some(),
+            busy: self.busy(),
             can_cancel: self.can_cancel,
         }
     }
@@ -511,6 +577,12 @@ impl Library {
         if self.preparing_exit() || self.settings.account.work.is_some() {
             return;
         }
+        // Another tab may own the active account work (its profile is a
+        // clone of this one); claim the shared flag before invalidating
+        // any warm process, so a duplicate action changes nothing.
+        let Some(busy_guard) = self.settings.account.profile.try_claim_busy() else {
+            return;
+        };
         // Warm Codex sessions retain the connection that started them.
         self.invalidate_warm_process();
         self.invalidate_open_tabs_warm_processes(window, cx);
@@ -541,6 +613,7 @@ impl Library {
         account.work =
             Some(AccountWork {
                 cancel,
+                _busy_guard: busy_guard,
                 _task: cx.spawn_in(window, async move |library, cx| {
                     while let Ok(event) = events.recv().await {
                         let _ =
@@ -584,5 +657,63 @@ impl Library {
                 }),
             });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn shared_busy_claim_rejects_other_tab_until_guard_drops() {
+        // A clone stands in for another tab's profile, which shares the
+        // home profile (and its busy flag) when the tab is opened.
+        let tab_a = AccountProfile::new(Path::new("profile"));
+        let tab_b = tab_a.clone();
+        assert!(!tab_a.busy() && !tab_b.busy());
+
+        let guard = tab_a.try_claim_busy().expect("first claim succeeds");
+        assert!(tab_a.busy() && tab_b.busy());
+        assert!(tab_b.try_claim_busy().is_none());
+
+        // Dropping the guard is what happens when the work ends or its
+        // tab closes before the completion update can run.
+        drop(guard);
+        assert!(!tab_b.busy());
+
+        let second = tab_b.try_claim_busy().expect("claim after release");
+        assert!(tab_a.busy());
+        drop(second);
+        assert!(!tab_a.busy());
+    }
+
+    #[test]
+    fn remote_shared_busy_is_displayed_without_blocking_local_exit() {
+        // Tab A owns setup; tab B sees the shared flag but owns no
+        // work, and A's completion wakes only A.
+        let tab_a = AccountProfile::new(Path::new("profile"));
+        let tab_b = tab_a.clone();
+        let guard = tab_a.try_claim_busy().expect("remote claim succeeds");
+
+        let remote_only = AccountBusyState {
+            local: false,
+            shared: tab_b.busy(),
+        };
+        assert!(remote_only.displayed_busy());
+        assert!(!remote_only.blocks_exit());
+
+        let local_too = AccountBusyState {
+            local: true,
+            shared: tab_b.busy(),
+        };
+        assert!(local_too.displayed_busy() && local_too.blocks_exit());
+
+        drop(guard);
+        let idle = AccountBusyState {
+            local: false,
+            shared: tab_b.busy(),
+        };
+        assert!(!idle.displayed_busy() && !idle.blocks_exit());
     }
 }

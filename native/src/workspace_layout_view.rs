@@ -448,6 +448,15 @@ impl Library {
                         glow_mix,
                     ))
                     .opacity(glow_mix));
+                if divider == Divider::Editor {
+                    // The editor divider has no tracked focus handle
+                    // (unlike the sidebar divider, whose focus the
+                    // glow samples), so keyboard focus must come from
+                    // the framework focus style the glow rewrite
+                    // dropped: focus alone, with no hover or drag,
+                    // still has to show the strip.
+                    handle = handle.focus(move |style| style.opacity(1.).bg(rgb(palette.focus)));
+                }
                 if let Some(glow) = &glow {
                     let move_glow = glow.clone();
                     handle =
@@ -526,9 +535,11 @@ impl Library {
             origin,
             length,
         });
-        if divider == Divider::Chat {
-            cx.notify();
-        }
+        // Every divider's highlight samples `divider_drag` at render
+        // time (the chat grab pill and the vertical divider glow), so
+        // starting a drag must re-render for the highlight to appear
+        // before the first drag move.
+        cx.notify();
     }
 
     pub(super) fn drag_divider_to(
@@ -559,11 +570,10 @@ impl Library {
     }
 
     pub(super) fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
-        if self
-            .divider_drag
-            .take()
-            .is_some_and(|drag| drag.divider == Divider::Chat)
-        {
+        // Re-render on release for every divider: without it a
+        // vertical divider released outside its strip keeps the
+        // drag highlight until some unrelated change re-renders.
+        if self.divider_drag.take().is_some() {
             cx.notify();
         }
     }
@@ -601,8 +611,23 @@ impl Library {
 mod tests {
     use super::*;
     use crate::{Root, initialize_app};
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, point};
+    use gpui::{Hsla, KeyUpEvent, Keystroke, Modifiers, Point, TestAppContext, point};
     use refract_native::create_project;
+    use std::time::Duration;
+
+    fn top_opaque_quad_at(window: &Window, target: Point<Pixels>) -> Option<Hsla> {
+        let sample = target.scale(window.scale_factor());
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
+            })
+            .filter_map(|quad| Some((quad.order, quad.background.as_solid()?)))
+            .filter(|(_, color)| color.a == 1.)
+            .max_by_key(|(order, _)| *order)
+            .map(|(_, color)| color)
+    }
 
     #[gpui::test]
     fn resizes_the_split_with_pointer_and_keyboard_and_switches_preview(cx: &mut TestAppContext) {
@@ -642,25 +667,23 @@ mod tests {
         cx.update(|window, app| {
             // Sample the padded edge below the title bar, where the sidebar
             // background previously painted over the hover highlight.
-            let sample =
-                point(home.center().x, home.bottom() - px(3.)).scale(window.scale_factor());
-            let background = window
-                .painted_quads()
-                .into_iter()
-                .filter(|quad| {
-                    quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
-                })
-                .filter_map(|quad| Some((quad.order, quad.background.as_solid()?)))
-                .filter(|(_, color)| color.a == 1.)
-                .max_by_key(|(order, _)| *order)
-                .map(|(_, color)| color);
+            let sample = point(home.center().x, home.bottom() - px(3.));
             assert_eq!(
-                background,
+                top_opaque_quad_at(window, sample),
                 Some(rgb(Palette::for_theme(app).selection).into())
             );
         });
 
-        let divider = cx.debug_bounds("workspace-resize").unwrap().center();
+        let divider_bounds = cx.debug_bounds("workspace-resize").unwrap();
+        let divider = divider_bounds.center();
+        cx.update(|window, app| {
+            let sample = point(divider_bounds.left() + px(1.), divider.y);
+            assert_ne!(
+                top_opaque_quad_at(window, sample),
+                Some(rgb(Palette::for_theme(app).focus).into()),
+                "unfocused editor divider"
+            );
+        });
         let across = |offset| point(divider.x + px(offset), divider.y);
         cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(across(15.), MouseButton::Left, Modifiers::none());
@@ -676,6 +699,27 @@ mod tests {
             cx.debug_bounds("workspace-resize").unwrap().center().x,
             shifted.x - px(10.)
         );
+
+        // Keyboard focus alone must highlight the editor divider: move
+        // the pointer away, let any hover glow fully decay, and sample
+        // the strip the click focused. Only the focus color remains.
+        cx.update(|window, app| window.simulate_mouse_move(home.center(), app));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let divider_bounds = cx.debug_bounds("workspace-resize").unwrap();
+        cx.update(|window, app| {
+            // The preview pane paints after the editor divider starting at
+            // `divider_bounds.center().x`, so its `border_l_1` (`palette.border`)
+            // covers the center seam while the left half (`[left, center.x)`)
+            // remains uncovered.
+            let sample = point(divider_bounds.left() + px(1.), divider_bounds.center().y);
+            assert_eq!(
+                top_opaque_quad_at(window, sample),
+                Some(rgb(Palette::for_theme(app).focus).into()),
+                "focused editor divider"
+            );
+        });
 
         let preview = cx.debug_bounds("pane-preview").unwrap().center();
         cx.simulate_click(preview, Modifiers::none());

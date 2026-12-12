@@ -287,18 +287,51 @@ impl Library {
         // GPUI's editor positions count Unicode scalars, while the search coordinates count UTF-16 units.
         let start = character_column(line, hit.column);
         let end = character_column(line, hit.column + hit.length);
+        let line_start = text
+            .split('\n')
+            .take(line_index as usize)
+            .map(|line| line.len() + 1)
+            .sum::<usize>();
+        let start_byte = line_start
+            + line
+                .chars()
+                .take(start as usize)
+                .map(|ch| ch.len_utf8())
+                .sum::<usize>();
+        let end_byte = line_start
+            + line
+                .chars()
+                .take(end as usize)
+                .map(|ch| ch.len_utf8())
+                .sum::<usize>();
         let focus = editor.read(cx).focus_handle(cx);
+        let editor_entity = editor.downgrade();
         editor.update(cx, |editor, cx| {
             editor.set_cursor_position(Position::new(line_index, start), window, cx);
         });
         cx.notify();
         window.defer(cx, move |window, app| {
-            if !focus.is_focused(window) {
+            let Some(editor) = editor_entity.upgrade() else {
+                return;
+            };
+            if editor.read(app).cursor() != start_byte {
                 return;
             }
-            // A tab opened by this result needs its input handler installed before dispatch.
-            window.draw(app).clear(app);
-            extend_editor_selection(&focus, (end - start) as usize, window, app);
+            if focus.is_focused(window) {
+                // A tab opened by this result needs its input handler installed before dispatch.
+                window.draw(app).clear(app);
+                extend_editor_selection(&focus, (end - start) as usize, window, app);
+            }
+            if editor.read(app).cursor() == start_byte {
+                // The editor was not focused, or is no longer in the
+                // rendered frame (its file or project tab was switched
+                // away before this defer ran), so the dispatch above
+                // could not extend the selection. Set it directly so
+                // the hit is selected when the editor returns.
+                editor.update(app, |editor, cx| {
+                    editor.set_selected_range(start_byte..end_byte, cx)
+                });
+            }
         });
     }
 
@@ -460,7 +493,7 @@ mod tests {
     use super::*;
     use crate::{Root, initialize_app};
     use gpui::{EntityInputHandler, Modifiers, TestAppContext};
-    use refract_native::create_project;
+    use refract_native::{ProjectFilePath, create_project};
     use std::fs;
 
     #[gpui::test]
@@ -594,6 +627,69 @@ mod tests {
             let search = &library.read(app).selection.as_ref().unwrap().file_search;
             assert!(search.query.read(app).value().is_empty());
             assert!(search.results.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn search_hit_selection_survives_switching_files_before_the_deferred_extension(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let dir = projects.join(&project.id);
+        fs::write(dir.join("main.tex"), "hello needle world\n").unwrap();
+        fs::write(dir.join("other.tex"), "other\n").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects, window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        let editor = cx.update(|window, app| {
+            let state = library.read(app).active_editor().unwrap();
+            state.update(app, |editor, cx| editor.focus(window, cx));
+            state
+        });
+        let hit = SearchHit {
+            file: ProjectFilePath::new("main.tex").unwrap(),
+            line: 1,
+            column: 6,
+            length: 6,
+            excerpt: "hello needle world".into(),
+            highlight: None,
+        };
+        // Select the hit and switch files in the same update, so the
+        // deferred extension runs against a frame where main.tex is no
+        // longer rendered (the same shape as a project-tab switch
+        // before the defer).
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                Library::select_search_hit(&editor, &hit, window, cx);
+                view.open_file(ProjectFilePath::new("other.tex").unwrap(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                let range = editor.selected_text_range(false, window, cx).unwrap().range;
+                assert_eq!(range, 6..12);
+                assert_eq!(
+                    editor
+                        .text_for_range(range, &mut None, window, cx)
+                        .as_deref(),
+                    Some("needle")
+                );
+            });
         });
     }
 }
