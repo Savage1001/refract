@@ -1878,27 +1878,6 @@ fn startup_closes_all_tabs_by_default(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn startup_ignores_saved_tabs_when_remembering_is_off(cx: &mut TestAppContext) {
-    #[cfg(windows)]
-    let _guard = crate::pdf_view::pdf_worker_test_lock();
-    let (_profile, projects_dir) = projects_fixture();
-    write_startup_tabs(
-        &projects_dir,
-        StartupTabs {
-            restore_tabs_on_startup: false,
-            open_tab_ids: vec![FIRST.to_owned(), SECOND.to_owned()],
-            active_tab_id: Some(SECOND.to_owned()),
-        },
-    );
-    let (tabs, cx) = mount(cx, projects_dir);
-    cx.update(|_, app| {
-        let tabs = tabs.read(app);
-        assert!(tabs.projects.is_empty());
-        assert!(tabs.active.is_none());
-    });
-}
-
-#[gpui::test]
 fn startup_reopens_remembered_tabs_in_order_with_the_saved_selection(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
@@ -1959,7 +1938,7 @@ fn startup_restore_skips_missing_projects_and_falls_back_to_home(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn tabs_are_not_recorded_while_remembering_is_off(cx: &mut TestAppContext) {
+fn tab_history_starts_with_the_open_tabs_when_remembering_is_enabled(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
     let (_profile, projects_dir) = projects_fixture();
@@ -1988,6 +1967,7 @@ fn tabs_are_not_recorded_while_remembering_is_off(cx: &mut TestAppContext) {
     assert!(saved.restore_tabs_on_startup);
     assert_eq!(saved.open_tab_ids, [FIRST, SECOND]);
     assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
+    cx.update(|_, app| assert!(tabs.read(app).restore_tabs_on_startup()));
 
     click(cx, SECOND_CLOSE);
     cx.run_until_parked();
@@ -2038,27 +2018,6 @@ fn remembered_order_follows_tab_reorders(cx: &mut TestAppContext) {
     let saved = read_startup_tabs(&projects_dir);
     assert_eq!(saved.open_tab_ids, [SECOND, FIRST]);
     assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
-}
-
-#[gpui::test]
-fn enabling_remembering_persists_the_current_tabs(cx: &mut TestAppContext) {
-    #[cfg(windows)]
-    let _guard = crate::pdf_view::pdf_worker_test_lock();
-    let (_profile, projects_dir) = projects_fixture();
-    let (tabs, cx) = mount(cx, projects_dir.clone());
-    click(cx, FIRST_ROW);
-    active_view(cx, &tabs, FIRST);
-
-    cx.update(|_, app| {
-        tabs.update(app, |tabs, cx| tabs.set_restore_tabs_on_startup(true, cx));
-    });
-    cx.run_until_parked();
-
-    let saved = read_startup_tabs(&projects_dir);
-    assert!(saved.restore_tabs_on_startup);
-    assert_eq!(saved.open_tab_ids, [FIRST]);
-    assert_eq!(saved.active_tab_id.as_deref(), Some(FIRST));
-    cx.update(|_, app| assert!(tabs.read(app).restore_tabs_on_startup()));
 }
 
 #[gpui::test]

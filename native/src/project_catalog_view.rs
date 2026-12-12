@@ -373,7 +373,7 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::TestAppContext;
-    use gpui_component::Root;
+
     use refract_native::{create_project, list_projects, rename_project, trash_project};
     use std::time::Duration;
 
@@ -386,13 +386,7 @@ mod tests {
         let alpha = create_project(&projects_dir, "Alpha").unwrap();
         create_project(&projects_dir, "Beta").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects_dir.clone(), window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects_dir.clone());
         cx.run_until_parked();
         cx.refresh().unwrap();
 

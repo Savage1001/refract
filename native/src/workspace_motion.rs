@@ -584,23 +584,16 @@ mod tests {
     ) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        use crate::{Library, Root, initialize_app};
-        use gpui::{AppContext, Modifiers, px};
+        use crate::initialize_app;
+        use gpui::{Modifiers, px};
 
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = refract_native::create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
-            library
-                .unwrap()
-                .update(app, |view, cx| view.open_project(project, window, cx))
+            library.update(app, |view, cx| view.open_project(project, window, cx))
         });
         cx.run_until_parked();
         cx.refresh().unwrap();
@@ -638,20 +631,14 @@ mod tests {
     ) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        use crate::{Library, Root, initialize_app};
-        use gpui::{AppContext, Focusable, Modifiers};
+        use crate::initialize_app;
+        use gpui::{Focusable, Modifiers};
 
         let profile = tempfile::tempdir().unwrap();
         let projects = profile.path().join("projects");
         let project = refract_native::create_project(&projects, "Paper").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx))
         });

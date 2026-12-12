@@ -610,7 +610,7 @@ impl Library {
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::*;
-    use crate::{Root, initialize_app};
+    use crate::initialize_app;
     use gpui::{Hsla, KeyUpEvent, Keystroke, Modifiers, Point, TestAppContext, point};
     use refract_native::create_project;
     use std::time::Duration;
@@ -639,13 +639,7 @@ mod tests {
         let layout_file = refract_native::profile_path::Profile::new(profile.path())
             .project_workspace_layout_file(&project.id);
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| view.open_project(project, window, cx))
         });

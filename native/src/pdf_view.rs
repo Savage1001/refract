@@ -1845,13 +1845,7 @@ mod tests {
         )
         .unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.test_compiler = Some(compile_then_fail);
@@ -1999,13 +1993,7 @@ mod tests {
         let projects = profile.path().join("projects");
         let project = create_project(&projects, "Cold text preview").unwrap();
         cx.update(initialize_app);
-        let mut library = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Library::new(projects, window, cx));
-            library = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let library = library.unwrap();
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 view.test_compiler = Some(compile_then_fail);

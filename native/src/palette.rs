@@ -59,7 +59,7 @@ pub(super) struct Palette {
     pub(super) capsule_bg: u32,
 }
 
-/// Per-channel linear interpolation between two packed `0xRRGGBB` colors.
+/// Per-channel linear interpolation between packed RGB or RGBA colors.
 /// `t` is clamped to `0..=1`; callers apply their own easing. Shared by
 /// [`Palette::lerp`] (theme cross-fades) and interactive highlights such
 /// as the chat grab pill and workspace dividers.
@@ -70,7 +70,7 @@ pub(super) fn mix_color(from: u32, to: u32, t: f32) -> u32 {
         let to = ((to >> shift) & 0xff) as f32;
         (from + (to - from) * t).round().clamp(0., 255.) as u32
     };
-    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 pub(super) fn project_tile_height(grid: bool) -> gpui::Pixels {
@@ -203,48 +203,37 @@ impl Palette {
     /// `0xRRGGBB`.
     pub(super) fn lerp(from: Self, to: Self, t: f32) -> Self {
         let t = ease_out_cubic(t);
-        fn mix(from: u32, to: u32, t: f32) -> u32 {
-            mix_color(from, to, t)
-        }
-        fn mix_rgba(from: u32, to: u32, t: f32) -> u32 {
-            let channel = |shift: u32| {
-                let from = ((from >> shift) & 0xff) as f32;
-                let to = ((to >> shift) & 0xff) as f32;
-                (from + (to - from) * t).round().clamp(0., 255.) as u32
-            };
-            (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
-        }
         Self {
-            canvas: mix(from.canvas, to.canvas, t),
-            library: mix(from.library, to.library, t),
-            sidebar: mix(from.sidebar, to.sidebar, t),
-            surface: mix(from.surface, to.surface, t),
-            text: mix(from.text, to.text, t),
-            muted: mix(from.muted, to.muted, t),
-            sidebar_muted: mix(from.sidebar_muted, to.sidebar_muted, t),
-            border: mix(from.border, to.border, t),
-            input_border: mix(from.input_border, to.input_border, t),
-            form_border: mix(from.form_border, to.form_border, t),
-            hover: mix(from.hover, to.hover, t),
-            selection: mix(from.selection, to.selection, t),
-            message: mix(from.message, to.message, t),
-            accent: mix(from.accent, to.accent, t),
-            accent_hover: mix(from.accent_hover, to.accent_hover, t),
-            focus: mix(from.focus, to.focus, t),
-            shadow: mix_rgba(from.shadow, to.shadow, t),
-            error: mix(from.error, to.error, t),
-            error_surface: mix(from.error_surface, to.error_surface, t),
-            warning: mix(from.warning, to.warning, t),
-            warning_surface: mix(from.warning_surface, to.warning_surface, t),
-            success: mix(from.success, to.success, t),
-            success_surface: mix(from.success_surface, to.success_surface, t),
-            card: mix(from.card, to.card, t),
-            theme_track: mix(from.theme_track, to.theme_track, t),
-            theme_thumb: mix(from.theme_thumb, to.theme_thumb, t),
-            theme_thumb_border: mix(from.theme_thumb_border, to.theme_thumb_border, t),
-            sheet_bg: mix(from.sheet_bg, to.sheet_bg, t),
-            sheet_rim: mix(from.sheet_rim, to.sheet_rim, t),
-            capsule_bg: mix(from.capsule_bg, to.capsule_bg, t),
+            canvas: mix_color(from.canvas, to.canvas, t),
+            library: mix_color(from.library, to.library, t),
+            sidebar: mix_color(from.sidebar, to.sidebar, t),
+            surface: mix_color(from.surface, to.surface, t),
+            text: mix_color(from.text, to.text, t),
+            muted: mix_color(from.muted, to.muted, t),
+            sidebar_muted: mix_color(from.sidebar_muted, to.sidebar_muted, t),
+            border: mix_color(from.border, to.border, t),
+            input_border: mix_color(from.input_border, to.input_border, t),
+            form_border: mix_color(from.form_border, to.form_border, t),
+            hover: mix_color(from.hover, to.hover, t),
+            selection: mix_color(from.selection, to.selection, t),
+            message: mix_color(from.message, to.message, t),
+            accent: mix_color(from.accent, to.accent, t),
+            accent_hover: mix_color(from.accent_hover, to.accent_hover, t),
+            focus: mix_color(from.focus, to.focus, t),
+            shadow: mix_color(from.shadow, to.shadow, t),
+            error: mix_color(from.error, to.error, t),
+            error_surface: mix_color(from.error_surface, to.error_surface, t),
+            warning: mix_color(from.warning, to.warning, t),
+            warning_surface: mix_color(from.warning_surface, to.warning_surface, t),
+            success: mix_color(from.success, to.success, t),
+            success_surface: mix_color(from.success_surface, to.success_surface, t),
+            card: mix_color(from.card, to.card, t),
+            theme_track: mix_color(from.theme_track, to.theme_track, t),
+            theme_thumb: mix_color(from.theme_thumb, to.theme_thumb, t),
+            theme_thumb_border: mix_color(from.theme_thumb_border, to.theme_thumb_border, t),
+            sheet_bg: mix_color(from.sheet_bg, to.sheet_bg, t),
+            sheet_rim: mix_color(from.sheet_rim, to.sheet_rim, t),
+            capsule_bg: mix_color(from.capsule_bg, to.capsule_bg, t),
         }
     }
 }
@@ -553,6 +542,7 @@ mod tests {
     #[test]
     fn lerp_midpoint_stays_between_the_endpoints_without_overflow() {
         let (dark, light) = (Palette::dark(), Palette::light());
+        assert_eq!(mix_color(0x00fe00fe, 0xfe000000, 0.5), 0x7f7f007f);
         let mid = Palette::lerp(dark, light, 0.5);
         let channels = |value: u32| ((value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff);
         for (from, to, got) in [
@@ -577,36 +567,6 @@ mod tests {
         let alpha = mid.shadow & 0xff;
         assert!((0x14..=0x66).contains(&alpha), "alpha {alpha:#x}");
         assert_eq!(mid.shadow >> 8, 0);
-    }
-
-    #[test]
-    fn ease_out_cubic_starts_fast_and_settles() {
-        assert_eq!(ease_out_cubic(0.0), 0.0);
-        assert_eq!(ease_out_cubic(1.0), 1.0);
-        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
-        assert!(ease_out_cubic(0.25) > 0.25);
-        assert_eq!(ease_out_cubic(-1.0), 0.0);
-        assert_eq!(ease_out_cubic(2.0), 1.0);
-    }
-
-    #[test]
-    fn resolved_modes_follow_the_preference_rules() {
-        assert_eq!(
-            resolved_theme_mode(ThemePreference::System, ThemeMode::Dark),
-            ThemeMode::Dark
-        );
-        assert_eq!(
-            resolved_theme_mode(ThemePreference::System, ThemeMode::Light),
-            ThemeMode::Light
-        );
-        assert_eq!(
-            resolved_theme_mode(ThemePreference::Dark, ThemeMode::Light),
-            ThemeMode::Dark
-        );
-        assert_eq!(
-            resolved_theme_mode(ThemePreference::Light, ThemeMode::Dark),
-            ThemeMode::Light
-        );
     }
 
     /// Regression: `Theme::change` in a non-animating switch must

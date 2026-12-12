@@ -18,7 +18,8 @@ impl Library {
         // Record what this render paints so the drag-move handlers throttle
         // against the on-screen preview/state, not their own last notify.
         *self.catalog.project_drag_preview.borrow_mut() = preview.clone();
-        *self.catalog.folder_drag_state.borrow_mut() = self.folder_drag_state(window, cx);
+        let drag = self.folder_drag_state(window, cx);
+        *self.catalog.folder_drag_state.borrow_mut() = drag.clone();
         let width = f32::from(window.viewport_size().width);
         let narrow = width <= 800.;
         let (padding, vertical_padding) = if narrow {
@@ -163,8 +164,16 @@ impl Library {
                     let indices = self.catalog.visible_project_indices(projects, &query);
                     let projects: Vec<&Project> =
                         indices.iter().map(|&index| &projects[index]).collect();
-                    let folders =
-                        self.project_folder_rows(&projects, &query, !narrow, columns, palette, window, preview.as_ref(), cx);
+                    let rows = project_folders_view::ProjectRows {
+                        projects: &projects,
+                        query: &query,
+                        show_date: !narrow,
+                        columns,
+                        palette,
+                        preview: preview.as_ref(),
+                        drag: drag.as_ref(),
+                    };
+                    let folders = self.project_folder_rows(rows, window, cx);
                     let empty = projects.is_empty() && folders.is_empty();
                     div()
                         .when(empty, |content| {
@@ -228,16 +237,7 @@ impl Library {
                                             list.grid().grid_cols(columns).gap(px(16.)).pt(px(16.))
                                         })
                                         .children(folders)
-                                        .children(self.project_scope_rows(
-                                            &projects,
-                                            None,
-                                            !query.is_empty(),
-                                            !narrow,
-                                            None,
-                                            preview.as_ref(),
-                                            palette,
-                                            cx,
-                                        )),
+                                        .children(self.project_scope_rows(rows, None, None, cx)),
                                 )
                         })
                 }

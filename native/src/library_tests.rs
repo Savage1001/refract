@@ -27,13 +27,7 @@ fn rapid_preference_writes_serialize_and_persist_the_latest(cx: &mut TestAppCont
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.run_until_parked();
     // Back-to-back preference writes must not race or land out of order:
     // the serialized background writer persists only the latest value.
@@ -81,13 +75,7 @@ fn failed_coalesced_folder_writes_restore_the_last_persisted_state(cx: &mut Test
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.run_until_parked();
     let folders_path = Profile::new(profile.path()).project_folders_file();
     let add_folder = |cx: &mut VisualTestContext, id: &'static str, name: &'static str| {
@@ -272,13 +260,7 @@ fn failed_persistence_write_in_another_tab_keeps_the_window_open_at_exit(cx: &mu
     fs::create_dir(&blocked).unwrap();
     cx.update(initialize_app);
     let app_cx = cx.clone();
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     // A second Library sharing Home's writer, as a project tab does in
     // a tabbed window.
     let other = cx.update(|window, app| {
@@ -496,13 +478,7 @@ fn best_effort_persistence_failure_in_another_tab_does_not_block_exit(cx: &mut T
     fs::create_dir(&blocked).unwrap();
     cx.update(initialize_app);
     let app_cx = cx.clone();
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     let other = cx.update(|window, app| {
         let shared = library.read(app).persistence.clone();
         app.new(|cx| {
@@ -652,13 +628,7 @@ fn every_write_task_participates_in_the_write_lane_gate(cx: &mut TestAppContext)
     let profile = tempfile::tempdir().unwrap();
     let projects = profile.path().join("projects");
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.run_until_parked();
     cx.update(|window, app| {
         library.update(app, |library, cx| {
@@ -799,13 +769,7 @@ fn project_dates_align_with_the_created_header_in_list_view(cx: &mut TestAppCont
         .unwrap();
     }
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.run_until_parked();
     cx.simulate_resize(size(px(1440.), px(900.)));
     cx.update(|_, app| {
@@ -941,13 +905,7 @@ fn source_can_be_selected_and_copied_during_a_project_write(cx: &mut TestAppCont
     fs::write(&file, source).unwrap();
 
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.update(|window, app| library.update(app, |view, cx| view.open_project(project, window, cx)));
     cx.run_until_parked();
     cx.update(|window, app| {
@@ -1030,13 +988,7 @@ fn reopening_source_restores_selection_and_viewport_without_reusing_old_text(
     fs::write(&file, &source).unwrap();
 
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     let open_project = |cx: &mut VisualTestContext| {
         cx.update(|window, app| {
             library.update(app, |view, cx| {
@@ -1152,13 +1104,7 @@ fn confirms_version_restores_and_reloads_the_editor(cx: &mut TestAppContext) {
     fs::write(&notes, "Later notes").unwrap();
 
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.path().to_path_buf(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects.path().to_path_buf());
     cx.update(|window, app| {
         library.update(app, |library, cx| {
             library.open_project(project, window, cx);
@@ -1254,13 +1200,7 @@ fn autosaves_edit_bursts_and_keeps_conflicting_drafts_until_confirmed(cx: &mut T
         .unwrap();
 
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.refresh().unwrap();
     click(cx, "project-search");
     cx.simulate_input("Missing project");
@@ -1601,13 +1541,7 @@ fn debounced_autosave_coalesces_bursts_and_flushes_on_save_compile_and_close(
     let project = list_projects(&projects).unwrap().pop().unwrap();
 
     cx.update(initialize_app);
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
     cx.update(|window, app| {
         library.update(app, |view, cx| {
             view.test_compiler = Some(debounce_fixture_compile);
@@ -1840,13 +1774,7 @@ fn pane_notifications_skip_sibling_renders(cx: &mut TestAppContext) {
         initialize_app(app);
         app.set_reduce_motion(true);
     });
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.simulate_resize(size(px(1440.), px(900.)));
     cx.update(|window, app| {
         library.update(app, |view, cx| {
@@ -1976,13 +1904,7 @@ fn cached_panes_rerender_on_theme_toggle(cx: &mut TestAppContext) {
         initialize_app(app);
         app.set_reduce_motion(true);
     });
-    let mut library = None;
-    let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Library::new(projects, window, cx));
-        library = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let library = library.unwrap();
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
     cx.simulate_resize(size(px(1440.), px(900.)));
     cx.update(|window, app| {
         library.update(app, |view, cx| {

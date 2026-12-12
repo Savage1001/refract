@@ -571,50 +571,29 @@ fn tab_control(
 mod tests {
     use super::*;
 
-    // The viewport below spans x=100..300.
-
     #[test]
-    fn reveal_keeps_a_visible_tab_at_the_current_offset() {
-        // Painted at 200..280 under offset -50, inside the viewport,
-        // whichever edge holds focus.
-        assert_eq!(
-            focused_reveal_offset_x(px(100.), px(200.), px(250.), px(80.), false, px(-50.)),
-            px(-50.)
-        );
-        assert_eq!(
-            focused_reveal_offset_x(px(100.), px(200.), px(250.), px(80.), true, px(-50.)),
-            px(-50.)
-        );
-    }
-
-    #[test]
-    fn reveal_scrolls_just_enough_for_an_offscreen_right_tab() {
-        // Unscrolled 400..480: align its right edge with the viewport's.
-        assert_eq!(
-            focused_reveal_offset_x(px(100.), px(200.), px(400.), px(80.), false, px(0.)),
-            px(-180.)
-        );
-    }
-
-    #[test]
-    fn reveal_scrolls_back_for_an_offscreen_left_tab() {
-        assert_eq!(
-            focused_reveal_offset_x(px(100.), px(200.), px(100.), px(80.), false, px(-500.)),
-            px(0.)
-        );
-    }
-
-    #[test]
-    fn reveal_aligns_the_focused_edge_of_a_tab_wider_than_the_viewport() {
-        // Label focus aligns the left edge with the viewport's left.
-        assert_eq!(
-            focused_reveal_offset_x(px(100.), px(200.), px(300.), px(350.), false, px(0.)),
-            px(-200.)
-        );
-        // Close-button focus aligns the right edge with the viewport's right.
-        assert_eq!(
-            focused_reveal_offset_x(px(100.), px(200.), px(300.), px(350.), true, px(0.)),
-            px(-350.)
-        );
+    fn reveal_scrolls_only_as_far_as_the_focused_edge_requires() {
+        // The viewport spans x=100..300. Wide tabs expose the focused edge.
+        for (left, width, close_focused, offset, expected) in [
+            (250., 80., false, -50., -50.),
+            (250., 80., true, -50., -50.),
+            (400., 80., false, 0., -180.),
+            (100., 80., false, -500., 0.),
+            (300., 350., false, 0., -200.),
+            (300., 350., true, 0., -350.),
+        ] {
+            assert_eq!(
+                focused_reveal_offset_x(
+                    px(100.),
+                    px(200.),
+                    px(left),
+                    px(width),
+                    close_focused,
+                    px(offset)
+                ),
+                px(expected),
+                "left={left} width={width} close_focused={close_focused} offset={offset}"
+            );
+        }
     }
 }
