@@ -56,6 +56,24 @@ const GRAB_ACTIVE_WIDTH: f32 = 56.;
 /// Available middle-region heights for the empty-state variants.
 const EMPTY_TALL_MIN: f32 = 210.;
 const EMPTY_COMPACT_MIN: f32 = 150.;
+/// Header-strip heights used only by the empty-state estimate (the
+/// measured height replaces the estimate after the first paint): the
+/// split strip is the 24px handle row plus 6/4px padding; the expanded
+/// header is the 28px action row plus 14/8px padding.
+const SPLIT_HEADER_HEIGHT: f32 = 34.;
+const EXPANDED_HEADER_HEIGHT: f32 = 50.;
+
+/// Estimated middle-region height before the first measurement: panel
+/// height minus the header strip, the composer footer, and any error
+/// banner, clamped at zero.
+fn estimated_body_height(
+    panel_height: f32,
+    header_height: f32,
+    composer_height: f32,
+    has_error: bool,
+) -> f32 {
+    (panel_height - header_height - composer_height - if has_error { 22. } else { 0. }).max(0.)
+}
 
 /// Height-adaptive welcome/empty state, chosen from the measured (or
 /// estimated) height available above the composer.
@@ -79,6 +97,17 @@ impl EmptyVariant {
             Self::Ultra
         }
     }
+}
+
+/// Whether recording a freshly measured empty-state height must schedule
+/// a re-render so the variant from the measurement replaces the one
+/// painted from the estimate: always on the first measurement (there is
+/// no previous band to compare against, and the estimate can land in
+/// the wrong band), afterwards only when the band actually changes.
+fn empty_measure_needs_notify(previous: Option<f32>, measured: f32) -> bool {
+    previous.is_none_or(|previous| {
+        EmptyVariant::from_height(previous) != EmptyVariant::from_height(measured)
+    })
 }
 
 pub(super) struct ConversationPane {
@@ -748,6 +777,13 @@ impl ConversationPane {
 
     fn show_history(&mut self, history: Conversation) {
         self.reply_sources.borrow_mut().clear();
+        // The empty-state height measurement belongs to the previous
+        // conversation's pane geometry (mode, docked height, composer
+        // draft). Clear it so a newly shown conversation estimates from
+        // the current layout and re-measures on its first paint instead
+        // of inheriting the stale band, which could paint the Tall
+        // welcome into a short pane over the composer.
+        self.body_height.set(None);
         self.reply_parses = Rc::new(Cell::new(0));
         self.arriving_message.set(None);
         self.prompt_anchor.set(
@@ -2499,7 +2535,11 @@ impl Render for ConversationPane {
         // exactly (the docked chat height, or the full workspace height
         // when expanded); during a slide the last measured middle height
         // stands in until the next paint reports the new one.
-        let header_height = if editor_shown { 34. } else { 42. };
+        let header_height = if editor_shown {
+            SPLIT_HEADER_HEIGHT
+        } else {
+            EXPANDED_HEADER_HEIGHT
+        };
         let (composer_lines, composer_has_attachments) = self
             .composer
             .as_ref()
@@ -2520,11 +2560,12 @@ impl Render for ConversationPane {
         } else {
             0.
         };
-        let estimated_body = (panel_height
-            - header_height
-            - composer_estimate
-            - if self.error.is_some() { 22. } else { 0. })
-        .max(0.);
+        let estimated_body = estimated_body_height(
+            panel_height,
+            header_height,
+            composer_estimate,
+            self.error.is_some(),
+        );
         // The measured middle-region height (recorded by the history
         // prepaint hook in the empty state) always wins once available:
         // the estimate only counts explicit newlines, so soft-wrapped
@@ -2716,8 +2757,11 @@ impl Render for ConversationPane {
         let measure_view = cx.weak_entity();
         // Only the empty-state wrapper reports its height: in every other
         // state the first child is the message list (or a loading label),
-        // whose bounds must not pose as the empty-state measurement.
-        let measure_enabled = pending.is_none()
+        // whose bounds must not pose as the empty-state measurement. A
+        // dismissed welcome has no wrapper at all (its first child is
+        // the 1px idle status region), so it must not measure either.
+        let measure_enabled = !self.welcome_dismissed
+            && pending.is_none()
             && self
                 .history
                 .as_ref()
@@ -2731,9 +2775,7 @@ impl Render for ConversationPane {
                     let measured = f32::from(bounds.size.height);
                     let previous = measure_cell.get();
                     measure_cell.set(Some(measured));
-                    if previous.is_some_and(|previous| {
-                        EmptyVariant::from_height(previous) != EmptyVariant::from_height(measured)
-                    }) {
+                    if empty_measure_needs_notify(previous, measured) {
                         let view = measure_view.clone();
                         window.defer(cx, move |_, cx| {
                             let _ = view.update(cx, |_, cx| cx.notify());
@@ -3376,6 +3418,75 @@ mod reply_source_tests {
         assert_eq!(EmptyVariant::from_height(150.), EmptyVariant::Compact);
         assert_eq!(EmptyVariant::from_height(149.), EmptyVariant::Ultra);
         assert_eq!(EmptyVariant::from_height(0.), EmptyVariant::Ultra);
+    }
+
+    #[test]
+    fn first_empty_body_measurement_replaces_the_estimate() {
+        // No previous measurement: the painted variant came from the
+        // estimate, which can land in the wrong band, so the first
+        // measurement must re-render even though there is no previous
+        // band to compare against. Without this the wrong variant
+        // sticks until some unrelated interaction re-renders the pane.
+        assert!(empty_measure_needs_notify(None, 206.));
+        assert!(empty_measure_needs_notify(None, 400.));
+        // Same-band re-measurements stay quiet; band changes re-render.
+        assert!(!empty_measure_needs_notify(Some(180.), 160.));
+        assert!(empty_measure_needs_notify(Some(400.), 180.));
+        assert!(empty_measure_needs_notify(Some(180.), 90.));
+    }
+
+    #[test]
+    fn estimated_body_height_accounts_for_the_expanded_header() {
+        // At a 322px panel the expanded header (50px) plus the 66px
+        // single-line composer estimate leaves 206px (Compact). The
+        // old 42px header figure estimated 214px (Tall), painting the
+        // badge and description into space the measured height later
+        // rejects.
+        assert_eq!(
+            estimated_body_height(322., EXPANDED_HEADER_HEIGHT, 66., false),
+            206.
+        );
+        assert_eq!(
+            EmptyVariant::from_height(estimated_body_height(
+                322.,
+                EXPANDED_HEADER_HEIGHT,
+                66.,
+                false
+            )),
+            EmptyVariant::Compact
+        );
+        // The error banner is counted and the result never goes negative.
+        assert_eq!(
+            estimated_body_height(100., SPLIT_HEADER_HEIGHT, 66., true),
+            0.
+        );
+    }
+
+    #[test]
+    fn showing_a_conversation_clears_the_stale_empty_body_measurement() {
+        let mut pane = ConversationPane::default();
+        pane.body_height.set(Some(700.));
+        pane.show_history(Conversation::default());
+        assert_eq!(
+            pane.body_height.get(),
+            None,
+            "an empty conversation must re-estimate and re-measure, not \
+             inherit the previous conversation's measured band"
+        );
+        pane.body_height.set(Some(700.));
+        pane.show_history(Conversation {
+            messages: vec![Message::User {
+                text: "Review please.".into(),
+                attachments: None,
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            pane.body_height.get(),
+            None,
+            "measurement stops while messages show and must not resurface \
+             for the next empty conversation"
+        );
     }
 
     #[test]
@@ -5214,6 +5325,125 @@ mod tests {
             heading.bottom() <= composer.top(),
             "ultra heading above composer"
         );
+    }
+
+    #[gpui::test]
+    fn empty_state_after_conversation_switch_uses_current_pane_height(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+
+        let set_chat_height = |cx: &mut gpui::VisualTestContext, height: f32| {
+            cx.update(|_window, app| {
+                library.update(app, |view, cx| {
+                    view.workspace_layout.resize(
+                        refract_native::workspace_layout::Divider::Chat,
+                        height,
+                        900.,
+                    );
+                    cx.notify();
+                });
+            });
+            cx.refresh().unwrap();
+            cx.refresh().unwrap();
+        };
+        let show_history = |cx: &mut gpui::VisualTestContext, history: Conversation| {
+            cx.update(|_window, app| {
+                library.update(app, |view, cx| {
+                    let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                    pane_entity.update(cx, |pane, cx| {
+                        pane.show_history(history);
+                        cx.notify();
+                    });
+                });
+            });
+            cx.refresh().unwrap();
+            cx.refresh().unwrap();
+        };
+
+        // Tall pane: the measured height records the Tall band.
+        set_chat_height(cx, 340.);
+        assert!(cx.debug_bounds("empty-badge").is_some(), "tall badge");
+
+        // Show a non-empty conversation in a short pane (measurement
+        // stops, and the pane geometry no longer matches the recorded
+        // Tall measurement), then a new empty conversation there. The
+        // new empty state must estimate and measure against the short
+        // pane instead of inheriting the stale Tall band, which would
+        // paint the badge and description over the composer.
+        show_history(
+            cx,
+            Conversation {
+                messages: vec![
+                    Message::User {
+                        text: "Review please.".into(),
+                        attachments: None,
+                    },
+                    Message::Assistant {
+                        text: "Done.".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        set_chat_height(cx, 220.);
+        show_history(cx, Conversation::default());
+
+        assert!(
+            cx.debug_bounds("empty-badge").is_none(),
+            "ultra hides badge after conversation switch"
+        );
+        assert!(
+            cx.debug_bounds("empty-description").is_none(),
+            "ultra hides description after conversation switch"
+        );
+        let heading = cx.debug_bounds("empty-heading").unwrap();
+        let composer = cx.debug_bounds("chat-composer").unwrap();
+        assert!(
+            heading.bottom() <= composer.top(),
+            "heading above composer after conversation switch"
+        );
+    }
+
+    #[gpui::test]
+    fn dismissed_welcome_does_not_poison_the_empty_body_measurement(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        let pane = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone()
+        });
+        let measured = cx.update(|_, app| pane.read(app).body_height.get());
+        assert!(
+            measured.is_some_and(|height| height > 150.),
+            "empty state measured before dismiss: {measured:?}"
+        );
+
+        let dismiss = cx.debug_bounds("dismiss-welcome").unwrap().center();
+        cx.simulate_click(dismiss, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.refresh().unwrap();
+
+        cx.update(|_, app| {
+            let pane = pane.read(app);
+            assert!(pane.welcome_dismissed);
+            assert_eq!(
+                pane.body_height.get(),
+                measured,
+                "a dismissed welcome has no wrapper to measure; its first \
+                 child is the 1px idle status region"
+            );
+        });
     }
 
     #[gpui::test]

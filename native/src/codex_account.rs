@@ -9,10 +9,10 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex, MutexGuard, TryLockError,
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroize;
 
@@ -73,7 +73,8 @@ impl AccountData {
 pub struct CodexAccount {
     profile: PathBuf,
     directory: PathBuf,
-    operation: Mutex<()>,
+    operation: RwLock<()>,
+    renewal: Mutex<()>,
     active: AtomicUsize,
 }
 
@@ -104,7 +105,8 @@ impl CodexAccount {
         Self {
             directory: profile.join("codex-account"),
             profile,
-            operation: Mutex::new(()),
+            operation: RwLock::new(()),
+            renewal: Mutex::new(()),
             active: AtomicUsize::new(0),
         }
     }
@@ -199,39 +201,21 @@ impl CodexAccount {
     }
 
     pub fn connection(self: &Arc<Self>, cancel: &AtomicBool) -> io::Result<CodexConnection> {
-        let _operation = self.setup_operation()?;
+        // Shared with other connections but exclusive with interactive
+        // setup: concurrent tabs/turns refreshing models on this shared
+        // account must not fail just because another caller is loading it,
+        // while sign-in/out still cannot interleave with the load, renew
+        // and save below (or slip past its `active` guard in `sign_out`).
+        let _operation = self.connection_operation()?;
         let executable = managed_codex::executable(&self.directory).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "Set up the Codex runtime under Codex connection in Refract Settings.",
             )
         })?;
-        let mut data = AccountData::load(&self.profile)
-            .map_err(storage_error)?
-            .filter(|data| data.session.is_some())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Sign in with ChatGPT in Refract Settings.",
-                )
-            })?;
-        let previous = data.session.as_ref().expect("checked session");
-        let current = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_millis() as u64);
-        if previous.expires_at.saturating_sub(current) <= 120_000 {
-            match oauth::renew(previous, cancel) {
-                Ok(session) => {
-                    data.session = Some(session);
-                    data.save(&self.profile).map_err(storage_error)?;
-                }
-                Err(error @ oauth::Error::SignInRequired(_)) => {
-                    data.session = None;
-                    data.save(&self.profile).map_err(storage_error)?;
-                    return Err(auth_error(error));
-                }
-                Err(error) => return Err(auth_error(error)),
-            }
+        let mut data = load_session_data(&self.profile)?;
+        if session_needs_renewal(data.session.as_ref().expect("checked session")) {
+            data = self.renew_session(cancel)?;
         }
         let session = data.session.take().expect("checked account connection");
         let workspace = AccountWorkspace::prepare(&self.profile, &session.registration.client_id)
@@ -245,18 +229,91 @@ impl CodexAccount {
         })
     }
 
-    fn setup_operation(&self) -> io::Result<MutexGuard<'_, ()>> {
-        match self.operation.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(TryLockError::WouldBlock) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Codex setup is already in progress.",
-            )),
-            Err(TryLockError::Poisoned(_)) => {
-                Err(io::Error::other("Restart Refract to finish Codex setup."))
+    /// Renew the session only under the single-flight renewal lock,
+    /// re-reading the account file after acquiring it: a concurrent
+    /// connection may have just renewed (rotating the refresh token), and
+    /// renewing again from the stale copy could be rejected as a replayed
+    /// grant and clear the session.
+    fn renew_session(&self, cancel: &AtomicBool) -> io::Result<AccountData> {
+        let _renewal = self.renewal_operation(cancel)?;
+        let mut data = load_session_data(&self.profile)?;
+        if !session_needs_renewal(data.session.as_ref().expect("checked session")) {
+            return Ok(data);
+        }
+        let previous = data.session.as_ref().expect("checked session");
+        match oauth::renew(previous, cancel) {
+            Ok(session) => {
+                data.session = Some(session);
+                data.save(&self.profile).map_err(storage_error)?;
+                Ok(data)
+            }
+            Err(error @ oauth::Error::SignInRequired(_)) => {
+                data.session = None;
+                data.save(&self.profile).map_err(storage_error)?;
+                Err(auth_error(error))
+            }
+            Err(error) => Err(auth_error(error)),
+        }
+    }
+
+    fn setup_operation(&self) -> io::Result<RwLockWriteGuard<'_, ()>> {
+        self.operation.try_write().map_err(operation_error)
+    }
+
+    fn connection_operation(&self) -> io::Result<RwLockReadGuard<'_, ()>> {
+        self.operation.try_read().map_err(operation_error)
+    }
+
+    /// Wait for an in-flight renewal without blocking past cancellation:
+    /// poll the single-flight lock so a cancelled caller unwinds promptly
+    /// instead of waiting out the other caller's network renewal.
+    fn renewal_operation(&self, cancel: &AtomicBool) -> io::Result<MutexGuard<'_, ()>> {
+        loop {
+            match self.renewal.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(_)) => return Err(restart_setup_error()),
+                Err(TryLockError::WouldBlock) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(auth_error(oauth::Error::Cancelled));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }
+}
+
+fn operation_error<T>(error: TryLockError<T>) -> io::Error {
+    match error {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Codex setup is already in progress.",
+        ),
+        TryLockError::Poisoned(_) => restart_setup_error(),
+    }
+}
+
+fn restart_setup_error() -> io::Error {
+    io::Error::other("Restart Refract to finish Codex setup.")
+}
+
+fn load_session_data(profile: &Path) -> io::Result<AccountData> {
+    AccountData::load(profile)
+        .map_err(storage_error)?
+        .filter(|data| data.session.is_some())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Sign in with ChatGPT in Refract Settings.",
+            )
+        })
+}
+
+fn session_needs_renewal(session: &Session) -> bool {
+    let current = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64);
+    session.expires_at.saturating_sub(current) <= 120_000
 }
 
 impl CodexConnection {
@@ -343,6 +400,125 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_connections_share_access_while_setup_fails_fast() {
+        use super::CodexAccount;
+        use std::{
+            io,
+            path::PathBuf,
+            sync::{Arc, mpsc},
+        };
+
+        // Lock helpers only: no account files are read or written.
+        let account = Arc::new(CodexAccount::new(PathBuf::from("profile")));
+        // One tab is inside `connection()`; another tab's model refresh or
+        // turn on the shared account must still get in immediately.
+        let connection = account.connection_operation().unwrap();
+        let (send, recv) = mpsc::channel();
+        let contender = Arc::clone(&account);
+        let thread = std::thread::spawn(move || {
+            send.send(
+                contender
+                    .connection_operation()
+                    .map(|_| ())
+                    .map_err(|error| error.kind()),
+            )
+            .unwrap();
+            send.send(
+                contender
+                    .setup_operation()
+                    .map(|_| ())
+                    .map_err(|error| error.kind()),
+            )
+            .unwrap();
+        });
+        assert_eq!(recv.recv().unwrap(), Ok(()));
+        assert_eq!(recv.recv().unwrap(), Err(io::ErrorKind::WouldBlock));
+        thread.join().unwrap();
+        drop(connection);
+
+        // While interactive setup holds the lock, both setup and
+        // connections keep failing fast instead of queueing.
+        let _setup = account.setup_operation().unwrap();
+        let (send, recv) = mpsc::channel();
+        let contender = Arc::clone(&account);
+        let thread = std::thread::spawn(move || {
+            send.send(
+                contender
+                    .connection_operation()
+                    .map(|_| ())
+                    .map_err(|error| error.kind()),
+            )
+            .unwrap();
+            send.send(
+                contender
+                    .setup_operation()
+                    .map(|_| ())
+                    .map_err(|error| error.kind()),
+            )
+            .unwrap();
+        });
+        assert_eq!(recv.recv().unwrap(), Err(io::ErrorKind::WouldBlock));
+        assert_eq!(recv.recv().unwrap(), Err(io::ErrorKind::WouldBlock));
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn renewal_wait_unwinds_on_cancel_then_acquires_once_released() {
+        use super::CodexAccount;
+        use std::{
+            io,
+            path::PathBuf,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+        };
+
+        let account = Arc::new(CodexAccount::new(PathBuf::from("profile")));
+        let never = AtomicBool::new(false);
+        let holder = account.renewal_operation(&never).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (send, recv) = mpsc::channel();
+        let waiter = Arc::clone(&account);
+        let waiter_cancel = Arc::clone(&cancel);
+        let thread = std::thread::spawn(move || {
+            send.send(
+                waiter
+                    .renewal_operation(&waiter_cancel)
+                    .map(|_| ())
+                    .map_err(|error| error.kind()),
+            )
+            .unwrap();
+        });
+        cancel.store(true, Ordering::Release);
+        assert_eq!(recv.recv().unwrap(), Err(io::ErrorKind::Interrupted));
+        thread.join().unwrap();
+
+        drop(holder);
+        assert!(account.renewal_operation(&never).is_ok());
+    }
+
+    #[test]
+    fn session_renewal_threshold_is_unchanged() {
+        use super::{Registration, Session, session_needs_renewal};
+
+        let session = |expires_at| Session {
+            registration: Registration {
+                client_id: "client".into(),
+                subject: "subject".into(),
+                email: None,
+            },
+            access_token: "access".into(),
+            refresh_token: "refresh".into(),
+            expires_at,
+        };
+        assert!(!session_needs_renewal(&session(u64::MAX)));
+        assert!(session_needs_renewal(&session(0)));
+    }
+
+    #[test]
     fn warm_discriminator_rotates_with_the_access_token_without_leaking_it() {
         let executable = Path::new("runtime/codex");
         let first = warm_discriminator_for("account-1", executable, "token-one");
@@ -362,5 +538,10 @@ mod tests {
         );
         assert!(!first.contains("token-one"));
         assert!(first.starts_with("codex-account:account-1:"));
+        // The token digest is zero-padded lowercase hex (the digest of
+        // "abc" contains 01, 03, 00 and 05 bytes), matching the rendering
+        // used before the sha2 0.11 bump.
+        let abc = warm_discriminator_for("account-1", executable, "abc");
+        assert!(abc.ends_with(":ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     }
 }

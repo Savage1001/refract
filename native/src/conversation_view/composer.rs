@@ -525,12 +525,18 @@ impl ConversationPane {
                     owner
                         .read_with(cx, |library, _| {
                             let sidebar = library.workspace_layout.sidebar_width(viewport_width);
+                            // Mirror the workspace split: the agent sits in
+                            // the `editor_width` left column whenever a
+                            // preview or a tool pane splits the workspace,
+                            // regardless of whether the editor itself is
+                            // shown. (A tool forces `preview` off in
+                            // `displayed_panes`, so it needs its own arm.)
                             match library.selection.as_ref() {
                                 Some(selection)
-                                    if editor_shown
-                                        && library
-                                            .displayed_panes(selection, viewport_width)
-                                            .preview =>
+                                    if library
+                                        .displayed_panes(selection, viewport_width)
+                                        .preview
+                                        || selection.tool.is_some() =>
                                 {
                                     library.workspace_layout.editor_width(viewport_width)
                                 }
@@ -807,6 +813,88 @@ mod tests {
             "single-line draft must return to one row: input {input:?} attach {attach:?}"
         );
         let _ = library;
+    }
+
+    /// Regression: the narrow-pane estimate only recognised the split
+    /// left column while a PDF preview was displayed. With a tool pane
+    /// open (which forces the preview off) — or with the preview shown
+    /// but the editor hidden — it fell back to the full content width,
+    /// so a narrow agent column kept the single-row capsule and crushed
+    /// the textarea between the paperclip and the model picker.
+    #[gpui::test]
+    fn composer_stacks_two_rows_when_a_tool_narrows_the_agent_column(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        // Narrow the left column, then open Versions: with no preview
+        // displayed, the agent pane is still that narrow column.
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.workspace_layout.resize(
+                    refract_native::workspace_layout::Divider::Editor,
+                    320.,
+                    1440.,
+                );
+                view.select_workspace_tool(crate::WorkspaceTool::Versions, window, cx);
+                cx.notify();
+            });
+        });
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert_eq!(selection.tool, Some(crate::WorkspaceTool::Versions));
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let input = cx.debug_bounds("chat-input").unwrap();
+        let attach = cx.debug_bounds("attach").unwrap();
+        assert!(
+            input.bottom() <= attach.top() + px(1.),
+            "composer must stack in a narrow split column with a tool open: input {input:?} attach {attach:?}"
+        );
+
+        // Same split column with the preview back and the editor hidden:
+        // the agent pane is still the narrow left column.
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.close_workspace_tools(cx);
+                view.workspace_layout.panes.editor = false;
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let input = cx.debug_bounds("chat-input").unwrap();
+        let attach = cx.debug_bounds("attach").unwrap();
+        assert!(
+            input.bottom() <= attach.top() + px(1.),
+            "composer must stack in a narrow split column with only the preview shown: input {input:?} attach {attach:?}"
+        );
     }
 
     #[gpui::test]

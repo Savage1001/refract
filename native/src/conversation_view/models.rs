@@ -622,6 +622,28 @@ fn apply_preference_changes(
     }
 }
 
+/// Merge preferences saved by another tab into this picker's local state.
+///
+/// A pending selection-affecting failure keeps the local selection (`None`).
+/// A favorites-only failure adopts the saved selection while rebasing the
+/// retryable favorites diff onto `saved`; the rebased `previous` is returned
+/// so a later retry reapplies only that favorites diff.
+fn merge_synced_preferences(
+    saved: &AssistantPreferences,
+    local: &AssistantPreferences,
+    pending: Option<&SaveFailure>,
+) -> Option<(AssistantPreferences, Option<AssistantPreferences>)> {
+    let Some(error) = pending else {
+        return Some((saved.clone(), None));
+    };
+    if error.affects_selection {
+        return None;
+    }
+    let mut merged = saved.clone();
+    apply_preference_changes(&mut merged, &error.previous, local);
+    Some((merged, Some(saved.clone())))
+}
+
 pub(super) fn load_models(
     provider: &InstalledProvider,
     project: &Path,
@@ -834,17 +856,43 @@ impl Library {
                 .read(cx)
                 .models
                 .values()
-                .find(|picker| picker.read(cx).mode == mode && picker.read(cx).save_error.is_none())
+                .find(|picker| picker.read(cx).mode == mode)
                 .cloned()
         }) else {
             return;
         };
         picker.update(cx, |picker, cx| {
+            // A pending selection change stays local (and unsendable) until
+            // its save succeeds or is retried onto the latest preferences.
+            if picker
+                .save_error
+                .as_ref()
+                .is_some_and(|error| error.affects_selection)
+            {
+                return;
+            }
+            let local = picker
+                .catalog
+                .as_ref()
+                .and_then(|catalog| catalog.as_ref().ok())
+                .map(|catalog| catalog.preferences.clone());
+            let (merged, rebased_previous) = match local {
+                Some(local) => {
+                    match merge_synced_preferences(saved, &local, picker.save_error.as_ref()) {
+                        Some(merged) => merged,
+                        None => return,
+                    }
+                }
+                None => (saved.clone(), None),
+            };
             if let Some(load) = &mut picker.loading {
-                load.saved_preferences = Some(saved.clone());
+                load.saved_preferences = Some(merged.clone());
+            }
+            if let (Some(previous), Some(error)) = (rebased_previous, &mut picker.save_error) {
+                error.previous = previous;
             }
             if let Some(Ok(catalog)) = &mut picker.catalog {
-                catalog.preferences.clone_from(saved);
+                catalog.preferences = merged;
                 cx.notify();
             }
         });
@@ -895,6 +943,12 @@ impl Library {
                     }
                     pane.providers = providers;
                     pane.providers_loaded = true;
+                    // Invalidate conversation loads captured after this
+                    // refresh started: their provider snapshots may
+                    // predate this discovery, and the generation check
+                    // in the conversation load must not let them
+                    // overwrite the refreshed providers when they finish.
+                    pane.providers_generation = pane.providers_generation.wrapping_add(1);
                     pane.models.remove(&changed);
                     cx.notify();
                     true
@@ -1243,5 +1297,128 @@ mod tests {
         let (favorites_only, selection_changed) = catalog.normalize_preferences().unwrap();
         assert!(!selection_changed);
         assert_eq!(favorites_only.favorites, ["retired", "gpt-example"]);
+    }
+
+    #[test]
+    fn favorites_only_failure_syncs_selection_and_rebases_retryable_favorites() {
+        // Tab B: base state, then a favorites-only edit whose save fails.
+        let previous = AssistantPreferences {
+            model: Some("old-model".into()),
+            reasoning_effort: Some("low".into()),
+            favorites: vec!["keep".into(), "drop".into()],
+            ..Default::default()
+        };
+        let local = AssistantPreferences {
+            favorites: vec!["keep".into(), "retry-me".into()],
+            ..previous.clone()
+        };
+        let pending = SaveFailure {
+            message: "write failed".into(),
+            affects_selection: false,
+            previous: previous.clone(),
+        };
+        // Tab A then saves a new model/effort and adds a favorite.
+        let saved = AssistantPreferences {
+            model: Some("gpt-example".into()),
+            reasoning_effort: Some("high".into()),
+            favorites: vec!["keep".into(), "drop".into(), "from-a".into()],
+            fast_mode: Some(true),
+        };
+
+        let (merged, rebased) = merge_synced_preferences(&saved, &local, Some(&pending)).unwrap();
+        assert_eq!(merged.model.as_deref(), Some("gpt-example"));
+        assert_eq!(merged.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(merged.fast_mode, Some(true));
+        assert_eq!(merged.favorites, ["keep", "from-a", "retry-me"]);
+        assert_eq!(rebased.as_ref(), Some(&saved));
+
+        // Sending now uses tab A's selection, not tab B's stale one.
+        let mut catalog = catalog(Some("old-model"), Some("low"));
+        catalog.preferences = merged.clone();
+        assert_eq!(
+            catalog.send_issue(Provider::Codex, pending.affects_selection),
+            None
+        );
+        assert_eq!(
+            catalog.selection(Provider::Codex).unwrap().model,
+            "gpt-example"
+        );
+
+        // Retrying writes only the rebased favorites diff onto the saved state.
+        let mut disk = saved.clone();
+        apply_preference_changes(&mut disk, rebased.as_ref().unwrap(), &merged);
+        assert_eq!(disk.model.as_deref(), Some("gpt-example"));
+        assert_eq!(disk.favorites, ["keep", "from-a", "retry-me"]);
+
+        // A pending selection change is not overwritten by another tab...
+        let selection_pending = SaveFailure {
+            message: "write failed".into(),
+            affects_selection: true,
+            previous: previous.clone(),
+        };
+        assert!(merge_synced_preferences(&saved, &local, Some(&selection_pending)).is_none());
+        // ...and with no pending failure the saved preferences apply as-is.
+        assert_eq!(
+            merge_synced_preferences(&saved, &local, None),
+            Some((saved.clone(), None))
+        );
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui::test]
+    fn provider_refresh_invalidates_conversation_loads_captured_mid_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        use crate::{Root, initialize_app};
+        use gpui::px;
+        use refract_native::{conversation::create_conversation, create_project};
+
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let chat = create_conversation(&projects, &project).unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        // Start an account-driven provider refresh, then capture a
+        // conversation load while it is still in flight. The load
+        // snapshots the refresh's starting generation, so only a bump
+        // when the refresh applies keeps its (possibly older) provider
+        // snapshot from overwriting the refreshed providers.
+        let (pane, refreshing_generation) = cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                let pane = view.selection.as_ref().unwrap().conversation.clone();
+                view.refresh_provider_models(Provider::Codex, window, cx);
+                let generation = pane.read(cx).providers_generation;
+                assert!(!pane.read(cx).providers_loaded);
+                view.load_project_conversation(chat.clone(), window, cx);
+                (pane, generation)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let pane = pane.read(app);
+            assert!(pane.providers_loaded);
+            assert!(
+                pane.providers_generation > refreshing_generation,
+                "applying the provider refresh must invalidate \
+                 conversation loads captured mid-refresh"
+            );
+        });
     }
 }
