@@ -151,7 +151,6 @@ pub(super) struct ConversationPane {
     /// index, so rendering an unchanged reply does not allocate a fresh
     /// string copy every frame. Cleared whenever a conversation is shown.
     reply_sources: RefCell<HashMap<usize, CachedReplySource>>,
-    welcome_dismissed: bool,
     draft: Option<NameDraft>,
     composer: Option<Composer>,
     providers: Vec<InstalledProvider>,
@@ -236,7 +235,6 @@ impl Default for ConversationPane {
             reply_parses: Default::default(),
             arriving_message: Default::default(),
             reply_sources: Default::default(),
-            welcome_dismissed: Default::default(),
             draft: Default::default(),
             composer: Default::default(),
             providers: Default::default(),
@@ -2752,11 +2750,8 @@ impl Render for ConversationPane {
         let measure_view = cx.weak_entity();
         // Only the empty-state wrapper reports its height: in every other
         // state the first child is the message list (or a loading label),
-        // whose bounds must not pose as the empty-state measurement. A
-        // dismissed welcome has no wrapper at all (its first child is
-        // the 1px idle status region), so it must not measure either.
-        let measure_enabled = !self.welcome_dismissed
-            && pending.is_none()
+        // whose bounds must not pose as the empty-state measurement.
+        let measure_enabled = pending.is_none()
             && self
                 .history
                 .as_ref()
@@ -2813,131 +2808,100 @@ impl Render for ConversationPane {
         let history = match &self.history {
             None if self.error.is_none() => history.px(px(20.)).child("Loading conversation…"),
             None => history,
-            Some(history_data) if history_data.messages.is_empty() && pending.is_none() => history.px(px(20.))
-                .when(!self.welcome_dismissed, |history| {
-                    let empty_state = match empty_variant {
-                        EmptyVariant::Tall => div()
-                            .debug_selector(|| "empty-state".into())
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .debug_selector(|| "empty-badge".into())
-                                    .flex_none()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(rgb(palette.sheet_rim))
-                                    .bg(rgb(palette.capsule_bg))
-                                    .px(px(10.))
-                                    .py(px(3.))
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(palette.focus))
-                                    .child("Refract Assistant"),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "empty-heading".into())
-                                    .text_size(px(15.))
-                                    .line_height(px(21.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.text))
-                                    .text_center()
-                                    .child("What are we working on?"),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "empty-description".into())
-                                    .max_w(px(360.))
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .text_color(rgb(palette.muted))
-                                    .text_center()
-                                    .child("Ask for derivations, LaTeX edits, or citation formatting without leaving your document."),
-                            )
-                            .into_any_element(),
-                        EmptyVariant::Compact => div()
-                            .debug_selector(|| "empty-state".into())
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .debug_selector(|| "empty-heading".into())
-                                    .text_size(px(13.))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.text))
-                                    .text_center()
-                                    .child("What are we working on?"),
-                            )
-                            .into_any_element(),
-                        EmptyVariant::Ultra => div()
-                            .debug_selector(|| "empty-state".into())
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .py(px(2.))
-                            .child(
-                                div()
-                                    .debug_selector(|| "empty-heading".into())
-                                    .text_size(px(12.))
-                                    .line_height(px(17.))
-                                    .text_color(rgb(palette.muted))
-                                    .opacity(0.72)
-                                    .text_center()
-                                    .child("What are we working on?"),
-                            )
-                            .into_any_element(),
-                    };
-                    history
+            Some(history_data) if history_data.messages.is_empty() && pending.is_none() => {
+                let empty_state = match empty_variant {
+                    EmptyVariant::Tall => div()
+                        .debug_selector(|| "empty-state".into())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
                         .child(
-                            // Centered in the flexible middle region above
-                            // the composer; adapts to the measured height
-                            // as the pane is resized.
                             div()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                // Keep the centered heading clear of the
-                                // absolute dismiss button in Ultra mode.
-                                .when(empty_variant == EmptyVariant::Ultra, |wrapper| {
-                                    wrapper.pr(px(36.))
-                                })
-                                .child(empty_state),
+                                .debug_selector(|| "empty-badge".into())
+                                .flex_none()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(palette.sheet_rim))
+                                .bg(rgb(palette.capsule_bg))
+                                .px(px(10.))
+                                .py(px(3.))
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.focus))
+                                .child("Refract Assistant"),
                         )
                         .child(
-                            chat_button("dismiss-welcome", palette, cx, |view, window, cx| {
-                                view.welcome_dismissed = true;
-                                if let Some(composer) = &view.composer {
-                                    composer.focus(window, cx);
-                                }
-                                cx.notify();
-                            })
-                            .aria_label("Dismiss welcome")
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .size(px(28.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(|window, cx| Tooltip::new("Dismiss welcome").build(window, cx))
-                            .child(
-                                svg()
-                                    .path("refract/close.svg")
-                                    .size(px(18.))
-                                    .text_color(rgb(palette.muted)),
-                            ),
+                            div()
+                                .debug_selector(|| "empty-heading".into())
+                                .text_size(px(15.))
+                                .line_height(px(21.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text))
+                                .text_center()
+                                .child("What are we working on?"),
                         )
-                }),
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-description".into())
+                                .max_w(px(360.))
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(rgb(palette.muted))
+                                .text_center()
+                                .child("Ask for derivations, LaTeX edits, or citation formatting without leaving your document."),
+                        )
+                        .into_any_element(),
+                    EmptyVariant::Compact => div()
+                        .debug_selector(|| "empty-state".into())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-heading".into())
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.text))
+                                .text_center()
+                                .child("What are we working on?"),
+                        )
+                        .into_any_element(),
+                    EmptyVariant::Ultra => div()
+                        .debug_selector(|| "empty-state".into())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .py(px(2.))
+                        .child(
+                            div()
+                                .debug_selector(|| "empty-heading".into())
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(rgb(palette.muted))
+                                .opacity(0.72)
+                                .text_center()
+                                .child("What are we working on?"),
+                        )
+                        .into_any_element(),
+                };
+                history.px(px(20.)).child(
+                    // Centered in the flexible middle region above
+                    // the composer; adapts to the measured height
+                    // as the pane is resized.
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(empty_state),
+                )
+            }
             Some(conversation) => {
                 let view = cx.weak_entity();
                 let pending_index = conversation.messages.len();
@@ -2945,110 +2909,120 @@ impl Render for ConversationPane {
                 // List items report visible attachment tokens into the
                 // same set the panel observes (see `with_visible`).
                 let previews_visible = previews.visible_set();
-                history.child(
-                    list(self.message_list.clone(), move |index, window, app| {
-                        // The list only calls this for items near the
-                        // viewport. Read the pane back through the app to
-                        // build each visible item from current state.
-                        let rendered = view.read_with(app, |pane, _| {
-                            let history_len = pane
-                                .history
-                                .as_ref()
-                                .map_or(0, |history| history.messages.len());
-                            let pending_count = usize::from(
-                                pane.running
+                history
+                    .child(
+                        list(self.message_list.clone(), move |index, window, app| {
+                            // The list only calls this for items near the
+                            // viewport. Read the pane back through the app to
+                            // build each visible item from current state.
+                            let rendered = view.read_with(app, |pane, _| {
+                                let history_len = pane
+                                    .history
                                     .as_ref()
-                                    .is_some_and(|turn| turn.pending.is_some()),
-                            );
-                            // Trailing assistant-status item: inside the
-                            // scrollable list so it sits right below the
-                            // latest message instead of at the pane bottom.
-                            if pane.running.is_some() && index == history_len + pending_count {
-                                // Top margin separates the status from the
-                                // preceding message block's bottom margin.
-                                // In expanded mode the pill sits in the
-                                // centered reading column with the messages.
-                                return div()
-                                    .pt(px(12.)).pb(px(24.))
-                                    .when(!pane.editor_shown.get(), |row| {
-                                        row.w_full().max_w(px(600.)).mx_auto()
+                                    .map_or(0, |history| history.messages.len());
+                                let pending_count = usize::from(
+                                    pane.running
+                                        .as_ref()
+                                        .is_some_and(|turn| turn.pending.is_some()),
+                                );
+                                // Trailing assistant-status item: inside the
+                                // scrollable list so it sits right below the
+                                // latest message instead of at the pane bottom.
+                                if pane.running.is_some() && index == history_len + pending_count {
+                                    // Top margin separates the status from the
+                                    // preceding message block's bottom margin.
+                                    // In expanded mode the pill sits in the
+                                    // centered reading column with the messages.
+                                    return div()
+                                        .pt(px(12.))
+                                        .pb(px(24.))
+                                        .when(!pane.editor_shown.get(), |row| {
+                                            row.w_full().max_w(px(600.)).mx_auto()
+                                        })
+                                        .child(pane.assistant_status(palette, Some(window), app))
+                                        .into_any_element();
+                                }
+                                let previews = AttachmentPreviews::with_visible(
+                                    &pane.thumbnails,
+                                    previews_visible.clone(),
+                                );
+                                let pending_message = (index == history_len)
+                                    .then(|| {
+                                        pane.running.as_ref().and_then(RunningTurn::pending_message)
                                     })
-                                    .child(pane.assistant_status(palette, Some(window), app))
-                                    .into_any_element();
-                            }
-                            let previews = AttachmentPreviews::with_visible(
-                                &pane.thumbnails,
-                                previews_visible.clone(),
-                            );
-                            let pending_message = (index == history_len)
-                                .then(|| {
-                                    pane.running.as_ref().and_then(RunningTurn::pending_message)
-                                })
-                                .flatten();
-                            let unsupported = Message::Unsupported;
-                            let message = if index < history_len {
-                                pane.history
-                                    .as_ref()
-                                    .and_then(|history| history.messages.get(index))
-                            } else {
-                                pending_message.as_ref()
-                            }
-                            .unwrap_or(&unsupported);
-                            let is_user = matches!(message, Message::User { .. });
-                            let element =
-                                message_content(index, message, &previews, pane, palette, &view)
-                                    .when_some(
-                                        arrival.filter(|(target, _)| *target == index),
-                                        |block, (_, progress)| {
-                                            block.opacity(progress).when(is_user, |block| {
-                                                block.relative().top(px(5. * (1. - progress)))
-                                            })
-                                        },
-                                    );
-                            let element = if has_pending && index == pending_index {
-                                element.debug_selector(|| "pending-assistant-prompt".into())
-                            } else {
-                                element
-                            };
-                            // Measure the gaps with each row. List padding is
-                            // excluded from the GPUI scrollbar range.
-                            div().w_full().pt(px(12.))
-                                .pb(px(if index + 1 == pane.message_list_item_count() { 32. } else { 4. }))
-                                .child(element).into_any_element()
-                        });
-                        rendered.unwrap_or_else(|_| div().id(index).into_any_element())
-                    })
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .px(px(20.)),
-                )
-                .child(
-                    super::desktop_scrollbar(&self.message_list, palette)
-                        .axis(gpui_component::scroll::ScrollbarAxis::Vertical),
-                )
-                // Subtle fade where scrolled content disappears at the
-                // top of the viewport; painted only, never hit-tested.
-                .child(
-                    div()
-                        .debug_selector(|| "chat-scroll-fade".into())
-                        .absolute()
-                        .top(px(0.))
-                        .left(px(0.))
-                        .right(px(0.))
-                        .h(px(24.))
-                        .bg(gpui::linear_gradient(
-                            180.,
-                            gpui::LinearColorStop {
-                                color: scroll_fade_colors(palette).0,
-                                percentage: 0.,
-                            },
-                            gpui::LinearColorStop {
-                                color: scroll_fade_colors(palette).1,
-                                percentage: 1.,
-                            },
-                        )),
-                )
+                                    .flatten();
+                                let unsupported = Message::Unsupported;
+                                let message = if index < history_len {
+                                    pane.history
+                                        .as_ref()
+                                        .and_then(|history| history.messages.get(index))
+                                } else {
+                                    pending_message.as_ref()
+                                }
+                                .unwrap_or(&unsupported);
+                                let is_user = matches!(message, Message::User { .. });
+                                let element = message_content(
+                                    index, message, &previews, pane, palette, &view,
+                                )
+                                .when_some(
+                                    arrival.filter(|(target, _)| *target == index),
+                                    |block, (_, progress)| {
+                                        block.opacity(progress).when(is_user, |block| {
+                                            block.relative().top(px(5. * (1. - progress)))
+                                        })
+                                    },
+                                );
+                                let element = if has_pending && index == pending_index {
+                                    element.debug_selector(|| "pending-assistant-prompt".into())
+                                } else {
+                                    element
+                                };
+                                // Measure the gaps with each row. List padding is
+                                // excluded from the GPUI scrollbar range.
+                                div()
+                                    .w_full()
+                                    .pt(px(12.))
+                                    .pb(px(if index + 1 == pane.message_list_item_count() {
+                                        32.
+                                    } else {
+                                        4.
+                                    }))
+                                    .child(element)
+                                    .into_any_element()
+                            });
+                            rendered.unwrap_or_else(|_| div().id(index).into_any_element())
+                        })
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .px(px(20.)),
+                    )
+                    .child(
+                        super::desktop_scrollbar(&self.message_list, palette)
+                            .axis(gpui_component::scroll::ScrollbarAxis::Vertical),
+                    )
+                    // Subtle fade where scrolled content disappears at the
+                    // top of the viewport; painted only, never hit-tested.
+                    .child(
+                        div()
+                            .debug_selector(|| "chat-scroll-fade".into())
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .h(px(24.))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::LinearColorStop {
+                                    color: scroll_fade_colors(palette).0,
+                                    percentage: 0.,
+                                },
+                                gpui::LinearColorStop {
+                                    color: scroll_fade_colors(palette).1,
+                                    percentage: 1.,
+                                },
+                            )),
+                    )
             }
         };
         // As a cached view the pane is laid out at the style size without
@@ -5341,6 +5315,8 @@ mod tests {
             cx.refresh().unwrap();
         };
 
+        assert!(cx.debug_bounds("dismiss-welcome").is_none());
+
         // Tall: badge, heading, and description, clear of the composer.
         set_chat_height(cx, 340.);
         assert!(cx.debug_bounds("empty-badge").is_some(), "tall badge");
@@ -5470,46 +5446,6 @@ mod tests {
             heading.bottom() <= composer.top(),
             "heading above composer after conversation switch"
         );
-    }
-
-    #[gpui::test]
-    fn dismissed_welcome_does_not_poison_the_empty_body_measurement(cx: &mut TestAppContext) {
-        #[cfg(windows)]
-        let _guard = crate::pdf_view::pdf_worker_test_lock();
-        let (_profile, _project, library, cx) = open_test_project(cx);
-        cx.refresh().unwrap();
-        cx.refresh().unwrap();
-
-        let pane = cx.update(|_, app| {
-            library
-                .read(app)
-                .selection
-                .as_ref()
-                .unwrap()
-                .conversation
-                .clone()
-        });
-        let measured = cx.update(|_, app| pane.read(app).body_height.get());
-        assert!(
-            measured.is_some_and(|height| height > 150.),
-            "empty state measured before dismiss: {measured:?}"
-        );
-
-        let dismiss = cx.debug_bounds("dismiss-welcome").unwrap().center();
-        cx.simulate_click(dismiss, Modifiers::none());
-        cx.refresh().unwrap();
-        cx.refresh().unwrap();
-
-        cx.update(|_, app| {
-            let pane = pane.read(app);
-            assert!(pane.welcome_dismissed);
-            assert_eq!(
-                pane.body_height.get(),
-                measured,
-                "a dismissed welcome has no wrapper to measure; its first \
-                 child is the 1px idle status region"
-            );
-        });
     }
 
     #[gpui::test]
