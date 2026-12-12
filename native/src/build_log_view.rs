@@ -70,6 +70,11 @@ struct FilteredKey {
     query: SharedString,
     issues_only: bool,
     is_dark: bool,
+    // The wrapped renderer embeds `palette.warning` in its highlights, and
+    // a theme cross-fade changes that color without flipping `is_dark`
+    // (the settled light palette shares the key of every mid-fade frame),
+    // so the exact warning color must be part of the key.
+    warning: u32,
 }
 
 type WrappedParts = (SharedString, Vec<(Range<usize>, HighlightStyle)>);
@@ -173,6 +178,7 @@ impl BuildLogCache {
             query: SharedString::from(query),
             issues_only,
             is_dark: palette.canvas == 0x0a0a0a,
+            warning: palette.warning,
         };
         if let Some((cached_key, filtered)) = &self.filtered
             && *cached_key == key
@@ -947,6 +953,33 @@ mod cache_tests {
         assert!(Rc::ptr_eq(
             &dark_filtered,
             &cache.filtered_output(3, LOG_A, "", true, dark, true)
+        ));
+    }
+
+    #[test]
+    fn filtered_output_refreshes_when_warning_color_changes_within_light() {
+        // A dark-to-light cross-fade serves interpolated warning colors
+        // from palettes that are all "not dark": the settled light palette
+        // must not inherit the mid-fade highlight color cached under the
+        // same generation/query/filter key.
+        let mut cache = BuildLogCache::default();
+        let fade = palette(0x767676, 0xf8ae00);
+        let settled_light = palette(0xfcfcfc, 0xbb4d00);
+
+        let mid_fade = cache.filtered_output(1, LOG_A, "", false, fade, true);
+        assert_eq!(
+            mid_fade.wrapped_parts(fade).1[1].1.color,
+            Some(rgb(0xf8ae00).into())
+        );
+        let settled = cache.filtered_output(1, LOG_A, "", false, settled_light, true);
+        assert!(!Rc::ptr_eq(&mid_fade, &settled));
+        assert_eq!(
+            settled.wrapped_parts(settled_light).1[1].1.color,
+            Some(rgb(0xbb4d00).into())
+        );
+        assert!(Rc::ptr_eq(
+            &settled,
+            &cache.filtered_output(1, LOG_A, "", false, settled_light, true)
         ));
     }
 }

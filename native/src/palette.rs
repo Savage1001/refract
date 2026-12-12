@@ -357,6 +357,20 @@ pub(super) fn set_theme_preference(
 ) {
     init_theme_state(cx);
     let target = resolved_theme_mode(preference, system_mode);
+    // A fade to this same target is already in flight (or has elapsed
+    // but not settled yet): keep its original clock and origin instead
+    // of restarting it. Duplicate system-appearance notifications and
+    // an explicit-to-System switch resolving to the same mode must not
+    // extend the fade, and an elapsed fade must still settle (and be
+    // reported) exactly once by the next tick. Reduced motion falls
+    // through so the switch snaps immediately below. The applied
+    // interpolated colors stay valid because `Theme::change` is not
+    // called again on this path.
+    if !cx.reduce_motion() && theme_transition(cx).is_some_and(|transition| transition.to == target)
+    {
+        cx.global_mut::<ThemeState>().preference = preference;
+        return;
+    }
     let from_palette = Palette::for_theme(cx);
     Theme::change(target, window, cx);
     let target_palette = Palette::for_mode(target);
@@ -375,6 +389,13 @@ pub(super) fn set_theme_preference(
         let state = cx.global_mut::<ThemeState>();
         state.preference = preference;
         state.transition = transition;
+        // `Theme::change` above replaced the gpui_component colors, so
+        // any previously applied interpolated palette no longer
+        // describes them. Clearing the cache forces the frame-0 write
+        // below (and the next fade's first write) instead of letting
+        // the dedup guard in `apply_interpolated_theme_colors` skip it
+        // when the origin happens to equal the stale cached palette.
+        state.applied_palette = None;
     }
     if animating {
         // Start the gpui_component colors from the palette on screen so
@@ -586,5 +607,90 @@ mod tests {
             resolved_theme_mode(ThemePreference::Light, ThemeMode::Dark),
             ThemeMode::Light
         );
+    }
+
+    /// Regression: `Theme::change` in a non-animating switch must
+    /// invalidate the cached applied palette, or the next fade's
+    /// frame-0 write is skipped when its origin equals the stale
+    /// cache and gpui_component surfaces flash the target tokens.
+    #[cfg(all(test, feature = "ui-tests"))]
+    #[gpui::test]
+    fn non_animating_switch_invalidates_the_applied_palette(cx: &mut gpui::TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        // Settle on Dark exactly (reduced motion: no fade, no cache).
+        cx.update(|app| {
+            set_theme_preference(app, None, ThemePreference::Dark, ThemeMode::Light);
+        });
+        cx.update(|app| app.set_reduce_motion(false));
+        // Start Dark -> Light: frame 0 rewrites the gpui_component
+        // colors from the Dark palette and caches it as applied.
+        cx.update(|app| {
+            set_theme_preference(app, None, ThemePreference::Light, ThemeMode::Dark);
+        });
+        cx.update(|app| {
+            assert_eq!(
+                Theme::global(app).background,
+                rgb(Palette::dark().surface).into()
+            );
+        });
+        // Toggle back at the same instant: the on-screen palette is
+        // already Dark, so no fade starts, but `Theme::change` still
+        // replaced the global colors and must drop the Dark cache.
+        cx.update(|app| {
+            set_theme_preference(app, None, ThemePreference::Dark, ThemeMode::Light);
+        });
+        // Toggle to Light again at the same instant: frame 0 must
+        // paint the gpui_component colors from Dark, not leave the
+        // Light tokens `Theme::change` just installed.
+        cx.update(|app| {
+            set_theme_preference(app, None, ThemePreference::Light, ThemeMode::Dark);
+        });
+        cx.update(|app| {
+            assert_eq!(Palette::for_theme(app), Palette::dark());
+            assert_eq!(
+                Theme::global(app).background,
+                rgb(Palette::dark().surface).into()
+            );
+        });
+    }
+
+    /// Regression: a duplicate system-appearance sync for the mode a
+    /// fade is already heading to must not restart the fade clock.
+    #[cfg(all(test, feature = "ui-tests"))]
+    #[gpui::test]
+    fn duplicate_system_sync_does_not_restart_an_in_flight_fade(cx: &mut gpui::TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        cx.update(|app| {
+            crate::initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        cx.update(|app| {
+            set_theme_preference(app, None, ThemePreference::Dark, ThemeMode::Light);
+        });
+        cx.update(|app| app.set_reduce_motion(false));
+        // Follow-system switch to Light starts a Dark -> Light fade.
+        cx.update(|app| {
+            set_theme_preference(app, None, ThemePreference::System, ThemeMode::Light);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        // A second appearance notification for the same Light mode.
+        let applied = cx.update(|app| sync_system_theme(app, None, ThemeMode::Light));
+        assert!(applied);
+        // 250ms after the fade began (150ms after the duplicate): the
+        // original 200ms fade has elapsed and settles on this tick. A
+        // restarted clock would still be animating here.
+        cx.executor().advance_clock(Duration::from_millis(150));
+        let tick = cx.update(|app| advance_theme_transition(app, true));
+        assert!(tick.settled && !tick.animating, "{tick:?}");
+        cx.update(|app| {
+            assert_eq!(theme_preference(app), ThemePreference::System);
+            assert_eq!(Palette::for_theme(app), Palette::light());
+        });
     }
 }

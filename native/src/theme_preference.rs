@@ -36,7 +36,17 @@ impl ThemePreference {
             .unwrap_or(Path::new("."));
         read_local_file(root, path, METADATA_LIMIT)
             .ok()
-            .and_then(|contents| serde_json::from_slice::<ThemePreferenceFile>(&contents).ok())
+            .and_then(|contents| {
+                // Editors on Windows may save the dotfile with a UTF-8
+                // BOM, which serde_json rejects; strip it so an otherwise
+                // valid record still loads instead of falling back.
+                let body: &[u8] = if contents.starts_with(b"\xef\xbb\xbf") {
+                    &contents[3..]
+                } else {
+                    &contents
+                };
+                serde_json::from_slice::<ThemePreferenceFile>(body).ok()
+            })
             .map_or(Self::default(), |file| file.theme)
     }
 
@@ -136,6 +146,14 @@ mod tests {
         assert_eq!(ThemePreference::load(&path), ThemePreference::System);
         fs::write(&path, br#"{"other":"dark"}"#).unwrap();
         assert_eq!(ThemePreference::load(&path), ThemePreference::System);
+    }
+
+    #[test]
+    fn loads_a_preference_saved_with_a_utf8_bom() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("theme-preference.json");
+        fs::write(&path, b"\xef\xbb\xbf{\"theme\":\"dark\"}\n").unwrap();
+        assert_eq!(ThemePreference::load(&path), ThemePreference::Dark);
     }
 
     #[test]
