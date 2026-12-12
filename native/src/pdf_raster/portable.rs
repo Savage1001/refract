@@ -1188,8 +1188,11 @@ mod tests {
         // At the live generation both `_at` and the two-argument
         // wrapper attempt the render and fail only on the bytes, not
         // on staleness.
-        let result =
-            render_retained_cancellable_at(&bogus, PageRequest::project_file(0), cache_generation());
+        let result = render_retained_cancellable_at(
+            &bogus,
+            PageRequest::project_file(0),
+            cache_generation(),
+        );
         assert_eq!(
             result.err().map(|error| error.kind()),
             Some(io::ErrorKind::InvalidData)
