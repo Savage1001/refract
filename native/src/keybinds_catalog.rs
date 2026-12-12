@@ -418,6 +418,13 @@ pub(super) fn catalog(macos: bool) -> Vec<KeybindSection> {
                     macos,
                 ),
                 entry(
+                    "chat.new",
+                    "New chat",
+                    "Start a new chat while the agent pane is visible",
+                    &[&[Control, Shift, Text("O")]],
+                    macos,
+                ),
+                entry(
                     "chat.new_line",
                     "New line in chat composer",
                     "Insert a line break without sending the prompt",
@@ -655,6 +662,7 @@ mod tests {
                     .flat_map(|section| section.entries.iter().map(|entry| entry.id))
                     .collect::<Vec<_>>()
             };
+            assert!(ids_for("ctrl+shift+o").contains(&"chat.new"));
             // Long typed names combine with the rest of the chord.
             assert!(
                 ids_for("command+shift+a").contains(&"project.search"),

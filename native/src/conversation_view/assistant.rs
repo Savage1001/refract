@@ -1254,6 +1254,116 @@ mod tests {
     }
 
     #[gpui::test]
+    fn new_chat_shortcut_and_sidebar_respect_the_running_turn(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        std::fs::write(
+            projects.join(&project.id).join(".refract-chat.json"),
+            include_bytes!("../../../test/fixtures/parity-conversation.json"),
+        )
+        .unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let toggle = cx.debug_bounds("pane-agent").unwrap().center();
+        cx.simulate_click(toggle, gpui::Modifiers::none());
+        cx.simulate_keystrokes("ctrl-shift-o");
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert_eq!(
+                selection.conversation.read(app).active,
+                ConversationId::default()
+            );
+        });
+        cx.simulate_click(toggle, gpui::Modifiers::none());
+        cx.refresh().unwrap();
+        let pane = cx.update(|window, app| {
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone();
+            pane.update(app, |pane, cx| {
+                pane.composer.as_ref().unwrap().focus(window, cx)
+            });
+            pane
+        });
+        cx.simulate_keystrokes("ctrl-shift-o");
+        cx.run_until_parked();
+        let active = cx.update(|_, app| pane.read(app).active.clone());
+        assert_ne!(active, ConversationId::default());
+        cx.refresh().unwrap();
+        let chats = cx.debug_bounds("chats-tab").unwrap().center();
+        cx.simulate_click(chats, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            app.set_reduce_motion(true);
+            library.update(app, |view, _| {
+                view.entry_write_task = Some(gpui::Task::ready(()))
+            });
+            pane.update(app, |pane, cx| {
+                pane.running = Some(RunningTurn {
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    progress: "Preparing",
+                    stop_focus: cx.focus_handle(),
+                    permission: None,
+                    pending: None,
+                    started_at: cx.background_executor().now(),
+                });
+                pane.composer.as_ref().unwrap().focus(window, cx);
+                cx.notify();
+            });
+        });
+        for target in [None, Some("new-chat"), Some("open-chat/default")] {
+            cx.refresh().unwrap();
+            if let Some(target) = target {
+                let button = cx.debug_bounds(target).unwrap().center();
+                cx.simulate_click(button, gpui::Modifiers::none());
+            } else {
+                cx.simulate_keystrokes("ctrl-shift-o");
+            }
+            cx.run_until_parked();
+            cx.refresh().unwrap();
+            cx.update(|_, app| {
+                assert_eq!(pane.read(app).active, active);
+                assert!(pane.read(app).pending_changes.is_empty());
+                assert_eq!(library.read(app).toasts.len(), 1);
+            });
+            let close = cx
+                .debug_bounds("dismiss-toast/Wait for the agent to finish before switching chats.")
+                .unwrap()
+                .center();
+            if target == Some("new-chat") {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_secs(7));
+            } else {
+                cx.simulate_click(close, gpui::Modifiers::none());
+            }
+            cx.run_until_parked();
+            cx.update(|_, app| assert!(library.read(app).toasts.is_empty()));
+        }
+    }
+
+    #[gpui::test]
     fn keyboard_stop_recovers_the_draft_and_keeps_stop_visible_during_antigravity_permission(
         cx: &mut TestAppContext,
     ) {

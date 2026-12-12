@@ -2538,15 +2538,18 @@ impl Render for Library {
         let root = Self::find_shortcuts(cx)
             .id("library")
             .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(|library, event: &gpui::KeyDownEvent, _, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if !library.keyboard_focus
-                    && !(modifiers.control || modifiers.alt || modifiers.platform)
-                {
-                    library.keyboard_focus = true;
-                    cx.notify();
-                }
-            }))
+            .capture_key_down(
+                cx.listener(|library, event: &gpui::KeyDownEvent, window, cx| {
+                    library.capture_new_chat(event, window, cx);
+                    let modifiers = event.keystroke.modifiers;
+                    if !library.keyboard_focus
+                        && !(modifiers.control || modifiers.alt || modifiers.platform)
+                    {
+                        library.keyboard_focus = true;
+                        cx.notify();
+                    }
+                }),
+            )
             .capture_any_mouse_up(
                 cx.listener(|library, event: &gpui::MouseUpEvent, window, cx| {
                     if event.button == gpui::MouseButton::Left {
