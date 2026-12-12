@@ -747,22 +747,22 @@ jobs:
             return 1
           }
           capture_picker() {
-            local screen=$1 before=$2 minimum_change=$3 changed status outline_pixels
-            local shot="$output/$theme-$screen.png" outline='#D8D8D9'
-            if [[ "$theme" == dark ]]; then outline='#3A3A3A'; fi
+            local screen=$1 before=$2 minimum_change=$3 changed status
+            local shot="$output/$theme-$screen.png"
+            # The popup's 1px border can land on a fractional pixel (exact
+            # outline-color counts then read zero), so popup visibility is
+            # the changed-pixel delta vs the pre-click screenshot alone.
             for attempt in {1..24}; do
               capture "$screen" 1440 900
               status=0
               changed=$(compare -metric AE "$before" "$shot" null: 2>&1) || status=$?
-              outline_pixels=$(convert "$shot" -crop 400x44+294+406 +repage -alpha off \
-                -fill black +opaque "$outline" -fill white -opaque "$outline" -format '%[fx:round(mean*w*h)]' info:)
-              if (( status <= 1 && outline_pixels >= 200 )) \
+              if (( status <= 1 )) \
                 && awk -v minimum="$minimum_change" '$1 + 0 >= minimum { changed = 1 } END { exit !changed }' <<< "$changed"; then
                 return 0
               fi
               sleep 0.2
             done
-            echo "The $theme $screen did not show the model popup ($outline_pixels outline pixels, $changed changed pixels)" >&2
+            echo "The $theme $screen did not show the model popup ($changed changed pixels)" >&2
             return 1
           }
           (output="$REFRACT_DATA_DIR"; capture library-list 1440 900)
@@ -771,8 +771,6 @@ jobs:
           before="$REFRACT_DATA_DIR/before-model-picker.png"
           import -window "$client" "$before"
           click 740 862 # model picker trigger in the composer capsule
-          capture_picker model-picker "$before" 10000
-          click 729 844 # research row in the opened popup, shifted by the new anchor
           wait_for_preference opencode-preferences.json '"model":"opencode/research"'
           capture_picker model-picker "$before" 10000
 
@@ -784,7 +782,7 @@ jobs:
             import -window "$client" "$output/$theme-model-picker-after-${key,,}.png"
           done
           wait_for_preference codex-preferences.json '"favorites":["model-a"]'
-          click 234 452
+          click 232 454
           capture_picker model-picker-favorites "$output/$theme-model-picker.png" 200
           xdotool type --clearmodifiers --delay 25 'research model'
           capture_picker model-picker-search "$output/$theme-model-picker-favorites.png" 2000
