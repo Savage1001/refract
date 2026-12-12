@@ -51,6 +51,12 @@ pub(super) struct Palette {
     pub(super) theme_thumb: u32,
     /// Sliding thumb border in the theme segmented control.
     pub(super) theme_thumb_border: u32,
+    /// Elevated floating-sheet surface (agent pane in both modes).
+    pub(super) sheet_bg: u32,
+    /// Crisp 1px rim for the sheet, grab pill, bubbles, and composer capsule.
+    pub(super) sheet_rim: u32,
+    /// Floating composer capsule / thinking pill surface.
+    pub(super) capsule_bg: u32,
 }
 
 pub(super) fn project_tile_height(grid: bool) -> gpui::Pixels {
@@ -108,6 +114,9 @@ impl Palette {
             warning_surface: 0x312108,
             success: 0x86dda7,
             success_surface: 0x163222,
+            sheet_bg: 0x0f0f11,
+            sheet_rim: 0x232326,
+            capsule_bg: 0x161618,
             card: 0x0a0a0a,
             theme_track: 0x050505,
             theme_thumb: 0x1e1e1e,
@@ -140,6 +149,9 @@ impl Palette {
             warning_surface: 0xfcf4e8,
             success: 0x17683c,
             success_surface: 0xe4f4ea,
+            sheet_bg: 0xffffff,
+            sheet_rim: 0xe4e4e7,
+            capsule_bg: 0xffffff,
             card: 0xfafafa,
             theme_track: 0xededf0,
             theme_thumb: 0xffffff,
@@ -221,6 +233,9 @@ impl Palette {
             theme_track: mix(from.theme_track, to.theme_track, t),
             theme_thumb: mix(from.theme_thumb, to.theme_thumb, t),
             theme_thumb_border: mix(from.theme_thumb_border, to.theme_thumb_border, t),
+            sheet_bg: mix(from.sheet_bg, to.sheet_bg, t),
+            sheet_rim: mix(from.sheet_rim, to.sheet_rim, t),
+            capsule_bg: mix(from.capsule_bg, to.capsule_bg, t),
         }
     }
 }

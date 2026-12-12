@@ -2,7 +2,7 @@ use super::{
     ConversationPane, Library, Palette, WriteLane, chat_button_base,
     models::{CHECKING_MODELS, ModelSelection},
 };
-use gpui::{Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
+use gpui::{App, Context, FocusHandle, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg};
 use gpui_component::{Sizable, button::Button, tooltip::Tooltip};
 use refract_native::{
     Project, ProjectEntry,
@@ -875,24 +875,13 @@ impl ConversationPane {
             .child(self.model_picker_button(palette, cx));
         if let Some(running) = &self.running {
             let stopping = running.cancel.load(Ordering::Acquire);
-            // Match T3 Code's default destructive color in each theme.
-            let stop_red = match gpui_component::Theme::global(cx).mode {
-                gpui_component::ThemeMode::Dark => 0xfb414a,
-                gpui_component::ThemeMode::Light => 0xfb2c36,
-            };
             actions.child(
                 chat_button_base("stop-chat", palette, cx, |pane, _, cx| pane.cancel_turn(cx))
                     .aria_label(if stopping { "Stopping…" } else { "Stop" })
                     .track_focus(&running.stop_focus)
-                    .bg(gpui::rgba((stop_red << 8) | 0xe6))
-                    .hover(move |style| {
-                        if stopping {
-                            style.bg(gpui::rgba((stop_red << 8) | 0xe6))
-                        } else {
-                            style.bg(rgb(stop_red))
-                        }
-                    })
-                    .size(px(30.))
+                    .bg(rgb(palette.error))
+                    .size(px(28.))
+                    .rounded(px(8.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -931,12 +920,13 @@ impl ConversationPane {
                 .bg(rgb(if enabled {
                     palette.accent
                 } else {
-                    palette.input_border
+                    palette.selection
                 }))
                 .when(enabled, |button| {
                     button.hover(move |style| style.bg(rgb(palette.accent_hover)))
                 })
-                .size(px(30.))
+                .size(px(28.))
+                .rounded(px(8.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -984,6 +974,8 @@ impl ConversationPane {
                 .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(palette.border))
+                .mx(px(16.))
+                .mb(px(8.))
                 .p_1()
                 .child(
                     div()
@@ -1041,8 +1033,38 @@ impl ConversationPane {
         )
     }
 
-    pub(super) fn assistant_status(&self, palette: Palette) -> impl IntoElement {
+    pub(super) fn assistant_status(
+        &self,
+        palette: Palette,
+        window: Option<&Window>,
+        cx: &App,
+    ) -> impl IntoElement {
         let progress = self.running.as_ref().map(RunningTurn::status);
+        // Compact rim-lit pill with three pulsing dots; the dots and the
+        // label breathe on a shared phase while the turn runs. Reduced
+        // motion (and headless test frames) keep the dots static.
+        let reduce_motion = cx.reduce_motion();
+        let phase = cx.background_executor().now();
+        let dots: Vec<f32> = if reduce_motion {
+            vec![0.75; 3]
+        } else {
+            if let Some(window) = window
+                && window.is_visible()
+            {
+                window.request_animation_frame();
+            }
+            (0..3)
+                .map(|index| {
+                    let t = phase.elapsed().as_secs_f32() * 1.6 + index as f32 * 0.45;
+                    0.35 + 0.65 * (0.5 + 0.5 * t.sin())
+                })
+                .collect()
+        };
+        let label_opacity = if reduce_motion {
+            1.
+        } else {
+            0.8 + 0.2 * (phase.elapsed().as_secs_f32() * 1.6).sin()
+        };
         div()
             .id("assistant-status")
             .role(gpui::Role::Status)
@@ -1055,14 +1077,31 @@ impl ConversationPane {
             .when_some(progress, |status, text| {
                 status
                     .debug_selector(|| "inline-assistant-status".into())
-                    .w_full()
-                    .border_l_2()
-                    .border_color(rgb(palette.accent))
-                    .pl_2()
-                    .py_1()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.muted))
-                    .child(text)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(palette.sheet_rim))
+                    .bg(rgb(palette.capsule_bg))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .children(dots.iter().map(|opacity| {
+                        div()
+                            .flex_none()
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(rgb(palette.focus))
+                            .opacity(*opacity)
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.muted))
+                            .opacity(label_opacity)
+                            .child(text),
+                    )
             })
             .when(progress.is_none(), |status| {
                 status.absolute().left_0().bottom_0().size(px(1.))

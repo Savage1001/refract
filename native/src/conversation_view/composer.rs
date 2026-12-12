@@ -3,9 +3,9 @@ use super::{
     chat_button,
 };
 use gpui::{
-    App, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable, ImageFormat,
-    KeyBinding, PathPromptOptions, SharedString, Subscription, Task, TestSupportExt as _, Window,
-    div, prelude::*, px, rgb, svg,
+    App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
+    ImageFormat, KeyBinding, PathPromptOptions, SharedString, Subscription, Task,
+    TestSupportExt as _, Window, div, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Sizable, Size,
@@ -49,7 +49,7 @@ impl Composer {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 6)
-                .placeholder("Ask anything")
+                .placeholder("Ask anything…")
                 .default_value(draft.text)
         });
         let events = cx.subscribe(&input, |pane, input, event: &InputEvent, cx| {
@@ -366,167 +366,213 @@ impl ConversationPane {
             .as_ref()
             .and_then(RunningTurn::pending_permission)
             .is_some();
-        let input_focused = composer.input.read(cx).focus_handle(cx).is_focused(window);
         let focus_within =
             composer.focus_scope.contains_focused(window, cx) || self.model_menu.is_some();
-        let border = if focus_within && !input_focused {
+        let border = if focus_within {
             palette.accent
         } else {
-            palette.form_border
+            palette.sheet_rim
         };
+        let editor_shown = self.editor_shown.get();
         let tooltip = if remaining {
             "Upload files & photos"
         } else {
             "Maximum of 10 attachments"
         };
-        let draft_fields = div()
-            .id("chat-draft-fields")
-            .flex()
-            .flex_col()
-            .when(permission_pending, |fields| {
-                fields.max_h(px(36.)).overflow_y_scroll()
-            })
-            .when(!composer.attachments.is_empty(), |form| {
-                form.child(
-                    div().flex_none().flex().flex_wrap().gap_2().children(composer.attachments.iter().map(
-                        |item| {
-                            let token = item.token.clone();
-                            let tooltip = format!("Remove {}", item.name);
-                            div()
-                                .id(SharedString::from(item.token.clone()))
-                                .relative()
-                                .flex_none()
-                                .child(previews.render(item, palette, &cx.weak_entity()))
-                                .child(
-                                    chat_button("remove-attachment", palette, cx, move |pane, window, cx| {
-                                        if let Some(owner) = pane.owner.clone() {
-                                            let token = token.clone();
-                                            window.defer(cx, move |window, app| {
-                                                let _ = owner.update(app, |library, cx| {
-                                                    library.remove_draft_attachment(&token, window, cx)
-                                                });
-                                            });
-                                        }
-                                    })
-                                    .track_focus(&composer.attachment_focus[&item.token])
-                                    .aria_label(tooltip.clone())
-                                    .absolute()
-                                    .top(px(-5.))
-                                    .right(px(-5.))
-                                    .size(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                                    .child(svg().path("refract/close.svg").size(px(14.)).text_color(rgb(palette.muted))),
-                                )
-                        },
-                    )),
-                )
-            })
-            .child(
-                div()
-                    .id("chat-input")
-                    .flex_none()
-                    .debug_selector(|| "chat-input".into())
-                    .key_context("RefractChat")
-                    .capture_action({
-                        let input = composer.input.clone();
-                        cx.listener(move |pane, action: &Enter, window, cx| {
-                            if input.update(cx, |input, cx| {
-                                input.marked_text_range(window, cx).is_some()
-                            }) {
-                                cx.stop_propagation();
-                                return;
-                            }
-                            if !action.secondary {
-                                cx.stop_propagation();
-                                if let Some(owner) = pane.owner.clone() {
-                                    window.defer(cx, move |window, app| {
-                                        let _ = owner.update(app, |library, cx| {
-                                            library.send_assistant_turn(window, cx)
-                                        });
-                                    });
-                                }
-                            }
-                        })
-                    })
-                    .capture_action(cx.listener(|pane, _: &Paste, window, cx| {
-                        if let Some(item) = cx.read_from_clipboard()
-                            && let Some(ClipboardEntry::Image(image)) = item.entries().iter().find(
-                                |entry| matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::Png)
-                            )
-                        {
-                            cx.stop_propagation();
-                            if let Some(owner) = pane.owner.clone() {
-                                let bytes = image.bytes.clone();
-                                window.defer(cx, move |window, app| {
-                                    let _ = owner.update(app, |library, cx| {
-                                        library.attach_to_conversation(Some(bytes), window, cx)
-                                    });
-                                });
-                            }
-                        }
-                    }))
-                    .child(
-                        Textarea::new(&composer.input)
-                            .aria_label("Ask anything")
-                            .appearance(false)
-                            .bordered(false)
-                            .with_size(Size::XSmall)
-                            .min_h(px(36.))
-                            .max_h(px(if permission_pending { 36. } else { 120. }))
-                            // The input's line box already leaves space above the first line.
-                            .pb(px(8.))
-                            .text_size(px(13.))
-                            .line_height(gpui::relative(1.5)),
-                    ),
-            );
-        div()
-            .id("chat-composer")
-            .test_support()
-            .track_focus(&composer.focus_scope)
-            .flex()
-            .flex_col()
-            .flex_none()
-            .p_2()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(palette.surface))
-            .child(draft_fields)
-            .child(
-                div()
-                    .flex()
-                    .min_h(px(36.))
-                    .items_center()
-                    .child(
-                        chat_button("attach", palette, cx, move |pane, window, cx| {
-                            if !disabled && let Some(owner) = pane.owner.clone() {
-                                window.defer(cx, move |window, app| {
-                                    let _ = owner.update(app, |library, cx| {
-                                        library.attach_to_conversation(None, window, cx)
-                                    });
-                                });
-                            }
-                        })
-                        .track_focus(&composer.attach_focus)
-                        .size(px(28.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tab_stop(!disabled)
-                        .when(disabled, |button| button.cursor_default().opacity(0.5))
-                        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        // Pending attachments stack inside the top of the capsule. While
+        // a permission card is up they stay capped (and scrollable) so
+        // the stop control always remains visible in short panes.
+        let attachments_block = (!composer.attachments.is_empty()).then(|| {
+            div()
+                .id("chat-draft-fields")
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .px(px(12.))
+                .pt(px(10.))
+                .when(permission_pending, |block| {
+                    block.max_h(px(36.)).overflow_y_scroll()
+                })
+                .children(composer.attachments.iter().map(|item| {
+                    let token = item.token.clone();
+                    let tooltip = format!("Remove {}", item.name);
+                    div()
+                        .id(SharedString::from(item.token.clone()))
+                        .relative()
+                        .flex_none()
+                        .child(previews.render(item, palette, &cx.weak_entity()))
                         .child(
-                            svg()
-                                .path("refract/attach.svg")
-                                .size(px(18.))
-                                .text_color(rgb(palette.muted)),
-                        ),
+                            chat_button(
+                                "remove-attachment",
+                                palette,
+                                cx,
+                                move |pane, window, cx| {
+                                    if let Some(owner) = pane.owner.clone() {
+                                        let token = token.clone();
+                                        window.defer(cx, move |window, app| {
+                                            let _ = owner.update(app, |library, cx| {
+                                                library.remove_draft_attachment(&token, window, cx)
+                                            });
+                                        });
+                                    }
+                                },
+                            )
+                            .track_focus(&composer.attachment_focus[&item.token])
+                            .aria_label(tooltip.clone())
+                            .absolute()
+                            .top(px(-5.))
+                            .right(px(-5.))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .child(
+                                svg()
+                                    .path("refract/close.svg")
+                                    .size(px(14.))
+                                    .text_color(rgb(palette.muted)),
+                            ),
+                        )
+                }))
+        });
+        let input_field = div()
+            .id("chat-input")
+            .flex_1()
+            .min_w(px(0.))
+            .debug_selector(|| "chat-input".into())
+            .key_context("RefractChat")
+            .capture_action({
+                let input = composer.input.clone();
+                cx.listener(move |pane, action: &Enter, window, cx| {
+                    if input.update(cx, |input, cx| {
+                        input.marked_text_range(window, cx).is_some()
+                    }) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !action.secondary {
+                        cx.stop_propagation();
+                        if let Some(owner) = pane.owner.clone() {
+                            window.defer(cx, move |window, app| {
+                                let _ = owner.update(app, |library, cx| {
+                                    library.send_assistant_turn(window, cx)
+                                });
+                            });
+                        }
+                    }
+                })
+            })
+            .capture_action(cx.listener(|pane, _: &Paste, window, cx| {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(ClipboardEntry::Image(image)) = item.entries().iter().find(
+                        |entry| matches!(entry, ClipboardEntry::Image(image) if image.format == ImageFormat::Png)
                     )
-                    .child(div().flex_1())
-                    .child(self.assistant_controls(can_send, palette, cx, idle_busy)),
+                {
+                    cx.stop_propagation();
+                    if let Some(owner) = pane.owner.clone() {
+                        let bytes = image.bytes.clone();
+                        window.defer(cx, move |window, app| {
+                            let _ = owner.update(app, |library, cx| {
+                                library.attach_to_conversation(Some(bytes), window, cx)
+                            });
+                        });
+                    }
+                }
+            }))
+            .child(
+                Textarea::new(&composer.input)
+                    .aria_label("Ask anything")
+                    .appearance(false)
+                    .bordered(false)
+                    .with_size(Size::XSmall)
+                    .min_h(px(36.))
+                    .max_h(px(if permission_pending { 36. } else { 120. }))
+                    // The input's line box already leaves space above the first line.
+                    .pb(px(8.))
+                    .text_size(px(13.))
+                    .line_height(gpui::relative(1.5)),
+            );
+        // Floating rim-lit capsule docked as a flex-none footer: the
+        // message list and empty state always end cleanly above it. The
+        // capsule is a single row first (paperclip, auto-growing text,
+        // model picker + send/stop), centered to the 600px reading
+        // column in expanded mode and full-width in split mode.
+        div()
+            .flex_none()
+            .px(px(16.))
+            .pt(px(6.))
+            .pb(px(12.))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("chat-composer")
+                    .debug_selector(|| "chat-composer".into())
+                    .test_support()
+                    .track_focus(&composer.focus_scope)
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w_full()
+                    .when(!editor_shown, |capsule| capsule.max_w(px(600.)))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .bg(rgb(palette.capsule_bg))
+                    .shadow(vec![BoxShadow {
+                        inset: false,
+                        color: rgba(palette.shadow).into(),
+                        offset: point(px(0.), px(4.)),
+                        blur_radius: px(16.),
+                        spread_radius: px(0.),
+                    }])
+                    .children(attachments_block)
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .child(
+                                chat_button("attach", palette, cx, move |pane, window, cx| {
+                                    if !disabled && let Some(owner) = pane.owner.clone() {
+                                        window.defer(cx, move |window, app| {
+                                            let _ = owner.update(app, |library, cx| {
+                                                library.attach_to_conversation(None, window, cx)
+                                            });
+                                        });
+                                    }
+                                })
+                                .track_focus(&composer.attach_focus)
+                                .size(px(28.))
+                                .flex_none()
+                                .rounded_full()
+                                .mb(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tab_stop(!disabled)
+                                .when(disabled, |button| button.cursor_default().opacity(0.5))
+                                .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                                .child(
+                                    svg()
+                                        .path("refract/attach.svg")
+                                        .size(px(18.))
+                                        .text_color(rgb(palette.muted)),
+                                ),
+                            )
+                            .child(input_field)
+                            .child(
+                                div().flex_none().mb(px(4.)).child(
+                                    self.assistant_controls(can_send, palette, cx, idle_busy),
+                                ),
+                            ),
+                    ),
             )
     }
 }

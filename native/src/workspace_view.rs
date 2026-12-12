@@ -89,11 +89,9 @@ impl Library {
                 0.
             },
             agent: agent_height,
-            agent_top: if visible.agent && !visible.editor {
-                margin
-            } else {
-                0.
-            },
+            // Expanded mode fills the column flush (no card inset), so
+            // the agent pane never starts below a top offset.
+            agent_top: 0.,
         };
         let pane_slide = selection.workspace_motion.pane_frame(
             visible,
@@ -160,14 +158,23 @@ impl Library {
                             let props = conversation.read(cx);
                             let entry_busy = self.entry_write_task.is_some();
                             let idle_busy = self.busy(WriteLane::PROJECT_IDLE);
+                            let active_file_name = selection
+                                .file
+                                .as_ref()
+                                .map(|file| file.name())
+                                .filter(|name| !name.is_empty())
+                                .map(gpui::SharedString::from);
+                            let previous_file_name = props.active_file_name.borrow().clone();
                             let changed = props.editor_shown.get() != visible.editor
                                 || props.animated.get() != pane_slide.is_some()
                                 || props.messages_opacity.get()
                                     != opacity.for_surface(Surface::ChatMessages)
                                 || props.entry_write_busy.get() != entry_busy
-                                || props.idle_busy.get() != idle_busy;
+                                || props.idle_busy.get() != idle_busy
+                                || previous_file_name != active_file_name;
                             props.editor_shown.set(visible.editor);
                             props.animated.set(pane_slide.is_some());
+                            *props.active_file_name.borrow_mut() = active_file_name;
                             props
                                 .messages_opacity
                                 .set(opacity.for_surface(Surface::ChatMessages));
@@ -188,9 +195,12 @@ impl Library {
                                     .w_full()
                                     .h(px((agent_height - margin).max(0.)))
                             } else {
+                                // Expanded mode fills the left column
+                                // seamlessly: the full content height, no
+                                // floating-card inset.
                                 StyleRefinement::default()
                                     .w_full()
-                                    .h(px((content_height - 2. * margin).max(0.)))
+                                    .h(px(content_height.max(0.)))
                             };
                             if pane_slide.is_some() {
                                 pane.child(
