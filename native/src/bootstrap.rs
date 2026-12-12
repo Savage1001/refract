@@ -7,6 +7,7 @@ pub(crate) fn projects_dir() -> Option<PathBuf> {
 pub(crate) fn initialize_app(cx: &mut App) {
     gpui_component::init(cx);
     source_theme::init(cx);
+    palette::init_theme_state(cx);
     conversation_view::init(cx);
     commands_view::init(cx);
     editor_find_view::init(cx);

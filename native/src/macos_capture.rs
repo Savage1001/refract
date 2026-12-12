@@ -142,9 +142,13 @@ fn capture_settings_fixtures(
         cx.update_window(handle, |_, window, app| {
             Theme::change(theme, Some(window), app);
             home.update(app, |view, cx| {
-                view.open_settings_fixture(fixture, window, cx)
+                view.open_settings_fixture(fixture, window, cx);
+                // Updates sits below the fold at this size now that
+                // Appearance is above it; focusing Check scrolls it in.
+                view.focus_settings_check(window, cx);
             });
         })?;
+        cx.run_until_parked();
         capture(
             cx,
             handle,

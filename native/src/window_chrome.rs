@@ -1,7 +1,7 @@
+use crate::Palette;
 use gpui::{
     App, Bounds, ContentMask, Hsla, IntoElement, MouseButton, Pixels, TitlebarOptions, Window,
-    WindowAppearance, WindowControlArea, canvas, div, fill, point, prelude::*, px, rgb, size,
-    transparent_black,
+    WindowControlArea, canvas, div, fill, point, prelude::*, px, rgb, size, transparent_black,
 };
 use gpui_component::tooltip::Tooltip;
 #[cfg(not(test))]
@@ -113,16 +113,17 @@ pub(super) fn controls_width(window: &Window) -> Pixels {
     }
 }
 
-pub(super) fn overlay(window: &Window, library: bool) -> Option<impl IntoElement> {
+pub(super) fn overlay(window: &Window, cx: &App, library: bool) -> Option<impl IntoElement> {
     if window.is_fullscreen() {
         return None;
     }
-    let dark = matches!(
-        window.appearance(),
-        WindowAppearance::Dark | WindowAppearance::VibrantDark
-    );
-    let symbol = rgb(if dark { 0xf1f3f7 } else { 0x27272a }).into();
-    let highlight = rgb(if dark { 0xffffff } else { 0x000000 }).into();
+    // Follow the resolved app theme, not the OS appearance, so the caption
+    // symbols stay legible when the user overrides the system appearance.
+    // The palette text color interpolates during a theme cross-fade, so
+    // the symbols fade with the rest of the chrome instead of snapping.
+    let palette = Palette::for_theme(cx);
+    let symbol = rgb(palette.text).into();
+    let highlight = rgb(palette.text).into();
     let toggle = if window.is_maximized() {
         CaptionButton::Restore
     } else {

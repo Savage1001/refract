@@ -864,6 +864,10 @@ mod cache_tests {
             warning_surface: 0,
             success: 0,
             success_surface: 0,
+            card: 0,
+            theme_track: 0,
+            theme_thumb: 0,
+            theme_thumb_border: 0,
         }
     }
 
