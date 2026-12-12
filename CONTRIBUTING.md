@@ -6,7 +6,7 @@ Report security vulnerabilities privately as described in [SECURITY.md](SECURITY
 
 ## Development
 
-Use stable Rust and follow the [native build and test instructions](native/README.md). Run the checks relevant to your change and describe any checks you could not run. Follow the task ID allocation rules in [TODO.md](TODO.md) when editing the roadmap.
+Use stable Rust and follow the [native build instructions](native/README.md). The [code map](native/README.md#code-map) lists the owners of shared state and the [verification guide](native/README.md#verification) covers windowless tests. Run the checks relevant to your change and describe any checks you could not run. Follow the task ID allocation rules in [TODO.md](TODO.md) when editing the roadmap.
 
 ## Continuous integration
 
