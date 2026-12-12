@@ -16,7 +16,11 @@ use refract_native::conversation::{
     Attachment, ConversationDraft, MAX_ATTACHMENTS, attach_conversation_files,
     attach_conversation_image, save_conversation_draft,
 };
-use std::{collections::HashMap, time::Duration};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 pub(super) struct Composer {
     pub(super) input: Entity<TextareaState>,
@@ -27,6 +31,12 @@ pub(super) struct Composer {
     pub(super) dirty: bool,
     save_timer: Option<Task<()>>,
     _subscriptions: [Subscription; 5],
+    /// Focus-border ease: `focus_mix` runs 0 (resting rim) → 1 (accent)
+    /// over `workspace_motion::LAYOUT_DURATION` on focus in/out.
+    focus_active: Cell<bool>,
+    focus_mix: Cell<f32>,
+    focus_from: Cell<f32>,
+    focus_start: Cell<Option<Instant>>,
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -72,6 +82,10 @@ impl Composer {
             focus_scope: focus_scope.clone(),
             dirty: false,
             save_timer: None,
+            focus_active: Cell::new(false),
+            focus_mix: Cell::new(0.),
+            focus_from: Cell::new(0.),
+            focus_start: Cell::new(None),
             _subscriptions: [
                 events,
                 cx.on_focus(&input_focus, window, |_, _, cx| cx.notify()),
@@ -368,12 +382,52 @@ impl ConversationPane {
             .is_some();
         let focus_within =
             composer.focus_scope.contains_focused(window, cx) || self.model_menu.is_some();
-        let border = if focus_within {
-            palette.accent
+        let editor_shown = self.editor_shown.get();
+        // Ease the capsule border between its resting rim and the accent
+        // on focus in/out (200ms layout ease, executor clock). The resting
+        // rim is the stronger input border in Light mode, where
+        // `sheet_rim` on white capsule/sheet surfaces nearly vanishes.
+        let resting_border = if (palette.sheet_bg >> 16) & 0xff > 0x80 {
+            palette.input_border
         } else {
             palette.sheet_rim
         };
-        let editor_shown = self.editor_shown.get();
+        let border = {
+            let mut mix = composer.focus_mix.get();
+            if composer.focus_active.get() != focus_within {
+                composer.focus_active.set(focus_within);
+                composer.focus_from.set(mix);
+                composer.focus_start.set(if cx.reduce_motion() {
+                    None
+                } else {
+                    Some(cx.background_executor().now())
+                });
+                if cx.reduce_motion() {
+                    mix = if focus_within { 1. } else { 0. };
+                    composer.focus_mix.set(mix);
+                }
+            }
+            if let Some(start) = composer.focus_start.get() {
+                let target = if focus_within { 1. } else { 0. };
+                if cx.reduce_motion() {
+                    composer.focus_start.set(None);
+                    mix = target;
+                } else if let Some(progress) =
+                    crate::workspace_motion::layout_progress(start, cx.background_executor().now())
+                {
+                    if window.is_visible() {
+                        window.request_animation_frame();
+                    }
+                    let from = composer.focus_from.get();
+                    mix = from + (target - from) * progress;
+                } else {
+                    composer.focus_start.set(None);
+                    mix = target;
+                }
+                composer.focus_mix.set(mix);
+            }
+            crate::palette::mix_color(resting_border, palette.accent, mix)
+        };
         let tooltip = if remaining {
             "Upload files & photos"
         } else {
@@ -439,6 +493,58 @@ impl ConversationPane {
                         )
                 }))
         });
+        // Two-row capsule degradation: once the draft wraps to a second
+        // visual line, or the pane itself is narrow, the single-row
+        // layout would crush the textarea between the paperclip and a
+        // long model label. Stack the input on top and keep the actions
+        // on their own row inside the same capsule.
+        let two_row = {
+            let input_state = composer.input.read(cx);
+            let explicit_lines = input_state.value().matches('\n').count() + 1;
+            // Soft-wrapped second line: the laid-out element height
+            // (what `content_height_f64` reports) past both a line and
+            // a half and the 36px single-line minimum, so one padded
+            // line never reads as wrapped.
+            let wrapped = match input_state.line_height() {
+                Some(line_height) if f32::from(line_height) > 0. => {
+                    let height = input_state.content_height_f64();
+                    height > f64::from(f32::from(line_height)) * 1.5 && height > 40.
+                }
+                _ => false,
+            };
+            let visual_lines = if wrapped {
+                explicit_lines.max(2)
+            } else {
+                explicit_lines
+            };
+            let viewport_width = f32::from(window.viewport_size().width);
+            let pane_width = self
+                .owner
+                .as_ref()
+                .and_then(|owner| {
+                    owner
+                        .read_with(cx, |library, _| {
+                            let sidebar = library.workspace_layout.sidebar_width(viewport_width);
+                            match library.selection.as_ref() {
+                                Some(selection)
+                                    if editor_shown
+                                        && library
+                                            .displayed_panes(selection, viewport_width)
+                                            .preview =>
+                                {
+                                    library.workspace_layout.editor_width(viewport_width)
+                                }
+                                _ => (viewport_width - sidebar).max(0.),
+                            }
+                        })
+                        .ok()
+                })
+                .unwrap_or(viewport_width);
+            // While a permission card is up the input and attachments are
+            // height-capped so the stop control stays visible in short
+            // panes; stacking a second row would defeat the cap.
+            !permission_pending && (visual_lines >= 2 || pane_width < 480.)
+        };
         let input_field = div()
             .id("chat-input")
             .flex_1()
@@ -496,11 +602,70 @@ impl ConversationPane {
                     .text_size(px(13.))
                     .line_height(gpui::relative(1.5)),
             );
+        let attach_button = chat_button("attach", palette, cx, move |pane, window, cx| {
+            if !disabled && let Some(owner) = pane.owner.clone() {
+                window.defer(cx, move |window, app| {
+                    let _ = owner.update(app, |library, cx| {
+                        library.attach_to_conversation(None, window, cx)
+                    });
+                });
+            }
+        })
+        .track_focus(&composer.attach_focus)
+        .size(px(28.))
+        .flex_none()
+        .rounded_full()
+        .mb(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tab_stop(!disabled)
+        .when(disabled, |button| button.cursor_default().opacity(0.5))
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .child(
+            svg()
+                .path("refract/attach.svg")
+                .size(px(18.))
+                .text_color(rgb(palette.muted)),
+        );
+        let controls = div()
+            .flex_none()
+            .mb(px(4.))
+            .child(self.assistant_controls(can_send, palette, cx, idle_busy));
+        let body = if two_row {
+            div()
+                .flex()
+                .flex_col()
+                .child(div().flex().px(px(12.)).pt(px(6.)).child(input_field))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .pb(px(4.))
+                        .child(attach_button)
+                        .child(div().flex_1())
+                        .child(controls),
+                )
+        } else {
+            div()
+                .flex()
+                .items_end()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(4.))
+                .child(attach_button)
+                .child(input_field)
+                .child(controls)
+        };
         // Floating rim-lit capsule docked as a flex-none footer: the
         // message list and empty state always end cleanly above it. The
         // capsule is a single row first (paperclip, auto-growing text,
-        // model picker + send/stop), centered to the 600px reading
-        // column in expanded mode and full-width in split mode.
+        // model picker + send/stop), switching to two rows inside the
+        // same capsule when the draft wraps or the pane is narrow (see
+        // `two_row` above). Centered to the 600px reading column in
+        // expanded mode and full-width in split mode.
         div()
             .flex_none()
             .px(px(16.))
@@ -531,48 +696,7 @@ impl ConversationPane {
                         spread_radius: px(0.),
                     }])
                     .children(attachments_block)
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap(px(6.))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .child(
-                                chat_button("attach", palette, cx, move |pane, window, cx| {
-                                    if !disabled && let Some(owner) = pane.owner.clone() {
-                                        window.defer(cx, move |window, app| {
-                                            let _ = owner.update(app, |library, cx| {
-                                                library.attach_to_conversation(None, window, cx)
-                                            });
-                                        });
-                                    }
-                                })
-                                .track_focus(&composer.attach_focus)
-                                .size(px(28.))
-                                .flex_none()
-                                .rounded_full()
-                                .mb(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .tab_stop(!disabled)
-                                .when(disabled, |button| button.cursor_default().opacity(0.5))
-                                .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
-                                .child(
-                                    svg()
-                                        .path("refract/attach.svg")
-                                        .size(px(18.))
-                                        .text_color(rgb(palette.muted)),
-                                ),
-                            )
-                            .child(input_field)
-                            .child(
-                                div().flex_none().mb(px(4.)).child(
-                                    self.assistant_controls(can_send, palette, cx, idle_busy),
-                                ),
-                            ),
-                    ),
+                    .child(body),
             )
     }
 }
@@ -588,6 +712,102 @@ mod tests {
         create_project,
     };
     use std::io::Cursor;
+
+    #[gpui::test]
+    fn composer_stacks_two_rows_for_multiline_drafts_and_narrow_panes(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        // Single line at desktop width: input and controls share one row
+        // (their vertical spans overlap).
+        let input = cx.debug_bounds("chat-input").unwrap();
+        let send = cx.debug_bounds("send").unwrap();
+        assert!(
+            input.top() < send.bottom() && send.top() < input.bottom(),
+            "single-line composer must stay one row: input {input:?} send {send:?}"
+        );
+
+        // A second visual line stacks the input above the action row.
+        cx.update(|window, app| {
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone();
+            pane.update(app, |pane, cx| {
+                pane.composer
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .update(cx, |input, cx| {
+                        input.set_value("first line\nsecond line", window, cx);
+                    });
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let input = cx.debug_bounds("chat-input").unwrap();
+        let attach = cx.debug_bounds("attach").unwrap();
+        assert!(
+            input.bottom() <= attach.top() + px(1.),
+            "multiline composer must stack input above actions: input {input:?} attach {attach:?}"
+        );
+
+        // Back to one line the capsule returns to its single row.
+        cx.update(|window, app| {
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone();
+            pane.update(app, |pane, cx| {
+                pane.composer
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let input = cx.debug_bounds("chat-input").unwrap();
+        let attach = cx.debug_bounds("attach").unwrap();
+        assert!(
+            input.top() < attach.bottom() && attach.top() < input.bottom(),
+            "single-line draft must return to one row: input {input:?} attach {attach:?}"
+        );
+        let _ = library;
+    }
 
     #[gpui::test]
     fn pastes_and_removes_a_screenshot_without_losing_draft_text(cx: &mut TestAppContext) {

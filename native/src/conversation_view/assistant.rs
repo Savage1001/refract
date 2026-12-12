@@ -33,6 +33,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 #[derive(Clone)]
@@ -172,6 +173,9 @@ pub(super) struct RunningTurn {
     stop_focus: FocusHandle,
     permission: Option<PermissionRequest>,
     pub(super) pending: Option<PendingPrompt>,
+    /// Turn start on the background executor's clock; drives the status
+    /// pill's breathing dots deterministically (never wall-clock elapsed).
+    started_at: Instant,
 }
 
 #[derive(Clone)]
@@ -198,6 +202,21 @@ impl RunningTurn {
             self.progress
         }
     }
+}
+
+/// Breathing-wave opacities for the status pill's three dots plus the
+/// label pulse, parameterized purely by elapsed executor time so tests
+/// can advance the deterministic clock. Reduced motion (and the idle
+/// state, where the pill is not painted) keeps everything static.
+fn status_pulse(elapsed_secs: f32, animate: bool) -> ([f32; 3], f32) {
+    if !animate {
+        return ([0.75; 3], 1.);
+    }
+    let dots = [0, 1, 2].map(|index| {
+        let t = elapsed_secs * 1.6 + index as f32 * 0.45;
+        0.35 + 0.65 * (0.5 + 0.5 * t.sin())
+    });
+    (dots, 0.8 + 0.2 * (elapsed_secs * 1.6).sin())
 }
 
 impl PendingPrompt {
@@ -610,6 +629,7 @@ impl Library {
                 stop_focus: cx.focus_handle(),
                 permission: None,
                 pending: Some(pending.clone()),
+                started_at: cx.background_executor().now(),
             });
             composer
                 .input
@@ -880,6 +900,9 @@ impl ConversationPane {
                     .aria_label(if stopping { "Stopping…" } else { "Stop" })
                     .track_focus(&running.stop_focus)
                     .bg(rgb(palette.error))
+                    .when(!stopping, |button| {
+                        button.hover(move |style| style.bg(rgb(palette.error).opacity(0.85)))
+                    })
                     .size(px(28.))
                     .rounded(px(8.))
                     .flex()
@@ -1041,30 +1064,24 @@ impl ConversationPane {
     ) -> impl IntoElement {
         let progress = self.running.as_ref().map(RunningTurn::status);
         // Compact rim-lit pill with three pulsing dots; the dots and the
-        // label breathe on a shared phase while the turn runs. Reduced
-        // motion (and headless test frames) keep the dots static.
-        let reduce_motion = cx.reduce_motion();
-        let phase = cx.background_executor().now();
-        let dots: Vec<f32> = if reduce_motion {
-            vec![0.75; 3]
-        } else {
-            if let Some(window) = window
-                && window.is_visible()
-            {
-                window.request_animation_frame();
-            }
-            (0..3)
-                .map(|index| {
-                    let t = phase.elapsed().as_secs_f32() * 1.6 + index as f32 * 0.45;
-                    0.35 + 0.65 * (0.5 + 0.5 * t.sin())
-                })
-                .collect()
-        };
-        let label_opacity = if reduce_motion {
-            1.
-        } else {
-            0.8 + 0.2 * (phase.elapsed().as_secs_f32() * 1.6).sin()
-        };
+        // label breathe on a shared phase while the turn runs. Frames are
+        // only requested while a turn is actually running — the idle
+        // state renders just the 1px live region and must never spin a
+        // redraw loop. Reduced motion keeps the dots static.
+        let animate = self.running.is_some() && !cx.reduce_motion();
+        if animate
+            && let Some(window) = window
+            && window.is_visible()
+        {
+            window.request_animation_frame();
+        }
+        let elapsed = self.running.as_ref().map_or(0., |turn| {
+            cx.background_executor()
+                .now()
+                .saturating_duration_since(turn.started_at)
+                .as_secs_f32()
+        });
+        let (dots, label_opacity) = status_pulse(elapsed, animate);
         div()
             .id("assistant-status")
             .role(gpui::Role::Status)
@@ -1116,6 +1133,125 @@ mod tests {
     use crate::{Root, initialize_app};
     use gpui::{Focusable, TestAppContext, VisualTestContext};
     use refract_native::{conversation::load_conversation_draft, create_project};
+
+    #[test]
+    fn status_pulse_breathes_with_elapsed_and_stays_static_when_disabled() {
+        let (dots0, label0) = status_pulse(0., true);
+        let (dots1, label1) = status_pulse(0.35, true);
+        assert_ne!(dots0, dots1, "dots must move as executor time advances");
+        assert_ne!(label0, label1, "label pulse must move with the dots");
+        assert!(
+            dots1.iter().any(|dot| (dot - dots1[0]).abs() > 0.05),
+            "dots breathe as a staggered wave, got {dots1:?}"
+        );
+        assert_eq!(status_pulse(1.25, false), ([0.75; 3], 1.));
+    }
+
+    #[gpui::test]
+    fn idle_status_never_requests_frames_but_running_status_does(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let mut library = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Library::new(projects.clone(), window, cx));
+            library = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let library = library.unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let pane = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone()
+        });
+        let renders = |cx: &mut VisualTestContext| cx.update(|_, app| pane.read(app).render_count);
+
+        // Idle: the 1px live region must not spin a redraw loop. Settle
+        // once, then prove advancing the executor clock renders nothing.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let idle_renders = renders(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        // A self-sustaining frame loop would render hundreds of times in
+        // 5s (and never park); allow only slack for unrelated one-shot
+        // timers that happen to fire in the window.
+        assert!(
+            renders(cx) <= idle_renders + 2,
+            "idle assistant_status must not request animation frames: {} -> {}",
+            idle_renders,
+            renders(cx)
+        );
+
+        // Running: frames are requested while the turn breathes.
+        let cancel = Arc::new(AtomicBool::new(false));
+        cx.update(|_window, app| {
+            library.update(app, |view, cx| {
+                let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
+                let stop_focus = cx.focus_handle();
+                pane_entity.update(cx, |pane, cx| {
+                    pane.running = Some(RunningTurn {
+                        cancel: cancel.clone(),
+                        progress: "Preparing…",
+                        stop_focus,
+                        permission: None,
+                        pending: Some(PendingPrompt {
+                            text: "Hi".into(),
+                            attachments: Vec::new(),
+                        }),
+                        started_at: cx.background_executor().now(),
+                    });
+                    cx.notify();
+                });
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let running_renders = renders(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert!(
+            renders(cx) > running_renders,
+            "running assistant_status must keep requesting frames"
+        );
+
+        // Reduced motion: static dots, no frame requests.
+        cx.update(|_, app| app.set_reduce_motion(true));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let reduced_renders = renders(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(
+            renders(cx) <= reduced_renders + 2,
+            "reduced-motion status must not request animation frames: {} -> {}",
+            reduced_renders,
+            renders(cx)
+        );
+    }
 
     #[gpui::test]
     fn keyboard_stop_recovers_the_draft_and_keeps_stop_visible_during_antigravity_permission(
@@ -1174,6 +1310,7 @@ mod tests {
                             text: "First prompt".into(),
                             attachments: Vec::new(),
                         }),
+                        started_at: cx.background_executor().now(),
                     });
                     pane.composer.as_ref().unwrap().focus(window, cx);
                 });

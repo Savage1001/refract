@@ -59,6 +59,20 @@ pub(super) struct Palette {
     pub(super) capsule_bg: u32,
 }
 
+/// Per-channel linear interpolation between two packed `0xRRGGBB` colors.
+/// `t` is clamped to `0..=1`; callers apply their own easing. Shared by
+/// [`Palette::lerp`] (theme cross-fades) and interactive highlights such
+/// as the chat grab pill and workspace dividers.
+pub(super) fn mix_color(from: u32, to: u32, t: f32) -> u32 {
+    let t = t.clamp(0., 1.);
+    let channel = |shift: u32| {
+        let from = ((from >> shift) & 0xff) as f32;
+        let to = ((to >> shift) & 0xff) as f32;
+        (from + (to - from) * t).round().clamp(0., 255.) as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
 pub(super) fn project_tile_height(grid: bool) -> gpui::Pixels {
     px(if grid { 170. } else { 85. })
 }
@@ -190,12 +204,7 @@ impl Palette {
     pub(super) fn lerp(from: Self, to: Self, t: f32) -> Self {
         let t = ease_out_cubic(t);
         fn mix(from: u32, to: u32, t: f32) -> u32 {
-            let channel = |shift: u32| {
-                let from = ((from >> shift) & 0xff) as f32;
-                let to = ((to >> shift) & 0xff) as f32;
-                (from + (to - from) * t).round().clamp(0., 255.) as u32
-            };
-            (channel(16) << 16) | (channel(8) << 8) | channel(0)
+            mix_color(from, to, t)
         }
         fn mix_rgba(from: u32, to: u32, t: f32) -> u32 {
             let channel = |shift: u32| {

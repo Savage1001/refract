@@ -66,7 +66,10 @@ impl Library {
         let split = left && (visible.preview || selection.tool.is_some());
         let content_width = (width - sidebar_edge).max(0.);
         let content_height = f32::from(self.workspace_viewport_height(window)).max(0.);
-        let margin = if width <= 800. { 10. } else { 16. };
+        // The docked sheet's bottom inset. Must match the `mb` the
+        // conversation pane applies in split mode (10px) so the pane
+        // height handed to it is the height it actually paints.
+        let margin = 10.;
         let agent_height = if !visible.agent {
             0.
         } else if visible.editor {

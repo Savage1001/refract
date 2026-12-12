@@ -280,6 +280,10 @@ struct Library {
     sidebar_body_focus: FocusHandle,
     sidebar_resize_focus: FocusHandle,
     chat_resize_focus: FocusHandle,
+    /// Eased hover/focus/drag highlight state for the vertical dividers,
+    /// mirroring the chat grab pill's motion language.
+    sidebar_glow: Rc<workspace_layout_view::DividerGlow>,
+    editor_glow: Rc<workspace_layout_view::DividerGlow>,
     last_tool: WorkspaceTool,
 }
 
@@ -741,6 +745,8 @@ impl Library {
             sidebar_body_focus: cx.focus_handle(),
             sidebar_resize_focus: cx.focus_handle().tab_stop(true).tab_index(4),
             chat_resize_focus: cx.focus_handle().tab_stop(true).tab_index(4),
+            sidebar_glow: Rc::new(workspace_layout_view::DividerGlow::new()),
+            editor_glow: Rc::new(workspace_layout_view::DividerGlow::new()),
             last_tool: WorkspaceTool::Logs,
         }
     }

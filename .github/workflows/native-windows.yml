@@ -815,7 +815,16 @@ jobs:
             exit 1
           fi
           require_redraw workspace assistant-math
-          click 592 652 # attachment thumbnail center in the right-aligned user bubble
+          # Click the red-stripe centroid from the mask (eroded first so
+          # single-pixel text fringe cannot drag the bbox), falling back
+          # to the measured thumbnail center if the mask comes up empty.
+          thumbnail_click=$(convert "$mask" -morphology Erode Disk:1 -trim -format '%X %Y %w %h\n' info: 2>/dev/null || true)
+          if [[ "$thumbnail_click" =~ ^-?[0-9]+\ -?[0-9]+\ -?[0-9]+\ -?[0-9]+$ ]]; then
+            read -r thumbnail_x thumbnail_y thumbnail_width thumbnail_height <<< "$thumbnail_click"
+            click "$((520 + thumbnail_x + thumbnail_width / 2))" "$((600 + thumbnail_y + thumbnail_height / 2))"
+          else
+            click 592 652 # attachment thumbnail center in the right-aligned user bubble
+          fi
           for attempt in {1..24}; do
             capture assistant-image 1440 900
             preview_pixels=$(convert "$output/$theme-assistant-image.png" -crop '500x400+470+250' +repage -alpha off \

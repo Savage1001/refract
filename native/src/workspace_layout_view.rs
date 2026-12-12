@@ -1,12 +1,70 @@
 use super::{Library, Palette, Selection, workspace_motion::Surface};
 use gpui::{
-    Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render,
-    TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
+    App, Context, DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, Pixels, Render, TestSupportExt as _, Window, div, prelude::*, px, rgb, svg,
 };
 use gpui_component::tooltip::Tooltip;
 use refract_native::workspace_layout::{
     Divider, Pane, PaneSettings, PaneVisibility, WorkspaceLayout,
 };
+use std::{cell::Cell, time::Instant};
+
+/// Eased hover/focus/drag highlight for a vertical divider: the strip
+/// fades from transparent through `selection` to `focus` over
+/// `workspace_motion::LAYOUT_DURATION`, mirroring the chat grab pill.
+/// Interior cells because dividers render from `&Library`.
+pub(super) struct DividerGlow {
+    hovered: Cell<bool>,
+    active: Cell<bool>,
+    mix: Cell<f32>,
+    from: Cell<f32>,
+    start: Cell<Option<Instant>>,
+}
+
+impl DividerGlow {
+    pub(super) fn new() -> Self {
+        Self {
+            hovered: Cell::new(false),
+            active: Cell::new(false),
+            mix: Cell::new(0.),
+            from: Cell::new(0.),
+            start: Cell::new(None),
+        }
+    }
+
+    /// Current highlight mix (0 resting → 1 highlighted), advancing the
+    /// eased transition on the executor clock and requesting the next
+    /// frame while it runs.
+    fn current(&self, highlighted: bool, window: &Window, cx: &App) -> f32 {
+        let now = cx.background_executor().now();
+        if highlighted != self.active.get() {
+            self.active.set(highlighted);
+            self.from.set(self.mix.get());
+            self.start
+                .set(if cx.reduce_motion() { None } else { Some(now) });
+            if cx.reduce_motion() {
+                self.mix.set(if highlighted { 1. } else { 0. });
+            }
+        }
+        if let Some(start) = self.start.get() {
+            let target = if highlighted { 1. } else { 0. };
+            if cx.reduce_motion() {
+                self.start.set(None);
+                self.mix.set(target);
+            } else if let Some(progress) = super::workspace_motion::layout_progress(start, now) {
+                if window.is_visible() {
+                    window.request_animation_frame();
+                }
+                let from = self.from.get();
+                self.mix.set(from + (target - from) * progress);
+            } else {
+                self.start.set(None);
+                self.mix.set(target);
+            }
+        }
+        self.mix.get()
+    }
+}
 
 pub(super) struct DividerDrag {
     divider: Divider,
@@ -326,6 +384,23 @@ impl Library {
                     .divider_drag
                     .as_ref()
                     .is_some_and(|drag| drag.divider == divider));
+        // Vertical dividers share the chat grab pill's eased highlight:
+        // the strip fades selection → focus over LAYOUT_DURATION on
+        // hover, keyboard focus, or an active drag of this divider.
+        let glow = match divider {
+            Divider::Sidebar => Some(self.sidebar_glow.clone()),
+            Divider::Editor => Some(self.editor_glow.clone()),
+            Divider::Chat => None,
+        };
+        let glow_mix = glow.as_ref().map_or(0., |glow| {
+            let focused =
+                divider == Divider::Sidebar && self.sidebar_resize_focus.is_focused(window);
+            let dragging = self
+                .divider_drag
+                .as_ref()
+                .is_some_and(|drag| drag.divider == divider);
+            glow.current(glow.hovered.get() || focused || dragging, window, cx)
+        });
         div()
             .id(id)
             .debug_selector(|| id.to_owned())
@@ -362,13 +437,36 @@ impl Library {
                     )
             })
             .when(!horizontal, |handle| {
-                handle
+                let mut handle = handle
                     .w(px(6.))
                     .h_full()
                     .mx(px(-3.))
                     .cursor_col_resize()
-                    .hover(move |style| style.bg(rgb(palette.selection)))
-                    .focus(move |style| style.bg(rgb(palette.focus)))
+                    .bg(rgb(crate::palette::mix_color(
+                        palette.selection,
+                        palette.focus,
+                        glow_mix,
+                    ))
+                    .opacity(glow_mix));
+                if let Some(glow) = &glow {
+                    let move_glow = glow.clone();
+                    handle =
+                        handle.on_mouse_move(cx.listener(move |_, _: &MouseMoveEvent, _, cx| {
+                            if !move_glow.hovered.get() {
+                                move_glow.hovered.set(true);
+                                cx.notify();
+                            }
+                        }));
+                    let exit_glow = glow.clone();
+                    handle =
+                        handle.on_mouse_exit(cx.listener(move |_, _: &MouseExitEvent, _, cx| {
+                            if exit_glow.hovered.get() {
+                                exit_glow.hovered.set(false);
+                                cx.notify();
+                            }
+                        }));
+                }
+                handle
             })
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
             .on_mouse_down(

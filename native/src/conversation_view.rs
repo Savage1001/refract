@@ -48,10 +48,11 @@ const CHAT_CARD_TOP_INSET: f32 = 10.;
 /// Extra space the message list measures above and below the viewport, so
 /// scrolling does not pop items in at the edges.
 const MESSAGE_LIST_OVERDRAW: f32 = 300.;
-/// Resting / active widths of the split-mode resize grab pill.
+/// Resting / active widths of the split-mode resize grab pill. The
+/// transition itself runs on `workspace_motion::LAYOUT_DURATION` with
+/// `layout_ease`, like every other pane animation in Refract.
 const GRAB_REST_WIDTH: f32 = 44.;
 const GRAB_ACTIVE_WIDTH: f32 = 56.;
-const GRAB_ANIMATION: Duration = Duration::from_millis(160);
 /// Available middle-region heights for the empty-state variants.
 const EMPTY_TALL_MIN: f32 = 210.;
 const EMPTY_COMPACT_MIN: f32 = 150.;
@@ -162,12 +163,23 @@ pub(super) struct ConversationPane {
     pub(super) active_file_name: RefCell<Option<SharedString>>,
     /// Split-mode grab-pill hover state (focus/drag arrive separately as
     /// `highlighted` from the Library) and its width animation: the pill
-    /// eases between the resting and active widths over `GRAB_ANIMATION`.
+    /// eases between the resting and active widths over
+    /// `workspace_motion::LAYOUT_DURATION`.
     grab_hovered: Cell<bool>,
     grab_active: Cell<bool>,
     grab_width: Cell<f32>,
     grab_from: Cell<f32>,
     grab_start: Cell<Option<Instant>>,
+    /// Split↔expanded sheet morph: `sheet_k` is 1 with the floating-sheet
+    /// chrome fully on (split) and 0 flush (expanded). A flip of
+    /// `editor_shown` starts an eased transition on the executor clock so
+    /// margins/radius/rim/shadow morph with the pane slide instead of
+    /// snapping. `sheet_target` starts unset so first paint snaps to the
+    /// steady state rather than morphing on mount.
+    sheet_k: Cell<f32>,
+    sheet_from: Cell<f32>,
+    sheet_target: Cell<Option<f32>>,
+    sheet_start: Cell<Option<Instant>>,
     /// Last measured height of the middle region (history container),
     /// reported from its prepaint hook so the empty state can adapt to
     /// the real available height while the pane height changes. `Rc`
@@ -232,6 +244,10 @@ impl Default for ConversationPane {
             grab_width: Cell::new(GRAB_REST_WIDTH),
             grab_from: Cell::new(GRAB_REST_WIDTH),
             grab_start: Default::default(),
+            sheet_k: Default::default(),
+            sheet_from: Default::default(),
+            sheet_target: Default::default(),
+            sheet_start: Default::default(),
             body_height: Default::default(),
             render_count: Default::default(),
             _theme_subscription: Default::default(),
@@ -330,27 +346,25 @@ impl ConversationPane {
             self.grab_width.set(target);
             target
         } else if let Some(start) = self.grab_start.get() {
-            let elapsed = now.saturating_duration_since(start);
-            if elapsed >= GRAB_ANIMATION {
-                self.grab_start.set(None);
-                self.grab_width.set(target);
-                target
-            } else {
-                window.request_animation_frame();
-                let progress = super::workspace_motion::layout_ease(
-                    elapsed.as_secs_f32() / GRAB_ANIMATION.as_secs_f32(),
-                );
+            if let Some(progress) = super::workspace_motion::layout_progress(start, now) {
+                if window.is_visible() {
+                    window.request_animation_frame();
+                }
                 let from = self.grab_from.get();
                 let width = from + (target - from) * progress;
                 self.grab_width.set(width);
                 width
+            } else {
+                self.grab_start.set(None);
+                self.grab_width.set(target);
+                target
             }
         } else {
             self.grab_width.set(target);
             target
         };
         let mix = ((width - GRAB_REST_WIDTH) / (GRAB_ACTIVE_WIDTH - GRAB_REST_WIDTH)).clamp(0., 1.);
-        let pill_color = lerp_rgb(palette.sheet_rim, palette.focus, mix);
+        let pill_color = crate::palette::mix_color(palette.sheet_rim, palette.focus, mix);
         div()
             .id("chat-resize")
             .debug_selector(|| "chat-resize".to_owned())
@@ -895,14 +909,15 @@ impl ConversationPane {
     }
 }
 
-/// Per-channel interpolation between two `0xrrggbb` colors.
-fn lerp_rgb(from: u32, to: u32, t: f32) -> u32 {
-    let channel = |shift: u32| {
-        let a = ((from >> shift) & 0xff) as f32;
-        let b = ((to >> shift) & 0xff) as f32;
-        (a + (b - a) * t).round().clamp(0., 255.) as u32
-    };
-    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+/// Gradient stops for the top scroll fade: the sheet color at full
+/// alpha fading to the same RGB at zero alpha. Fading to transparent
+/// black instead would smear gray over the list in Light mode, where
+/// the sheet is white.
+fn scroll_fade_colors(palette: Palette) -> (gpui::Hsla, gpui::Hsla) {
+    (
+        rgb(palette.sheet_bg).into(),
+        rgb(palette.sheet_bg).opacity(0.).into(),
+    )
 }
 
 fn image_preview_close(focus: &FocusHandle, palette: Palette) -> impl IntoElement {
@@ -2367,6 +2382,64 @@ impl Render for ConversationPane {
         let palette = Palette::for_theme(cx);
         let editor_shown = self.editor_shown.get();
         let animated = self.animated.get();
+        // Expanded mode unmounts the grab pill without a MouseExit, so a
+        // hover started in split mode would otherwise stick at the active
+        // width forever. Clear the hover/animation state cleanly whenever
+        // the pill is not on screen.
+        if !editor_shown
+            && (self.grab_hovered.get()
+                || self.grab_active.get()
+                || self.grab_start.get().is_some())
+        {
+            self.grab_hovered.set(false);
+            self.grab_active.set(false);
+            self.grab_start.set(None);
+            self.grab_width.set(GRAB_REST_WIDTH);
+            self.grab_from.set(GRAB_REST_WIDTH);
+        }
+        // Sheet-chrome morph (1 = split sheet, 0 = expanded flush),
+        // eased on the executor clock over LAYOUT_DURATION so the sheet
+        // glides with the pane slide instead of snapping chrome on/off.
+        let sheet_k = {
+            let target = if editor_shown { 1. } else { 0. };
+            let now = cx.background_executor().now();
+            let mut k = match self.sheet_target.get() {
+                None => {
+                    self.sheet_target.set(Some(target));
+                    self.sheet_k.set(target);
+                    target
+                }
+                Some(current) if current != target => {
+                    self.sheet_from.set(self.sheet_k.get());
+                    self.sheet_target.set(Some(target));
+                    self.sheet_start
+                        .set(if cx.reduce_motion() { None } else { Some(now) });
+                    if cx.reduce_motion() {
+                        self.sheet_k.set(target);
+                    }
+                    self.sheet_k.get()
+                }
+                Some(_) => self.sheet_k.get(),
+            };
+            if let Some(start) = self.sheet_start.get() {
+                if cx.reduce_motion() {
+                    self.sheet_start.set(None);
+                    k = target;
+                } else if let Some(progress) = super::workspace_motion::layout_progress(start, now)
+                {
+                    let from = self.sheet_from.get();
+                    k = from + (target - from) * progress;
+                    if window.is_visible() {
+                        window.request_animation_frame();
+                    }
+                } else {
+                    self.sheet_start.set(None);
+                    k = target;
+                }
+                self.sheet_k.set(k);
+            }
+            k
+        };
         let messages_opacity = self.messages_opacity.get();
         // The docked height depends on this pane's own messages, so it is
         // computed from `self` here rather than read back through the
@@ -2452,11 +2525,12 @@ impl Render for ConversationPane {
             - composer_estimate
             - if self.error.is_some() { 22. } else { 0. })
         .max(0.);
-        let body_height = if animated {
-            self.body_height.get().unwrap_or(estimated_body)
-        } else {
-            estimated_body
-        };
+        // The measured middle-region height (recorded by the history
+        // prepaint hook in the empty state) always wins once available:
+        // the estimate only counts explicit newlines, so soft-wrapped
+        // drafts and error banners would pick the wrong variant, and
+        // during slides the estimate has no panel height at all.
+        let body_height = self.body_height.get().unwrap_or(estimated_body);
         let empty_variant = EmptyVariant::from_height(body_height);
         let expand_button = |label: &'static str,
                              aria: &'static str,
@@ -2509,7 +2583,7 @@ impl Render for ConversationPane {
                 .child(
                     div()
                         .debug_selector(|| "chat-header-label".into())
-                        .w(px(64.))
+                        .w(px(104.))
                         .flex_none()
                         .truncate()
                         .text_size(px(10.5))
@@ -2526,7 +2600,7 @@ impl Render for ConversationPane {
                 ))
                 .child(
                     div()
-                        .w(px(64.))
+                        .w(px(104.))
                         .flex_none()
                         .flex()
                         .items_center()
@@ -2640,7 +2714,14 @@ impl Render for ConversationPane {
         let anchor_list = self.message_list.clone();
         let measure_cell = self.body_height.clone();
         let measure_view = cx.weak_entity();
-        let measure_enabled = self.history.is_some();
+        // Only the empty-state wrapper reports its height: in every other
+        // state the first child is the message list (or a loading label),
+        // whose bounds must not pose as the empty-state measurement.
+        let measure_enabled = pending.is_none()
+            && self
+                .history
+                .as_ref()
+                .is_some_and(|history| history.messages.is_empty());
         let history = div()
             .on_children_prepainted(move |child_bounds, window, cx| {
                 // Record the real middle-region height (the list, or the
@@ -2792,6 +2873,11 @@ impl Render for ConversationPane {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                // Keep the centered heading clear of the
+                                // absolute dismiss button in Ultra mode.
+                                .when(empty_variant == EmptyVariant::Ultra, |wrapper| {
+                                    wrapper.pr(px(36.))
+                                })
                                 .child(empty_state),
                         )
                         .child(
@@ -2921,11 +3007,11 @@ impl Render for ConversationPane {
                         .bg(gpui::linear_gradient(
                             180.,
                             gpui::LinearColorStop {
-                                color: rgb(palette.sheet_bg).into(),
+                                color: scroll_fade_colors(palette).0,
                                 percentage: 0.,
                             },
                             gpui::LinearColorStop {
-                                color: gpui::transparent_black(),
+                                color: scroll_fade_colors(palette).1,
                                 percentage: 1.,
                             },
                         )),
@@ -2951,18 +3037,18 @@ impl Render for ConversationPane {
                 .flex_col()
                 .min_w(px(0.))
                 .bg(rgb(palette.sheet_bg))
-                .when(editor_shown, |panel| {
+                .mx(px(10. * sheet_k))
+                .mb(px(10. * sheet_k))
+                .rounded(px(16. * sheet_k))
+                .min_h(px(140. * sheet_k))
+                .when(sheet_k > 0.001, |panel| {
                     panel
-                        .mx(px(10.))
-                        .mb(px(10.))
-                        .rounded(px(16.))
                         .border_1()
-                        .border_color(rgb(palette.sheet_rim))
+                        .border_color(rgb(palette.sheet_rim).opacity(sheet_k))
                         .overflow_hidden()
-                        .min_h(px(140.))
                         .shadow(vec![BoxShadow {
                             inset: false,
-                            color: rgba(palette.shadow).into(),
+                            color: rgba(palette.shadow).opacity(sheet_k).into(),
                             offset: point(px(0.), px(4.)),
                             blur_radius: px(16.),
                             spread_radius: px(0.),
@@ -3207,7 +3293,7 @@ fn message_content(
             .child(
                 div()
                     .debug_selector(|| "chat-user-bubble".into())
-                    .flex_none()
+                    .min_w(px(0.))
                     .max_w(gpui::relative(0.82))
                     .rounded(px(16.))
                     .px(px(14.))
@@ -3293,11 +3379,25 @@ mod reply_source_tests {
     }
 
     #[test]
-    fn lerp_rgb_blends_channels_and_clamps() {
-        assert_eq!(lerp_rgb(0x102030, 0x102030, 0.5), 0x102030);
-        assert_eq!(lerp_rgb(0x000000, 0xffffff, 0.), 0x000000);
-        assert_eq!(lerp_rgb(0x000000, 0xffffff, 1.), 0xffffff);
-        assert_eq!(lerp_rgb(0x000000, 0xfe0000, 0.5), 0x7f0000);
+    fn mix_color_blends_channels_and_clamps() {
+        assert_eq!(crate::palette::mix_color(0x102030, 0x102030, 0.5), 0x102030);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xffffff, 0.), 0x000000);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xffffff, 1.), 0xffffff);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xfe0000, 0.5), 0x7f0000);
+        assert_eq!(crate::palette::mix_color(0x000000, 0xffffff, 2.), 0xffffff);
+    }
+
+    #[test]
+    fn scroll_fade_stays_on_the_sheet_rgb_in_both_themes() {
+        for palette in [Palette::dark(), Palette::light()] {
+            let (top, bottom) = scroll_fade_colors(palette);
+            // Same RGB on both stops; only alpha animates. Fading to
+            // transparent black would gray-smudge the Light sheet.
+            assert_eq!(top.a, 1.);
+            assert_eq!(bottom.a, 0.);
+            assert_eq!((top.h, top.s, top.l), (bottom.h, bottom.s, bottom.l));
+            assert_eq!(top, rgb(palette.sheet_bg).into());
+        }
     }
 
     #[test]
@@ -4983,6 +5083,61 @@ mod tests {
             cx.debug_bounds("conversation").unwrap().size.height,
             px(230.)
         );
+    }
+
+    #[gpui::test]
+    fn grab_pill_hover_resets_across_expand_collapse(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _project, library, cx) = open_test_project(cx);
+        cx.refresh().unwrap();
+
+        // Hover to the active width, then expand via the header button
+        // without the pointer ever leaving the handle: MouseExit never
+        // fires for the unmounted pill, so the reset must come from the
+        // mode flip itself.
+        let pill = cx.debug_bounds("chat-grab-pill").unwrap();
+        cx.simulate_mouse_move(pill.center(), gpui::MouseButton::Left, Modifiers::none());
+        cx.refresh().unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-grab-pill").unwrap().size.width,
+            px(56.),
+            "hovered pill"
+        );
+        let pane = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone()
+        });
+        assert!(cx.update(|_, app| pane.read(app).grab_hovered.get()));
+
+        let expand = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(expand, Modifiers::none());
+        settle_slide(cx);
+        assert!(
+            !cx.update(|_, app| pane.read(app).grab_hovered.get()),
+            "expanded mode must clear the stuck hover state"
+        );
+
+        // Back in split mode the pill rests at its narrow width again
+        // instead of appearing stuck active.
+        let show_editor = cx.debug_bounds("expand-chat").unwrap().center();
+        cx.simulate_click(show_editor, Modifiers::none());
+        settle_slide(cx);
+        cx.refresh().unwrap();
+        assert_eq!(
+            cx.debug_bounds("chat-grab-pill").unwrap().size,
+            gpui::size(px(44.), px(3.)),
+            "pill resets to resting width after collapse/expand round trip"
+        );
+        let _ = library;
     }
 
     #[gpui::test]
