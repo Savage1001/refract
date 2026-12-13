@@ -104,6 +104,16 @@ On macOS and Linux, add `--features portable-pdf` to exercise PDF rasterization 
 
 The Windows job runs the native dependency helper on a fresh CI profile and verifies that the compiler finds the checksum-verified TinyTeX and SyncTeX install automatically. It runs the helper again to check reuse of the existing installation. The macOS job builds the helper and runs its fixture tests.
 
+### Measuring document builds
+
+With a local TeX toolchain installed, run the windowless benchmark from the repository root. It creates fresh temporary projects and prints CSV timings through the retained PDF snapshot. The four requests measure a first build, a saved text edit, another edit with **Compile** forced, and an unchanged preview. Project creation, source writes and page rendering are outside the timer.
+
+```sh
+cargo run --release --locked --manifest-path native/Cargo.toml --no-default-features --example compile_benchmark -- 3 pdflatex
+```
+
+The first two arguments select the sample count and engine (`pdflatex`, `xelatex` or `lualatex`). To limit the run to one case, append `article`, `references`, `bibtex` or `biber`. For multi-section cases you can then specify a section count and a directory of test images. For example, `3 pdflatex bibtex 512 figures` uses 512 section files and copies the directory's `.jpg`, `.jpeg` and `.png` files in filename order, one per section. Keep the images within the project and preview size limits.
+
 ### Generated sources and CI
 
 To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.

@@ -734,11 +734,17 @@ fn toc_tampering_and_same_size_pdf_replacement_invalidate_reuse() {
     fs::write(fixture.output.join("main.toc"), "Tampered contents").unwrap();
     assert!(!compile(true).cached);
     assert!(compile(false).cached);
-    // Same length, different bytes: the replacement must miss. (Rewriting
-    // also moves the stamp times, so this does not isolate the content
-    // hash; it proves same-size replacements are never reused.)
+    // Metadata alone cannot invalidate an otherwise identical snapshot.
+    // A change to even one byte of the PDF still must invalidate it.
     let pdf = fixture.output.join("main.pdf");
     let mut replaced = fs::read(&pdf).unwrap();
+    File::options()
+        .write(true)
+        .open(&pdf)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(compile(false).cached);
     replaced[10] = b'X';
     fs::write(&pdf, &replaced).unwrap();
     assert!(!compile(true).cached);

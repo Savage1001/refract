@@ -426,10 +426,12 @@ fn dependencies(
     if text.len() as u64 > MAX_RECORDER_BYTES {
         return Err(invalid("The compiler dependency record is too large"));
     }
+    // The PDF gets a full content check under the build lock. Its NTFS
+    // change time can advance after TeX exits with every byte unchanged.
+    // Keep any PDF that TeX actually read in the recorder inputs below.
     let mut paths = BTreeSet::from([
         executable.to_owned(),
         recorder,
-        output.join("main.pdf"),
         output.join("main.log"),
         output.join("main.synctex.gz"),
     ]);
