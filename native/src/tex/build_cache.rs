@@ -1,7 +1,8 @@
 use super::{
-    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, MAX_SNAPSHOT_PDF_BYTES,
-    ReferenceFiles, build_file, check_preview_cancel, invalid, recorded_pass, recorder_path,
-    uses_previous_page_count, write_transfer,
+    AUX_SCAN_LIMIT, Bibliography, BuildResult, BuildSettings, CONTENT_LISTS,
+    MAX_SNAPSHOT_PDF_BYTES, ReferenceFiles, TexToolchain, WarmStart, build_file,
+    check_preview_cancel, invalid, recorded_pass, recorder_path, uses_previous_page_count,
+    write_transfer,
 };
 use crate::file_hash::{FileStamp, HashMemo, file_stamp};
 use crate::{ProjectEntry, read_project_entries, source_path};
@@ -70,7 +71,7 @@ pub(super) struct CachedBuild {
     compiler: Dependency,
     settings: BuildSettings,
     environment: Vec<(OsString, OsString)>,
-    aux: ReferenceFiles,
+    start: WarmStart,
 }
 
 pub(super) fn take(dir: &Path) -> Option<CachedBuild> {
@@ -90,8 +91,14 @@ pub(super) fn remember(dir: &Path, build: CachedBuild) {
 }
 
 impl CachedBuild {
-    pub(super) fn reusable_aux(&self, output: &Path, key: &BuildKey) -> Option<ReferenceFiles> {
-        let aux = self.aux;
+    pub(super) fn reusable_aux(
+        &self,
+        dir: &Path,
+        output: &Path,
+        key: &BuildKey,
+        toolchain: &TexToolchain,
+        cancel: &AtomicBool,
+    ) -> Option<WarmStart> {
         if self.settings != key.settings
             || self.environment != key.environment
             || self.executable != key.executable
@@ -104,7 +111,15 @@ impl CachedBuild {
         {
             return None;
         }
-        ReferenceFiles::read(output, aux.lists).filter(|current| *current == aux)
+        let aux = self.start.references;
+        if ReferenceFiles::read(output, aux.lists)? != aux
+            || self.start.bibliography.is_some_and(|bib| {
+                !bib.matches(dir, output, toolchain, key.settings.engine, cancel)
+            })
+        {
+            return None;
+        }
+        Some(self.start)
     }
 }
 
@@ -182,6 +197,7 @@ pub(super) fn record(
     build: &BuildResult,
     cancel: &AtomicBool,
     captured_hash: Option<[u8; 32]>,
+    bibliography: Option<Bibliography>,
 ) {
     // The cache stores a path and stamps. The PDF itself stays on disk.
     if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
@@ -212,7 +228,11 @@ pub(super) fn record(
         });
     }
     let aux = recorded_pass(dir, output, key.settings.engine)
-        .filter(|pass| pass.read_aux && !uses_previous_page_count(&pass.sources).unwrap_or(true))
+        .filter(|pass| {
+            pass.read_aux
+                && pass.backend == bibliography.map(|bib| bib.backend)
+                && !uses_previous_page_count(&pass.sources).unwrap_or(true)
+        })
         .and_then(|pass| ReferenceFiles::read(output, pass.lists));
     if let Some(aux) = aux
         && let Some(compiler) = dependencies.remove(&key.executable)
@@ -224,7 +244,10 @@ pub(super) fn record(
                 compiler,
                 settings: key.settings,
                 environment: key.environment,
-                aux,
+                start: WarmStart {
+                    references: aux,
+                    bibliography,
+                },
             },
         );
     }
@@ -251,6 +274,9 @@ fn tracked_environment_name(name: &str) -> bool {
     [
         "PATH",
         "BIBINPUTS",
+        "BIBER",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
         "BSTINPUTS",
         "TEX",
         "LUAINPUTS",
@@ -514,7 +540,7 @@ fn content_hash(file: &mut File, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
-fn bibliography_dependencies(
+pub(super) fn bibliography_dependencies(
     dir: &Path,
     output: &Path,
     executable: &Path,
@@ -577,13 +603,13 @@ fn bibliography_dependencies(
     Ok(())
 }
 
-fn read_bounded_text(path: &Path, limit: u64) -> io::Result<String> {
+pub(super) fn read_bounded_text(path: &Path, limit: u64) -> io::Result<String> {
     let mut bytes = Vec::new();
     build_file(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(invalid("Bibliography dependencies cannot be verified"));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(bytes).map_err(|_| invalid("Bibliography dependencies cannot be verified"))
 }
 
 fn braced_values(text: &str, command: &str) -> Vec<String> {

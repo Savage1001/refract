@@ -619,7 +619,7 @@ fn draft_roots_with_literal_backslashes_are_unsafe_off_windows() {
 }
 
 #[test]
-fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
+fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
     for bibliography in ["bibtex", "biber"] {
         let fixture = Fixture::new();
         fs::create_dir_all(fixture.toolchain.bin()).unwrap();
@@ -628,6 +628,12 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
         }
         fs::write(fixture.dir.join("references.bib"), "bib v1").unwrap();
         fs::write(fixture.dir.join("local.bst"), "bst v1").unwrap();
+        let source = fixture.dir.join("main.tex");
+        let bbl = fixture.output.join("main.bbl");
+        let aux = fixture.output.join("main.aux");
+        fs::create_dir_all(&fixture.output).unwrap();
+        // BibTeX searches the output directory before distribution styles.
+        fs::write(fixture.output.join("local.bst"), "bst v1").unwrap();
         let compile = |may_run: bool, runs: &mut Vec<String>| {
             fixture
                 .build(&AtomicBool::new(false), |command, _| {
@@ -637,36 +643,41 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
                     );
                     let tool = tool_name(&command);
                     if tool == "pdflatex" {
-                        let aux = if bibliography == "bibtex" {
-                            "\\relax\n\\bibdata{references}\n\\bibstyle{local}\n\
-                             \\gdef \\@abspage@last{1}\n"
-                        } else {
-                            "\\relax\n\\gdef \\@abspage@last{1}\n"
-                        };
-                        fs::write(fixture.output.join("main.aux"), aux)?;
-                        if bibliography == "bibtex" {
-                            // BibTeX runs in the output directory, which is
-                            // where its `.` BSTINPUTS entry finds the style.
-                            fs::write(fixture.output.join("local.bst"), "bst v1")?;
+                        let mut recorder = String::from("INPUT main.tex\n");
+                        if aux.exists() {
+                            recorder.push_str("INPUT .refract-build/main.aux\n");
                         }
-                        if bibliography == "biber" {
+                        let text = fs::read_to_string(&source)?;
+                        if bbl.exists() && text != "not read" {
+                            recorder.push_str("INPUT .refract-build/main.bbl\n");
+                        }
+                        recorder.push_str("OUTPUT .refract-build/main.aux\n");
+                        let key = if text == "new citation" { "second" } else { "first" };
+                        if bibliography == "bibtex" {
+                            fs::write(&aux, format!(
+                                "\\relax\n\\citation{{{key}}}\n\\bibdata{{references}}\n\\bibstyle{{local}}\n"
+                            ))?;
+                        } else {
+                            // The Biber request can change with an identical aux.
+                            fs::write(&aux, "\\relax\n\\gdef \\@abspage@last{1}\n")?;
+                            recorder.push_str("OUTPUT .refract-build/main.bcf\nOUTPUT .refract-build/main.run.xml\n");
+                            fs::write(fixture.output.join("main.run.xml"), "requests")?;
                             fs::write(
                                 fixture.output.join("main.bcf"),
-                                "<bcf:controlfile><bcf:section>\
+                                format!("<bcf:controlfile><bcf:section>\
                                  <bcf:datasource type=\"bibdata\">references.bib\
-                                 </bcf:datasource></bcf:section></bcf:controlfile>",
+                                 </bcf:datasource><bcf:citekey>{key}</bcf:citekey>\
+                                 </bcf:section></bcf:controlfile>"),
                             )?;
                         }
-                        fs::write(
-                            fixture.output.join("main.fls"),
-                            "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
-                        )?;
+                        fs::write(fixture.output.join("main.fls"), recorder)?;
                         fs::write(fixture.output.join("main.synctex.gz"), "Sync data")?;
                         fs::write(fixture.output.join("main.log"), "Build log")?;
                         fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
                     } else {
                         assert_eq!(tool, bibliography);
-                        fs::write(fixture.output.join("main.bbl"), "bibliography")?;
+                        assert!(!bbl.exists(), "stale bibliography survived a clean retry");
+                        fs::write(&bbl, "bibliography")?;
                     }
                     runs.push(tool);
                     Ok(success("rendered"))
@@ -682,10 +693,36 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
         let second = compile(false, &mut runs);
         assert!(second.cached, "{bibliography} build was not reused");
         assert!(runs.is_empty());
+        fs::write(&source, "prose edit").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex"]);
+        runs.clear();
+        fs::write(&source, "new citation").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(
+            runs,
+            ["pdflatex", "pdflatex", bibliography, "pdflatex", "pdflatex"]
+        );
+        runs.clear();
+        fs::write(&bbl, "bibliographX").unwrap();
+        fs::write(&source, "another edit").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        runs.clear();
+        fs::write(&source, "not read").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(
+            runs,
+            ["pdflatex", "pdflatex", bibliography, "pdflatex", "pdflatex"]
+        );
+        runs.clear();
+        fs::write(&source, "restore").unwrap();
+        compile(true, &mut runs);
+        runs.clear();
         fs::write(fixture.dir.join("references.bib"), "bib v2 changed").unwrap();
         let third = compile(true, &mut runs);
         assert!(!third.cached, "{bibliography} build ignored a .bib change");
-        assert!(!runs.is_empty());
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
         if bibliography == "bibtex" {
             // The style BibTeX reads lives in the output directory; changing
             // only that copy must invalidate (a project-first resolution
@@ -698,7 +735,7 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
             .unwrap();
             let fourth = compile(true, &mut runs);
             assert!(!fourth.cached, "build ignored an output .bst change");
-            assert!(!runs.is_empty());
+            assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
         }
     }
 }
@@ -1086,6 +1123,85 @@ fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
     });
     assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
     drop(lock);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, BibTeX, Biber and biblatex"]
+fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
+    let toolchain = TexToolchain::discover().unwrap();
+    for (backend, preamble, references) in [
+        (
+            "bibtex",
+            "",
+            r"\bibliographystyle{plain}\bibliography{refs}",
+        ),
+        (
+            "biber",
+            r"\usepackage[backend=biber]{biblatex}\addbibresource{refs.bib}",
+            r"\printbibliography",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.dir.join("main.tex"),
+            format!(
+                r"\documentclass{{article}}
+\pdfinfoomitdate=1\pdftrailerid{{}}
+{preamble}
+\usepackage{{hyperref}}
+\begin{{document}}
+\tableofcontents
+\section{{Results}}\label{{results}}
+\input{{body}}
+{references}
+\end{{document}}"
+            ),
+        )
+        .unwrap();
+        let bib = fixture.dir.join("refs.bib");
+        let book = "@book{a,author={A. Writer},title={First},year={2025},publisher={Press}}";
+        fs::write(&bib, book).unwrap();
+        let compile = |text: &str| {
+            fs::write(
+                fixture.dir.join("body.tex"),
+                format!(r"{text} See~\ref{{results}} and~\cite{{a}}."),
+            )
+            .unwrap();
+            let (result, preview) = compile_project_with_preview(
+                &fixture.projects,
+                &fixture.project,
+                &toolchain,
+                &AtomicBool::new(false),
+                true,
+            )
+            .unwrap();
+            assert_eq!(result.exit_code, Some(0), "{}", result.log);
+            assert!(!result.cached);
+            assert!(fixture.output.join("main.synctex.gz").is_file());
+            let log = fs::read_to_string(fixture.output.join("main.log")).unwrap();
+            assert!(!log.contains("undefined on input line"), "{backend}: {log}");
+            assert!(!log.contains("Please (re)run Biber"), "{backend}: {log}");
+            let passes = result.log.matches("This is pdfTeX").count();
+            (passes, preview.unwrap().unwrap())
+        };
+        assert!(compile("Initial.").0 >= 3);
+        let (passes, edited) = compile("Revised.");
+        assert_eq!(passes, 1, "{backend}");
+        build_cache::take(&fixture.dir);
+        let (passes, clean) = compile("Revised.");
+        assert!(passes >= 3);
+        assert!(edited.same_content(&clean), "{backend}");
+
+        fs::write(&bib, book.replace("First", "Updated")).unwrap();
+        let (passes, changed) = compile("Revised.");
+        assert!(passes >= 3);
+        assert!(!changed.same_content(&clean));
+        assert!(
+            fs::read_to_string(fixture.output.join("main.bbl"))
+                .unwrap()
+                .contains("Updated")
+        );
+    }
 }
 
 #[test]
