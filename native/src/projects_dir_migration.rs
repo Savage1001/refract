@@ -1056,7 +1056,10 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.stats, ProjectsDirStats::default());
         assert!(destination.is_dir());
-        assert_eq!(profile.configured_projects_dir(), destination);
+        // The stored path is normalized (macOS canonicalizes /var to
+        // /private/var), so compare against the outcome destination.
+        assert_eq!(profile.configured_projects_dir(), outcome.destination);
+        assert!(outcome.destination.ends_with("fresh"));
     }
 
     #[cfg(unix)]
