@@ -2411,3 +2411,314 @@ fn settings_storage_reset_to_default_moves_back(cx: &mut TestAppContext) {
     });
     assert!(projects.join(&alpha.id).join("main.tex").is_file());
 }
+
+#[gpui::test]
+fn settings_storage_missing_destination_is_not_stranded_on_close_or_cancel(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let target_root = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    refract_native::create_project(&projects, "Alpha").unwrap();
+    let (library, cx) = mount_settings(cx, &profile);
+    open_settings(cx);
+    cx.run_until_parked();
+
+    let destination = target_root.path().join("nested/papers");
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.handle_picked_projects_dir(destination.clone(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        assert!(library.read(app).settings.storage_confirmation.is_some());
+    });
+    assert!(
+        !target_root.path().join("nested").exists(),
+        "validating a missing destination must not leave empty folders behind"
+    );
+
+    // Closing Settings discards the staged confirmation.
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    cx.update(|_, app| {
+        assert!(library.read(app).settings.storage_confirmation.is_none());
+    });
+    assert!(!target_root.path().join("nested").exists());
+
+    // Starting a move and cancelling while idle-waiting also leaves no folder.
+    open_settings(cx);
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            let timer = cx.background_executor().timer(Duration::from_secs(60));
+            library.snapshot_task = Some(cx.spawn_in(window, async move |_, _| {
+                timer.await;
+            }));
+            library.handle_picked_projects_dir(destination.clone(), window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let confirm = cx
+        .debug_bounds("settings-move-projects-dir-confirm")
+        .expect("confirmation");
+    cx.simulate_click(confirm.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    let cancel = cx
+        .debug_bounds("settings-projects-dir-move-cancel")
+        .expect("cancel during move");
+    cx.simulate_click(cancel.center(), Modifiers::none());
+    for _ in 0..10 {
+        cx.run_until_parked();
+        let settled = cx.update(|_, app| library.read(app).settings.storage_move_task.is_none());
+        if settled {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(50));
+    }
+    cx.update(|_, app| {
+        let library = library.read(app);
+        assert!(library.settings.storage_move_task.is_none());
+        assert!(
+            library
+                .settings
+                .storage_error
+                .as_deref()
+                .is_some_and(|message| message.contains("cancelled"))
+        );
+    });
+    assert!(!target_root.path().join("nested").exists());
+}
+
+#[gpui::test]
+fn settings_storage_failed_save_aborts_move_without_spinning(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let target_root = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let alpha = refract_native::create_project(&projects, "Alpha").unwrap();
+    let destination = target_root.path().join("papers");
+
+    cx.update(|app| {
+        crate::initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut tabs_entity = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let tabs = cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+        crate::project_tabs::ProjectTabs::guard_window_close(&tabs, window, cx);
+        tabs_entity = Some(tabs.clone());
+        Root::new(tabs, window, cx)
+    });
+    let tabs = tabs_entity.unwrap();
+    cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    cx.run_until_parked();
+
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        window.click(SharedString::from(alpha.id.clone()), app);
+    });
+    cx.run_until_parked();
+    let tab_view = cx.update(|_, app| tabs.read(app).projects[0].view.clone());
+    // Edit the buffer and change the file on disk externally so flushing
+    // the save fails with a conflict instead of succeeding.
+    cx.update(|window, app| {
+        let editor = tab_view.read(app).active_editor().unwrap().clone();
+        editor.update(app, |state, cx| {
+            state.set_value("Unsaved local edit\n", window, cx);
+        });
+    });
+    std::fs::write(
+        projects.join(&alpha.id).join("main.tex"),
+        "External conflicting edit\n",
+    )
+    .unwrap();
+
+    let home = cx.update(|_, app| tabs.read(app).home.clone());
+    cx.update(|window, app| {
+        home.update(app, |library, cx| {
+            library.open_settings(window, cx);
+            library.handle_picked_projects_dir(destination.clone(), window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.refresh().unwrap();
+    let confirm = cx
+        .debug_bounds("settings-move-projects-dir-confirm")
+        .expect("confirmation");
+    cx.simulate_click(confirm.center(), Modifiers::none());
+    for _ in 0..20 {
+        cx.run_until_parked();
+        let settled = cx.update(|_, app| home.read(app).settings.storage_move_task.is_none());
+        if settled {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(50));
+    }
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let home = home.read(app);
+        assert!(
+            home.settings.storage_move_task.is_none(),
+            "move must abort when save settles dirty"
+        );
+        assert!(home.settings.storage_completed.is_none());
+        let error = home.settings.storage_error.as_deref().unwrap_or("");
+        assert!(error.contains("Couldn’t save"), "{error}");
+        assert_eq!(home.projects_dir, projects);
+        assert!(tabs.read(app).can_switch());
+    });
+    assert!(!destination.exists());
+}
+
+#[gpui::test]
+fn settings_storage_reset_to_default_stays_visible_and_disabled_while_busy(
+    cx: &mut TestAppContext,
+) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let (library, cx) = mount_settings(cx, &profile);
+    cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    cx.update(|window, app| {
+        library.update(app, |library, cx| {
+            library.open_settings_fixture(SettingsFixture::StorageCustom, window, cx);
+            let timer = cx.background_executor().timer(Duration::from_secs(60));
+            library.settings.storage_move_task = Some(cx.spawn_in(window, async move |_, _| {
+                timer.await;
+            }));
+            window.focus(&library.settings.storage_reset_focus, cx);
+        })
+    });
+    cx.refresh().unwrap();
+    cx.refresh().unwrap();
+    assert!(
+        cx.debug_bounds("settings-reset-projects-dir").is_some(),
+        "Reset to default stays rendered while busy so the action row does not jump"
+    );
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find("settings-reset-projects-dir").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find("settings-open-projects-dir").disabled(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find("settings-move-projects-dir").disabled(),
+            Some(true)
+        );
+    });
+}
+
+#[gpui::test]
+fn settings_storage_active_assistant_turn_refuses_move_upfront(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let target_root = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let alpha = refract_native::create_project(&projects, "Alpha").unwrap();
+    let destination = target_root.path().join("papers");
+
+    cx.update(|app| {
+        crate::initialize_app(app);
+        app.set_reduce_motion(true);
+    });
+    let mut tabs_entity = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let tabs = cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+        crate::project_tabs::ProjectTabs::guard_window_close(&tabs, window, cx);
+        tabs_entity = Some(tabs.clone());
+        Root::new(tabs, window, cx)
+    });
+    let tabs = tabs_entity.unwrap();
+    cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        window.click(SharedString::from(alpha.id.clone()), app);
+    });
+    cx.run_until_parked();
+    let tab_view = cx.update(|_, app| tabs.read(app).projects[0].view.clone());
+    cx.update(|_, app| {
+        let conversation = tab_view
+            .read(app)
+            .selection
+            .as_ref()
+            .unwrap()
+            .conversation
+            .clone();
+        conversation.update(app, |pane, cx| pane.set_running_turn_for_test(true, cx));
+    });
+
+    let home = cx.update(|_, app| tabs.read(app).home.clone());
+    cx.update(|window, app| {
+        home.update(app, |library, cx| {
+            library.open_settings(window, cx);
+            library.handle_picked_projects_dir(destination.clone(), window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    cx.refresh().unwrap();
+    let confirm = cx
+        .debug_bounds("settings-move-projects-dir-confirm")
+        .expect("confirmation");
+    cx.simulate_click(confirm.center(), Modifiers::none());
+    cx.refresh().unwrap();
+    cx.update(|_, app| {
+        let home = home.read(app);
+        assert!(home.settings.storage_move_task.is_none());
+        assert!(home.settings.storage_confirmation.is_some());
+        let error = home.settings.storage_error.as_deref().unwrap_or("");
+        assert!(error.contains("active assistant response"), "{error}");
+    });
+    assert!(!destination.exists());
+
+    // Once the assistant turn finishes, clicking Move again proceeds.
+    cx.update(|_, app| {
+        let conversation = tab_view
+            .read(app)
+            .selection
+            .as_ref()
+            .unwrap()
+            .conversation
+            .clone();
+        conversation.update(app, |pane, cx| pane.set_running_turn_for_test(false, cx));
+    });
+    let confirm = cx
+        .debug_bounds("settings-move-projects-dir-confirm")
+        .expect("confirmation still staged");
+    cx.simulate_click(confirm.center(), Modifiers::none());
+    for _ in 0..40 {
+        cx.run_until_parked();
+        let settled = cx.update(|_, app| {
+            home.read(app).settings.storage_completed.is_some()
+                || home.read(app).settings.storage_error.is_some()
+        });
+        if settled {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(50));
+    }
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let dest = home
+            .read(app)
+            .settings
+            .storage_completed
+            .as_ref()
+            .expect("completed move")
+            .destination
+            .clone();
+        assert_eq!(tab_view.read(app).projects_dir, dest);
+    });
+}

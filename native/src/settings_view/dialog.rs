@@ -749,7 +749,13 @@ impl SettingsDialog {
                                     style.bg(rgb(palette.hover)).text_color(rgb(palette.text))
                                 })
                                 .focus_visible(|style| style.border_color(rgb(palette.focus)))
-                                .tooltip(|window, cx| Tooltip::new("Copy path").build(window, cx))
+                                .tooltip({
+                                    let copied = self.storage_copied;
+                                    move |window, cx| {
+                                        Tooltip::new(if copied { "Copied" } else { "Copy path" })
+                                            .build(window, cx)
+                                    }
+                                })
                                 .child(if self.storage_copied {
                                     svg()
                                         .path("icons/check.svg")
@@ -832,7 +838,7 @@ impl SettingsDialog {
                                             });
                                         }),
                                 )
-                                .when(self.storage_is_custom && !busy, |controls| {
+                                .when(self.storage_is_custom, |controls| {
                                     controls.child(
                                         settings_button("settings-reset-projects-dir", palette)
                                             .label("Reset to default")
@@ -840,6 +846,10 @@ impl SettingsDialog {
                                                 "Reset projects directory to the default folder",
                                             )
                                             .track_focus(&self.storage_reset_focus)
+                                            .disabled(busy)
+                                            .when(busy, |button| {
+                                                button.opacity(0.55).cursor_default()
+                                            })
                                             .on_click(move |_, window, app| {
                                                 let _ = reset_library.update(app, |library, cx| {
                                                     library

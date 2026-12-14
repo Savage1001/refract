@@ -514,12 +514,26 @@ impl ProjectTabs {
         cx.notify();
     }
 
+    pub(super) fn has_active_project_turn(&self, cx: &App) -> bool {
+        self.projects
+            .iter()
+            .any(|tab| tab.view.read(cx).has_active_assistant_turn(cx))
+    }
+
     pub(super) fn projects_dir_views_idle(&self, cx: &App) -> bool {
         self.home.read(cx).projects_dir_idle(cx)
             && self
                 .projects
                 .iter()
                 .all(|tab| tab.view.read(cx).projects_dir_idle(cx))
+    }
+
+    pub(super) fn projects_dir_save_failed(&self, cx: &App) -> Option<String> {
+        self.home.read(cx).projects_dir_save_failed(cx).or_else(|| {
+            self.projects
+                .iter()
+                .find_map(|tab| tab.view.read(cx).projects_dir_save_failed(cx))
+        })
     }
 
     /// Re-point every open view at the verified new directory.

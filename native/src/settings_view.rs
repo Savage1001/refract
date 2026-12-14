@@ -138,9 +138,6 @@ struct AntigravityWork {
 struct StorageConfirmation {
     destination: PathBuf,
     stats: ProjectsDirStats,
-    /// Set when validation created the destination folder: cancelling
-    /// the confirmation removes it again so no empty folder is left.
-    created_destination: Option<PathBuf>,
 }
 
 /// Live transfer state rendered inside the STORAGE card.
@@ -1613,7 +1610,7 @@ impl Library {
         self.settings.profile = self.profile.clone();
         self.settings.storage_is_custom = self.profile.projects_dir_is_custom();
         if self.settings.storage_move_task.is_none() {
-            self.settings.storage_confirmation = None;
+            self.discard_storage_confirmation();
             self.settings.storage_completed = None;
             self.settings.storage_error = None;
             self.settings.storage_progress = None;
@@ -1654,6 +1651,18 @@ impl Library {
 
     fn storage_move_active(&self) -> bool {
         self.settings.storage_move_task.is_some()
+    }
+
+    fn storage_busy(&self) -> bool {
+        self.storage_move_active()
+            || self.settings.storage_pick_task.is_some()
+            || self.settings.storage_validate_task.is_some()
+    }
+
+    pub(super) fn has_active_assistant_turn(&self, cx: &gpui::App) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.conversation.read(cx).has_active_turn())
     }
 
     pub(super) fn prepare_projects_dir_move(
@@ -1723,6 +1732,36 @@ impl Library {
             })
     }
 
+    /// Returns an error when the save queue has completely settled yet
+    /// an open editor still has unsaved changes (for example, after a
+    /// disk conflict or failed write) so the move aborts instead of
+    /// waiting indefinitely.
+    pub(super) fn projects_dir_save_failed(&self, cx: &gpui::App) -> Option<String> {
+        if self.save_task.is_some()
+            || !self.save_queue.is_empty()
+            || self.save_debounce_timer.is_some()
+        {
+            return None;
+        }
+        let selection = self.selection.as_ref()?;
+        for tab in &selection.tabs {
+            if let Some(Ok(document)) = &tab.editor
+                && !document.matches_saved(cx)
+            {
+                return Some(match &document.save_error {
+                    Some(error) => {
+                        format!("Couldn’t save {} before moving: {error}", tab.path.as_str())
+                    }
+                    None => format!(
+                        "Couldn’t save {} before moving. Save or discard unsaved changes and try again.",
+                        tab.path.as_str()
+                    ),
+                });
+            }
+        }
+        None
+    }
+
     /// Re-point this view at a verified new projects directory. The
     /// profile never moves: configuration dotfiles stay in
     /// `profile.dir()` regardless of where projects now live.
@@ -1767,7 +1806,7 @@ impl Library {
     }
 
     fn open_projects_dir_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.storage_move_active() || self.settings.storage_open_task.is_some() {
+        if self.storage_busy() || self.settings.storage_open_task.is_some() {
             return;
         }
         self.settings.storage_error = None;
@@ -1809,7 +1848,7 @@ impl Library {
     }
 
     fn reset_projects_dir_to_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.storage_move_active() {
+        if self.preparing_exit() || self.storage_busy() {
             return;
         }
         let default = self.profile.default_projects_dir();
@@ -1844,10 +1883,7 @@ impl Library {
     }
 
     fn choose_projects_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preparing_exit()
-            || self.storage_move_active()
-            || self.settings.storage_pick_task.is_some()
-        {
+        if self.preparing_exit() || self.storage_busy() {
             return;
         }
         self.settings.storage_error = None;
@@ -1885,8 +1921,8 @@ impl Library {
         if self.storage_move_active() {
             return;
         }
+        self.discard_storage_confirmation();
         let source = self.projects_dir.clone();
-        let destination_existed = destination.exists();
         let validate = cx
             .background_executor()
             .spawn(async move { validate_destination(&source, &destination) });
@@ -1895,14 +1931,13 @@ impl Library {
                 let result = validate.await;
                 let _ = library.update_in(cx, |library, window, cx| {
                     library.settings.storage_validate_task = None;
+                    library.discard_storage_confirmation();
                     match result {
                         Ok(manifest) => {
                             library.settings.storage_stats = Some(manifest.stats);
                             library.settings.storage_confirmation = Some(StorageConfirmation {
-                                destination: manifest.destination.clone(),
+                                destination: manifest.destination,
                                 stats: manifest.stats,
-                                created_destination: (!destination_existed)
-                                    .then_some(manifest.destination),
                             });
                             library.settings.storage_error = None;
                             let focus = library.settings.storage_confirm_move_focus.clone();
@@ -1918,14 +1953,10 @@ impl Library {
         cx.notify();
     }
 
-    /// Drop the staged confirmation, removing the destination folder
-    /// when validation created it and it is still empty.
+    /// Drop the staged confirmation. Destination validation is
+    /// side-effect-free, so discarding never strands an empty folder.
     fn discard_storage_confirmation(&mut self) {
-        if let Some(confirmation) = self.settings.storage_confirmation.take()
-            && let Some(destination) = confirmation.created_destination
-        {
-            let _ = fs::remove_dir(&destination);
-        }
+        self.settings.storage_confirmation = None;
     }
 
     fn cancel_projects_dir_confirmation(&mut self, cx: &mut Context<Self>) {
@@ -1948,6 +1979,20 @@ impl Library {
         if self.preparing_exit() || self.storage_move_active() {
             return;
         }
+        let has_active_turn = self.has_active_assistant_turn(cx)
+            || self
+                .tab
+                .as_ref()
+                .and_then(|tab| tab.tabs_entity().upgrade())
+                .is_some_and(|tabs| tabs.read(cx).has_active_project_turn(cx));
+        if has_active_turn {
+            self.settings.storage_error = Some(
+                "Finish or stop the active assistant response before moving the projects directory."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(confirmation) = self.settings.storage_confirmation.take() else {
             return;
         };
@@ -1965,12 +2010,9 @@ impl Library {
             bytes_done: 0,
             bytes_total: confirmation.stats.total_bytes,
         });
-        if let Some(tab) = &self.tab {
-            tab.defer(window, cx, |tabs, window, cx| {
-                tabs.begin_projects_dir_move(window, cx)
-            });
+        if self.tab.is_none() {
+            self.prepare_projects_dir_move(window, cx);
         }
-        self.prepare_projects_dir_move(window, cx);
 
         let source = self.projects_dir.clone();
         let profile = self.profile.clone();
@@ -1978,34 +2020,52 @@ impl Library {
         let executor = cx.background_executor().clone();
         let cancel_flag = cancel.clone();
         self.settings.storage_move_task = Some(cx.spawn_in(window, async move |library, cx| {
-            // Flush and settle every open tab first: dirty editors save
-            // to the old location, builds and thumbnail scans stop,
-            // then the transfer starts from a quiet tree. The tab idle
-            // read must happen outside the home Library update: it
-            // reads the home entity, which GPUI refuses while that
+            // Prepare every open view once before polling idleness:
+            // flush dirty editors, cancel builds and thumbnail scans,
+            // and invalidate warm assistant sessions without repeating
+            // that work on every 25ms tick.
+            if let Some(tabs) = &tabs_entity
+                && tabs
+                    .update_in(cx, |tabs, window, cx| {
+                        tabs.begin_projects_dir_move(window, cx)
+                    })
+                    .is_err()
+            {
+                return;
+            }
+
+            // Wait for queued saves, builds, and snapshots to settle.
+            // The tab idle read happens outside the home Library update:
+            // it reads the home entity, which GPUI refuses while that
             // entity is already mutably borrowed by `update_in`.
             while !cancel_flag.load(Ordering::Relaxed) {
-                let prepared = library.update_in(cx, |library, window, cx| {
-                    library.prepare_projects_dir_move(window, cx);
-                    if let Some(tab) = &library.tab {
-                        tab.defer(window, cx, |tabs, window, cx| {
-                            tabs.begin_projects_dir_move(window, cx)
-                        });
-                    }
+                let home_state = library.update_in(cx, |library, _, cx| {
+                    (
+                        library.projects_dir_save_failed(cx),
+                        library.projects_dir_idle(cx),
+                    )
                 });
-                if prepared.is_err() {
+                let Ok((home_save_error, home_idle)) = home_state else {
+                    return;
+                };
+                let tabs_state = match &tabs_entity {
+                    Some(tabs) => tabs
+                        .update(cx, |tabs, cx| {
+                            (
+                                tabs.projects_dir_save_failed(cx),
+                                tabs.projects_dir_views_idle(cx),
+                            )
+                        })
+                        .unwrap_or((None, true)),
+                    None => (None, true),
+                };
+                if let Some(error) = home_save_error.or(tabs_state.0) {
+                    let _ = library.update_in(cx, |library, window, cx| {
+                        library.finish_projects_dir_move_failed(error, window, cx);
+                    });
                     return;
                 }
-                let home_idle = library
-                    .update_in(cx, |library, _, cx| library.projects_dir_idle(cx))
-                    .unwrap_or(false);
-                let tabs_idle = match &tabs_entity {
-                    Some(tabs) => tabs
-                        .update(cx, |tabs, cx| tabs.projects_dir_views_idle(cx))
-                        .unwrap_or(true),
-                    None => true,
-                };
-                if home_idle && tabs_idle {
+                if home_idle && tabs_state.1 {
                     break;
                 }
                 executor.timer(Duration::from_millis(25)).await;
@@ -2097,14 +2157,27 @@ impl Library {
         cx.notify();
     }
 
-    fn finish_projects_dir_move_cancelled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_projects_dir_move_failed(
+        &mut self,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings.storage_move_task = None;
         self.settings.storage_move_cancel = None;
         self.settings.storage_progress = None;
-        self.settings.storage_error =
-            Some("Move cancelled. Your projects directory is unchanged.".into());
+        self.settings.storage_error = Some(error);
         self.abort_projects_dir_move_on_tabs(window, cx);
+        self.resume_navigation(window, cx);
         cx.notify();
+    }
+
+    fn finish_projects_dir_move_cancelled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_projects_dir_move_failed(
+            "Move cancelled. Your projects directory is unchanged.".into(),
+            window,
+            cx,
+        );
     }
 
     fn abort_projects_dir_move_on_tabs(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2240,6 +2313,8 @@ impl Library {
             return;
         }
         self.settings.dialog_is_open = false;
+        self.discard_storage_confirmation();
+        self.settings.storage_validate_task = None;
         self.settings.theme_hovered = None;
         self.settings.theme_thumb_slide = None;
         self.settings.active_tab = SettingsTab::General;
@@ -2605,7 +2680,6 @@ impl Library {
                     dialog.storage_confirmation = Some(StorageConfirmation {
                         destination: moved_dir,
                         stats: fixture_stats,
-                        created_destination: None,
                     });
                 }
                 SettingsFixture::StorageProgress => {

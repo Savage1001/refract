@@ -204,6 +204,21 @@ impl RunningTurn {
     }
 }
 
+#[cfg(all(test, feature = "ui-tests"))]
+impl ConversationPane {
+    pub(crate) fn set_running_turn_for_test(&mut self, running: bool, cx: &mut Context<Self>) {
+        self.running = running.then(|| RunningTurn {
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: "Running",
+            stop_focus: cx.focus_handle(),
+            permission: None,
+            pending: None,
+            started_at: cx.background_executor().now(),
+        });
+        cx.notify();
+    }
+}
+
 /// Breathing-wave opacities for the status pill's three dots plus the
 /// label pulse, parameterized purely by elapsed executor time so tests
 /// can advance the deterministic clock. Reduced motion (and the idle

@@ -252,13 +252,30 @@ pub fn projects_dir_stats(source: &Path) -> io::Result<ProjectsDirStats> {
     Ok(scan_projects_dir(source)?.stats)
 }
 
-/// Validate `destination` for a move from `source` and return the
-/// manifest to transfer. Rejects the current directory itself,
-/// destinations nested inside it or containing it, destinations that
-/// cannot be created or written to, and any non-empty destination.
-/// The destination folder is created when missing and probed for
-/// writability; nothing is copied.
-pub fn validate_destination(source: &Path, destination: &Path) -> io::Result<ProjectsDirManifest> {
+fn missing_directories(destination: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cursor = Some(destination);
+    while let Some(dir) = cursor {
+        if fs::symlink_metadata(dir).is_ok() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        cursor = dir.parent();
+    }
+    missing.reverse();
+    missing
+}
+
+fn cleanup_created_dirs(created_dirs: &[PathBuf]) {
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn prepare_destination(
+    source: &Path,
+    destination: &Path,
+) -> io::Result<(ProjectsDirManifest, Vec<PathBuf>)> {
     if destination.as_os_str().is_empty() {
         return Err(invalid_input(
             "Choose a folder for the new projects directory.",
@@ -290,15 +307,32 @@ pub fn validate_destination(source: &Path, destination: &Path) -> io::Result<Pro
         )));
     }
     let scanned = scan_projects_dir(&source)?;
-    fs::create_dir_all(&destination).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "The destination folder could not be created ({}): {error}",
-                destination.display()
-            ),
-        )
-    })?;
+    let mut created_dirs = Vec::new();
+    for dir in missing_directories(&destination) {
+        match fs::create_dir(&dir) {
+            Ok(()) => created_dirs.push(dir),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&dir)?;
+                if !metadata.is_dir() || is_link(&metadata) {
+                    cleanup_created_dirs(&created_dirs);
+                    return Err(invalid_input(format!(
+                        "The destination is not a folder: {}",
+                        destination.display()
+                    )));
+                }
+            }
+            Err(error) => {
+                cleanup_created_dirs(&created_dirs);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "The destination folder could not be created ({}): {error}",
+                        destination.display()
+                    ),
+                ));
+            }
+        }
+    }
     let probe = destination.join(format!(".refract-move-probe-{}", std::process::id()));
     let mut probe_created = false;
     let probe_result = File::create_new(&probe).and_then(|mut file| {
@@ -311,6 +345,7 @@ pub fn validate_destination(source: &Path, destination: &Path) -> io::Result<Pro
         if probe_created {
             let _ = fs::remove_file(&probe);
         }
+        cleanup_created_dirs(&created_dirs);
         return Err(io::Error::new(
             error.kind(),
             format!(
@@ -320,6 +355,7 @@ pub fn validate_destination(source: &Path, destination: &Path) -> io::Result<Pro
         ));
     }
     if let Err(error) = fs::remove_file(&probe) {
+        cleanup_created_dirs(&created_dirs);
         return Err(io::Error::new(
             error.kind(),
             format!(
@@ -334,25 +370,47 @@ pub fn validate_destination(source: &Path, destination: &Path) -> io::Result<Pro
     // keeps every entry under the new projects directory ours.
     // Harmless OS metadata (Finder/Explorer sidecars in a folder the
     // user just created) does not count and is never touched.
-    for entry in fs::read_dir(&destination)? {
-        let entry = entry?;
-        if is_os_metadata_file(&entry.path()) {
-            continue;
+    let read_result = fs::read_dir(&destination).and_then(|entries| {
+        for entry in entries {
+            let entry = entry?;
+            if is_os_metadata_file(&entry.path()) {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "The destination folder is not empty (it contains {}). Choose an empty folder for your projects.",
+                    entry.path().display()
+                ),
+            ));
         }
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "The destination folder is not empty (it contains {}). Choose an empty folder for your projects.",
-                entry.path().display()
-            ),
-        ));
+        Ok(())
+    });
+    if let Err(error) = read_result {
+        cleanup_created_dirs(&created_dirs);
+        return Err(error);
     }
-    Ok(ProjectsDirManifest {
-        source,
-        destination,
-        entries: scanned.entries,
-        stats: scanned.stats,
-    })
+    Ok((
+        ProjectsDirManifest {
+            source,
+            destination,
+            entries: scanned.entries,
+            stats: scanned.stats,
+        },
+        created_dirs,
+    ))
+}
+
+/// Validate `destination` for a move from `source` and return the
+/// manifest to transfer. Rejects the current directory itself,
+/// destinations nested inside it or containing it, destinations that
+/// cannot be created or written to, and any non-empty destination.
+/// Probes missing destinations for creation and writability without
+/// leaving empty folders behind; nothing is copied.
+pub fn validate_destination(source: &Path, destination: &Path) -> io::Result<ProjectsDirManifest> {
+    let (manifest, created_dirs) = prepare_destination(source, destination)?;
+    cleanup_created_dirs(&created_dirs);
+    Ok(manifest)
 }
 
 /// Move every entry under `source` to `destination`, verify the copy,
@@ -379,16 +437,10 @@ pub fn move_projects_dir(
         bytes_total: 0,
     });
 
-    let normalized_destination = normalized_absolute(destination);
-    let destination_existed = fs::symlink_metadata(&normalized_destination).is_ok();
-    let manifest = validate_destination(source, destination)?;
+    let (manifest, mut created_dirs) = prepare_destination(source, destination)?;
     let stats = manifest.stats;
 
     let mut created_files: Vec<PathBuf> = Vec::new();
-    let mut created_dirs: Vec<PathBuf> = Vec::new();
-    if !destination_existed {
-        created_dirs.push(manifest.destination.clone());
-    }
 
     let transferred = copy_and_verify(
         &manifest,
@@ -944,6 +996,20 @@ mod tests {
         fs::write(destination.join("notes.txt"), "mine").unwrap();
         let error = validate_destination(&source, &destination).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn validation_leaves_missing_destination_uncreated() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("projects");
+        write_project(
+            &source,
+            "99999999-9999-9999-9999-999999999999",
+            &[("main.tex", b"x")],
+        );
+        let nested_missing = root.path().join("missing-parent/papers");
+        assert!(validate_destination(&source, &nested_missing).is_ok());
+        assert!(!root.path().join("missing-parent").exists());
     }
 
     #[test]
