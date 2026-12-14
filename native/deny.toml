@@ -62,7 +62,7 @@ yanked = "deny"
 # crate now fails the check instead of passing as a warning.
 
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is a direct dependency and RUSTSEC-2026-0543 is an unmaintained-only notice (no vulnerability in the entry); migrating off chrono is separate from the RF-044 CI hardening." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.x is a direct dependency and RUSTSEC-2026-0543 is an unmaintained-only notice (no vulnerability in the entry); migrating off chrono is separate from the RF-044 CI hardening." },
 ]
 
 [bans]
