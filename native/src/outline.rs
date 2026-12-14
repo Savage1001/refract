@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?P<heading>\\(?:sub)*section\*?\s*(?:\[[^\]%\r\n]*\]\s*)?\{)|(?P<verb>\\verb(?:\*[^\r\n]|[^A-Za-z*\r\n]))|\\(?s:.)|%[^\r\n]*|[{}]",
+        r"(?P<heading>\\(?:part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?)|(?P<verb>\\verb(?:\*[^\r\n]|[^A-Za-z*\r\n]))|(?P<begin_verbatim>\\begin\s*\{(?P<env>verbatim\*?|lstlisting|minted|comment)\})|\\(?s:.)|%[^\r\n]*|[{}]",
     )
     .expect("valid outline token pattern")
 });
@@ -15,7 +15,7 @@ pub struct Section<'a> {
 }
 
 pub fn sections(source: &str) -> Vec<Section<'_>> {
-    let mut openings = Vec::new();
+    let mut openings: Vec<(usize, usize, usize)> = Vec::new();
     let mut headings = Vec::new();
     let mut depth = 0usize;
     let mut offset = 0;
@@ -23,8 +23,19 @@ pub fn sections(source: &str) -> Vec<Section<'_>> {
         let token = captures.get(0).expect("outline token");
         offset = token.end();
         if let Some(heading) = captures.name("heading") {
+            let Some(open) = title_open(source, heading.end()) else {
+                continue;
+            };
             depth += 1;
-            openings.push((depth, heading));
+            openings.push((depth, heading.start(), open + 1));
+            offset = open + 1;
+            continue;
+        }
+        if let Some(environment) = captures.name("env") {
+            let closing = format!("\\end{{{}}}", environment.as_str());
+            offset = source[offset..]
+                .find(&closing)
+                .map_or(source.len(), |end| offset + end + closing.len());
             continue;
         }
         if captures.name("verb").is_some() {
@@ -43,10 +54,10 @@ pub fn sections(source: &str) -> Vec<Section<'_>> {
             "}" => {
                 if openings
                     .last()
-                    .is_some_and(|(open_depth, _)| *open_depth == depth)
+                    .is_some_and(|(open_depth, _, _)| *open_depth == depth)
                 {
-                    let (_, matched) = openings.pop().expect("open heading");
-                    headings.push((matched.start(), matched.end(), token.start()));
+                    let (_, start, title_start) = openings.pop().expect("open heading");
+                    headings.push((start, title_start, token.start()));
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -70,6 +81,63 @@ pub fn sections(source: &str) -> Vec<Section<'_>> {
             })
         })
         .collect()
+}
+
+fn title_open(source: &str, index: usize) -> Option<usize> {
+    let index = skip_space_and_comments(source, index);
+    let index = if source[index..].starts_with('[') {
+        skip_space_and_comments(source, skip_bracketed(source, index)?)
+    } else {
+        index
+    };
+    source[index..].starts_with('{').then_some(index)
+}
+
+fn skip_space_and_comments(source: &str, mut index: usize) -> usize {
+    while let Some(character) = source[index..].chars().next() {
+        if character.is_whitespace() {
+            index += character.len_utf8();
+        } else if character == '%' {
+            index += source[index..]
+                .find(['\r', '\n'])
+                .unwrap_or(source.len() - index);
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn skip_bracketed(source: &str, mut index: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    while let Some(character) = source[index..].chars().next() {
+        match character {
+            '\\' => {
+                index += 1;
+                if let Some(escaped) = source[index..].chars().next() {
+                    index += escaped.len_utf8();
+                }
+            }
+            '%' => {
+                index += source[index..]
+                    .find(['\r', '\n'])
+                    .unwrap_or(source.len() - index);
+            }
+            '[' => {
+                depth += 1;
+                index += 1;
+            }
+            ']' => {
+                depth = depth.checked_sub(1)?;
+                index += 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => index += character.len_utf8(),
+        }
+    }
+    None
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -175,6 +243,79 @@ mod tests {
         assert_eq!(rows[1].title, "First part % } ignored\nsecond part");
         assert_eq!(rows[2].title, "After verb");
         assert_eq!(rows[3].title, "After starred verb");
+    }
+
+    #[test]
+    fn recognizes_every_sectioning_command_with_and_without_a_star() {
+        let source = concat!(
+            "\\part{Part}\n\\part*{Starred part}\n",
+            "\\chapter{Chapter}\n\\chapter*{Starred chapter}\n",
+            "\\section{Section}\n\\section*{Starred section}\n",
+            "\\subsection{Subsection}\n\\subsubsection*{Subsubsection}\n",
+            "\\paragraph{Paragraph}\n\\paragraph*{Starred paragraph}\n",
+            "\\subparagraph{Subparagraph}\n\\subparagraph*{Starred subparagraph}\n",
+        );
+        let rows = sections(source);
+        assert_eq!(
+            rows.iter().map(|row| row.title).collect::<Vec<_>>(),
+            [
+                "Part",
+                "Starred part",
+                "Chapter",
+                "Starred chapter",
+                "Section",
+                "Starred section",
+                "Subsection",
+                "Subsubsection",
+                "Paragraph",
+                "Starred paragraph",
+                "Subparagraph",
+                "Starred subparagraph",
+            ]
+        );
+        assert_eq!(rows[3].offset, source.find(r"\chapter*").unwrap());
+        assert_eq!(rows[11].offset, source.find(r"\subparagraph*").unwrap());
+    }
+
+    #[test]
+    fn skips_verbatim_listing_minted_and_comment_environments() {
+        let source = concat!(
+            "\\section{Before}\n",
+            "\\begin{verbatim}\n\\section{Fake} unmatched { brace\n\\end{verbatim}\n",
+            "\\begin{verbatim*}\n\\section{Fake starred}\n\\end{verbatim*}\n",
+            "\\begin{lstlisting}[language=TeX]\n\\section{Fake listing}\n{ \\}\n\\end{lstlisting}\n",
+            "\\begin{minted}{tex}\n\\section{Fake minted}\n\\end{minted}\n",
+            "\\begin{comment}\n\\section{Fake comment}\n\\end{comment}\n",
+            "\\section{Real}\n",
+        );
+        let rows = sections(source);
+        assert_eq!(
+            rows.iter().map(|row| row.title).collect::<Vec<_>>(),
+            ["Before", "Real"]
+        );
+        assert_eq!(rows[1].offset, source.find(r"\section{Real}").unwrap());
+        let unclosed = "\\section{Before}\n\\begin{verbatim}\n\\section{Fake}\n";
+        assert_eq!(
+            sections(unclosed)
+                .iter()
+                .map(|row| row.title)
+                .collect::<Vec<_>>(),
+            ["Before"]
+        );
+    }
+
+    #[test]
+    fn scans_balanced_optional_short_titles() {
+        let source = concat!(
+            "\\section[Short \\cite[p. 1]{k}]{Full Title}\n",
+            "\\chapter*[Multi\nline % ] ignored\nshort]{Chapter title}\n",
+            "\\paragraph[Escaped \\[bracket\\]]{Paragraph title}\n",
+        );
+        let rows = sections(source);
+        assert_eq!(
+            rows.iter().map(|row| row.title).collect::<Vec<_>>(),
+            ["Full Title", "Chapter title", "Paragraph title"]
+        );
     }
 
     #[test]
