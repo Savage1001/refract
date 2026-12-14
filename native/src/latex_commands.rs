@@ -66,6 +66,18 @@ pub struct Suggestions {
     pub items: Vec<&'static Command>,
 }
 
+fn opens_comment(text: &str) -> bool {
+    let mut escaped = false;
+    for byte in text.bytes() {
+        match byte {
+            b'%' if !escaped => return true,
+            b'\\' => escaped = !escaped,
+            _ => escaped = false,
+        }
+    }
+    false
+}
+
 pub fn suggest(line: &str, caret: usize, allow_empty: bool) -> Option<Suggestions> {
     let before = line.get(..caret)?;
     let letters = before
@@ -74,7 +86,16 @@ pub fn suggest(line: &str, caret: usize, allow_empty: bool) -> Option<Suggestion
         .take_while(u8::is_ascii_alphabetic)
         .count();
     let prefix_start = caret - letters;
-    let (prefix, range) = if prefix_start > 0 && line.as_bytes()[prefix_start - 1] == b'\\' {
+    if !allow_empty && opens_comment(&before[..prefix_start]) {
+        return None;
+    }
+    // A command starts after an unpaired backslash; `\\` is a line break, not a prefix.
+    let backslashes = before[..prefix_start]
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == b'\\')
+        .count();
+    let (prefix, range) = if backslashes % 2 == 1 {
         let suffix = line[caret..]
             .bytes()
             .take_while(u8::is_ascii_alphabetic)
@@ -127,5 +148,30 @@ mod tests {
         assert!(suggest("plain", 4, false).is_none());
         assert!(suggest(r"\unknown", 8, true).is_none());
         assert!(suggest("λ", 1, true).is_none());
+    }
+
+    #[test]
+    fn ignores_a_command_after_an_even_run_of_backslashes() {
+        assert!(suggest(r"\\sec", 5, false).is_none());
+        assert!(suggest(r"\\\\sec", 7, false).is_none());
+
+        let text = r"\\\sec";
+        let results = suggest(text, text.len(), false).unwrap();
+        assert_eq!(&text[results.range], r"\sec");
+        assert_eq!(results.items[0].name, "section");
+    }
+
+    #[test]
+    fn skips_the_automatic_list_inside_a_comment() {
+        assert!(suggest(r"% \sec", 6, false).is_none());
+        assert!(suggest(r"% \sec", 6, true).is_some());
+    }
+
+    #[test]
+    fn completes_a_command_after_an_escaped_percent() {
+        let text = r"\% \sec";
+        let results = suggest(text, text.len(), false).unwrap();
+        assert_eq!(&text[results.range], r"\sec");
+        assert_eq!(results.items[0].name, "section");
     }
 }
