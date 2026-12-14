@@ -49,7 +49,10 @@ pub(super) struct ProjectDropPreview {
 }
 
 /// Why one rejected dropped file cannot enter Project Files, in a
-/// single line for the bottom-right toast.
+/// single line for the bottom-right toast. Causes are checked in
+/// `is_supported_project_drop_file` order (folder, name, extension,
+/// link/readability) so the message names the actual failure instead
+/// of blaming the file type for every rejection.
 fn project_drop_rejection_message(path: &Path) -> String {
     let name = crate::external_drop::dropped_file_name(path);
     let is_app_bundle = path
@@ -62,7 +65,30 @@ fn project_drop_rejection_message(path: &Path) -> String {
              Use Add to project to upload a folder."
         );
     }
-    format!("Cannot add “{name}” to Project Files: unsupported file type.")
+    let valid_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| ProjectFilePath::validate_component(name).is_ok());
+    if !valid_name {
+        return format!("Cannot add “{name}” to Project Files: file name is not allowed.");
+    }
+    if refract_native::supported_project_drop_extension(path).is_none() {
+        return match path.extension().and_then(|extension| extension.to_str()) {
+            Some(extension) => format!(
+                "Cannot add “{name}” to Project Files: unsupported file type (.{extension})."
+            ),
+            None => format!(
+                "Cannot add “{name}” to Project Files: unsupported file type (no extension)."
+            ),
+        };
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            format!("Cannot add “{name}” to Project Files: symbolic links can’t be dropped.")
+        }
+        Ok(_) => format!("Cannot add “{name}” to Project Files: unsupported file type."),
+        Err(_) => format!("Cannot add “{name}” to Project Files: the file could not be read."),
+    }
 }
 
 impl Library {
@@ -72,8 +98,17 @@ impl Library {
     pub(super) fn update_project_external_drop(
         &mut self,
         event: &DragMoveEvent<ExternalPaths>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A modal on top of the sidebar owns the drop surface; GPUI
+        // still dispatches drag moves by bounds underneath it.
+        if window.has_active_dialog(cx) {
+            if self.project_external_drop.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         if !event.bounds.contains(&event.event.position) {
             if self.project_external_drop.take().is_some() {
                 cx.notify();
@@ -103,7 +138,17 @@ impl Library {
             }
         } else {
             let (valid, _) = partition_supported_project_drop_files(&paths);
-            let label = if valid.is_empty() {
+            let all_folders = !paths.is_empty()
+                && paths.iter().all(|path| {
+                    path.is_dir()
+                        && !path
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+                });
+            let label = if valid.is_empty() && all_folders {
+                "Folders can’t be dropped here".into()
+            } else if valid.is_empty() {
                 "File type not allowed".into()
             } else if valid.len() > 1 {
                 format!("Drop {} files into Project Files", valid.len())
@@ -133,7 +178,7 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         self.project_external_drop = None;
-        if paths.is_empty() {
+        if paths.is_empty() || window.has_active_dialog(cx) {
             return;
         }
         let Some((chats_open, project, project_id)) = self.selection.as_ref().map(|selection| {
@@ -151,8 +196,13 @@ impl Library {
         }
         let (valid, rejected) = partition_supported_project_drop_files(&paths);
         if valid.is_empty() {
-            let first = rejected.first().unwrap_or(&paths[0]);
-            self.show_toast(project_drop_rejection_message(first), true, window, cx);
+            let message = if rejected.len() > 1 {
+                crate::external_drop::rejected_all_message("add", " to Project Files", &rejected)
+            } else {
+                let first = rejected.first().unwrap_or(&paths[0]);
+                project_drop_rejection_message(first)
+            };
+            self.show_toast(message, true, window, cx);
             return;
         }
         if self.busy(WriteLane::ENTRY_READY) || self.has_pending_navigation() {
@@ -276,7 +326,7 @@ impl Library {
                                 .child(
                                     svg()
                                         .path(if preview.valid {
-                                            "refract/attach.svg"
+                                            "refract/folder-plus.svg"
                                         } else {
                                             "refract/alert.svg"
                                         })
@@ -2252,6 +2302,249 @@ mod tests {
                 last.message.contains("Zotero.app"),
                 "unexpected toast: {}",
                 last.message
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn dialog_blocks_sidebar_preview_and_drop(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let root = projects.join(&project.id);
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("modal.tex");
+        fs::write(&tex, "Modal").unwrap();
+        let center = cx.debug_bounds("sidebar-content").unwrap().center();
+        let entered = gpui::FileDropEvent::Entered {
+            position: center,
+            paths: gpui::ExternalPaths(vec![tex.clone()].into()),
+        };
+        cx.simulate_event(entered.clone());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("project-drop-overlay").is_some());
+
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_create_entry_dialog("", window, cx)
+            });
+        });
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("project-drop-overlay").is_none(),
+            "modal must clear the sidebar preview"
+        );
+
+        cx.simulate_event(entered);
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("project-drop-overlay").is_none());
+
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: center });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!root.join("modal.tex").exists());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.drop_files_into_project(vec![tex.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!root.join("modal.tex").exists());
+        cx.update(|_, app| assert!(library.read(app).toasts.is_empty()));
+    }
+
+    #[gpui::test]
+    fn folder_drag_shows_folder_label_on_sidebar(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let center = cx.debug_bounds("sidebar-content").unwrap().center();
+        let folder = profile.path().join("chapter");
+        fs::create_dir(&folder).unwrap();
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: center,
+            paths: gpui::ExternalPaths(vec![folder].into()),
+        });
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let preview = library.read(app).project_external_drop.as_ref().unwrap();
+            assert!(!preview.valid);
+            assert_eq!(preview.label, "Folders can’t be dropped here");
+        });
+
+        // An `.app` bundle is a rejected file, not a folder drop.
+        cx.simulate_event(gpui::FileDropEvent::Exited);
+        let bundle = profile.path().join("Zotero.app");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: center,
+            paths: gpui::ExternalPaths(vec![bundle].into()),
+        });
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let preview = library.read(app).project_external_drop.as_ref().unwrap();
+            assert!(!preview.valid);
+            assert_eq!(preview.label, "File type not allowed");
+        });
+    }
+
+    #[test]
+    fn project_drop_rejection_message_names_the_real_cause() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let write = |name: &str| {
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            path
+        };
+        let folder = root.join("chapters");
+        fs::create_dir(&folder).unwrap();
+        assert!(
+            project_drop_rejection_message(&folder)
+                .contains("folders can’t be dropped. Use Add to project"),
+            "{}",
+            project_drop_rejection_message(&folder)
+        );
+        for name in [".hidden.tex", ".refract-settings"] {
+            let path = write(name);
+            let message = project_drop_rejection_message(&path);
+            assert!(
+                message.contains("file name is not allowed"),
+                "{name}: {message}"
+            );
+        }
+        let message = project_drop_rejection_message(&write("installer.dmg"));
+        assert!(
+            message.contains("unsupported file type (.dmg)"),
+            "{message}"
+        );
+        let message = project_drop_rejection_message(&write("LICENSE"));
+        assert!(
+            message.contains("unsupported file type (no extension)"),
+            "{message}"
+        );
+        let bundle = root.join("Zotero.app");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let message = project_drop_rejection_message(&bundle);
+        assert!(
+            message.contains("unsupported file type (.app)"),
+            "{message}"
+        );
+        // A supported name/type that does not exist is unreadable,
+        // not an unsupported file type.
+        let message = project_drop_rejection_message(&root.join("missing.tex"));
+        assert!(message.contains("the file could not be read"), "{message}");
+
+        // Symbolic links are rejected as links, whatever they target.
+        let real = write("real.tex");
+        let link = root.join("link.tex");
+        let linked = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real, &link).unwrap();
+                true
+            }
+            #[cfg(windows)]
+            {
+                match std::os::windows::fs::symlink_file(&real, &link) {
+                    Ok(()) => true,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::PermissionDenied
+                            || error.raw_os_error() == Some(1314) =>
+                    {
+                        false
+                    }
+                    Err(error) => panic!("Could not create test link. {error}"),
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if linked {
+            let message = project_drop_rejection_message(&link);
+            assert!(
+                message.contains("symbolic links can’t be dropped"),
+                "{message}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn dropped_multiple_unsupported_files_toast_plural_summary_on_sidebar(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let root = projects.join(&project.id);
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let paths: Vec<_> = ["a.dmg", "b.mp4", "c.zip"]
+            .iter()
+            .map(|name| {
+                let path = profile.path().join(name);
+                fs::write(&path, b"x").unwrap();
+                path
+            })
+            .collect();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.drop_files_into_project(paths.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        for name in ["a.dmg", "b.mp4", "c.zip"] {
+            assert!(!root.join(name).exists());
+        }
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].error);
+            assert_eq!(
+                toasts[0].message,
+                "Couldn’t add 3 unsupported files to Project Files: a.dmg, b.mp4, and 1 more."
             );
         });
     }

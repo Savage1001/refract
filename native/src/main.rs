@@ -7,7 +7,7 @@ use gpui::{
     div, img, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
-    Root, Sizable, Theme, ThemeMode,
+    Root, Sizable, Theme, ThemeMode, WindowExt,
     button::{Button, ButtonVariants},
     input::{EditorState, Input, InputEvent, InputState},
     scroll::ScrollbarAxis,
@@ -2275,8 +2275,11 @@ impl Render for Library {
         }
         // An external drag that left the window (or ended without a
         // drop) never reaches the drop handler, so a sidebar preview
-        // whose platform drag is gone must not stick on screen.
-        if self.project_external_drop.is_some() && !cx.has_active_drag() {
+        // whose platform drag is gone must not stick on screen. A
+        // modal dialog opening mid-drag likewise suppresses it.
+        if self.project_external_drop.is_some()
+            && (!cx.has_active_drag() || window.has_active_dialog(cx))
+        {
             self.project_external_drop = None;
         }
         // The sidebar overlay fades in over LAYOUT_DURATION; keep

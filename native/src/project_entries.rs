@@ -18,8 +18,8 @@ pub use trash::{
     trash_project_entry,
 };
 pub use upload::{
-    is_supported_project_drop_file, partition_supported_project_drop_files, upload_project_files,
-    upload_project_folder,
+    is_supported_project_drop_file, partition_supported_project_drop_files,
+    supported_project_drop_extension, upload_project_files, upload_project_folder,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]

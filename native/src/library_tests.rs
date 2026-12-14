@@ -1,6 +1,5 @@
 use super::*;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
-use gpui_component::WindowExt as _;
 
 #[test]
 fn restores_the_window_state_saved_at_exit() {

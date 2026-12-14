@@ -10,13 +10,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Extensions a drag-and-drop (or picker) file may carry into a
-/// project: LaTeX sources and styles, figures, and plain data/text
-/// formats the workspace can open or compile with.
+/// Extensions a dropped file may carry into a project: LaTeX sources
+/// and styles, figures, and plain data/text formats the workspace can
+/// open or compile with.
 const SUPPORTED_PROJECT_DROP_EXTENSIONS: &[&str] = &[
     "tex", "bib", "bst", "cls", "sty", "def", "fd", "ltx", "dtx", "ins", "pdf", "png", "jpg",
     "jpeg", "webp", "svg", "eps", "csv", "tsv", "md", "txt", "json", "yaml", "yml",
 ];
+
+/// The lowercased extension of `path` when it is a supported
+/// project-drop type (case-insensitive), without touching the
+/// filesystem or validating the file name.
+pub fn supported_project_drop_extension(path: &Path) -> Option<String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)?;
+    SUPPORTED_PROJECT_DROP_EXTENSIONS
+        .contains(&extension.as_str())
+        .then_some(extension)
+}
 
 /// Whether `path` may be dropped into Project Files: a supported
 /// extension (case-insensitive) on a regular, non-linked file whose
@@ -32,12 +45,7 @@ pub fn is_supported_project_drop_file(path: &Path) -> bool {
     if ProjectFilePath::validate_component(name).is_err() {
         return false;
     }
-    let supported = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            SUPPORTED_PROJECT_DROP_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        });
+    let supported = supported_project_drop_extension(path).is_some();
     supported
         && fs::symlink_metadata(path)
             .is_ok_and(|metadata| metadata.is_file() && !is_link(&metadata))

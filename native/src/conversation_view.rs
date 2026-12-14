@@ -112,16 +112,20 @@ fn empty_measure_needs_notify(previous: Option<f32>, measured: f32) -> bool {
 }
 
 /// External (OS) files currently dragging over the floating sheet:
-/// the paths being dragged, whether at least one of them can be
-/// attached within the remaining slots, and the pill label/badge to
-/// render. `started` drives the overlay fade-in over
+/// the paths being dragged, whether the composer can accept them
+/// (`ready`) and at least one fits the remaining slots (`valid`),
+/// the attachment count they were computed against (`current`, so
+/// the preview recomputes if it changes mid-drag), and the pill
+/// label/badge to render. `started` drives the overlay fade-in over
 /// `workspace_motion::LAYOUT_DURATION`.
 #[derive(Clone)]
 pub(super) struct ExternalDropPreview {
     paths: Vec<PathBuf>,
+    ready: bool,
+    current: usize,
     valid: bool,
     label: SharedString,
-    badge: SharedString,
+    show_badge: bool,
     started: Instant,
 }
 
@@ -1659,8 +1663,12 @@ impl Render for ConversationPane {
         }
         // An external drag that left the window (or ended without a
         // drop) never reaches the drop handler, so a preview whose
-        // platform drag is gone must not stick on screen.
-        if self.external_drop.borrow().is_some() && !cx.has_active_drag() {
+        // platform drag is gone must not stick on screen. A modal
+        // dialog opening mid-drag likewise suppresses the preview
+        // until the drag ends (drop handlers re-check too).
+        if self.external_drop.borrow().is_some()
+            && (!cx.has_active_drag() || window.has_active_dialog(cx))
+        {
             self.external_drop.borrow_mut().take();
         }
         let sheet_k = self.sheet_mix.get();
@@ -2250,8 +2258,8 @@ impl Render for ConversationPane {
                 // drag type, so internal drags (chat reorder, dividers,
                 // file-tree moves) never light the sheet up.
                 .on_drag_move::<ExternalPaths>(cx.listener(
-                    |pane, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                        pane.update_external_drop_preview(event, cx);
+                    |pane, event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                        pane.update_external_drop_preview(event, window, cx);
                     },
                 ))
                 .on_drop::<ExternalPaths>(cx.listener(|pane, paths: &ExternalPaths, window, cx| {

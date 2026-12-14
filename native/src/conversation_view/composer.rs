@@ -9,7 +9,7 @@ use gpui::{
     px, rgb, rgba, svg,
 };
 use gpui_component::{
-    Sizable, Size,
+    Sizable, Size, WindowExt,
     input::{Enter, InputEvent, Paste, Textarea, TextareaState},
     tooltip::Tooltip,
 };
@@ -267,12 +267,23 @@ fn dropped_skipped_message(unsupported: &[PathBuf], limit_skipped: usize) -> Str
 impl ConversationPane {
     /// Track an external (OS) file drag moving over the sheet. The
     /// paths do not change during one drag, so an unchanged set keeps
-    /// its fade-in start instead of restarting the animation.
+    /// its fade-in start instead of restarting the animation; the
+    /// attachment count and composer readiness are part of the
+    /// cache key so a preview cannot go stale if either changes
+    /// mid-drag. A modal dialog suppresses the preview entirely:
+    /// GPUI dispatches drag moves by bounds, including under modals.
     pub(super) fn update_external_drop_preview(
         &mut self,
         event: &DragMoveEvent<ExternalPaths>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if window.has_active_dialog(cx) {
+            if self.external_drop.borrow_mut().take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         if !event.bounds.contains(&event.event.position) {
             if self.external_drop.borrow_mut().take().is_some() {
                 cx.notify();
@@ -280,29 +291,41 @@ impl ConversationPane {
             return;
         }
         let paths = event.drag(cx).paths().to_vec();
-        if self
-            .external_drop
-            .borrow()
-            .as_ref()
-            .is_some_and(|preview| preview.paths == paths)
-        {
+        let (ready, current) = self.external_drop_readiness();
+        if self.external_drop.borrow().as_ref().is_some_and(|preview| {
+            preview.paths == paths && preview.ready == ready && preview.current == current
+        }) {
             return;
         }
-        let preview = self.external_drop_preview_for(paths, cx);
+        let mut preview = self.external_drop_preview_for(paths, cx);
+        if let Some(existing) = self.external_drop.borrow().as_ref() {
+            preview.started = existing.started;
+        }
         *self.external_drop.borrow_mut() = Some(preview);
         cx.notify();
     }
 
+    /// Whether the composer can accept attachments right now (it
+    /// exists and no conversation load is in flight) and how many
+    /// attachments it currently holds.
+    fn external_drop_readiness(&self) -> (bool, usize) {
+        match &self.composer {
+            Some(composer) => (self.load_task.is_none(), composer.attachments.len()),
+            None => (false, 0),
+        }
+    }
+
     fn external_drop_preview_for(&self, paths: Vec<PathBuf>, cx: &App) -> ExternalDropPreview {
-        let current = self
-            .composer
-            .as_ref()
-            .map_or(0, |composer| composer.attachments.len());
+        let (ready, current) = self.external_drop_readiness();
         let remaining = MAX_ATTACHMENTS.saturating_sub(current);
         let (valid_paths, _) = partition_supported_conversation_attachments(&paths);
         let droppable = valid_paths.len().min(remaining);
-        let valid = droppable > 0;
-        let label = if valid {
+        let valid = ready && droppable > 0;
+        let label = if self.load_task.is_some() {
+            "Chat is still loading".into()
+        } else if self.composer.is_none() {
+            "Chat isn’t ready for attachments".into()
+        } else if valid {
             if droppable == 1 {
                 format!(
                     "Drop {} to attach",
@@ -313,14 +336,27 @@ impl ConversationPane {
             }
         } else if remaining == 0 {
             "Maximum attachments reached".into()
+        } else if !paths.is_empty() && paths.iter().all(|path| path.is_dir()) {
+            "Folders can’t be attached".into()
+        } else if !paths.is_empty()
+            && paths.iter().all(|path| {
+                supported_attachment_extension(path).is_some()
+                    && std::fs::metadata(path).is_ok_and(|metadata| {
+                        metadata.is_file() && metadata.len() > MAX_ATTACHMENT_BYTES
+                    })
+            })
+        {
+            "File exceeds 20 MiB limit".into()
         } else {
             "Unsupported file type".into()
         };
         ExternalDropPreview {
             paths,
+            ready,
+            current,
             valid,
             label: label.into(),
-            badge: format!("{current}/{MAX_ATTACHMENTS}").into(),
+            show_badge: ready && (valid || remaining == 0),
             started: cx.background_executor().now(),
         }
     }
@@ -334,6 +370,15 @@ impl ConversationPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A modal on top of the sheet owns the drop surface; files
+        // released over it must not attach underneath (and must not
+        // toast — the dialog is the user's current context).
+        if window.has_active_dialog(cx) {
+            if self.external_drop.borrow_mut().take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         self.external_drop.borrow_mut().take();
         if let Some(owner) = self.owner.clone() {
             window.defer(cx, move |window, app| {
@@ -384,6 +429,8 @@ impl ConversationPane {
             .flex()
             .items_center()
             .gap(px(8.))
+            .min_w(px(0.))
+            .max_w_full()
             .max_w(px(420.))
             .rounded_full()
             .bg(rgb(palette.capsule_bg))
@@ -416,7 +463,7 @@ impl ConversationPane {
                     .text_color(rgb(palette.text))
                     .child(preview.label.clone()),
             );
-        if preview.valid {
+        if preview.show_badge {
             pill = pill.child(
                 div()
                     .id("agent-drop-badge")
@@ -429,7 +476,7 @@ impl ConversationPane {
                     .font_family(crate::monospace_font())
                     .text_size(px(10.5))
                     .text_color(rgb(palette.muted))
-                    .child(preview.badge.clone()),
+                    .child(format!("{}/{MAX_ATTACHMENTS}", preview.current)),
             );
         }
         Some(
@@ -451,6 +498,7 @@ impl ConversationPane {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .px(px(12.))
                         .child(pill),
                 )
                 .into_any_element(),
@@ -657,24 +705,32 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() || window.has_active_dialog(cx) {
             return;
         }
         let Some(selection) = &self.selection else {
             return;
         };
         let pane_entity = selection.conversation.clone();
-        let (remaining, loading, id, project) = {
+        let extracted = {
             let pane = pane_entity.read(cx);
-            let Some(composer) = &pane.composer else {
-                return;
-            };
-            (
-                MAX_ATTACHMENTS.saturating_sub(composer.attachments.len()),
-                pane.load_task.is_some(),
-                pane.active.clone(),
-                selection.project.clone(),
-            )
+            pane.composer.as_ref().map(|composer| {
+                (
+                    MAX_ATTACHMENTS.saturating_sub(composer.attachments.len()),
+                    pane.load_task.is_some(),
+                    pane.active.clone(),
+                    selection.project.clone(),
+                )
+            })
+        };
+        let Some((remaining, loading, id, project)) = extracted else {
+            self.show_toast(
+                "Couldn’t attach files. Wait for the chat to finish loading.",
+                true,
+                window,
+                cx,
+            );
+            return;
         };
         if remaining == 0 {
             self.show_toast(
@@ -698,8 +754,13 @@ impl Library {
         let droppable = valid_all.len().min(remaining);
         let limit_skipped = valid_all.len() - droppable;
         if droppable == 0 {
-            let first = unsupported.first().unwrap_or(&paths[0]);
-            self.show_toast(agent_drop_rejection_message(first), true, window, cx);
+            let message = if unsupported.len() > 1 {
+                crate::external_drop::rejected_all_message("attach", "", &unsupported)
+            } else {
+                let first = unsupported.first().unwrap_or(&paths[0]);
+                agent_drop_rejection_message(first)
+            };
+            self.show_toast(message, true, window, cx);
             return;
         }
         if !unsupported.is_empty() || limit_skipped > 0 {
@@ -1282,7 +1343,6 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::{ClipboardItem, Image, Modifiers, TestAppContext, VisualTestContext};
-    use gpui_component::WindowExt as _;
     use refract_native::{
         conversation::{ConversationId, load_conversation_draft},
         create_project,
@@ -2117,6 +2177,240 @@ mod tests {
                 toasts[0].message.contains("attachment limit"),
                 "unexpected toast: {}",
                 toasts[0].message
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn dialog_blocks_agent_preview_and_drop(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("modal.tex");
+        std::fs::write(&tex, "Modal").unwrap();
+        let center = cx.debug_bounds("conversation").unwrap().center();
+        let entered = gpui::FileDropEvent::Entered {
+            position: center,
+            paths: gpui::ExternalPaths(vec![tex.clone()].into()),
+        };
+        cx.simulate_event(entered.clone());
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("agent-drop-overlay").is_some());
+
+        // A modal opening mid-drag clears the preview on render...
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_create_entry_dialog("", window, cx)
+            });
+        });
+        cx.update(|window, app| assert!(window.has_active_dialog(app)));
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("agent-drop-overlay").is_none());
+
+        // ...further drag moves under the modal stay suppressed...
+        cx.simulate_event(entered);
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("agent-drop-overlay").is_none());
+
+        // ...and releasing (or directly dropping) under it neither
+        // attaches nor toasts.
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: center });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(composer_attachment_names(&cx.cx, &library).is_empty());
+        cx.update(|window, app| {
+            let pane = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone();
+            pane.update(app, |pane, cx| {
+                pane.drop_external_files(vec![tex.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(composer_attachment_names(&cx.cx, &library).is_empty());
+        cx.update(|_, app| assert!(library.read(app).toasts.is_empty()));
+    }
+
+    #[gpui::test]
+    fn drop_without_composer_toasts_and_preview_says_not_ready(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("early.tex");
+        std::fs::write(&tex, "Early").unwrap();
+        let pane = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone()
+        });
+        pane.update(&mut cx.cx, |pane, cx| {
+            pane.composer = None;
+            let preview = pane.external_drop_preview_for(vec![tex.clone()], cx);
+            assert!(!preview.valid);
+            assert!(!preview.show_badge);
+            assert_eq!(preview.label, "Chat isn’t ready for attachments");
+            pane.load_task = Some(cx.background_executor().spawn(async {}));
+            let loading = pane.external_drop_preview_for(vec![tex.clone()], cx);
+            assert_eq!(loading.label, "Chat is still loading");
+            pane.load_task = None;
+        });
+
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.attach_dropped_files(vec![tex.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].error);
+            assert!(
+                toasts[0]
+                    .message
+                    .contains("Wait for the chat to finish loading"),
+                "unexpected toast: {}",
+                toasts[0].message
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn agent_preview_labels_match_the_reason_and_badge_stays_at_limit(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("small.tex");
+        std::fs::write(&tex, "Small").unwrap();
+        let folder = profile.path().join("chapter");
+        std::fs::create_dir(&folder).unwrap();
+        let oversize = profile.path().join("huge.png");
+        std::fs::File::create(&oversize)
+            .unwrap()
+            .set_len(21 * 1024 * 1024)
+            .unwrap();
+        let pane = cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone()
+        });
+        pane.update(&mut cx.cx, |pane, cx| {
+            let folder_preview = pane.external_drop_preview_for(vec![folder.clone()], cx);
+            assert!(!folder_preview.valid && !folder_preview.show_badge);
+            assert_eq!(folder_preview.label, "Folders can’t be attached");
+
+            let oversize_preview = pane.external_drop_preview_for(vec![oversize.clone()], cx);
+            assert!(!oversize_preview.valid && !oversize_preview.show_badge);
+            assert_eq!(oversize_preview.label, "File exceeds 20 MiB limit");
+
+            let composer = pane.composer.as_mut().unwrap();
+            for index in 0..MAX_ATTACHMENTS {
+                composer.attachments.push(Attachment {
+                    token: format!("token{index}.tex"),
+                    name: format!("file{index}.tex"),
+                });
+            }
+            let limit_preview = pane.external_drop_preview_for(vec![tex.clone()], cx);
+            assert!(!limit_preview.valid);
+            assert_eq!(limit_preview.label, "Maximum attachments reached");
+            assert_eq!(limit_preview.current, MAX_ATTACHMENTS);
+            assert!(limit_preview.show_badge);
+        });
+    }
+
+    #[gpui::test]
+    fn dropped_multiple_unsupported_files_toast_plural_summary(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let paths: Vec<_> = ["a.dmg", "b.mp4", "c.zip"]
+            .iter()
+            .map(|name| {
+                let path = profile.path().join(name);
+                std::fs::write(&path, b"x").unwrap();
+                path
+            })
+            .collect();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.attach_dropped_files(paths.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(composer_attachment_names(&cx.cx, &library).is_empty());
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].error);
+            assert_eq!(
+                toasts[0].message,
+                "Couldn’t attach 3 unsupported files: a.dmg, b.mp4, and 1 more."
             );
         });
     }

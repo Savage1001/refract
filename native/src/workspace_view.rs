@@ -412,10 +412,10 @@ impl Library {
                                             cx.listener(
                                                 |library,
                                                  event: &DragMoveEvent<ExternalPaths>,
-                                                 _,
+                                                 window,
                                                  cx| {
                                                     library.update_project_external_drop(
-                                                        event, cx,
+                                                        event, window, cx,
                                                     );
                                                 },
                                             ),

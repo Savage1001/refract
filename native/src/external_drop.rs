@@ -27,3 +27,26 @@ pub(super) fn skipped_unsupported_message(rejected: &[PathBuf]) -> String {
         ),
     }
 }
+
+/// Summary when every file in a drop was rejected (more than one):
+/// `Couldn’t attach 3 unsupported files: a.dmg, b.mp4, and 1 more.`
+/// with an empty `place`, or `Couldn’t add 3 unsupported files to
+/// Project Files: ...` with `place` = `" to Project Files"`. Names
+/// the first two files and counts the rest.
+pub(super) fn rejected_all_message(verb: &str, place: &str, rejected: &[PathBuf]) -> String {
+    let names: Vec<String> = rejected
+        .iter()
+        .take(2)
+        .map(|path| dropped_file_name(path))
+        .collect();
+    let more = if rejected.len() > 2 {
+        format!(", and {} more", rejected.len() - 2)
+    } else {
+        String::new()
+    };
+    format!(
+        "Couldn’t {verb} {} unsupported files{place}: {}{more}.",
+        rejected.len(),
+        names.join(", ")
+    )
+}
