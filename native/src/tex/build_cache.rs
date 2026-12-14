@@ -5,14 +5,14 @@ use super::{
     uses_previous_page_count, write_transfer,
 };
 use crate::file_hash::{FileStamp, HashMemo, file_stamp};
-use crate::{ProjectEntry, read_project_entries, source_path};
+use crate::{ProjectFilePath, project_store::visit_project_directory, source_path};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     env,
     ffi::OsString,
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, Weak,
@@ -102,6 +102,19 @@ pub(super) struct BuildKey {
     files: Sources,
 }
 
+// Scheduling only. A chapter's content hash already forms part of the
+// build key. Keep its small, path-independent outline instead of opening
+// thousands of unchanged inputs again after an edit.
+#[derive(Clone, Copy)]
+struct Outline {
+    multiple: bool,
+    nested: bool,
+    digest: blake3::Hash,
+}
+
+static OUTLINES: LazyLock<Mutex<HashMap<[u8; 32], Outline>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 impl BuildKey {
     // Keep a bounded proof for edits to .bib data without holding on to
     // the source map. A simultaneous edit to TeX, styles or figures must
@@ -167,30 +180,47 @@ impl BuildKey {
                 r"\\(?:newpage|clearpage|cleardoublepage|pagebreak)\b|\\(?:[a-zA-Z]*cite[a-zA-Z]*|(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
             ).unwrap()
         });
-        let scan = |name: &str, size: u64| -> io::Result<_> {
+        let scan = |name: &str, (stamp, key): &(FileStamp, [u8; 32])| -> io::Result<Outline> {
             check_preview_cancel(cancel)?;
+            if let Ok(outlines) = OUTLINES.lock()
+                && let Some(outline) = outlines.get(key)
+            {
+                return Ok(*outline);
+            }
             let file = build_file(&source_path(dir, name)?)?;
+            let size = stamp.size;
             let mut bytes = Vec::with_capacity(size as usize + 1);
             file.take(size + 1).read_to_end(&mut bytes)?;
+            if blake3::hash(&bytes).as_bytes() != key {
+                return Err(invalid("A chapter changed during layout planning"));
+            }
             let mut hash = blake3::Hasher::new();
             for token in OUTLINE.find_iter(&bytes) {
                 hash.update(token.as_bytes());
             }
-            Ok((
-                MULTIPLE.is_match(&bytes),
-                hash.finalize(),
-                name == self.settings.root_file && INPUT.is_match(&bytes),
-            ))
+            let outline = Outline {
+                multiple: MULTIPLE.is_match(&bytes),
+                nested: INPUT.is_match(&bytes),
+                digest: hash.finalize(),
+            };
+            if let Ok(mut outlines) = OUTLINES.lock() {
+                if outlines.len() >= 2 * MAX_FILES {
+                    outlines.clear();
+                }
+                outlines.insert(*key, outline);
+            }
+            Ok(outline)
         };
         let root = &self.settings.root_file;
-        let root_size = self.files.get(root)?.0.size;
+        let file = self.files.get(root)?;
+        let root_size = file.0.size;
         let budget = (AUX_SCAN_LIMIT as u64).checked_sub(root_size)?;
-        let (mut multiple_passes, root_outline, nested) = scan(root, root_size).ok()?;
+        let root_outline = scan(root, file).ok()?;
         let files: Vec<_> = self
             .files
             .iter()
             .filter(|(path, _)| {
-                nested
+                root_outline.nested
                     && *path != root
                     && Path::new(path)
                         .extension()
@@ -201,12 +231,13 @@ impl BuildKey {
         if chapter_bytes > budget || (!illustrated && root_size + chapter_bytes < LONG_TEXT) {
             return None;
         }
-        let hints = verify_files(&files, |&(name, (stamp, _))| scan(name, stamp.size)).ok()?;
+        let hints = verify_files(&files, |&(name, file)| scan(name, file)).ok()?;
+        let mut multiple_passes = root_outline.multiple;
         let mut outline = blake3::Hasher::new();
-        outline.update(root_outline.as_bytes());
-        for (multiple, hash, _) in hints {
-            multiple_passes |= multiple;
-            outline.update(hash.as_bytes());
+        outline.update(root_outline.digest.as_bytes());
+        for hint in hints {
+            multiple_passes |= hint.multiple;
+            outline.update(hint.digest.as_bytes());
         }
         Some(super::LayoutHint {
             multiple_passes,
@@ -350,11 +381,17 @@ pub(super) fn try_reuse(
     capture: &mut impl FnMut(&Path, Option<[u8; 32]>) -> Option<[u8; 32]>,
 ) -> Option<BuildResult> {
     let file = build_file(&output.join(CACHE_FILE)).ok()?;
-    if file.metadata().ok()?.len() > MAX_CACHE_BYTES {
+    let size = file.metadata().ok()?.len();
+    if size > MAX_CACHE_BYTES {
         return None;
     }
-    let saved: SavedPreview =
-        serde_json::from_reader(BufReader::new(file.take(MAX_CACHE_BYTES))).ok()?;
+    // A long build log can contain hundreds of KiB. Parse one bounded
+    // slice instead of dispatching a read for each byte of the log.
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    if file.take(size + 1).read_to_end(&mut bytes).ok()? as u64 != size {
+        return None;
+    }
+    let saved: SavedPreview = serde_json::from_slice(&bytes).ok()?;
     // A normal edit already proves this is a miss. Avoid probing all the
     // package, font and figure paths from the previous TeX run in that case.
     let project = project_fingerprint(key)?;
@@ -472,8 +509,8 @@ pub(super) fn build_key(
     cancel: &AtomicBool,
 ) -> Option<BuildKey> {
     let environment = tracked_environment(env::vars_os());
-    let entries = read_project_entries(dir, &crate::ProjectFilePath::ROOT).ok()?;
-    let files = read_sources(dir, &entries, cancel).ok()?;
+    let leaves = project_files(dir, cancel).ok()?;
+    let files = read_sources(dir, leaves, cancel).ok()?;
     Some(BuildKey {
         executable: toolchain.executable(settings.engine.name()),
         toolchain: toolchain.clone(),
@@ -595,13 +632,33 @@ pub(super) fn verify_files<T: Sync, U: Send>(
         .ok_or_else(|| io::Error::other("Incomplete file verification"))
 }
 
-fn read_sources(dir: &Path, entries: &[ProjectEntry], cancel: &AtomicBool) -> io::Result<Sources> {
-    check_preview_cancel(cancel)?;
-    let mut leaves = Vec::new();
-    collect_project_leaves(entries, &mut leaves);
-    if leaves.len() > MAX_FILES {
-        return Err(invalid("Cannot verify the project input set"));
+fn project_files(dir: &Path, cancel: &AtomicBool) -> io::Result<Vec<String>> {
+    fn collect(
+        dir: &Path,
+        parent: &ProjectFilePath,
+        leaves: &mut Vec<String>,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        visit_project_directory(dir, parent, |_, path, directory| {
+            check_preview_cancel(cancel)?;
+            if directory {
+                collect(dir, &path, leaves, cancel)?;
+            } else {
+                if leaves.len() >= MAX_FILES {
+                    return Err(invalid("Cannot verify the project input set"));
+                }
+                leaves.push(path.into());
+            }
+            Ok(())
+        })
     }
+    let mut leaves = Vec::new();
+    collect(dir, &ProjectFilePath::ROOT, &mut leaves, cancel)?;
+    Ok(leaves)
+}
+
+fn read_sources(dir: &Path, leaves: Vec<String>, cancel: &AtomicBool) -> io::Result<Sources> {
+    check_preview_cancel(cancel)?;
     let remaining = AtomicU64::new(MAX_SOURCE_BYTES);
     let values = verify_files(&leaves, |relative| {
         check_preview_cancel(cancel)?;
@@ -724,7 +781,7 @@ fn dependencies(
     // doubt fails here and the build simply runs again.
     let mut bibliography_tool = None;
     if has_bcf || has_bbl {
-        let inputs = bibliography_inputs(dir, output, executable, has_bcf)?;
+        let inputs = bibliography_inputs(dir, output, executable, has_bcf, cancel)?;
         paths.extend(inputs.files);
         paths.extend(inputs.chapters);
         let tool = key
@@ -811,6 +868,7 @@ pub(super) fn bibliography_inputs(
     output: &Path,
     executable: &Path,
     has_bcf: bool,
+    cancel: &AtomicBool,
 ) -> io::Result<BibliographyInputs> {
     let unverifiable = || invalid("Bibliography dependencies cannot be verified");
     let mut files = BTreeSet::new();
@@ -823,9 +881,8 @@ pub(super) fn bibliography_inputs(
             return Err(unverifiable());
         }
         for name in &names {
-            let resolved =
-                resolve_bibliography_input(dir, output, executable, name, &[".bib"], false)
-                    .ok_or_else(unverifiable)?;
+            let resolved = resolve_bibliography_input(dir, output, executable, name, false, cancel)
+                .ok_or_else(unverifiable)?;
             files.insert(resolved);
         }
         return Ok(BibliographyInputs {
@@ -854,7 +911,7 @@ pub(super) fn bibliography_inputs(
     names.sort_unstable();
     names.dedup();
     for name in &names {
-        let resolved = resolve_bibliography_input(dir, output, executable, name, &[".bib"], false)
+        let resolved = resolve_bibliography_input(dir, output, executable, name, false, cancel)
             .ok_or_else(unverifiable)?;
         files.insert(resolved);
     }
@@ -863,7 +920,7 @@ pub(super) fn bibliography_inputs(
         return Err(unverifiable());
     }
     for style in styles {
-        let resolved = resolve_bibliography_input(dir, output, executable, &style, &[".bst"], true)
+        let resolved = resolve_bibliography_input(dir, output, executable, &style, true, cancel)
             .ok_or_else(unverifiable)?;
         files.insert(resolved);
     }
@@ -932,8 +989,8 @@ fn resolve_bibliography_input(
     output: &Path,
     executable: &Path,
     name: &str,
-    extensions: &[&str],
     style: bool,
+    cancel: &AtomicBool,
 ) -> Option<PathBuf> {
     let name = name.trim().trim_matches('"').replace('\\', "/");
     if name.is_empty() {
@@ -941,9 +998,8 @@ fn resolve_bibliography_input(
     }
     let mut variants = vec![name.clone()];
     if !name.rsplit('/').next().unwrap_or_default().contains('.') {
-        for extension in extensions {
-            variants.push(format!("{name}{extension}"));
-        }
+        let extension = if style { "bst" } else { "bib" };
+        variants.push(format!("{name}.{extension}"));
     }
     // BibTeX runs in the output directory and searches BSTINPUTS (`.`
     // first) for styles; only BIBINPUTS gets the project directory, so a
@@ -968,14 +1024,14 @@ fn resolve_bibliography_input(
     // bare name may live in a nested folder. Accept only a unique match.
     // Styles skip this search: the project directory is not in BSTINPUTS.
     if !style && !Path::new(&name).is_absolute() {
-        let mut leaves = Vec::new();
-        if let Ok(entries) = read_project_entries(dir, &crate::ProjectFilePath::ROOT) {
-            collect_project_leaves(&entries, &mut leaves);
-        }
+        let leaves = project_files(dir, cancel).ok()?;
         let mut matches = Vec::new();
         for leaf in &leaves {
             for variant in &variants {
-                if leaf == variant || leaf.ends_with(&format!("/{variant}")) {
+                if leaf
+                    .strip_suffix(variant)
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+                {
                     if let Ok(path) = source_path(dir, leaf) {
                         matches.push(path);
                     }
@@ -1031,21 +1087,67 @@ fn resolve_bibliography_input(
     None
 }
 
-fn collect_project_leaves(entries: &[ProjectEntry], leaves: &mut Vec<String>) {
-    for entry in entries {
-        match &entry.children {
-            Some(children) => collect_project_leaves(children, leaves),
-            None => leaves.push(entry.path.to_string()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::file_hash::STABLE_STAMP_AGE;
     use crate::tex::LatexEngine;
     use std::fs;
+
+    #[test]
+    fn project_scan_checks_nested_sources_and_excludes_internal_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        for subdir in ["chapters/figures", ".refract-build", "chapters/.hidden"] {
+            fs::create_dir_all(dir.join(subdir)).unwrap();
+        }
+        for file in [
+            ".refract.json",
+            ".refract-build/main.pdf",
+            "chapters/.hidden/source.tex",
+            "chapters/figures/Plot.PNG",
+            "chapters/one.tex",
+            "main.tex",
+        ] {
+            fs::write(dir.join(file), file).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let scan = || read_sources(&dir, project_files(&dir, &cancel)?, &cancel);
+        let sources = scan().unwrap();
+        assert_eq!(
+            sources.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["chapters/figures/Plot.PNG", "chapters/one.tex", "main.tex"]
+        );
+        // A hard link may look like an ordinary file during enumeration.
+        // The independent handle checks must still reject the project.
+        fs::hard_link(dir.join("main.tex"), dir.join("chapters/copy.tex")).unwrap();
+        assert!(scan().is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            project_files(&dir, &cancel).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn recursive_bibliography_lookup_requires_one_matching_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let output = dir.join(".refract-build");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(dir.join("papers")).unwrap();
+        fs::create_dir(dir.join("books")).unwrap();
+        let found = dir.join("papers/refs.bib");
+        fs::write(&found, "paper").unwrap();
+        fs::write(dir.join("books/morerefs.bib"), "unrelated").unwrap();
+        let cancel = AtomicBool::new(false);
+        let resolve = || {
+            resolve_bibliography_input(&dir, &output, Path::new("bibtex"), "refs", false, &cancel)
+        };
+        assert_eq!(resolve(), Some(found));
+        fs::write(dir.join("books/refs.bib"), "book").unwrap();
+        assert_eq!(resolve(), None);
+    }
 
     #[test]
     fn tracks_windir_home_and_locale_variables() {
@@ -1113,7 +1215,16 @@ mod tests {
             r"\bibdata{references}\bibstyle{plain}\@input{chapter.aux}",
         )
         .unwrap();
-        assert!(bibliography_inputs(dir.path(), &output, Path::new("pdflatex"), false,).is_err());
+        assert!(
+            bibliography_inputs(
+                dir.path(),
+                &output,
+                Path::new("pdflatex"),
+                false,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
     }
 
     #[test]

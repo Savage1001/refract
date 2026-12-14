@@ -53,6 +53,7 @@ impl Backend {
             output,
             &toolchain.executable(engine.name()),
             self == Self::Biber,
+            cancel,
         )
         .ok()?;
         let mut hash = blake3::Hasher::new();

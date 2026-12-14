@@ -560,12 +560,19 @@ fn build(
     {
         return Ok(result);
     }
-    let mut start = build_cache::take(dir)
+    let previous = build_cache::take(dir);
+    let mut start = previous
+        .as_ref()
         .zip(key.as_ref())
         .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, cancel))
         .unwrap_or_default();
     start.layout = key.as_ref().and_then(|key| key.layout_hint(dir, cancel));
     if cancel.load(Ordering::Relaxed) {
+        // Validation has not touched any outputs. The superseding edit
+        // can still check these references under the same build lock.
+        if let Some(previous) = previous {
+            build_cache::remember(dir, previous);
+        }
         return Ok(cancelled_build());
     }
     build_cache::forget(&output);

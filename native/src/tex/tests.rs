@@ -531,6 +531,24 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
     };
     let label = "\\newlabel{section}{{1}{1}}\n";
     compile(0, label, "Introduction", false, false, 2);
+    // An edit may supersede an unchanged preview request while we are
+    // checking the PDF. No build output has been replaced at that point.
+    let cancel = AtomicBool::new(false);
+    let interrupted = build(
+        &fixture.dir,
+        &build_settings(&fixture.projects, &fixture.project).unwrap(),
+        &fixture.toolchain,
+        &cancel,
+        false,
+        |_, _| panic!("a cancelled lookup started the engine"),
+        |_, expected| {
+            assert!(expected.is_some());
+            cancel.store(true, Ordering::Relaxed);
+            None
+        },
+    )
+    .unwrap();
+    assert!(interrupted.cancelled);
     compile(1, label, "Introduction", true, false, 1);
     compile(2, label, "Renamed", true, false, 2);
     compile(3, "", "Renamed", true, false, 2);
