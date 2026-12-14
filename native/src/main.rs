@@ -134,7 +134,7 @@ pub(crate) use palette::{
 use project_catalog_view::ProjectCatalogView;
 use project_folders_view::ProjectFolders;
 use project_import_view::ImportDraft;
-use project_info_view::ProjectInfoState;
+use project_info_view::{ProjectInfoState, ProjectSettingsState};
 use project_management_view::{ProjectFocus, RenameDraft};
 use project_tabs::{ProjectTabs, TabBinding};
 use project_thumbnails::ProjectThumbnails;
@@ -320,6 +320,7 @@ struct Selection {
     workspace_motion: WorkspaceMotion,
     tools_expansion: Option<ToolsExpansion>,
     project_info: Option<ProjectInfoState>,
+    project_settings: ProjectSettingsState,
     build_logs: Option<BuildLogView>,
     focus_source_on_load: bool,
     versions: Option<io::Result<Vec<Version>>>,
@@ -832,6 +833,7 @@ impl Library {
             workspace_motion: WorkspaceMotion::new(cx),
             tools_expansion: None,
             project_info: None,
+            project_settings: ProjectSettingsState::default(),
             build_logs: None,
             focus_source_on_load: false,
             versions: None,
