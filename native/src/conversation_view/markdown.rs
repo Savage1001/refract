@@ -592,7 +592,7 @@ impl ReplyMath {
 }
 
 fn reply_parts(markup: &str, color: u32) -> Vec<ReplyPart> {
-    reply_parts_with_math(markup, &mut ReplyMath::new(color))
+    reply_parts_with_math(markup, 0, &mut ReplyMath::new(color))
 }
 
 /// Full parse of `source` (sanitize, then split into parts), committing
@@ -652,7 +652,7 @@ fn parse_reply(source: &str, color: u32, base: &str, committed: &CommittedReply)
     if split > 0 {
         let middle = &suffix[..split];
         if !middle.trim().is_empty() {
-            let middle_parts = reply_parts_with_math(middle, &mut math);
+            let middle_parts = reply_parts_with_math(middle, 0, &mut math);
             append_leading_separator(&mut committed_parts, middle, &middle_parts);
             committed_parts.extend(middle_parts);
             committed_parts = coalesce_markdown_parts(committed_parts);
@@ -699,7 +699,7 @@ fn parse_reply(source: &str, color: u32, base: &str, committed: &CommittedReply)
     }
     let mut parts = committed_parts.clone();
     if !trailing.trim().is_empty() {
-        let trailing_parts = reply_parts_with_math(trailing, &mut math);
+        let trailing_parts = reply_parts_with_math(trailing, 0, &mut math);
         append_leading_separator(&mut parts, trailing, &trailing_parts);
         parts.extend(trailing_parts);
     } else if let Some(ReplyPart::Markdown(last)) = parts.last_mut() {
@@ -956,7 +956,12 @@ fn contains_math_delimiter(markup: &str) -> bool {
     markup.contains('$') || markup.contains(r"\[") || markup.contains(r"\(")
 }
 
-fn reply_parts_with_math(markup: &str, math: &mut ReplyMath) -> Vec<ReplyPart> {
+/// Parses `markup` into reply parts. `depth` is the container nesting level
+/// of this segment: `math_containers::parse` recurses back here for nested
+/// blockquotes and lists, and stops parsing containers at
+/// `math_containers::MAX_CONTAINER_DEPTH` so hostile nesting falls back to
+/// plain Markdown instead of overflowing the stack.
+fn reply_parts_with_math(markup: &str, depth: usize, math: &mut ReplyMath) -> Vec<ReplyPart> {
     static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?ms)^(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])(?:\r?\n|\z)")
             .expect("valid display math pattern")
@@ -1035,7 +1040,7 @@ fn reply_parts_with_math(markup: &str, math: &mut ReplyMath) -> Vec<ReplyPart> {
                     Node::Paragraph(_) => inline_math::paragraph(markup, block, &urls, math)
                         .map(|paragraph| ReplyPart::Inline(Arc::new(paragraph))),
                     Node::List(_) | Node::Blockquote(_) => {
-                        math_containers::parse(markup, block, &references, math)
+                        math_containers::parse(markup, block, &references, depth, math)
                             .map(|container| ReplyPart::Container(Arc::new(container)))
                     }
                     _ => None,
