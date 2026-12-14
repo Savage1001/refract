@@ -762,7 +762,7 @@ fn dependencies(
         let path = output.join(name);
         match path.symlink_metadata() {
             Ok(_) => {
-                paths.insert(path);
+                paths.insert(super::tool_path(&path).to_owned());
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -782,8 +782,16 @@ fn dependencies(
     let mut bibliography_tool = None;
     if has_bcf || has_bbl {
         let inputs = bibliography_inputs(dir, output, executable, has_bcf, cancel)?;
-        paths.extend(inputs.files);
-        paths.extend(inputs.chapters);
+        // Use the recorder's spelling of Windows paths when safe. The
+        // same chapter .aux can appear in both the bibliography and .fls.
+        // Count it once against the file limit and open it once below.
+        paths.extend(
+            inputs
+                .files
+                .into_iter()
+                .chain(inputs.chapters)
+                .map(|path| super::tool_path(&path).to_owned()),
+        );
         let tool = key
             .toolchain
             .executable(if has_bcf { "biber" } else { "bibtex" });
@@ -1127,6 +1135,49 @@ mod tests {
             project_files(&dir, &cancel).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
+    }
+
+    #[test]
+    fn counts_chapter_inputs_once_across_the_recorder_and_bibliography() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let output = dir.join(".refract-build");
+        let toolchain = TexToolchain::from_bin(dir.join(".bin")).unwrap();
+        fs::create_dir(&output).unwrap();
+        fs::create_dir_all(toolchain.bin()).unwrap();
+        for tool in ["pdflatex", "bibtex"] {
+            fs::write(toolchain.executable(tool), tool).unwrap();
+        }
+        fs::write(dir.join("refs.bib"), "database").unwrap();
+        fs::write(dir.join("main.tex"), r"\include{part}").unwrap();
+        for (file, bytes) in [
+            (
+                "main.aux",
+                "\\@input{part.aux}\n\\bibstyle{plain}\n\\bibdata{refs}\n",
+            ),
+            ("part.aux", r"\citation{source}"),
+            ("plain.bst", "style"),
+            ("main.bbl", "formatted"),
+            ("main.log", "log"),
+            ("main.synctex.gz", "positions"),
+            (
+                "main.fls",
+                "INPUT ./main.tex\nINPUT .refract-build/main.aux\nINPUT .refract-build/part.aux\n",
+            ),
+        ] {
+            fs::write(output.join(file), bytes).unwrap();
+        }
+        let settings = BuildSettings {
+            root_file: "main.tex".into(),
+            engine: LatexEngine::PdfLatex,
+            draft_mode: false,
+        };
+        let cancel = AtomicBool::new(false);
+        let key = build_key(&dir, &settings, &toolchain, &cancel).unwrap();
+        let deps = dependencies(&dir, &output, &key, &cancel).unwrap();
+        for file in ["main.aux", "part.aux"] {
+            assert_eq!(deps.keys().filter(|path| path.ends_with(file)).count(), 1);
+        }
     }
 
     #[test]

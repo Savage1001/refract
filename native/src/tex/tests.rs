@@ -1683,6 +1683,23 @@ fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
     let project = Fixture::new();
     fs::create_dir(&project.output).unwrap();
     let original = project.dir.join("main.tex");
+    // Exercise the parallel verifier, including a link in a nested folder.
+    let chapters = project.output.join("chapters");
+    fs::create_dir(&chapters).unwrap();
+    for index in 0..40 {
+        fs::write(chapters.join(format!("{index}.aux")), "chapter").unwrap();
+    }
+    let linked = chapters.join("alias.aux");
+    fs::hard_link(&original, &linked).unwrap();
+    assert_eq!(
+        validate_build_directory(&project.output)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(linked).unwrap();
+    validate_build_directory(&project.output).unwrap();
+
     let pdf = project.output.join("main.pdf");
     fs::hard_link(&original, &pdf).unwrap();
     let before = fs::read(&original).unwrap();

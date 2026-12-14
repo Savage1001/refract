@@ -1138,28 +1138,38 @@ fn validate_input(dir: &Path, relative: &str) -> io::Result<PathBuf> {
 }
 
 fn validate_build_directory(dir: &Path) -> io::Result<()> {
-    let info = dir.symlink_metadata()?;
-    if !info.is_dir() || is_link(&info) {
-        return Err(invalid("Invalid compilation directory"));
-    }
+    // A book can leave thousands of chapter .aux files. Check the same
+    // handles as before, with bounded batches for large directories.
+    let verify = |paths: &[PathBuf]| {
+        build_cache::verify_files(paths, |path| build_file(path).map(drop)).map(drop)
+    };
+    let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        let info = dir.symlink_metadata()?;
+        if !info.is_dir() || is_link(&info) {
+            return Err(invalid("Invalid compilation directory"));
+        }
         for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            let info = path.symlink_metadata()?;
-            if is_link(&info) {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
                 return Err(invalid(
                     "Links are not allowed in the compilation directory",
                 ));
             }
-            if info.is_dir() {
-                pending.push(path);
+            if kind.is_dir() {
+                pending.push(entry.path());
             } else {
-                build_file(&path)?;
+                files.push(entry.path());
+                if files.len() == 512 {
+                    verify(&files)?;
+                    files.clear();
+                }
             }
         }
     }
-    Ok(())
+    verify(&files)
 }
 
 fn lock_build_directory(dir: &Path) -> io::Result<File> {
