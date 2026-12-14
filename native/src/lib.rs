@@ -56,6 +56,7 @@ pub mod retention;
 pub mod startup_tabs;
 pub mod tex;
 pub mod theme_preference;
+mod trash_cleanup;
 pub mod updates;
 pub mod versions;
 pub mod workspace_layout;

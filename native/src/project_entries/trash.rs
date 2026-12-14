@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     METADATA_LIMIT, Project, ProjectFilePath, is_project_id, project_management::is_link,
-    read_local_file,
+    read_local_file, trash_cleanup::remove_file_or_tree,
 };
 use chrono::{DateTime, FixedOffset, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,9 @@ pub fn list_deleted_entries(
 /// how many expired during this pass so callers can surface the removal
 /// instead of expiring silently. Records that cannot be verified
 /// (missing payload, invalid path) are skipped and preserved, matching
-/// the previous listing behavior.
+/// the previous listing behavior. An expired entry that cannot be removed
+/// is also skipped and left for a later pass, so one stuck item never
+/// hides the rest of the trash.
 pub fn list_deleted_entries_with_expiry(
     projects_dir: &Path,
     project: &Project,
@@ -142,8 +144,9 @@ pub fn list_deleted_entries_with_expiry(
             && let Some((record, bytes)) = read_record(&trash, id)?
         {
             if record.expired(now) {
-                expire_entry(&trash, &record, &bytes)?;
-                expired += 1;
+                if expire_entry(&trash, &record, &bytes).is_ok() {
+                    expired += 1;
+                }
             } else {
                 records.push(record);
             }
@@ -178,10 +181,7 @@ fn expire_entry(trash: &Path, record: &DeletedEntry, expected_bytes: &[u8]) -> i
     }
     let source = trash.join(&record.id);
     check_entry(&source, current.kind())?;
-    match current.kind() {
-        ProjectEntryKind::File => fs::remove_file(&source)?,
-        ProjectEntryKind::Folder => fs::remove_dir_all(&source)?,
-    }
+    remove_file_or_tree(&source)?;
     // Remove the verified record, propagating failure (mirroring
     // deleted-project expiry): silently keeping it would leave an
     // invisible orphan that is skipped forever while the expiry already
@@ -534,5 +534,75 @@ mod tests {
             fs::read_to_string(trash.join(LEGACY_ID)).unwrap(),
             "Keep me"
         );
+    }
+
+    fn set_readonly(path: &Path) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn backdate_record(trash: &Path, id: &str) {
+        let record = trash.join(format!("{id}.json"));
+        let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        value["deleted"] =
+            json!((Utc::now() - TimeDelta::days(31)).to_rfc3339_opts(SecondsFormat::Millis, true));
+        fs::write(&record, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn expires_read_only_deleted_files_and_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        fs::write(folder.join("locked.tex"), "locked").unwrap();
+        fs::create_dir_all(folder.join("locked/inside")).unwrap();
+        fs::write(folder.join("locked/inside/notes.tex"), "notes").unwrap();
+        let file = trash_project_entry(root.path(), &project, "locked.tex", ProjectEntryKind::File)
+            .unwrap();
+        let tree =
+            trash_project_entry(root.path(), &project, "locked", ProjectEntryKind::Folder).unwrap();
+        let trash = folder.join(TRASH_DIR);
+        set_readonly(&trash.join(&file.id));
+        set_readonly(&trash.join(&tree.id).join("inside/notes.tex"));
+        set_readonly(&trash.join(&tree.id).join("inside"));
+        set_readonly(&trash.join(&tree.id));
+        for id in [&file.id, &tree.id] {
+            backdate_record(&trash, id);
+        }
+        let (entries, expired) = list_deleted_entries_with_expiry(root.path(), &project).unwrap();
+        assert_eq!(expired, 2);
+        assert!(entries.is_empty());
+        for id in [&file.id, &tree.id] {
+            assert!(!trash.join(id).exists());
+            assert!(!trash.join(format!("{id}.json")).exists());
+        }
+    }
+
+    #[test]
+    fn listing_keeps_other_entries_when_an_expired_entry_cannot_be_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        fs::write(folder.join("keep.tex"), "keep").unwrap();
+        fs::write(folder.join("stuck.tex"), "stuck").unwrap();
+        let keep =
+            trash_project_entry(root.path(), &project, "keep.tex", ProjectEntryKind::File).unwrap();
+        let stuck = trash_project_entry(root.path(), &project, "stuck.tex", ProjectEntryKind::File)
+            .unwrap();
+        let trash = folder.join(TRASH_DIR);
+        backdate_record(&trash, &stuck.id);
+        let blocked = crate::trash_cleanup::block_removal(&trash.join(&stuck.id));
+        let (entries, expired) = list_deleted_entries_with_expiry(root.path(), &project).unwrap();
+        assert_eq!(expired, 0);
+        assert_eq!(entries, vec![keep.clone()]);
+        assert!(trash.join(&stuck.id).exists());
+        assert!(trash.join(format!("{}.json", stuck.id)).exists());
+        drop(blocked);
+        let (entries, expired) = list_deleted_entries_with_expiry(root.path(), &project).unwrap();
+        assert_eq!(expired, 1);
+        assert_eq!(entries, vec![keep]);
+        assert!(!trash.join(&stuck.id).exists());
+        assert!(!trash.join(format!("{}.json", stuck.id)).exists());
     }
 }
