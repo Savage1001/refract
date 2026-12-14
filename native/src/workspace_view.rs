@@ -394,12 +394,46 @@ impl Library {
                                     .child(self.project_sidebar_tabs(selection, palette, cx))
                                     .child(div()
                                         .id("sidebar-content")
+                                        .debug_selector(|| "sidebar-content".into())
+                                        .relative()
                                         .track_focus(&selection.sidebar_fade.focus)
                                         .flex()
                                         .flex_col()
                                         .flex_1()
                                         .min_h(px(0.))
                                         .when_some(sidebar_opacity, |sidebar, opacity| sidebar.opacity(opacity))
+                                        // External OS files only: GPUI
+                                        // dispatches by drag type, so
+                                        // internal file-tree/chat drags
+                                        // never light the sidebar up. On
+                                        // the Chats tab the overlay asks
+                                        // for the Files tab instead.
+                                        .on_drag_move::<ExternalPaths>(
+                                            cx.listener(
+                                                |library,
+                                                 event: &DragMoveEvent<ExternalPaths>,
+                                                 window,
+                                                 cx| {
+                                                    library.update_project_external_drop(
+                                                        event, window, cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .on_drop::<ExternalPaths>(
+                                            cx.listener(
+                                                |library,
+                                                 paths: &ExternalPaths,
+                                                 window,
+                                                 cx| {
+                                                    library.drop_files_into_project(
+                                                        paths.paths().to_vec(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
                                         .when(!selection.conversation.read(cx).sidebar_open, |sidebar| {
                                             sidebar
                                             .capture_any_mouse_down(cx.listener(
@@ -534,7 +568,10 @@ impl Library {
                                         })
                                         .when(selection.conversation.read(cx).sidebar_open, |sidebar| {
                                             sidebar.child(self.conversation_list(selection, window, palette, cx))
-                                        })))
+                                        })
+                                        .children(
+                                            self.project_external_drop_overlay(palette, cx),
+                                        )))
                             }),
                     )
                     .when(!collapsed, |body| {

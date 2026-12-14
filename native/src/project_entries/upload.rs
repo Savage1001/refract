@@ -10,6 +10,57 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Extensions a dropped file may carry into a project: LaTeX sources
+/// and styles, figures, and plain data/text formats the workspace can
+/// open or compile with.
+const SUPPORTED_PROJECT_DROP_EXTENSIONS: &[&str] = &[
+    "tex", "bib", "bst", "cls", "sty", "def", "fd", "ltx", "dtx", "ins", "pdf", "png", "jpg",
+    "jpeg", "webp", "svg", "eps", "csv", "tsv", "md", "txt", "json", "yaml", "yml",
+];
+
+/// The lowercased extension of `path` when it is a supported
+/// project-drop type (case-insensitive), without touching the
+/// filesystem or validating the file name.
+pub fn supported_project_drop_extension(path: &Path) -> Option<String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)?;
+    SUPPORTED_PROJECT_DROP_EXTENSIONS
+        .contains(&extension.as_str())
+        .then_some(extension)
+}
+
+/// Whether `path` may be dropped into Project Files: a supported
+/// extension (case-insensitive) on a regular, non-linked file whose
+/// name passes [`ProjectFilePath::validate_component`] (so reserved
+/// Refract names, dotfiles, and separators are rejected). Directories
+/// (including macOS `.app` bundles), installers/executables, archives,
+/// and unsupported media are rejected. This is the single rule shared
+/// by drag-over preview and drop-time enforcement.
+pub fn is_supported_project_drop_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if ProjectFilePath::validate_component(name).is_err() {
+        return false;
+    }
+    let supported = supported_project_drop_extension(path).is_some();
+    supported
+        && fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && !is_link(&metadata))
+}
+
+/// Split `paths` into those `is_supported_project_drop_file` accepts
+/// and those it rejects, preserving order in each half.
+pub fn partition_supported_project_drop_files(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (valid, rejected): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .cloned()
+        .partition(|path| is_supported_project_drop_file(path));
+    (valid, rejected)
+}
+
 pub fn upload_project_files(
     projects_dir: &Path,
     project: &Project,
@@ -367,6 +418,94 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(!base.join(&deep_parent).join("notes.tex").exists());
         fs::remove_dir_all(base.join("a")).unwrap();
+    }
+
+    #[test]
+    fn project_drop_validator_accepts_latex_figure_and_data_files() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        for name in [
+            "main.tex",
+            "refs.BIB",
+            "style.bst",
+            "class.cls",
+            "package.sty",
+            "common.def",
+            "font.fd",
+            "letter.ltx",
+            "driver.dtx",
+            "install.ins",
+            "paper.PDF",
+            "figure.png",
+            "photo.JPG",
+            "image.jpeg",
+            "art.webp",
+            "plot.svg",
+            "curve.eps",
+            "data.csv",
+            "more.tsv",
+            "notes.md",
+            "readme.txt",
+            "meta.json",
+            "config.yaml",
+            "settings.yml",
+        ] {
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            assert!(
+                is_supported_project_drop_file(&path),
+                "{name} should be supported"
+            );
+        }
+    }
+
+    #[test]
+    fn project_drop_validator_rejects_binaries_media_bundles_and_reserved_names() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        for name in [
+            "installer.dmg",
+            "setup.exe",
+            "package.pkg",
+            "archive.zip",
+            "recording.mp4",
+            "clip.mov",
+            "song.mp3",
+            "deck.pptx",
+            "no-extension",
+            ".refract-settings",
+            ".hidden.tex",
+        ] {
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            assert!(
+                !is_supported_project_drop_file(&path),
+                "{name} should be rejected"
+            );
+        }
+        let folder = root.join("chapters.tex");
+        fs::create_dir(&folder).unwrap();
+        assert!(!is_supported_project_drop_file(&folder));
+        let bundle = root.join("Zotero.app");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        assert!(!is_supported_project_drop_file(&bundle));
+        assert!(!is_supported_project_drop_file(&root.join("missing.tex")));
+    }
+
+    #[test]
+    fn project_drop_partition_splits_mixed_batches_in_order() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let good = root.join("main.tex");
+        let bad = root.join("installer.dmg");
+        let also_good = root.join("figure.png");
+        for path in [&good, &bad, &also_good] {
+            fs::write(path, b"x").unwrap();
+        }
+        let (valid, rejected) =
+            partition_supported_project_drop_files(&[good.clone(), bad.clone(), also_good.clone()]);
+        assert_eq!(valid, [good, also_good]);
+        assert_eq!(rejected, [bad]);
     }
 
     #[test]
