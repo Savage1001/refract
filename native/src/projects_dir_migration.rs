@@ -20,6 +20,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 /// Folder holding deleted projects inside the projects directory.
@@ -128,6 +129,19 @@ impl From<io::Error> for MoveError {
 }
 
 pub type MoveResult<T> = Result<T, MoveError>;
+
+/// Finder/Explorer sidecar files that operating systems drop into
+/// freshly created folders. They carry no user content, so they do
+/// not make a destination "non-empty" — and rollback never deletes
+/// them (only paths this move created are tracked for removal).
+fn is_os_metadata_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let is_sidecar =
+        matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini") || name.starts_with("._");
+    is_sidecar && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
 
 fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -318,9 +332,13 @@ pub fn validate_destination(source: &Path, destination: &Path) -> io::Result<Pro
     // Refract data, and a later move away from this folder would scan,
     // copy, and delete it as if it were. Refusing non-empty folders
     // keeps every entry under the new projects directory ours.
-    let mut destination_entries = fs::read_dir(&destination)?;
-    if let Some(entry) = destination_entries.next() {
+    // Harmless OS metadata (Finder/Explorer sidecars in a folder the
+    // user just created) does not count and is never touched.
+    for entry in fs::read_dir(&destination)? {
         let entry = entry?;
+        if is_os_metadata_file(&entry.path()) {
+            continue;
+        }
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -460,6 +478,11 @@ fn copy_and_verify(
         let mut input = File::open(&source_path)?;
         let mut output = File::create_new(&target)?;
         created_files.push(target.clone());
+        // Coalesce chunk updates: emit at most ~20/s while copying so
+        // a multi-GB file cannot flood (and overflow-drop from) the
+        // caller's bounded progress channel. File completions and
+        // phase transitions below always emit unconditionally.
+        let mut last_emit = Instant::now();
         loop {
             check_cancel(cancel)?;
             let read = input.read(&mut buffer)?;
@@ -468,15 +491,18 @@ fn copy_and_verify(
             }
             output.write_all(&buffer[..read])?;
             bytes_done += read as u64;
-            progress(MoveProgress {
-                phase: MovePhase::Moving,
-                percent: moving_percent(bytes_done, stats.total_bytes),
-                current_file: Some(entry.relative.clone()),
-                files_done,
-                files_total: stats.file_count,
-                bytes_done,
-                bytes_total: stats.total_bytes,
-            });
+            if last_emit.elapsed() >= Duration::from_millis(50) {
+                last_emit = Instant::now();
+                progress(MoveProgress {
+                    phase: MovePhase::Moving,
+                    percent: moving_percent(bytes_done, stats.total_bytes),
+                    current_file: Some(entry.relative.clone()),
+                    files_done,
+                    files_total: stats.file_count,
+                    bytes_done,
+                    bytes_total: stats.total_bytes,
+                });
+            }
         }
         output.sync_all()?;
         let metadata = input.metadata()?;
@@ -744,7 +770,13 @@ pub fn open_directory(path: &Path) -> io::Result<()> {
         ));
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    command.arg(path).spawn().map(|_| ())
+    command
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 /// Human-readable byte size matching the app's MiB/KiB style.
@@ -891,6 +923,64 @@ mod tests {
         let error = validate_destination(&source, &occupied).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(&conflict).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn validation_ignores_harmless_os_metadata_files() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("projects");
+        write_project(
+            &source,
+            "77777777-7777-7777-7777-777777777777",
+            &[("main.tex", b"x")],
+        );
+        let destination = root.path().join("fresh-folder");
+        fs::create_dir_all(&destination).unwrap();
+        for name in [".DS_Store", "Thumbs.db", "desktop.ini", "._main.tex"] {
+            fs::write(destination.join(name), "sidecar").unwrap();
+        }
+        assert!(validate_destination(&source, &destination).is_ok());
+        // Real content still rejects.
+        fs::write(destination.join("notes.txt"), "mine").unwrap();
+        let error = validate_destination(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn cancellation_preserves_os_metadata_in_the_destination() {
+        let source_root = tempfile::tempdir().unwrap();
+        let profile_root = tempfile::tempdir().unwrap();
+        let destination_root = tempfile::tempdir().unwrap();
+        let source = source_root.path().join("projects");
+        write_project(
+            &source,
+            "88888888-8888-8888-8888-888888888888",
+            &[("a.tex", b"aaaa"), ("b.tex", b"bbbb")],
+        );
+        let destination = destination_root.path().join("target");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join(".DS_Store"), "sidecar").unwrap();
+
+        let profile = Profile::new(profile_root.path());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelling = cancel.clone();
+        let error = move_projects_dir(&source, &destination, &profile, &cancel, &mut |progress| {
+            if progress.phase == MovePhase::Moving && progress.files_done > 0 {
+                cancelling.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(error, MoveError::Cancelled), "{error}");
+        assert_eq!(
+            fs::read_to_string(destination.join(".DS_Store")).unwrap(),
+            "sidecar",
+            "pre-existing OS metadata is never rolled back"
+        );
+        assert!(
+            !destination
+                .join("88888888-8888-8888-8888-888888888888")
+                .exists()
+        );
     }
 
     #[test]
