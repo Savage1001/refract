@@ -560,13 +560,11 @@ fn build(
     {
         return Ok(result);
     }
-    let previous = build_cache::take(dir)
+    let mut start = build_cache::take(dir)
         .zip(key.as_ref())
-        .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, cancel));
-    let start = Start {
-        previous,
-        layout: key.as_ref().and_then(|key| key.layout_hint(dir, cancel)),
-    };
+        .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, cancel))
+        .unwrap_or_default();
+    start.layout = key.as_ref().and_then(|key| key.layout_hint(dir, cancel));
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
@@ -592,7 +590,7 @@ fn build(
         })
     };
     let (mut result, mut references) = run(start)?;
-    if (previous.is_some() || start.preliminary())
+    if (start.previous.is_some() || start.preliminary())
         && result.pdf.is_none()
         && !cancel.load(Ordering::Relaxed)
     {
@@ -640,6 +638,7 @@ struct LayoutHint {
 #[derive(Clone, Copy, Default)]
 struct Start {
     previous: Option<WarmStart>,
+    refresh: Option<bibliography::InputHashes>,
     layout: Option<LayoutHint>,
 }
 
@@ -721,13 +720,29 @@ fn execute_build(
         },
         last_step_log: String::new(),
     };
-    let previous = start.previous;
-    if let Some(previous) = previous {
+    let mut preliminary = start.preliminary();
+    let mut previous = start.previous;
+    if let Some(previous) = &mut previous {
         // Drop any leftover list files (for instance a stale main.out from an
         // older build) that were not verified as part of this warm start.
         remove_untracked_lists(output, previous.references.lists)?;
+        // Only database bytes changed. Feed the verified request directly
+        // to the tool, then require LaTeX to regenerate the request and
+        // actually read the new .bbl before accepting the result.
+        if let (Some(inputs), Some(bib)) = (start.refresh, previous.bibliography) {
+            if !build.bibliography(dir, output, bib.backend)? {
+                return Ok((build.result, None));
+            }
+            remove_outputs(output, ["main.bcf"])?;
+            let Some(updated) = Bibliography::capture(output, bib.backend, inputs) else {
+                return Ok((build.result, None));
+            };
+            // biblatex records the .bbl checksum in the aux file. When it
+            // changes, use a layout pass to update it on large documents.
+            preliminary |= start.layout.is_some() && bib.biber_output_changed(updated);
+            previous.bibliography = Some(updated);
+        }
     }
-    let preliminary = start.preliminary();
     let initial = if preliminary {
         Pass::ReferencesOnly
     } else {
@@ -787,8 +802,8 @@ fn execute_build(
              characters; compiling without draft mode.\n",
         );
     }
-    // Running a bibliography tool needs two passes after it. A verified
-    // bibliography follows normal LaTeX convergence for the other files.
+    // A new bibliography request needs two passes after running the tool.
+    // An unchanged request follows normal reference convergence.
     // Beyond that minimum, keep passing while the last pass still asks for
     // a rerun, up to MAX_LATEX_PASSES retained passes in total. A pass
     // whose reference files are unchanged from the pass before it has
@@ -1230,14 +1245,11 @@ fn write_draft_wrapper(output: &Path, root: &Path) -> io::Result<()> {
 }
 
 fn clear_build_outputs(output: &Path, start: Start) -> io::Result<()> {
-    remove_outputs(
-        output,
-        SYNC_FILES
-            .into_iter()
-            .chain(PASS_OUTPUTS)
-            .chain(["main.bcf"]),
-    )?;
-    if start.previous.and_then(|last| last.bibliography).is_none() {
+    remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
+    if start.refresh.is_none() {
+        remove_outputs(output, ["main.bcf"])?;
+    }
+    if start.refresh.is_some() || start.previous.and_then(|last| last.bibliography).is_none() {
         remove_outputs(output, ["main.bbl"])?;
     }
     if start.previous.is_none() {

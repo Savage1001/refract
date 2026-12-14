@@ -103,6 +103,19 @@ pub(super) struct BuildKey {
 }
 
 impl BuildKey {
+    // Keep a bounded proof for edits to .bib data without holding on to
+    // the source map. A simultaneous edit to TeX, styles or figures must
+    // let LaTeX issue a new request before running the bibliography tool.
+    fn other_sources(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        for (name, (_, contents)) in &self.files {
+            if !super::bibliography::database(Path::new(name)) {
+                hash.update(name.as_bytes()).update(&[0]).update(contents);
+            }
+        }
+        hash.finalize()
+    }
+
     fn has_large_figures(&self) -> bool {
         self.files
             .iter()
@@ -241,6 +254,7 @@ pub(super) struct CachedBuild {
     compiler: Dependency,
     settings: BuildSettings,
     environment: Vec<(OsString, OsString)>,
+    other_sources: Option<blake3::Hash>,
     start: WarmStart,
 }
 
@@ -267,7 +281,7 @@ impl CachedBuild {
         output: &Path,
         key: &BuildKey,
         cancel: &AtomicBool,
-    ) -> Option<WarmStart> {
+    ) -> Option<super::Start> {
         if self.settings != key.settings
             || self.environment != key.environment
             || self.executable != key.executable
@@ -278,14 +292,24 @@ impl CachedBuild {
             return None;
         }
         let aux = self.start.references;
-        if ReferenceFiles::read(output, aux.lists)? != aux
-            || self.start.bibliography.is_some_and(|bib| {
-                !bib.matches(dir, output, &key.toolchain, key.settings.engine, cancel)
-            })
-        {
+        if ReferenceFiles::read(output, aux.lists)? != aux {
             return None;
         }
-        Some(self.start)
+        let mut start = super::Start {
+            previous: Some(self.start),
+            ..Default::default()
+        };
+        if let Some(bib) = self.start.bibliography {
+            let inputs =
+                bib.validated_inputs(dir, output, &key.toolchain, key.settings.engine, cancel)?;
+            if inputs != bib.inputs {
+                if self.other_sources != Some(key.other_sources()) {
+                    return None;
+                }
+                start.refresh = Some(inputs);
+            }
+        }
+        Some(start)
     }
 }
 
@@ -430,6 +454,7 @@ pub(super) fn record(
         remember(
             dir,
             CachedBuild {
+                other_sources: start.bibliography.map(|_| key.other_sources()),
                 executable: key.executable,
                 compiler,
                 settings: key.settings,

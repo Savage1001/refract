@@ -897,6 +897,8 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
                     } else {
                         assert_eq!(tool, bibliography);
                         assert!(!bbl.exists(), "stale bibliography survived a clean retry");
+                        assert!(aux.is_file());
+                        assert_eq!(fixture.output.join("main.bcf").is_file(), bibliography == "biber");
                         fs::write(&bbl, "bibliography")?;
                     }
                     runs.push(tool);
@@ -921,6 +923,28 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         let second = compile(false, &mut runs);
         assert!(second.cached, "{bibliography} build was not reused");
         assert!(runs.is_empty());
+        // Same-size database edit, followed by a simultaneous data and
+        // source edit. Only the first can use the old control file.
+        let data = fixture.dir.join("references.bib");
+        fs::write(&data, "bib v2").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, [bibliography, "pdflatex"]);
+        runs.clear();
+        fs::write(&data, "bib v3").unwrap();
+        fs::write(&source, "combined edit").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        runs.clear();
+        let control = if bibliography == "biber" {
+            fixture.output.join("main.bcf")
+        } else {
+            aux.clone()
+        };
+        fs::write(&control, "untrusted request").unwrap();
+        fs::write(&data, "bib v4").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        runs.clear();
         fs::write(&source, "prose edit").unwrap();
         assert!(!compile(true, &mut runs).cached);
         assert_eq!(runs, ["pdflatex"]);
@@ -970,7 +994,7 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         fs::write(fixture.dir.join("references.bib"), "bib v2 changed").unwrap();
         let third = compile(true, &mut runs);
         assert!(!third.cached, "{bibliography} build ignored a .bib change");
-        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        assert_eq!(runs, [bibliography, "pdflatex"]);
         if bibliography == "bibtex" {
             // The style BibTeX reads lives in the output directory; changing
             // only that copy must invalidate (a project-first resolution
@@ -994,6 +1018,23 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
             );
             assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
         }
+
+        // Cancelling during the early tool step must not run LaTeX or
+        // let a partial bibliography survive into the next request.
+        fs::write(&data, "another database edit").unwrap();
+        let interrupted = fixture
+            .build(&AtomicBool::new(false), |command, cancel| {
+                assert_eq!(tool_name(&command), bibliography);
+                assert!(!bbl.exists());
+                fs::write(&bbl, "partial")?;
+                cancel.store(true, Ordering::Relaxed);
+                Ok(success("cancel"))
+            })
+            .unwrap();
+        assert!(interrupted.cancelled && interrupted.pdf.is_none());
+        runs.clear();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
     }
 }
 
@@ -1686,6 +1727,37 @@ fn measured_tex_step(
     result
 }
 
+fn measured_preview(
+    f: &Fixture,
+    toolchain: &TexToolchain,
+    force: bool,
+) -> (Vec<String>, RetainedPdf) {
+    let mut steps = Vec::new();
+    let start = std::time::Instant::now();
+    let (result, preview) = compile_with_preview(
+        &f.projects,
+        &f.project,
+        toolchain,
+        &AtomicBool::new(false),
+        force,
+        |command, cancel| measured_tex_step(command, cancel, &mut steps),
+    )
+    .unwrap();
+    eprintln!(
+        "Build through retained preview took {:.3} s",
+        start.elapsed().as_secs_f64()
+    );
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert!(!result.cached);
+    assert!(f.output.join("main.synctex.gz").is_file());
+    let log = fs::read_to_string(f.output.join("main.log")).unwrap();
+    assert!(
+        !log.contains("undefined on input line") && !requests_bibliography(&log),
+        "{log}"
+    );
+    (steps, preview.unwrap().unwrap())
+}
+
 fn assert_full_output_matches(f: &Fixture, toolchain: &TexToolchain, optimized: &RetainedPdf) {
     let sync = || {
         let file = File::open(f.output.join("main.synctex.gz")).unwrap();
@@ -1728,7 +1800,6 @@ fn assert_full_output_matches(f: &Fixture, toolchain: &TexToolchain, optimized: 
 fn compiles_with_the_configured_toolchain_with_illustrations() {
     let f = Fixture::new();
     let toolchain = TexToolchain::discover().unwrap();
-    let cancel = AtomicBool::new(false);
     write_large_png(&f.dir.join("figure.png"), 0);
     fs::write(
         f.dir.join("main.tex"),
@@ -1760,30 +1831,14 @@ See Figure~\ref{result}.
          @misc{extra,title={Another study},year={2025}}",
     )
     .unwrap();
-    let mut flags = Vec::new();
-    let (result, preview) = compile_with_preview(
-        &f.projects,
-        &f.project,
-        &toolchain,
-        &cancel,
-        false,
-        |command, cancel| {
-            if tool_name(&command) == "pdflatex" {
-                flags.push(command.get_args().any(|arg| arg == "-draftmode"));
-            }
-            run_process(command, cancel)
-        },
-    )
-    .unwrap();
-    assert_eq!(result.exit_code, Some(0), "{}", result.log);
-    assert_eq!(flags, [true, true, false], "{}", result.log);
+    let (steps, initial) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["layout", "bibtex", "layout", "pdflatex"]);
     assert!(f.output.join("chapter.aux").is_file());
     assert!(
         fs::read_to_string(f.output.join("main.bbl"))
             .unwrap()
             .contains("Measurements")
     );
-    let initial = preview.unwrap().unwrap();
     assert_full_output_matches(&f, &toolchain, &initial);
     let mut previous = initial;
     for (chapter, expected) in [
@@ -1805,19 +1860,8 @@ See Figure~\ref{result}.
             format!(r"{chapter}\input{{measurement}}"),
         )
         .unwrap();
-        let mut tools = Vec::new();
-        let (result, preview) = compile_with_preview(
-            &f.projects,
-            &f.project,
-            &toolchain,
-            &cancel,
-            false,
-            |command, cancel| measured_tex_step(command, cancel, &mut tools),
-        )
-        .unwrap();
-        assert_eq!(result.exit_code, Some(0), "{}", result.log);
-        assert_eq!(tools, expected, "{}", result.log);
-        let optimized = preview.unwrap().unwrap();
+        let (tools, optimized) = measured_preview(&f, &toolchain, false);
+        assert_eq!(tools, expected);
         assert!(!optimized.same_content(&previous));
         assert_full_output_matches(&f, &toolchain, &optimized);
         previous = optimized;
@@ -1839,7 +1883,6 @@ fn large_prose_book_matches_full_output_after_editing() {
 fn check_large_book(illustrated: bool) {
     let f = Fixture::new();
     let toolchain = TexToolchain::discover().unwrap();
-    let cancel = AtomicBool::new(false);
     let mut root = String::from(
         r"\documentclass[oneside]{book}
 \pdfinfoomitdate=1\pdftrailerid{}
@@ -1889,26 +1932,11 @@ See Section~\ref{result:16:64}.
     fs::write(f.dir.join("main.tex"), root).unwrap();
     let compile = |summary, expected: &[&str]| {
         fs::write(f.dir.join("summary.tex"), summary).unwrap();
-        let mut steps = Vec::new();
-        let start = std::time::Instant::now();
-        let (result, preview) = compile_with_preview(
-            &f.projects,
-            &f.project,
-            &toolchain,
-            &cancel,
-            false,
-            |command, cancel| measured_tex_step(command, cancel, &mut steps),
-        )
-        .unwrap();
-        eprintln!(
-            "Build through retained preview took {:.3} s",
-            start.elapsed().as_secs_f64()
-        );
-        assert_eq!(result.exit_code, Some(0), "{}", result.log);
-        assert_eq!(steps, expected, "{}", result.log);
+        let (steps, preview) = measured_preview(&f, &toolchain, false);
+        assert_eq!(steps, expected);
         let log = fs::read_to_string(f.output.join("main.log")).unwrap();
         assert!(!needs_rerun(&log));
-        preview.unwrap().unwrap()
+        preview
     };
     let initial: &[&str] = if illustrated {
         &["layout", "bibtex", "layout", "pdflatex"]
@@ -1924,7 +1952,7 @@ See Section~\ref{result:16:64}.
 }
 
 #[test]
-#[ignore = "requires pdfLaTeX, BibTeX, Biber and biblatex"]
+#[ignore = "requires pdfLaTeX, graphicx, BibTeX, Biber and biblatex"]
 fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
     let toolchain = TexToolchain::discover().unwrap();
     for (backend, preamble, references) in [
@@ -1946,7 +1974,7 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
                 r"\documentclass{{article}}
 \pdfinfoomitdate=1\pdftrailerid{{}}
 {preamble}
-\usepackage{{hyperref}}
+\usepackage{{graphicx,hyperref}}
 \begin{{document}}
 \tableofcontents
 \section{{Results}}\label{{results}}
@@ -1966,26 +1994,9 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
                 format!(r"{text} See~\ref{{results}} and~\cite{{a}}."),
             )
             .unwrap();
-            let mut passes = 0;
-            let (result, preview) = compile_with_preview(
-                &fixture.projects,
-                &fixture.project,
-                &toolchain,
-                &AtomicBool::new(false),
-                true,
-                |command, cancel| {
-                    passes += usize::from(tool_name(&command) == "pdflatex");
-                    run_process(command, cancel)
-                },
-            )
-            .unwrap();
-            assert_eq!(result.exit_code, Some(0), "{}", result.log);
-            assert!(!result.cached);
-            assert!(fixture.output.join("main.synctex.gz").is_file());
-            let log = fs::read_to_string(fixture.output.join("main.log")).unwrap();
-            assert!(!log.contains("undefined on input line"), "{backend}: {log}");
-            assert!(!log.contains("Please (re)run Biber"), "{backend}: {log}");
-            (passes, preview.unwrap().unwrap())
+            let (steps, preview) = measured_preview(&fixture, &toolchain, true);
+            let passes = steps.iter().filter(|step| *step != backend).count();
+            (passes, preview)
         };
         assert!(compile("Initial.").0 >= 3);
         let (passes, edited) = compile("Revised.");
@@ -2016,14 +2027,56 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
         assert_eq!(bbl, fs::read(fixture.output.join("main.bbl")).unwrap());
 
         fs::write(&bib, book.replace("First", "Updated")).unwrap();
-        let (passes, changed) = compile(citation);
-        assert!(passes >= 3);
+        let (steps, changed) = measured_preview(&fixture, &toolchain, true);
+        // biblatex versions that write a .bbl checksum into the aux file
+        // take another pass to confirm the new reference state.
+        assert!(
+            steps == [backend, "pdflatex"]
+                || (backend == "biber" && steps == [backend, "pdflatex", "pdflatex"]),
+            "{steps:?}"
+        );
         assert!(!changed.same_content(&clean));
+        let updated = fs::read_to_string(fixture.output.join("main.bbl")).unwrap();
+        assert!(updated.contains("Updated"));
+        assert_full_output_matches(&fixture, &toolchain, &changed);
+        assert_eq!(
+            updated,
+            fs::read_to_string(fixture.output.join("main.bbl")).unwrap()
+        );
+
+        // Changing the sort order can also renumber citations in the text.
+        fs::write(&bib, book.replace("A. Writer", "Z. Writer")).unwrap();
+        let (steps, reordered) = measured_preview(&fixture, &toolchain, false);
+        assert_eq!(steps[0], backend);
+        assert!((2..=3).contains(&steps.len()), "{steps:?}");
+        assert!(!reordered.same_content(&changed));
+        assert_full_output_matches(&fixture, &toolchain, &reordered);
+
+        // The same edit on a document with a large image may use a
+        // preliminary layout pass before producing the final PDF.
+        write_large_png(&fixture.dir.join("plot.png"), 64);
+        let (_, illustrated) = compile(&format!(
+            r"{citation}\includegraphics[width=4cm]{{plot.png}}"
+        ));
+        fs::write(
+            &bib,
+            book.replace("A. Writer", "Z. Writer")
+                .replace("Press", "PressTwo"),
+        )
+        .unwrap();
+        let (steps, updated) = measured_preview(&fixture, &toolchain, false);
+        if backend == "biber" {
+            assert_eq!(steps, ["biber", "layout", "pdflatex"]);
+        } else {
+            assert_eq!(steps, ["bibtex", "pdflatex"]);
+        }
+        assert!(!updated.same_content(&illustrated));
         assert!(
             fs::read_to_string(fixture.output.join("main.bbl"))
                 .unwrap()
-                .contains("Updated")
+                .contains("PressTwo")
         );
+        assert_full_output_matches(&fixture, &toolchain, &updated);
     }
 }
 

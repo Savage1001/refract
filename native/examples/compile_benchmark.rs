@@ -27,6 +27,12 @@ struct Workload {
     edit: &'static str,
 }
 
+fn sample_entry(publisher: &str) -> String {
+    format!(
+        "@book{{sample,author={{A. Writer}},title={{Sample}},year={{2025}},publisher={{{publisher}}}}}\n"
+    )
+}
+
 fn paper(
     dir: &Path,
     case: &str,
@@ -87,9 +93,7 @@ fn paper(
         }
     }
     if bibliography {
-        let mut database = String::from(
-            "@book{sample,author={A. Writer},title={Sample},year={2025},publisher={Press}}\n",
-        );
+        let mut database = sample_entry("Press");
         if workload.edit == "citation" {
             database.push_str("@book{second,author={B. Writer},title={Second},year={2026},publisher={Press}}\n\
                                @book{third,author={C. Writer},title={Three},year={2024},publisher={Press}}\n");
@@ -122,6 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--prose" => workload.prose = true,
             "--edit=heading" => workload.edit = "heading",
             "--edit=citation" => workload.edit = "citation",
+            "--edit=database" => workload.edit = "database",
             _ => return Err(format!("unknown benchmark option {flag}").into()),
         }
     }
@@ -138,8 +143,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if multi_section && case_filter.as_deref() == Some("article") {
         return Err("use a multi-section case for this workload".into());
     }
-    if workload.edit == "citation" && !matches!(case_filter.as_deref(), Some("bibtex" | "biber")) {
-        return Err("citation edits require the bibtex or biber case".into());
+    if matches!(workload.edit, "citation" | "database")
+        && !matches!(case_filter.as_deref(), Some("bibtex" | "biber"))
+    {
+        return Err("citation or database edits require the bibtex or biber case".into());
     }
     let parts = args
         .next()
@@ -196,8 +203,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ("compile", "Three", true),
                 ("unchanged", "Three", false),
             ] {
-                let marker = format!("Revision {revision}");
-                if request != "unchanged" {
+                let database_edit = workload.edit == "database" && request != "first";
+                let marker = if database_edit {
+                    "Revision One".to_owned()
+                } else {
+                    format!("Revision {revision}")
+                };
+                let publisher = format!("Press{revision}");
+                if database_edit && request != "unchanged" {
+                    fs::write(dir.join("refs.bib"), sample_entry(&publisher))?;
+                } else if request != "unchanged" {
                     let addition = match (workload.edit, revision) {
                         ("heading", _) => format!("\\section{{{marker}}}\\label{{updated}}"),
                         ("citation", "Two") => r"\cite{second}".into(),
@@ -215,6 +230,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let elapsed = start.elapsed().as_secs_f64() * 1000.;
                 assert_eq!(result.exit_code, Some(0), "{}", result.log);
                 assert!(result.log.contains(&marker), "{}", result.log);
+                if database_edit {
+                    let output = dir.join(".refract-build/main.bbl");
+                    assert!(fs::read_to_string(output)?.contains(&publisher));
+                }
                 assert!(!result.cached || request == "unchanged");
                 let preview = preview.ok_or("missing preview")??;
                 if let Some(old) = &previous

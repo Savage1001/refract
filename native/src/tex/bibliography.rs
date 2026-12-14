@@ -20,8 +20,21 @@ pub(super) enum Backend {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Bibliography {
     pub(super) backend: Backend,
-    inputs: blake3::Hash,
+    pub(super) inputs: InputHashes,
     bbl: blake3::Hash,
+}
+
+// A data-only edit leaves a usable request for the tool, but requires a
+// fresh .bbl. Bind all resolved paths and the style to the request itself.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct InputHashes {
+    control: blake3::Hash,
+    data: blake3::Hash,
+}
+
+pub(super) fn database(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bib"))
 }
 
 impl Backend {
@@ -34,7 +47,7 @@ impl Backend {
         toolchain: &TexToolchain,
         engine: LatexEngine,
         cancel: &AtomicBool,
-    ) -> Option<blake3::Hash> {
+    ) -> Option<InputHashes> {
         let inputs = bibliography_inputs(
             dir,
             output,
@@ -43,6 +56,8 @@ impl Backend {
         )
         .ok()?;
         let mut hash = blake3::Hasher::new();
+        let mut data = blake3::Hasher::new();
+        hash.update(&(inputs.request.len() as u64).to_le_bytes());
         hash.update(inputs.request.as_bytes());
         let tool = match self {
             Self::Biber => "biber",
@@ -59,20 +74,51 @@ impl Backend {
             }
             let resolved = path.canonicalize().ok()?;
             serde_json::to_writer(&mut hash, &resolved).ok()?;
-            hash.update(digest(&resolved, &mut budget)?.as_bytes());
+            let value = digest(&resolved, &mut budget)?;
+            if database(&resolved) {
+                data.update(value.as_bytes());
+            } else {
+                hash.update(value.as_bytes());
+            }
         }
-        Some(hash.finalize())
+        Some(InputHashes {
+            control: hash.finalize(),
+            data: data.finalize(),
+        })
     }
 }
 
 impl Bibliography {
-    pub(super) fn capture(output: &Path, backend: Backend, inputs: blake3::Hash) -> Option<Self> {
+    pub(super) fn biber_output_changed(self, updated: Self) -> bool {
+        self.backend == Backend::Biber && self.bbl != updated.bbl
+    }
+
+    pub(super) fn capture(output: &Path, backend: Backend, inputs: InputHashes) -> Option<Self> {
         let bbl = digest(&output.join("main.bbl"), &mut (AUX_SCAN_LIMIT as u64))?;
         Some(Self {
             backend,
             inputs,
             bbl,
         })
+    }
+
+    pub(super) fn validated_inputs(
+        self,
+        dir: &Path,
+        output: &Path,
+        toolchain: &TexToolchain,
+        engine: LatexEngine,
+        cancel: &AtomicBool,
+    ) -> Option<InputHashes> {
+        let inputs = self
+            .backend
+            .inputs(dir, output, toolchain, engine, cancel)?;
+        if inputs.control != self.inputs.control
+            || Self::capture(output, self.backend, inputs)?.bbl != self.bbl
+        {
+            return None;
+        }
+        Some(inputs)
     }
 
     pub(super) fn matches(
@@ -83,10 +129,7 @@ impl Bibliography {
         engine: LatexEngine,
         cancel: &AtomicBool,
     ) -> bool {
-        self.backend
-            .inputs(dir, output, toolchain, engine, cancel)
-            .and_then(|inputs| Self::capture(output, self.backend, inputs))
-            == Some(self)
+        self.validated_inputs(dir, output, toolchain, engine, cancel) == Some(self.inputs)
     }
 }
 
