@@ -25,12 +25,14 @@ use gpui_component::{
 };
 use refract_native::{Project, ProjectFilePath, project_catalog::save_catalog};
 use serde::{Deserialize, Serialize};
+#[cfg(all(test, feature = "ui-tests"))]
+use std::path::Path;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Read as _,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::Instant,
@@ -52,12 +54,28 @@ pub(super) struct ProjectFolders {
 }
 
 impl ProjectFolders {
+    #[cfg(all(test, feature = "ui-tests"))]
     fn path(projects: &Path) -> PathBuf {
+        // Default-layout test helper; production code passes the real
+        // profile because a custom projects directory may live anywhere.
         refract_native::profile_path::Profile::from_projects_dir(projects).project_folders_file()
     }
 
+    pub(super) fn path_for_profile(profile: &refract_native::profile_path::Profile) -> PathBuf {
+        profile.project_folders_file()
+    }
+
+    #[cfg(all(test, feature = "ui-tests"))]
     pub(super) fn read(projects: &Path) -> Self {
-        let mut folders: Self = File::open(Self::path(projects))
+        Self::read_from_path(Self::path(projects))
+    }
+
+    pub(super) fn read_for_profile(profile: &refract_native::profile_path::Profile) -> Self {
+        Self::read_from_path(Self::path_for_profile(profile))
+    }
+
+    fn read_from_path(path: PathBuf) -> Self {
+        let mut folders: Self = File::open(path)
             .ok()
             .and_then(|file| {
                 let mut bytes = Vec::new();
@@ -572,7 +590,7 @@ impl Library {
         // for this path serialize latest-write-wins, so rapid folder
         // edits never land out of order; failures surface as a toast.
         self.catalog.folders = folders.clone();
-        let path = ProjectFolders::path(&self.projects_dir);
+        let path = ProjectFolders::path_for_profile(&self.profile);
         let attempted = Arc::new(folders.clone());
         self.persistence.enqueue(
             cx,

@@ -1,7 +1,13 @@
 use super::*;
 
-pub(crate) fn projects_dir() -> Option<PathBuf> {
-    Profile::discover().map(|profile| profile.projects_dir())
+/// Discover the configuration profile and resolve the active projects
+/// directory from its preference (a custom location when the user has
+/// moved it, otherwise the default directly inside the profile).
+pub(crate) fn profile_and_projects_dir() -> Option<(Profile, PathBuf)> {
+    Profile::discover().map(|profile| {
+        let projects_dir = profile.configured_projects_dir();
+        (profile, projects_dir)
+    })
 }
 
 pub(crate) fn initialize_app(cx: &mut App) {

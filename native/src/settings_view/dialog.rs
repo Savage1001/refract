@@ -161,6 +161,11 @@ impl SettingsDialog {
         let switcher_library = library.clone();
         let close = move |window: &mut Window, app: &mut gpui::App| {
             let _ = library.update(app, |library, cx| {
+                if library.settings.storage_move_task.is_some() {
+                    // A projects-directory transfer owns the dialog
+                    // until it finishes or is cancelled in the card.
+                    return;
+                }
                 window.close_dialog(cx);
                 library.settings_closed(window, cx);
             });
@@ -270,6 +275,18 @@ impl SettingsDialog {
                 card().debug_selector(|| "settings-startup".into()).child(
                     self.startup_row(palette, reveal_scroll(reveal, ScrollEdge::Startup, scroll)),
                 ),
+                palette,
+            ))
+            .child(settings_section(
+                "STORAGE",
+                card()
+                    .debug_selector(|| "settings-storage".into())
+                    .child(self.storage_row(
+                        library.clone(),
+                        palette,
+                        app,
+                        reveal_scroll(reveal, ScrollEdge::Storage, scroll),
+                    )),
                 palette,
             ))
             .child(settings_section(
@@ -626,6 +643,490 @@ impl SettingsDialog {
             })
     }
 
+    fn storage_row(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        app: &gpui::App,
+        scroll: Option<ScrollHandle>,
+    ) -> impl IntoElement {
+        let busy = self.storage_move_active;
+        let path_display = self.storage_projects_dir.display().to_string();
+        let pill = if self.storage_is_custom {
+            settings_pill("Custom", palette.focus, rgb(palette.focus).opacity(0.13))
+                .debug_selector(|| "settings-projects-dir-custom".into())
+        } else {
+            settings_pill("Default", palette.muted, rgb(palette.selection))
+                .debug_selector(|| "settings-projects-dir-default".into())
+        };
+        let stats_text = match self.storage_stats {
+            Some(stats) => format!(
+                "{} project{} · {} file{} · {}",
+                stats.project_count,
+                if stats.project_count == 1 { "" } else { "s" },
+                stats.file_count,
+                if stats.file_count == 1 { "" } else { "s" },
+                refract_native::projects_dir_migration::format_bytes(stats.total_bytes),
+            ),
+            None => "Loading directory details…".into(),
+        };
+        let open_library = library.clone();
+        let move_library = library.clone();
+        let copy_path = path_display.clone();
+        settings_row().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(settings_line().child(settings_details(
+                    "Projects directory",
+                    "Where Refract stores your local LaTeX projects and files.",
+                    None,
+                    Some(pill),
+                    palette,
+                )))
+                .child(
+                    div()
+                        .id("settings-projects-dir-path")
+                        .test_support()
+                        .debug_selector(|| "settings-projects-dir-path".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(palette.input_border))
+                        .bg(rgb(palette.theme_track))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(monospace_font())
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(palette.text))
+                                .child(path_display.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("settings-copy-projects-dir-path")
+                                .debug_selector(|| "settings-copy-projects-dir-path".into())
+                                .role(gpui::Role::Button)
+                                .aria_label("Copy projects directory path")
+                                .track_focus(&self.storage_copy_focus)
+                                .flex_none()
+                                .size(px(24.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(palette.muted))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style.bg(rgb(palette.hover)).text_color(rgb(palette.text))
+                                })
+                                .focus_visible(|style| style.border_color(rgb(palette.focus)))
+                                .child(
+                                    svg()
+                                        .path("refract/copy.svg")
+                                        .size(px(14.))
+                                        .text_color(rgb(palette.muted)),
+                                )
+                                .on_click(move |_, _, app| {
+                                    app.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_path.clone(),
+                                    ));
+                                })
+                                .on_key_down(move |event: &KeyDownEvent, _, app| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        app.stop_propagation();
+                                        app.write_to_clipboard(ClipboardItem::new_string(
+                                            path_display.clone(),
+                                        ));
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    settings_line()
+                        .child(
+                            div()
+                                .id("settings-projects-dir-stats")
+                                .test_support()
+                                .debug_selector(|| "settings-projects-dir-stats".into())
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(palette.muted))
+                                .child(stats_text),
+                        )
+                        .child(
+                            reveal_control(
+                                settings_controls()
+                                    .child(
+                                        settings_button("settings-open-projects-dir", palette)
+                                            .label("Open directory folder")
+                                            .accessibility_label("Open projects directory folder")
+                                            .track_focus(&self.storage_open_focus)
+                                            .disabled(busy)
+                                            .when(busy, |button| {
+                                                button.opacity(0.55).cursor_default()
+                                            })
+                                            .on_click(move |_, _, app| {
+                                                let _ = open_library.update(app, |library, cx| {
+                                                    library.open_projects_dir_folder(cx)
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        settings_button("settings-move-projects-dir", palette)
+                                            .label("Move directory folder")
+                                            .accessibility_label("Move projects directory folder")
+                                            .track_focus(&self.storage_move_focus)
+                                            .disabled(busy)
+                                            .when(busy, |button| {
+                                                button.opacity(0.55).cursor_default()
+                                            })
+                                            .on_click(move |_, window, app| {
+                                                let _ = move_library.update(app, |library, cx| {
+                                                    library.choose_projects_dir(window, cx)
+                                                });
+                                            }),
+                                    ),
+                                scroll,
+                            )
+                            .ml_auto(),
+                        ),
+                )
+                .when_some(self.storage_confirmation.clone(), |body, confirmation| {
+                    body.child(self.storage_confirmation_panel(
+                        library.clone(),
+                        palette,
+                        app,
+                        confirmation,
+                    ))
+                })
+                .when_some(self.storage_progress.clone(), |body, progress| {
+                    body.child(self.storage_progress_panel(library.clone(), palette, progress))
+                })
+                .when_some(self.storage_completed.clone(), |body, completed| {
+                    body.child(self.storage_completed_panel(library.clone(), palette, completed))
+                })
+                .when_some(self.storage_error.clone(), |body, error| {
+                    let dismiss_library = library.clone();
+                    body.child(
+                        div()
+                            .id("settings-projects-dir-error")
+                            .test_support()
+                            .debug_selector(|| "settings-projects-dir-error".into())
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(palette.input_border))
+                            .bg(rgb(palette.warning_surface))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(palette.warning))
+                                    .child(error),
+                            )
+                            .child(
+                                settings_button("settings-projects-dir-dismiss-error", palette)
+                                    .label("Dismiss")
+                                    .accessibility_label("Dismiss projects directory message")
+                                    .track_focus(&self.storage_error_dismiss_focus)
+                                    .on_click(move |_, _, app| {
+                                        let _ = dismiss_library.update(app, |library, cx| {
+                                            library.dismiss_storage_error(cx)
+                                        });
+                                    }),
+                            ),
+                    )
+                }),
+        )
+    }
+
+    fn storage_confirmation_panel(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        app: &gpui::App,
+        confirmation: StorageConfirmation,
+    ) -> impl IntoElement {
+        let current = self.storage_projects_dir.display().to_string();
+        let destination = confirmation.destination.display().to_string();
+        let stats = confirmation.stats;
+        let summary = format!(
+            "{} project{} · {} file{} · {} will be moved.",
+            stats.project_count,
+            if stats.project_count == 1 { "" } else { "s" },
+            stats.file_count,
+            if stats.file_count == 1 { "" } else { "s" },
+            refract_native::projects_dir_migration::format_bytes(stats.total_bytes),
+        );
+        let another_library = library.clone();
+        let cancel_library = library.clone();
+        let move_library = library.clone();
+        div()
+            .id("settings-projects-dir-confirmation")
+            .test_support()
+            .debug_selector(|| "settings-projects-dir-confirmation".into())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.input_border))
+            .bg(rgb(palette.theme_track))
+            .p(px(12.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text))
+                    .child("Move projects directory?"),
+            )
+            .child(storage_path_line("Current directory", &current, palette))
+            .child(storage_path_line("New directory", &destination, palette))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(palette.text))
+                    .child(summary),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(palette.muted))
+                    .child(
+                        "Open editors will be saved first, files will be copied and verified \
+                         before switching, and nothing is removed from the old folder until \
+                         verification succeeds.",
+                    ),
+            )
+            .child(
+                settings_controls()
+                    .debug_selector(|| "settings-projects-dir-confirmation-actions".into())
+                    .child(
+                        settings_button("settings-projects-dir-choose-another", palette)
+                            .label("Choose another…")
+                            .accessibility_label("Choose another projects directory")
+                            .track_focus(&self.storage_choose_another_focus)
+                            .disabled(self.storage_move_active)
+                            .on_click(move |_, window, app| {
+                                let _ = another_library.update(app, |library, cx| {
+                                    library.choose_another_projects_dir(window, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        settings_button("settings-projects-dir-confirm-cancel", palette)
+                            .label("Cancel")
+                            .accessibility_label("Cancel moving projects directory")
+                            .track_focus(&self.storage_confirm_cancel_focus)
+                            .disabled(self.storage_move_active)
+                            .on_click(move |_, _, app| {
+                                let _ = cancel_library.update(app, |library, cx| {
+                                    library.cancel_projects_dir_confirmation(cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        accent_button("settings-move-projects-dir-confirm", "Move", palette, app)
+                            .accessibility_label("Move projects directory")
+                            .track_focus(&self.storage_confirm_move_focus)
+                            .disabled(self.storage_move_active)
+                            .when(self.storage_move_active, |button| {
+                                button.opacity(0.55).cursor_default()
+                            })
+                            .on_click(move |_, window, app| {
+                                let _ = move_library.update(app, |library, cx| {
+                                    library.confirm_projects_dir_move(window, cx)
+                                });
+                            }),
+                    ),
+            )
+    }
+
+    fn storage_progress_panel(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        progress: StorageProgress,
+    ) -> impl IntoElement {
+        let cancel_library = library.clone();
+        let detail = match &progress.current_file {
+            Some(file) => format!(
+                "{} · {} / {} files · {} / {}",
+                file.display(),
+                progress.files_done,
+                progress.files_total,
+                refract_native::projects_dir_migration::format_bytes(progress.bytes_done),
+                refract_native::projects_dir_migration::format_bytes(progress.bytes_total),
+            ),
+            None => format!(
+                "{} / {} files · {} / {}",
+                progress.files_done,
+                progress.files_total,
+                refract_native::projects_dir_migration::format_bytes(progress.bytes_done),
+                refract_native::projects_dir_migration::format_bytes(progress.bytes_total),
+            ),
+        };
+        div()
+            .id("settings-projects-dir-progress")
+            .test_support()
+            .debug_selector(|| "settings-projects-dir-progress".into())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.input_border))
+            .bg(rgb(palette.theme_track))
+            .p(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .line_height(px(17.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text))
+                            .child(progress.phase.label()),
+                    )
+                    .child(
+                        settings_button("settings-projects-dir-move-cancel", palette)
+                            .label("Cancel")
+                            .accessibility_label("Cancel moving projects directory")
+                            .track_focus(&self.storage_move_cancel_focus)
+                            .on_click(move |_, _, app| {
+                                let _ = cancel_library.update(app, |library, cx| {
+                                    library.cancel_projects_dir_move();
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            )
+            .child(settings_progress(progress.percent, palette))
+            .child(
+                div()
+                    .font_family(monospace_font())
+                    .text_size(px(11.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(palette.muted))
+                    .child(detail),
+            )
+    }
+
+    fn storage_completed_panel(
+        &self,
+        library: WeakEntity<Library>,
+        palette: Palette,
+        completed: StorageCompleted,
+    ) -> impl IntoElement {
+        let open_library = library.clone();
+        let done_library = library.clone();
+        let summary = format!(
+            "Moved {} project{} · {} file{} · {} to {}",
+            completed.stats.project_count,
+            if completed.stats.project_count == 1 {
+                ""
+            } else {
+                "s"
+            },
+            completed.stats.file_count,
+            if completed.stats.file_count == 1 {
+                ""
+            } else {
+                "s"
+            },
+            refract_native::projects_dir_migration::format_bytes(completed.stats.total_bytes),
+            completed.destination.display(),
+        );
+        div()
+            .id("settings-projects-dir-completed")
+            .test_support()
+            .debug_selector(|| "settings-projects-dir-completed".into())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(palette.input_border))
+            .bg(rgb(palette.success_surface))
+            .p(px(12.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.success))
+                    .child("Directory moved successfully"),
+            )
+            .child(
+                div()
+                    .font_family(monospace_font())
+                    .text_size(px(11.5))
+                    .line_height(px(15.))
+                    .text_color(rgb(palette.text))
+                    .child(summary),
+            )
+            .when_some(completed.cleanup_warning.clone(), |panel, warning| {
+                panel.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(palette.warning))
+                        .child(warning),
+                )
+            })
+            .child(
+                settings_controls()
+                    .child(
+                        settings_button("settings-open-new-projects-dir", palette)
+                            .label("Open new folder")
+                            .accessibility_label("Open new projects directory folder")
+                            .track_focus(&self.storage_completed_open_focus)
+                            .on_click(move |_, _, app| {
+                                let _ = open_library.update(app, |library, cx| {
+                                    library.open_projects_dir_folder(cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        settings_button("settings-projects-dir-done", palette)
+                            .label("Done")
+                            .accessibility_label("Dismiss projects directory moved confirmation")
+                            .track_focus(&self.storage_completed_done_focus)
+                            .on_click(move |_, _, app| {
+                                let _ = done_library.update(app, |library, cx| {
+                                    library.dismiss_storage_completed(cx)
+                                });
+                            }),
+                    ),
+            )
+    }
+
     fn appearance_row(
         &self,
         library: WeakEntity<Library>,
@@ -925,4 +1426,27 @@ impl SettingsDialog {
             )
         })
     }
+}
+
+fn storage_path_line(label: &'static str, path: &str, palette: Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.muted))
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(monospace_font())
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(palette.text))
+                .child(path.to_owned()),
+        )
 }

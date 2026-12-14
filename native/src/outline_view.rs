@@ -234,15 +234,14 @@ impl Render for OutlineDrag {
 
 impl OutlinePane {
     pub(super) fn new(
-        projects: &Path,
+        profile: &refract_native::profile_path::Profile,
         owner: WeakEntity<Library>,
         persistence: AsyncPersistence,
         cx: &mut Context<Self>,
     ) -> Self {
         let theme_subscription =
             cx.observe_global::<gpui_component::Theme>(|_view, cx| cx.notify());
-        let preferences = refract_native::profile_path::Profile::from_projects_dir(projects)
-            .outline_height_file();
+        let preferences = profile.outline_height_file();
         Self {
             expanded: true,
             height: read_height(&preferences),

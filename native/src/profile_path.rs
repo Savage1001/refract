@@ -1,12 +1,14 @@
+use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub const LIBRARY_PREFERENCES_FILE: &str = ".refract-native-library.json";
 pub const OUTLINE_HEIGHT_FILE: &str = ".refract-native-outline-height";
 pub const PROJECT_FOLDERS_FILE: &str = ".refract-native-project-folders.json";
+pub const PROJECTS_DIR_PREFERENCE_FILE: &str = ".refract-native-projects-dir.json";
 pub const PROJECT_THUMBNAILS_FILE: &str = ".refract-native-thumbnails.json";
 pub const PROJECT_WORKSPACE_LAYOUTS_DIR: &str = ".refract-native-workspaces";
 pub const STARTUP_TABS_FILE: &str = ".refract-native-startup-tabs.json";
@@ -31,12 +33,86 @@ impl Profile {
         &self.dir
     }
 
+    /// The default projects directory, directly inside the profile. This
+    /// stays the location for existing and new installs until the user
+    /// explicitly moves their projects directory; see
+    /// [`Profile::configured_projects_dir`].
     pub fn projects_dir(&self) -> PathBuf {
         self.dir.join("projects")
     }
 
-    /// Recover the profile from a `projects` directory path. This is the one
-    /// place that knows `projects` lives directly inside the profile.
+    /// Alias for [`Profile::projects_dir`] naming the unconfigured default.
+    pub fn default_projects_dir(&self) -> PathBuf {
+        self.projects_dir()
+    }
+
+    /// The projects directory the app should use right now: the custom
+    /// directory stored in the profile preference when one is set and
+    /// non-empty, otherwise [`Profile::default_projects_dir`]. A stored
+    /// path that resolves back to the default directory counts as the
+    /// default, so moving back and forth never strands the pill state.
+    /// Relative stored paths resolve against the profile directory.
+    pub fn configured_projects_dir(&self) -> PathBuf {
+        match self.stored_projects_dir() {
+            Some(path) if !paths_equal(&path, &self.default_projects_dir()) => path,
+            _ => self.default_projects_dir(),
+        }
+    }
+
+    /// Whether a custom projects directory is currently configured.
+    pub fn projects_dir_is_custom(&self) -> bool {
+        self.stored_projects_dir()
+            .is_some_and(|path| !paths_equal(&path, &self.default_projects_dir()))
+    }
+
+    fn stored_projects_dir(&self) -> Option<PathBuf> {
+        let path = self.projects_dir_preference_file();
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 {
+            return None;
+        }
+        let contents = fs::read(&path).ok()?;
+        // Some editors prepend a UTF-8 BOM.
+        let body = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&contents);
+        let file: ProjectsDirPreferenceFile = serde_json::from_slice(body).ok()?;
+        let stored = file.projects_dir;
+        if stored.as_os_str().is_empty()
+            || stored.to_str().is_some_and(|text| text.trim().is_empty())
+        {
+            return None;
+        }
+        Some(if stored.is_absolute() {
+            stored
+        } else {
+            self.dir.join(stored)
+        })
+    }
+
+    /// Atomically persist `projects_dir` as the custom projects directory
+    /// (temp file + rename, synced before replacement so a crash cannot
+    /// leave a half-written preference pointing at a half-moved folder).
+    pub fn save_projects_dir_preference(&self, projects_dir: &Path) -> std::io::Result<()> {
+        if projects_dir.as_os_str().is_empty() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "Projects directory must not be empty",
+            ));
+        }
+        crate::preferences::save_json(
+            &self.projects_dir_preference_file(),
+            &ProjectsDirPreferenceFile {
+                projects_dir: projects_dir.to_path_buf(),
+            },
+            crate::preferences::Durability::Sync,
+            crate::preferences::TrailingNewline::Yes,
+        )
+    }
+
+    /// Recover the profile from a `projects` directory path. This is only
+    /// valid when `projects` lives directly inside the profile (the
+    /// default layout); production code must carry the real [`Profile`]
+    /// instead, because a custom projects directory may live anywhere.
+    /// Kept for legacy import and default-layout test helpers.
     pub fn from_projects_dir(projects_dir: &Path) -> Self {
         Self::new(
             projects_dir
@@ -100,6 +176,10 @@ impl Profile {
         self.file(PROJECT_FOLDERS_FILE)
     }
 
+    pub fn projects_dir_preference_file(&self) -> PathBuf {
+        self.file(PROJECTS_DIR_PREFERENCE_FILE)
+    }
+
     pub fn project_thumbnails_file(&self) -> PathBuf {
         self.file(PROJECT_THUMBNAILS_FILE)
     }
@@ -127,6 +207,94 @@ impl Profile {
         self.dir
             .join(PROJECT_WORKSPACE_LAYOUTS_DIR)
             .join(format!("{project_id}.json"))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProjectsDirPreferenceFile {
+    projects_dir: PathBuf,
+}
+
+/// Lexically resolve `.`/`..`, make the path absolute, and canonicalize
+/// the longest existing prefix so symlinks and `\\?\` prefixes do not
+/// defeat equality or ancestor checks. Paths that do not exist yet
+/// still normalize deterministically from their existing ancestor.
+pub(crate) fn normalized_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let absolute = lexical_normalize(&absolute);
+    let mut candidate = absolute.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(candidate) {
+            let canonical = simplified(canonical);
+            let mut resolved = canonical;
+            for component in suffix.iter().rev() {
+                resolved.push(component);
+            }
+            return lexical_normalize(&resolved);
+        }
+        let Some(name) = candidate.file_name() else {
+            return absolute;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = candidate.parent() else {
+            return absolute;
+        };
+        candidate = parent;
+    }
+}
+
+fn simplified(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        dunce::simplified(&path).to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Never pop the root or a Windows prefix.
+                let can_pop = matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                );
+                if can_pop {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
+/// Whether two paths name the same directory once canonicalization and
+/// lexical normalization are applied (case-insensitively on Windows).
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
+    let left = normalized_absolute(left);
+    let right = normalized_absolute(right);
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
     }
 }
 
@@ -177,6 +345,7 @@ fn contents(profile: &Path) -> ProfileContents {
         "update-settings.json",
         ".refract-native-library.json",
         ".refract-native-project-folders.json",
+        ".refract-native-projects-dir.json",
         ".refract-native-startup-tabs.json",
         ".refract-native-theme-preference.json",
         ".refract-native-thumbnails.json",
@@ -326,6 +495,94 @@ mod tests {
         )
         .unwrap();
         assert_eq!(preferred_profile(&default, &alternate), alternate);
+    }
+
+    #[test]
+    fn projects_dir_preference_round_trips_and_dotfiles_stay_in_the_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let profile = Profile::new(root.path());
+        let custom = elsewhere.path().join("papers");
+
+        // Unset: the default directory location is unchanged.
+        assert_eq!(
+            profile.configured_projects_dir(),
+            profile.default_projects_dir()
+        );
+        assert!(!profile.projects_dir_is_custom());
+
+        profile.save_projects_dir_preference(&custom).unwrap();
+        let reloaded = Profile::new(root.path());
+        assert_eq!(reloaded.configured_projects_dir(), custom);
+        assert!(reloaded.projects_dir_is_custom());
+        assert_eq!(
+            reloaded.default_projects_dir(),
+            root.path().join("projects")
+        );
+        // Configuration dotfiles never follow the projects directory.
+        assert_eq!(
+            reloaded.theme_preference_file(),
+            root.path().join(THEME_PREFERENCE_FILE)
+        );
+        assert_eq!(
+            reloaded.startup_tabs_file(),
+            root.path().join(STARTUP_TABS_FILE)
+        );
+        assert_eq!(
+            reloaded.projects_dir_preference_file(),
+            root.path().join(PROJECTS_DIR_PREFERENCE_FILE)
+        );
+        let saved = fs::read_to_string(reloaded.projects_dir_preference_file()).unwrap();
+        assert!(saved.contains("projects_dir"), "{saved}");
+
+        // Moving back to the default location reads as the default again.
+        profile
+            .save_projects_dir_preference(&profile.default_projects_dir())
+            .unwrap();
+        assert_eq!(
+            profile.configured_projects_dir(),
+            profile.default_projects_dir()
+        );
+        assert!(!profile.projects_dir_is_custom());
+    }
+
+    #[test]
+    fn projects_dir_preference_falls_back_when_missing_empty_or_damaged() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::new(root.path());
+        let file = profile.projects_dir_preference_file();
+
+        for contents in ["", "{\"projects_dir\":\"\"}\n", "{", "{\"other\":1}\n"] {
+            fs::write(&file, contents).unwrap();
+            assert_eq!(
+                profile.configured_projects_dir(),
+                profile.default_projects_dir(),
+                "{contents:?}"
+            );
+            assert!(!profile.projects_dir_is_custom());
+        }
+
+        // A relative custom path resolves inside the profile, never
+        // against wherever the app happened to be launched from.
+        fs::write(&file, "{\"projects_dir\":\"papers\"}\n").unwrap();
+        assert_eq!(
+            profile.configured_projects_dir(),
+            root.path().join("papers")
+        );
+        assert!(profile.projects_dir_is_custom());
+
+        assert!(profile.save_projects_dir_preference(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn normalized_paths_compare_equal_across_spellings() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(paths_equal(&dir, &root.path().join("a/./")));
+        assert!(paths_equal(&root.path().join("a/b/.."), &dir));
+        assert!(paths_equal(&root.path().join("missing/../a"), &dir));
+        assert!(!paths_equal(&dir, &root.path().join("other")));
     }
 
     #[test]
