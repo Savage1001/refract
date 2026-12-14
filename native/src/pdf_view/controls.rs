@@ -731,7 +731,7 @@ fn draft_mode_button(
         "Draft mode: Off — image placeholders for faster compilation"
     };
     let icon_color = if draft_mode {
-        palette.accent
+        palette.text
     } else {
         palette.muted
     };
@@ -751,18 +751,10 @@ fn draft_mode_button(
         button
             .bg(rgb(palette.selection))
             .border_1()
-            .border_color(rgb(palette.accent))
+            .border_color(rgb(palette.text))
     })
     .when(!draft_pending, |button| {
-        if draft_mode {
-            button.hover(move |style| style.bg(rgb(palette.selection)))
-        } else {
-            button.hover(move |style| {
-                style
-                    .bg(rgb(palette.selection))
-                    .text_color(rgb(palette.text))
-            })
-        }
+        button.hover(move |style| style.bg(rgb(palette.selection)))
     })
     .child(
         svg()
