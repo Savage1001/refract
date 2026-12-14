@@ -139,8 +139,66 @@ fn run(
 type StandaloneCacheKey = (OsString, SystemTime, u64);
 
 fn standalone_cache_key(program: OsString) -> Option<StandaloneCacheKey> {
+    let program = resolve_program(program)?;
     let metadata = std::fs::metadata(&program).ok()?;
-    Some((program, metadata.modified().ok()?, metadata.len()))
+    Some((
+        program.into_os_string(),
+        metadata.modified().ok()?,
+        metadata.len(),
+    ))
+}
+
+/// Resolve a bare command name the way `Command` does: search `PATH`, and on
+/// Windows try each `PATHEXT` extension. A program that already has a parent
+/// directory is returned unchanged.
+fn resolve_program(program: OsString) -> Option<PathBuf> {
+    let program = PathBuf::from(program);
+    if program
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        return Some(program);
+    }
+    #[cfg(windows)]
+    let names = program_names(&program);
+    #[cfg(not(windows))]
+    let names = vec![program.as_os_str().to_os_string()];
+    for directory in env::split_paths(&env::var_os("PATH")?) {
+        for name in &names {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn program_names(program: &Path) -> Vec<OsString> {
+    let mut names = vec![program.as_os_str().to_os_string()];
+    if program.extension().is_none() {
+        let extensions = env::var_os("PATHEXT").map_or_else(
+            || vec![OsString::from(".exe")],
+            |extensions| {
+                let extensions: Vec<_> = env::split_paths(&extensions)
+                    .filter(|extension| !extension.as_os_str().is_empty())
+                    .map(|extension| extension.into_os_string())
+                    .collect();
+                if extensions.is_empty() {
+                    vec![OsString::from(".exe")]
+                } else {
+                    extensions
+                }
+            },
+        );
+        for extension in extensions {
+            let mut name = program.as_os_str().to_os_string();
+            name.push(extension);
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, ProviderError> {
@@ -572,6 +630,19 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), ProviderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_cache_key_resolves_a_command_from_path() {
+        #[cfg(windows)]
+        let program = OsString::from("cmd");
+        #[cfg(unix)]
+        let program = OsString::from("sh");
+        let (resolved, modified, length) =
+            standalone_cache_key(program).expect("a command on PATH has a cache key");
+        assert!(Path::new(&resolved).is_absolute(), "{resolved:?}");
+        assert!(modified != SystemTime::UNIX_EPOCH);
+        assert!(length > 0);
+    }
 
     #[test]
     fn rejects_partial_text_after_an_oversized_event() {

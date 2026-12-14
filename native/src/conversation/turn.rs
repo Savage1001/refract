@@ -103,7 +103,10 @@ pub fn begin_conversation_turn(
     } else {
         None
     };
-    let moved = record.get("sessionWorkspace").and_then(Value::as_str) != Some(workspace_text);
+    let moved = record
+        .get("sessionWorkspace")
+        .and_then(Value::as_str)
+        .is_none_or(|recorded| !crate::profile_path::paths_equal(Path::new(recorded), &workspace));
     let has_handoff_pending = record.get("handoffPending").and_then(Value::as_bool) == Some(true);
     let changed_account = record.get("codexAccount").and_then(Value::as_str) != account;
     if moved || changed_provider || changed_account || has_handoff_pending {
@@ -497,6 +500,45 @@ mod tests {
         assert!(
             matches!(&result.messages[5], Message::Assistant { text } if text == "Citations verified")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_differing_session_workspace_preserves_the_session() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let path = projects.join(&project.id).join(".refract-chat.json");
+        let workspace = portable_path(&projects.join(&project.id).canonicalize().unwrap());
+        let recorded = workspace.to_string_lossy().to_ascii_lowercase();
+        assert_ne!(recorded, workspace.to_string_lossy().as_ref());
+        fs::write(
+            &path,
+            json!({
+                "provider": "codex", "sessionId": "existing-thread", "sessionWorkspace": recorded,
+                "messages": [{"role": "assistant", "text": "Let's revise the introduction."}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (turn, context) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Check the first section",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(context.session_id.as_deref(), Some("existing-thread"));
+        turn.finish(Ok("Section looks good"), None).unwrap();
     }
 
     #[test]
