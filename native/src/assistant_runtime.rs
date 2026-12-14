@@ -1694,17 +1694,46 @@ mod tests {
 
     #[test]
     fn unanswered_steer_times_out_and_is_returned_without_stalling_the_turn() {
-        // The server never replies to `turn/steer` (no id-4 reply in
-        // the fixture): the in-flight steer must time out, come back
-        // as undelivered, and the turn itself must still complete.
-        let (connection, requests) = fixture(concat!(
-            "{\"id\":1,\"result\":{}}\n",
-            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
-            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
-            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
-            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Done anyway.\"}}}\n",
-            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
-        ));
+        // The server stays silent on `turn/steer` past the 50 ms steer
+        // deadline and only acknowledges it late (after the deadline,
+        // before completion): the in-flight steer must time out on its
+        // deadline, come back as undelivered, the late ack must be
+        // ignored, and the turn itself must still complete.
+        let (events, incoming) = mpsc::sync_channel(16);
+        let (outgoing, requests) = mpsc::sync_channel(16);
+        let connection = Connection {
+            incoming,
+            outgoing,
+            next_id: AtomicU64::new(1),
+        };
+        let feeder = thread::spawn(move || {
+            let send = |wire: &str| {
+                let mut messages = CodexMessages::new(wire.as_bytes());
+                while let Ok(Some(message)) = messages.read_next() {
+                    // The receiver may already be gone if the run ended.
+                    if events.send(Incoming::Message(message)).is_err() {
+                        return;
+                    }
+                }
+            };
+            send("{\"id\":1,\"result\":{}}\n");
+            send("{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n");
+            send("{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n");
+            send(
+                "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            );
+            // Hold completion (and the late steer ack) well past the
+            // 50 ms steer deadline so only the timeout path can return
+            // the steer.
+            thread::sleep(Duration::from_millis(200));
+            send("{\"id\":4,\"result\":{}}\n");
+            send(
+                "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Done anyway.\"}}}\n",
+            );
+            send(
+                "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+            );
+        });
         let (steer_tx, steer_rx) = mpsc::channel();
         steer_tx.send(steer(7, "Ignored steer")).unwrap();
         let mut session = None;
@@ -1723,12 +1752,17 @@ mod tests {
             Duration::from_millis(50),
         )
         .unwrap();
+        feeder.join().unwrap();
         assert_eq!(text, "Done anyway.");
         assert_eq!(
             undelivered.iter().map(|steer| steer.id).collect::<Vec<_>>(),
-            [7]
+            [7],
+            "the expired steer comes back undelivered despite the late ack"
         );
-        assert!(!updates.iter().any(|u| u.starts_with("steer-ack")));
+        assert!(
+            !updates.iter().any(|u| u.starts_with("steer-ack")),
+            "no acknowledgement is recorded for a timed-out steer: {updates:?}"
+        );
         assert!(
             methods(requests)
                 .into_iter()

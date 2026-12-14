@@ -207,6 +207,10 @@ pub(super) struct ActiveSteer {
     /// True once the provider accepted it (`TurnNotice::SteerAcknowledged`)
     /// or it began executing as a chained follow-up.
     pub(super) acknowledged: bool,
+    /// True once preparation/persistence failed (`TurnNotice::SteerFailed`):
+    /// the steer renders no bubble and completion recovers it into the
+    /// draft in submission order with the other unpersisted steers.
+    pub(super) failed: bool,
     /// Index into `pane.history.messages` once persisted.
     pub(super) message_index: Option<usize>,
 }
@@ -789,6 +793,7 @@ fn run_turn_active(
         if result.is_err() || cancel.load(Ordering::Acquire) || pending_steers.is_empty() {
             break;
         }
+        let mut intermediate_recorded = false;
         if let Ok(text) = &result
             && !text.trim().is_empty()
         {
@@ -798,6 +803,7 @@ fn run_turn_active(
                 .append_assistant_reply(text, session.as_deref())
             {
                 Ok(()) => {
+                    intermediate_recorded = true;
                     let _ = notices.send_blocking(TurnNotice::IntermediateReply(text.clone()));
                 }
                 Err(error) => {
@@ -808,10 +814,22 @@ fn run_turn_active(
             }
         }
         // Now record the steers being chained, after the reply above,
-        // and acknowledge the ones that saved.
+        // and acknowledge the ones that saved. Steers that failed to
+        // save were already failed back into draft recovery, so they
+        // must not also ride along in the follow-up prompt.
         let chained_ids: Vec<u64> = pending_steers.iter().map(|steer| steer.id).collect();
-        for id in sink.borrow_mut().persist_steers(&chained_ids) {
+        let saved = sink.borrow_mut().persist_steers(&chained_ids);
+        for &id in &saved {
             let _ = notices.send_blocking(TurnNotice::SteerAcknowledged(id));
+        }
+        pending_steers.retain(|steer| saved.contains(&steer.id));
+        if pending_steers.is_empty() {
+            // Nothing left to chain: undo the intermediate record so
+            // `finish()` writes that reply exactly once.
+            if intermediate_recorded {
+                sink.borrow_mut().turn.pop_last_message();
+            }
+            break;
         }
         let prompt = pending_steers
             .iter()
@@ -1055,6 +1073,7 @@ impl Library {
                 prompt: prompt.clone(),
                 persisted: false,
                 acknowledged: false,
+                failed: false,
                 message_index: None,
             });
             let _ = running.steer_tx.send(QueuedSteer { id, prompt });
@@ -1063,7 +1082,7 @@ impl Library {
                 let unpersisted = running
                     .steers
                     .iter()
-                    .filter(|steer| !steer.persisted)
+                    .filter(|steer| !steer.persisted && !steer.failed)
                     .count()
                     .saturating_sub(1);
                 let index = history.messages.len() + pending_count + unpersisted;
@@ -1222,7 +1241,7 @@ impl Library {
             .spawn(async move { run_turn(work, &background_cancel, notify) });
         self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
             while let Ok(notice) = events.recv().await {
-                let _ = library.update_in(cx, |library, window, cx| {
+                let _ = library.update_in(cx, |library, _window, cx| {
                     if library.project_open_sequence != sequence {
                         return;
                     }
@@ -1325,33 +1344,23 @@ impl Library {
                             });
                         }
                         TurnNotice::SteerFailed(id, message) => {
-                            let failed = pane_entity.update(cx, |pane, cx| {
-                                let Some(running) = &mut pane.running else {
-                                    return false;
-                                };
-                                let Some(position) =
-                                    running.steers.iter().position(|steer| steer.id == id)
-                                else {
-                                    return false;
-                                };
-                                let steer = running.steers.remove(position);
-                                pane.error = Some(message);
-                                if let Some(composer) = &mut pane.composer {
-                                    let mut draft = composer.draft(pane.provider, cx);
-                                    steer.prompt.prepend_to(&mut draft);
-                                    composer.input.update(cx, |input, cx| {
-                                        input.set_value(draft.text, window, cx)
-                                    });
-                                    composer.attachments = draft.attachments;
-                                    composer.sync_attachment_focus(cx);
-                                    composer.dirty = true;
+                            // Keep the steer in submission order with
+                            // the other unpersisted steers: completion
+                            // recovery prepends the whole batch in
+                            // order (prepending each failure here
+                            // would reverse consecutive failures), and
+                            // the draft flush already carries it for
+                            // crash safety. The bubble hides via the
+                            // `failed` flag in the list filters.
+                            pane_entity.update(cx, |pane, cx| {
+                                if let Some(steer) = pane.running.as_mut().and_then(|turn| {
+                                    turn.steers.iter_mut().find(|steer| steer.id == id)
+                                }) {
+                                    steer.failed = true;
                                 }
+                                pane.error = Some(message);
                                 cx.notify();
-                                true
                             });
-                            if failed {
-                                library.flush_chat_draft(cx);
-                            }
                         }
                         TurnNotice::PersistError(message) => {
                             pane_entity.update(cx, |pane, cx| {
@@ -2584,6 +2593,7 @@ mod tests {
                     },
                     persisted: false,
                     acknowledged: false,
+                    failed: false,
                     message_index: None,
                 });
                 running.next_steer_id = 2;
@@ -2736,6 +2746,7 @@ mod tests {
                     },
                     persisted: false,
                     acknowledged: false,
+                    failed: false,
                     message_index: None,
                 });
                 running.next_steer_id = 2;

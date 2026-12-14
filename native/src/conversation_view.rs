@@ -833,7 +833,7 @@ impl ConversationPane {
             + self.running.as_ref().map_or(0, |turn| {
                 turn.steers
                     .iter()
-                    .filter(|steer| !steer.persisted)
+                    .filter(|steer| !steer.persisted && !steer.failed)
                     .count()
             })
             + usize::from(self.running.is_some())
@@ -1632,10 +1632,11 @@ impl Library {
     ) -> f32 {
         let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let has_messages = pending.is_some()
-            || pane
-                .running
-                .as_ref()
-                .is_some_and(|turn| turn.steers.iter().any(|steer| !steer.persisted))
+            || pane.running.as_ref().is_some_and(|turn| {
+                turn.steers
+                    .iter()
+                    .any(|steer| !steer.persisted && !steer.failed)
+            })
             || pane.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(
@@ -1693,10 +1694,11 @@ impl Render for ConversationPane {
             .as_ref()
             .and_then(RunningTurn::pending_message)
             .is_some()
-            || self
-                .running
-                .as_ref()
-                .is_some_and(|turn| turn.steers.iter().any(|steer| !steer.persisted))
+            || self.running.as_ref().is_some_and(|turn| {
+                turn.steers
+                    .iter()
+                    .any(|steer| !steer.persisted && !steer.failed)
+            })
             || self.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(
@@ -2147,7 +2149,10 @@ impl Render for ConversationPane {
                                         .is_some_and(|turn| turn.pending.is_some()),
                                 );
                                 let unpersisted_count = pane.running.as_ref().map_or(0, |turn| {
-                                    turn.steers.iter().filter(|steer| !steer.persisted).count()
+                                    turn.steers
+                                        .iter()
+                                        .filter(|steer| !steer.persisted && !steer.failed)
+                                        .count()
                                 });
                                 // Trailing assistant-status item: inside the
                                 // scrollable list so it sits right below the
@@ -2184,7 +2189,7 @@ impl Render for ConversationPane {
                                             let nth = index - history_len - pending_count;
                                             turn.steers
                                                 .iter()
-                                                .filter(|steer| !steer.persisted)
+                                                .filter(|steer| !steer.persisted && !steer.failed)
                                                 .nth(nth)
                                                 .map(|steer| {
                                                     (

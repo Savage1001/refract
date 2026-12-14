@@ -253,8 +253,18 @@ impl ConversationTurn {
         }));
         self.record
             .insert("lastActivity".into(), json!(std::time::SystemTime::now()));
-        self.persist()?;
-        Ok((prompt, images))
+        // Roll the record mutation back when the write fails: leaving
+        // the steer in memory would let a later successful save persist
+        // a message the UI already recovered into the draft.
+        match self.persist() {
+            Ok(_) => Ok((prompt, images)),
+            Err(error) => {
+                if let Ok(messages) = messages(&mut self.record) {
+                    messages.pop();
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Persist an assistant reply produced before a chained steer
@@ -265,8 +275,27 @@ impl ConversationTurn {
             self.record.insert("sessionId".into(), json!(session));
         }
         messages(&mut self.record)?.push(json!({"role": "assistant", "text": text}));
-        self.persist()?;
-        Ok(())
+        // As in `append_steer`: a failed write must not leave the reply
+        // in memory for `finish()` to save a second copy of.
+        match self.persist() {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if let Ok(messages) = messages(&mut self.record) {
+                    messages.pop();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Drop the most recently appended message from the in-memory
+    /// record without writing. Used when a chained follow-up is
+    /// abandoned after its intermediate reply was recorded, so
+    /// `finish()` records that reply exactly once.
+    pub fn pop_last_message(&mut self) {
+        if let Ok(messages) = messages(&mut self.record) {
+            messages.pop();
+        }
     }
 
     pub fn finish(
@@ -693,6 +722,48 @@ mod tests {
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["messages"][1]["steered"], true);
         assert!(saved["messages"][0].get("steered").is_none());
+    }
+
+    #[test]
+    fn a_failed_steer_or_reply_write_rolls_back_the_record() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let path = projects.join(&project.id).join(".refract-chat.json");
+        let (mut turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Check the abstract",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+        let original = fs::read(&path).unwrap();
+        // External write makes the next persist fail its CAS check.
+        fs::write(&path, "{}\n").unwrap();
+        assert!(turn.append_steer("Steer once", &[]).is_err());
+        assert!(turn.append_assistant_reply("Reply once", None).is_err());
+        // Restoring the file lets later writes succeed, and neither
+        // failed message may appear twice (or at all from the failed
+        // attempts) once the steer is appended for real.
+        fs::write(&path, &original).unwrap();
+        turn.append_steer("Steer once", &[]).unwrap();
+        let history = turn.finish(Ok("Reply once"), None).unwrap();
+        assert_eq!(history.messages.len(), 3);
+        assert!(matches!(
+            &history.messages[1],
+            Message::User { text, steered: true, .. } if text == "Steer once"
+        ));
+        assert!(matches!(
+            &history.messages[2],
+            Message::Assistant { text } if text == "Reply once"
+        ));
     }
 
     #[test]
