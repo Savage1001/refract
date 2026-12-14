@@ -85,8 +85,10 @@ impl Comment {
             if offset == start {
                 return Some((line, column));
             }
-            if ch == '\r' && source.peek() == Some(&'\n') {
-                source.next();
+            if ch == '\r' {
+                if source.peek() == Some(&'\n') {
+                    source.next();
+                }
                 ch = '\n';
             }
             offset += ch.len_utf16();
@@ -166,7 +168,12 @@ impl Comment {
             None if !tied => Some(range),
             Some(anchor) if !tied => {
                 let minimum = 8.min(anchor.prefix.len() + anchor.suffix.len());
-                (minimum > 0 && score >= minimum).then_some(range)
+                let located = if minimum > 0 {
+                    score >= minimum
+                } else {
+                    found == 1
+                };
+                located.then_some(range)
             }
             _ => None,
         }
@@ -462,8 +469,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(comment.source_position("First\r\n😀item"), Some((1, 1)));
-        assert_eq!(comment.source_position("First\r😀item"), Some((0, 7)));
+        assert_eq!(comment.source_position("First\r😀item"), Some((1, 1)));
         assert_eq!(comment.source_position("item item"), None);
+    }
+
+    #[test]
+    fn counts_positions_across_crlf_cr_and_lf_line_endings() {
+        let comment: Comment = serde_json::from_value(json!({
+            "id": "one", "file": "main.tex", "quote": "target", "text": "Clarify this",
+        }))
+        .unwrap();
+        assert_eq!(comment.source_position("target"), Some((0, 0)));
+        assert_eq!(comment.source_position("a\ntarget"), Some((1, 0)));
+        assert_eq!(comment.source_position("a\rtarget"), Some((1, 0)));
+        assert_eq!(comment.source_position("a\r\ntarget"), Some((1, 0)));
+        assert_eq!(
+            comment.source_position("one\r\ntwo\rthree\nfour\rfive target"),
+            Some((4, 5))
+        );
     }
 
     #[test]
@@ -482,6 +505,27 @@ mod tests {
             Some((1, 15))
         );
         assert_eq!(comment.source_position(&format!("{text}\n{text}")), None);
+    }
+
+    #[test]
+    fn relocates_a_full_file_anchor_after_the_file_gains_text() {
+        let text = "item";
+        let hash = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let comment: Comment = serde_json::from_value(json!({
+            "id": "one", "file": "main.tex", "quote": "item", "text": "Clarify this",
+            "anchor": {
+                "start": 0, "end": 4, "prefix": "", "suffix": "",
+                "sourceHash": hash, "status": "attached",
+            }
+        }))
+        .unwrap();
+        assert_eq!(comment.source_position("item\n"), Some((0, 0)));
+        assert_eq!(comment.source_position("item and more"), Some((0, 0)));
+        assert_eq!(comment.source_position("\nitem"), Some((1, 0)));
+        assert_eq!(comment.source_position("item item"), None);
     }
 
     #[test]
