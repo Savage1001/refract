@@ -286,6 +286,43 @@ fn candidate_digest_mismatch_never_publishes_stale_preview_on_failed_rebuild() {
 }
 
 #[test]
+fn chapter_references_require_a_complete_recorder_and_matching_bytes() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    let chapter = f.output.join("chapter.aux");
+    let aux = f.output.join("main.aux");
+    let recorder = f.output.join("main.fls");
+    fs::write(&aux, "\\relax\n\\@input{chapter.aux}\n").unwrap();
+    fs::write(&chapter, r"\newlabel{a}{{1}{2}}").unwrap();
+    let pass = |records: &str| {
+        fs::write(
+            &recorder,
+            format!(
+                "INPUT main.tex\nINPUT .refract-build/main.aux\n\
+                     OUTPUT .refract-build/main.aux\n{records}"
+            ),
+        )
+        .unwrap();
+        recorded_pass(&f.dir, &f.output, LatexEngine::PdfLatex)
+    };
+    let input = "INPUT .refract-build/chapter.aux\n";
+    let output = "OUTPUT .refract-build/chapter.aux\n";
+    let both = format!("{input}{output}");
+    let record = pass(&both).unwrap();
+    let references = || ReferenceFiles::read(&f.output, record.lists);
+    let saved = references().unwrap();
+    assert!(pass(input).is_none());
+    assert!(pass(&format!("{output}{input}")).is_none());
+    assert!(pass(&format!("{both}OUTPUT .refract-build/other.aux\n")).is_none());
+    fs::write(&chapter, r"\newlabel{a}{{1}{3}}").unwrap();
+    assert!(references().is_some_and(|changed| changed != saved));
+    fs::remove_file(&chapter).unwrap();
+    assert!(references().is_none());
+    fs::write(&aux, "\\@input{chapter.aux}\n\\@input{other.aux}\n").unwrap();
+    assert!(pass(&both).is_none());
+}
+
+#[test]
 fn source_scans_share_one_budget_and_check_every_chapter() {
     let fixture = Fixture::new();
     let cancel = AtomicBool::new(false);
@@ -1447,16 +1484,20 @@ fn compiles_with_the_configured_toolchain_with_illustrations() {
 \usepackage{graphicx,hyperref}
 \begin{document}
 \tableofcontents
-See Figure~\ref{result} and~\cite{source}.
-\input{chapter}
+See Figure~\ref{result}.
+\include{chapter}
 \bibliographystyle{plain}\bibliography{refs}
 \end{document}",
     )
     .unwrap();
     fs::write(
         f.dir.join("chapter.tex"),
-        r"\clearpage\section{Results}
-\begin{figure}[ht]\includegraphics[width=\linewidth]{figure.png}
+        r"\section{Results}See~\cite{source}.\input{measurement}",
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("measurement.tex"),
+        r"\begin{figure}[ht]\includegraphics[width=\linewidth]{figure.png}
 \caption{Measurements}\label{result}\end{figure}",
     )
     .unwrap();
@@ -1482,8 +1523,13 @@ See Figure~\ref{result} and~\cite{source}.
     .unwrap();
     assert_eq!(result.exit_code, Some(0), "{}", result.log);
     assert_eq!(flags, [true, true, false], "{}", result.log);
-    let optimized = preview.unwrap().unwrap();
-    let references = reference_digest(&f.output).unwrap();
+    assert!(f.output.join("chapter.aux").is_file());
+    assert!(
+        fs::read_to_string(f.output.join("main.bbl"))
+            .unwrap()
+            .contains("Measurements")
+    );
+    let initial = preview.unwrap().unwrap();
     let sync = || {
         let file = File::open(f.output.join("main.synctex.gz")).unwrap();
         let mut bytes = Vec::new();
@@ -1492,25 +1538,53 @@ See Figure~\ref{result} and~\cite{source}.
             .unwrap();
         bytes
     };
-    let positions = sync();
     let settings = build_settings(&f.projects, &f.project).unwrap();
-    clear_build_outputs(&f.output, Start::Clean).unwrap();
-    let (clean, _) = execute_build(
-        &f.dir,
-        &f.output,
-        &f.dir.join("main.tex"),
-        &settings,
-        &toolchain,
-        &cancel,
-        Start::Clean,
-        run_process,
+    let compare_to_clean = |optimized: &RetainedPdf| {
+        let references = reference_digest(&f.output).unwrap();
+        let positions = sync();
+        clear_build_outputs(&f.output, Start::Clean).unwrap();
+        fs::remove_file(f.output.join("chapter.aux")).unwrap();
+        let (clean, _) = execute_build(
+            &f.dir,
+            &f.output,
+            &f.dir.join("main.tex"),
+            &settings,
+            &toolchain,
+            &cancel,
+            Start::Clean,
+            run_process,
+        )
+        .unwrap();
+        assert_eq!(clean.exit_code, Some(0), "{}", clean.log);
+        let normal = retain_compiled_pdf(&f.projects, &f.project, &cancel).unwrap();
+        assert!(optimized.same_content(&normal));
+        assert_eq!(reference_digest(&f.output), Some(references));
+        assert_eq!(sync(), positions);
+    };
+    compare_to_clean(&initial);
+    fs::write(
+        f.dir.join("chapter.tex"),
+        r"\section{Results}Revised text. See~\cite{source}.\input{measurement}",
     )
     .unwrap();
-    assert_eq!(clean.exit_code, Some(0), "{}", clean.log);
-    let normal = retain_compiled_pdf(&f.projects, &f.project, &cancel).unwrap();
-    assert!(optimized.same_content(&normal));
-    assert_eq!(reference_digest(&f.output), Some(references));
-    assert_eq!(sync(), positions);
+    let mut tools = Vec::new();
+    let (result, preview) = compile_with_preview(
+        &f.projects,
+        &f.project,
+        &toolchain,
+        &cancel,
+        false,
+        |command, cancel| {
+            tools.push(tool_name(&command));
+            run_process(command, cancel)
+        },
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert_eq!(tools, ["pdflatex"], "{}", result.log);
+    let optimized = preview.unwrap().unwrap();
+    assert!(!optimized.same_content(&initial));
+    compare_to_clean(&optimized);
 }
 
 #[test]

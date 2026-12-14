@@ -1,6 +1,6 @@
 use super::{
     AUX_SCAN_LIMIT, Bibliography, BuildResult, BuildSettings, CONTENT_LISTS,
-    MAX_SNAPSHOT_PDF_BYTES, ReferenceFiles, TexToolchain, WarmStart, build_file,
+    MAX_SNAPSHOT_PDF_BYTES, ReferenceFiles, TexToolchain, WarmStart, build_file, chapters,
     check_preview_cancel, invalid, recorded_pass, recorder_path, uses_previous_page_count,
     write_transfer,
 };
@@ -545,7 +545,9 @@ fn dependencies(
     // doubt fails here and the build simply runs again.
     let mut bibliography_tool = None;
     if has_bcf || has_bbl {
-        bibliography_dependencies(dir, output, executable, has_bcf, &mut paths)?;
+        let inputs = bibliography_inputs(dir, output, executable, has_bcf)?;
+        paths.extend(inputs.files);
+        paths.extend(inputs.chapters);
         let tool = key
             .toolchain
             .executable(if has_bcf { "biber" } else { "bibtex" });
@@ -616,14 +618,20 @@ fn content_hash(file: &mut File, mut remaining: u64, cancel: &AtomicBool) -> io:
     Ok(*hash.finalize().as_bytes())
 }
 
-pub(super) fn bibliography_dependencies(
+pub(super) struct BibliographyInputs {
+    pub(super) request: String,
+    pub(super) files: BTreeSet<PathBuf>,
+    chapters: Vec<PathBuf>,
+}
+
+pub(super) fn bibliography_inputs(
     dir: &Path,
     output: &Path,
     executable: &Path,
     has_bcf: bool,
-    paths: &mut BTreeSet<PathBuf>,
-) -> io::Result<()> {
+) -> io::Result<BibliographyInputs> {
     let unverifiable = || invalid("Bibliography dependencies cannot be verified");
+    let mut files = BTreeSet::new();
     if has_bcf {
         // Biber: the .bcf names its datasources. The .bcf itself is
         // already stamped as a build output above.
@@ -636,17 +644,18 @@ pub(super) fn bibliography_dependencies(
             let resolved =
                 resolve_bibliography_input(dir, output, executable, name, &[".bib"], false)
                     .ok_or_else(unverifiable)?;
-            paths.insert(resolved);
+            files.insert(resolved);
         }
-        return Ok(());
+        return Ok(BibliographyInputs {
+            request: bcf,
+            files,
+            chapters: Vec::new(),
+        });
     }
-    // BibTeX: the aux names \bibdata files and the \bibstyle style.
-    let aux = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
-    // BibTeX recursively reads included aux files. The top-level file is
-    // insufficient to verify the complete bibliography input set.
-    if aux.contains(r"\@input") {
-        return Err(unverifiable());
-    }
+    let main = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
+    let mut remaining = (AUX_SCAN_LIMIT - main.len()) as u64;
+    let chapters = chapters::read(output, &main, &mut remaining)?;
+    let aux = chapters::bibtex_request(&main, &chapters)?;
     let mut names = Vec::new();
     for value in braced_values(&aux, "bibdata") {
         names.extend(
@@ -665,7 +674,7 @@ pub(super) fn bibliography_dependencies(
     for name in &names {
         let resolved = resolve_bibliography_input(dir, output, executable, name, &[".bib"], false)
             .ok_or_else(unverifiable)?;
-        paths.insert(resolved);
+        files.insert(resolved);
     }
     let styles = braced_values(&aux, "bibstyle");
     if styles.len() != 1 || env::var_os("BSTINPUTS").is_some_and(|value| !value.is_empty()) {
@@ -674,9 +683,13 @@ pub(super) fn bibliography_dependencies(
     for style in styles {
         let resolved = resolve_bibliography_input(dir, output, executable, &style, &[".bst"], true)
             .ok_or_else(unverifiable)?;
-        paths.insert(resolved);
+        files.insert(resolved);
     }
-    Ok(())
+    Ok(BibliographyInputs {
+        request: aux,
+        files,
+        chapters: chapters.keys().map(|name| output.join(name)).collect(),
+    })
 }
 
 pub(super) fn read_bounded_text(path: &Path, limit: u64) -> io::Result<String> {
@@ -918,16 +931,7 @@ mod tests {
             r"\bibdata{references}\bibstyle{plain}\@input{chapter.aux}",
         )
         .unwrap();
-        assert!(
-            bibliography_dependencies(
-                dir.path(),
-                &output,
-                Path::new("pdflatex"),
-                false,
-                &mut BTreeSet::new(),
-            )
-            .is_err()
-        );
+        assert!(bibliography_inputs(dir.path(), &output, Path::new("pdflatex"), false,).is_err());
     }
 
     #[test]

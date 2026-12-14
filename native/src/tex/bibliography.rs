@@ -2,11 +2,10 @@
 //! evidence in memory so a build directory cannot supply its own proof.
 use super::{
     AUX_SCAN_LIMIT, LatexEngine, TexToolchain,
-    build_cache::{Dependency, bibliography_dependencies, read_bounded_text},
+    build_cache::{Dependency, bibliography_inputs},
     build_file,
 };
 use std::{
-    collections::BTreeSet,
     io::Read,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -36,46 +35,25 @@ impl Backend {
         engine: LatexEngine,
         cancel: &AtomicBool,
     ) -> Option<blake3::Hash> {
-        let mut hash = blake3::Hasher::new();
-        let tool = match self {
-            Self::Biber => {
-                let bcf =
-                    read_bounded_text(&output.join("main.bcf"), AUX_SCAN_LIMIT as u64).ok()?;
-                hash.update(bcf.as_bytes());
-                "biber"
-            }
-            Self::Bibtex => {
-                let aux =
-                    read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64).ok()?;
-                // BibTeX consumes these records in order. LaTeX adds
-                // \bibcite and page labels after reading the new .bbl.
-                // bibliography_dependencies rejects included aux files.
-                for line in aux.lines().filter(|line| {
-                    [r"\citation", r"\bibdata", r"\bibstyle"]
-                        .iter()
-                        .any(|command| line.trim_start().starts_with(command))
-                }) {
-                    hash.update(line.as_bytes()).update(b"\n");
-                }
-                "bibtex"
-            }
-        };
-        let executable = Dependency::tool(&toolchain.executable(tool), cancel).ok()?;
-        serde_json::to_writer(&mut hash, &executable).ok()?;
-
-        let mut paths = BTreeSet::new();
-        bibliography_dependencies(
+        let inputs = bibliography_inputs(
             dir,
             output,
             &toolchain.executable(engine.name()),
             self == Self::Biber,
-            &mut paths,
         )
         .ok()?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(inputs.request.as_bytes());
+        let tool = match self {
+            Self::Biber => "biber",
+            Self::Bibtex => "bibtex",
+        };
+        let executable = Dependency::tool(&toolchain.executable(tool), cancel).ok()?;
+        serde_json::to_writer(&mut hash, &executable).ok()?;
         // Bound the extra reads regardless of how many data sources the
         // document requests. Any uncertainty just runs the usual tool.
         let mut budget = 32 * 1024 * 1024;
-        for path in paths {
+        for path in inputs.files {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }

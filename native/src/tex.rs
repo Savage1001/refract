@@ -21,6 +21,7 @@ use std::{
 
 mod bibliography;
 mod build_cache;
+mod chapters;
 pub mod diagnostics;
 pub(crate) mod process;
 pub mod synctex;
@@ -1364,6 +1365,13 @@ impl ReferenceFiles {
             remaining = remaining.checked_sub(count as u64)?;
             hasher.update(name.as_bytes());
             hasher.update(blake3::hash(&bytes).as_bytes());
+            if name == "main.aux" {
+                let main = std::str::from_utf8(&bytes).ok()?;
+                for (chapter, contents) in chapters::read(output, main, &mut remaining).ok()? {
+                    hasher.update(chapter.as_bytes());
+                    hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
+                }
+            }
         }
         Some(Self {
             lists,
@@ -1444,6 +1452,8 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
     let mut read_bbl = false;
     let mut wrote_bcf = false;
     let mut wrote_run_xml = false;
+    let mut chapter_inputs = BTreeSet::new();
+    let mut chapter_outputs = BTreeSet::new();
     let mut lists = [false; CONTENT_LISTS.len()];
     let mut sources = BTreeSet::new();
     for line in text.lines() {
@@ -1466,6 +1476,13 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
                 return None;
             }
             if path != aux
+                && path.extension().is_some_and(|ext| ext == "aux")
+                && let Ok(chapter) = path.strip_prefix(output)
+                && !chapter_outputs.contains(chapter)
+            {
+                chapter_inputs.insert(chapter.to_owned());
+            }
+            if path != aux
                 && !path.extension().is_some_and(|extension| {
                     [
                         "fmt", "tfm", "vf", "pfb", "otf", "ttf", "ttc", "pdf", "png", "jpg",
@@ -1484,6 +1501,10 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
                 wrote_aux = true;
             }
             if standard.contains(&path) {
+                continue;
+            }
+            if path.extension().is_some_and(|ext| ext == "aux") {
+                chapter_outputs.insert(path.strip_prefix(output).ok()?.to_owned());
                 continue;
             }
             if path == bcf {
@@ -1513,6 +1534,21 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
             if !discarded_font_probe {
                 return None;
             }
+        }
+    }
+    if !chapter_inputs.is_empty() || !chapter_outputs.is_empty() {
+        // A normal \include writes every referenced chapter. A partial
+        // build (\includeonly), a custom output stream or a chapter read
+        // only after being rewritten cannot establish warm convergence.
+        let main = build_cache::read_bounded_text(&aux, AUX_SCAN_LIMIT as u64).ok()?;
+        let expected = chapters::names(&main).ok()?;
+        if chapter_outputs.len() != expected.len()
+            || !expected
+                .iter()
+                .all(|name| chapter_outputs.contains(Path::new(name)))
+            || (pass == Pass::Full && chapter_inputs != chapter_outputs)
+        {
+            return None;
         }
     }
     let backend = match (read_bbl, wrote_bcf, wrote_run_xml) {
