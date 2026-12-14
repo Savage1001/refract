@@ -1,6 +1,7 @@
 use crate::process_output::CapturedOutput;
 use std::{
     io,
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -32,6 +33,14 @@ pub(crate) fn run_process_with_timeout(
             log: "Compilation cancelled.".into(),
         });
     }
+    // Name the tool that actually failed to start so the install hint is not
+    // misleading when xelatex, lualatex, bibtex or biber is the missing step.
+    let tool = Path::new(command.get_program())
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("pdflatex")
+        .to_owned();
     // Only a missing executable is flattened to the install hint; a timeout
     // keeps its TimedOut kind and message so a hung step is not misreported.
     let (code, output) = capture_process(
@@ -45,7 +54,7 @@ pub(crate) fn run_process_with_timeout(
         if error.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "A local LaTeX installation with pdflatex is required.",
+                format!("A local LaTeX installation with {tool} is required."),
             )
         } else {
             error
@@ -451,6 +460,30 @@ mod tests {
             start.elapsed() < Duration::from_secs(10),
             "the hung process tree should be killed at the timeout, not run to completion"
         );
+    }
+
+    #[test]
+    fn a_missing_tool_is_named_in_the_install_hint() {
+        // A real toolchain may be installed where the tests run, so an
+        // absolute path inside a directory that does not exist forces NotFound
+        // while keeping the program's file stem as the tool name.
+        let missing_dir =
+            std::env::temp_dir().join(format!("refract-missing-tex-tools-{}", std::process::id()));
+        for tool in ["pdflatex", "xelatex", "lualatex", "bibtex", "biber"] {
+            let error = run_process_with_timeout(
+                Command::new(missing_dir.join(tool)),
+                &AtomicBool::new(false),
+                Duration::from_secs(10),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{tool}");
+            assert_eq!(
+                error.to_string(),
+                format!("A local LaTeX installation with {tool} is required."),
+                "{tool}"
+            );
+        }
     }
 
     #[test]
