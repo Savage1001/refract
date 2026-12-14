@@ -6284,7 +6284,6 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Crates:
-- fearless_simd 0.7.0
 - fearless_simd 1.3.0
 - kurbo 0.11.3
 - kurbo 0.13.1
@@ -6886,9 +6885,9 @@ MIT License (MIT)
 Crates:
 - font-types 0.12.7
 - read-fonts 0.41.0
-- read-fonts 0.46.0
+- read-fonts 0.47.0
 - skrifa 0.44.0
-- skrifa 0.49.0
+- skrifa 0.50.0
 License text:
 --------------------------------------------------------------------------------
 Copyright (c) 2019 Fontations Developers
@@ -8231,6 +8230,38 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Crates:
+- fearless_simd_macros 0.1.0
+License text:
+--------------------------------------------------------------------------------
+Copyright (c) 2026 The Fearless SIMD authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+================================================================================
+MIT License (MIT)
+Crates:
 - bit-set 0.10.0
 License text:
 --------------------------------------------------------------------------------
@@ -8424,15 +8455,15 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Crates:
-- hayro-ccitt 0.5.0
-- hayro-cmap 0.1.1
-- hayro-font 0.5.0
-- hayro-interpret 0.9.0
-- hayro-jbig2 0.4.0
-- hayro-jpeg2000 0.5.0
+- hayro-ccitt 0.6.0
+- hayro-cmap 0.1.2
+- hayro-font 0.6.0
+- hayro-interpret 0.10.0
+- hayro-jbig2 0.5.0
+- hayro-jpeg2000 0.6.0
 - hayro-postscript 0.2.0
-- hayro-syntax 0.9.0
-- hayro 0.9.0
+- hayro-syntax 0.10.0
+- hayro 0.10.0
 License text:
 --------------------------------------------------------------------------------
 Copyright (c) The Hayro Authors
@@ -8761,8 +8792,8 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 Crates:
-- vello_common 0.3.0
-- vello_cpu 0.3.0
+- vello_common 0.4.0
+- vello_cpu 0.4.0
 License text:
 --------------------------------------------------------------------------------
 Copyright 2020 the Vello Authors
