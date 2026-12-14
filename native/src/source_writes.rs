@@ -173,12 +173,13 @@ impl Library {
             let saved = result.is_ok();
             let _ = library.update_in(cx, |library, window, cx| {
                 library.save_task = None;
-                if result.is_err() {
-                    library.save_queue.retain(|queued| queued.file != file);
-                }
                 // Only re-render Library when a visible status changed: the
                 // error banner appeared/cleared, or an explicit-save toast.
                 let mut status_changed = false;
+                // A failed write drops its queued retry only when no newer
+                // edit arrived while it was in flight: a newer queued entry
+                // carries text this failure says nothing about.
+                let mut drop_failed_queued = false;
                 if let Some(selection) = &mut library.selection {
                     if let Some(document) = selection
                         .tabs
@@ -198,8 +199,13 @@ impl Library {
                                 status_changed = true;
                                 document.save_error = Some(error.to_string());
                                 document.dirty = true;
+                                drop_failed_queued = document.revision == edited_revision;
                             }
                         }
+                    } else if result.is_err() {
+                        // The tab closed while saving: no newer edit can be
+                        // queued for it.
+                        drop_failed_queued = true;
                     }
                     if saved
                         && selection.tool == Some(WorkspaceTool::Comments)
@@ -207,6 +213,9 @@ impl Library {
                     {
                         library.load_comments(cx);
                     }
+                }
+                if drop_failed_queued {
+                    library.save_queue.retain(|queued| queued.file != file);
                 }
                 if saved {
                     if explicit {
@@ -276,5 +285,150 @@ impl Library {
             });
         }));
         cx.notify();
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::*;
+    use crate::{initialize_app, test_support::mount_library};
+    use gpui::{Keystroke, TestAppContext};
+    use std::fs;
+
+    /// A save that fails after newer edits re-queued the file must keep
+    /// those edits queued: the failure was about the older text, and
+    /// dropping the entry would leave the newer text unsaved until the
+    /// user edited again.
+    #[gpui::test]
+    fn newer_edits_typed_during_a_failed_save_stay_queued(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let id = "c0ffee00-1234-4abc-9def-0123456789ab";
+        let project_dir = projects.join(id);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join(".refract.json"),
+            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+        )
+        .unwrap();
+        let source_path = project_dir.join("main.tex");
+        fs::write(&source_path, "Original\n").unwrap();
+        let project = refract_native::list_projects(&projects)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        cx.update(initialize_app);
+        let (library, cx) = mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let editor = library.read(app).active_editor().unwrap();
+            editor.update(app, |editor, cx| {
+                editor.set_cursor_position(gpui_component::input::Position::new(0, 8), window, cx);
+                editor.focus(window, cx);
+            });
+        });
+
+        // First edit, flushed into an in-flight save.
+        cx.simulate_input("A");
+        cx.update(|window, app| {
+            library.update(app, |library, cx| library.flush_pending_saves(window, cx));
+            // A newer edit lands while that write is still in flight: it
+            // re-queues the file behind the running save.
+            window.dispatch_keystroke(Keystroke::parse("B").unwrap(), app);
+        });
+        cx.update(|_, app| assert!(library.read(app).save_task.is_some()));
+
+        // The in-flight write now fails (the file changed on disk).
+        fs::write(&source_path, "External edit\n").unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let library = library.read(app);
+            assert!(
+                library
+                    .save_queue
+                    .iter()
+                    .any(|queued| queued.file.as_str() == "main.tex"),
+                "newer edits typed during the failed save must stay queued"
+            );
+            let document = library.selection.as_ref().unwrap().tabs[0]
+                .editor
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            assert!(document.save_error.is_some());
+        });
+
+        // Once the transient obstruction clears, the queued newer edit
+        // autosaves without another keystroke.
+        fs::write(&source_path, "Original\n").unwrap();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), "OriginalAB\n");
+        cx.update(|_, app| {
+            let library = library.read(app);
+            assert!(library.save_queue.is_empty());
+            assert!(library.save_task.is_none());
+        });
+    }
+
+    /// Without a newer edit the failed entry is dropped, so a retry only
+    /// comes from an explicit save or the next edit.
+    #[gpui::test]
+    fn a_failed_save_without_newer_edits_leaves_nothing_queued(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let id = "c0ffee00-5678-4abc-9def-0123456789ab";
+        let project_dir = projects.join(id);
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join(".refract.json"),
+            serde_json::json!({"id": id, "name": "Paper"}).to_string(),
+        )
+        .unwrap();
+        let source_path = project_dir.join("main.tex");
+        fs::write(&source_path, "Original\n").unwrap();
+        let project = refract_native::list_projects(&projects)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        cx.update(initialize_app);
+        let (library, cx) = mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, app| {
+            let editor = library.read(app).active_editor().unwrap();
+            editor.update(app, |editor, cx| {
+                editor.set_cursor_position(gpui_component::input::Position::new(0, 8), window, cx);
+                editor.focus(window, cx);
+            });
+        });
+
+        cx.simulate_input("A");
+        cx.update(|window, app| {
+            library.update(app, |library, cx| library.flush_pending_saves(window, cx));
+        });
+        fs::write(&source_path, "External edit\n").unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let library = library.read(app);
+            assert!(
+                !library
+                    .save_queue
+                    .iter()
+                    .any(|queued| queued.file.as_str() == "main.tex"),
+                "a failure with no newer edit must not leave a retry queued"
+            );
+            assert!(library.save_task.is_none());
+        });
     }
 }

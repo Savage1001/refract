@@ -15,11 +15,15 @@ type Work = Box<dyn FnOnce() -> io::Result<()> + Send>;
 /// write's own reporter: a replacement queued behind a running write
 /// must report with its own context, not the running job's.
 type SuccessCallback = Box<dyn FnOnce(&mut AsyncApp) + Send>;
-type ErrorCallback = Box<dyn FnOnce(&mut AsyncApp, String) + Send>;
+/// Reports a failed write to the enqueueing view. Returns whether the
+/// view still existed to receive it: a tab can close while its write
+/// is in flight, and a critical failure must not vanish with it.
+type ErrorCallback = Box<dyn FnOnce(&mut AsyncApp, String) -> bool + Send>;
 
 struct Job {
     work: Work,
     error_prefix: &'static str,
+    critical: bool,
     on_success: Option<SuccessCallback>,
     on_error: ErrorCallback,
 }
@@ -44,6 +48,13 @@ struct LaneState {
 struct CriticalErrors {
     serial: u64,
     pending: Vec<String>,
+}
+
+impl CriticalErrors {
+    fn note(&mut self, message: String) {
+        self.serial = self.serial.wrapping_add(1);
+        self.pending.push(message);
+    }
 }
 
 /// Serialized background persistence, keyed by target path.
@@ -86,12 +97,10 @@ impl AsyncPersistence {
     /// queue and serial counter, so any visible Library render or exit
     /// drain sees failures noted by sibling tabs.
     pub(crate) fn note_critical_error(&self, message: String) {
-        let mut errors = self
-            .critical_errors
+        self.critical_errors
             .lock()
-            .expect("persistence critical errors");
-        errors.serial = errors.serial.wrapping_add(1);
-        errors.pending.push(message);
+            .expect("persistence critical errors")
+            .note(message);
     }
 
     pub(crate) fn critical_error_serial(&self) -> u64 {
@@ -143,17 +152,28 @@ impl AsyncPersistence {
     /// instead of dying with the window.
     pub(crate) async fn drain(&self) {
         poll_fn(|cx| {
-            // Register first, then check: a lane going idle between the
-            // check and registration would otherwise wake nobody.
-            self.drain_waiters
-                .lock()
-                .expect("persistence drain waiters")
-                .push(cx.waker().clone());
+            // Check before registering: an already idle writer has
+            // nothing to wait for, and pushing first would leave a
+            // stale waker in the vec until some later lane finished.
             if self.is_idle() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+                return Poll::Ready(());
             }
+            {
+                let mut waiters = self
+                    .drain_waiters
+                    .lock()
+                    .expect("persistence drain waiters");
+                waiters.push(cx.waker().clone());
+                // Re-check under the waiters lock: a lane going idle
+                // between the check above and the push already took (and
+                // woke) the previous waiters, so this waker would never
+                // be woken. Take it back and finish.
+                if self.is_idle() {
+                    waiters.pop();
+                    return Poll::Ready(());
+                }
+            }
+            Poll::Pending
         })
         .await;
     }
@@ -167,17 +187,49 @@ impl AsyncPersistence {
         on_success: impl Fn(&mut V, &mut Context<V>) + Send + Sync + 'static,
         report_error: impl Fn(&mut V, &mut Context<V>, String) + Send + Sync + 'static,
     ) {
-        // Bind both callbacks to this job (and this entity) up front, so
-        // a job queued behind a running one still reports through its
-        // own closures when the lane worker reaches it.
-        let success_view = cx.weak_entity();
-        let on_success: SuccessCallback = Box::new(move |app: &mut AsyncApp| {
-            let _ = success_view.update(app, |view, cx| on_success(view, cx));
-        });
-        let error_view = cx.weak_entity();
-        let on_error: ErrorCallback = Box::new(move |app: &mut AsyncApp, message: String| {
-            let _ = error_view.update(app, |view, cx| report_error(view, cx, message));
-        });
+        let (on_success, on_error) = bind_callbacks(cx, on_success, report_error);
+        self.enqueue_job(
+            cx,
+            path,
+            Job {
+                work: Box::new(work),
+                error_prefix,
+                critical: false,
+                on_success: Some(on_success),
+                on_error,
+            },
+        );
+    }
+
+    /// Like [`Self::enqueue`], for writes whose failure must never be
+    /// lost. When the enqueueing view is gone by the time the write
+    /// fails (its tab closed), the failure is noted on the shared
+    /// [`CriticalErrors`] state so the surviving visible Library or the
+    /// exit drain still surfaces it.
+    pub(crate) fn enqueue_critical<V: 'static>(
+        &self,
+        cx: &mut Context<V>,
+        path: PathBuf,
+        error_prefix: &'static str,
+        work: impl FnOnce() -> io::Result<()> + Send + 'static,
+        on_success: impl Fn(&mut V, &mut Context<V>) + Send + Sync + 'static,
+        report_error: impl Fn(&mut V, &mut Context<V>, String) + Send + Sync + 'static,
+    ) {
+        let (on_success, on_error) = bind_callbacks(cx, on_success, report_error);
+        self.enqueue_job(
+            cx,
+            path,
+            Job {
+                work: Box::new(work),
+                error_prefix,
+                critical: true,
+                on_success: Some(on_success),
+                on_error,
+            },
+        );
+    }
+
+    fn enqueue_job<V: 'static>(&self, cx: &mut Context<V>, path: PathBuf, job: Job) {
         let lane = {
             let mut lanes = self.lanes.lock().expect("persistence lanes");
             lanes
@@ -187,12 +239,7 @@ impl AsyncPersistence {
         };
         let start_worker = {
             let mut state = lane.lock().expect("persistence lane");
-            state.pending = Some(Job {
-                work: Box::new(work),
-                error_prefix,
-                on_success: Some(on_success),
-                on_error,
-            });
+            state.pending = Some(job);
             if state.running {
                 false
             } else {
@@ -205,11 +252,33 @@ impl AsyncPersistence {
         }
         let executor = cx.background_executor().clone();
         let waiters = self.drain_waiters.clone();
+        let critical_errors = self.critical_errors.clone();
         cx.spawn(async move |_, cx| {
-            run_lane(cx, lane, executor, waiters).await;
+            run_lane(cx, lane, executor, waiters, critical_errors).await;
         })
         .detach();
     }
+}
+
+/// Bind both job callbacks to the enqueueing entity up front, so a job queued
+/// behind a running one still reports through its own closures when the lane
+/// worker reaches it.
+fn bind_callbacks<V: 'static>(
+    cx: &mut Context<V>,
+    on_success: impl Fn(&mut V, &mut Context<V>) + Send + Sync + 'static,
+    report_error: impl Fn(&mut V, &mut Context<V>, String) + Send + Sync + 'static,
+) -> (SuccessCallback, ErrorCallback) {
+    let success_view = cx.weak_entity();
+    let on_success: SuccessCallback = Box::new(move |app: &mut AsyncApp| {
+        let _ = success_view.update(app, |view, cx| on_success(view, cx));
+    });
+    let error_view = cx.weak_entity();
+    let on_error: ErrorCallback = Box::new(move |app: &mut AsyncApp, message: String| {
+        error_view
+            .update(app, |view, cx| report_error(view, cx, message))
+            .is_ok()
+    });
+    (on_success, on_error)
 }
 
 async fn run_lane(
@@ -217,6 +286,7 @@ async fn run_lane(
     lane: Arc<Mutex<LaneState>>,
     executor: gpui::BackgroundExecutor,
     drain_waiters: Arc<Mutex<Vec<Waker>>>,
+    critical_errors: Arc<Mutex<CriticalErrors>>,
 ) {
     loop {
         let job = {
@@ -240,6 +310,7 @@ async fn run_lane(
         let Job {
             work,
             error_prefix,
+            critical,
             on_success,
             on_error,
         } = job;
@@ -257,7 +328,19 @@ async fn run_lane(
                 // callback, which captured its enqueueing entity and context.
                 let superseded = lane.lock().expect("persistence lane").pending.is_some();
                 if !superseded {
-                    on_error(cx, format!("{error_prefix} {error}"));
+                    let message = format!("{error_prefix} {error}");
+                    let delivered = on_error(cx, message.clone());
+                    if !delivered && critical {
+                        // The enqueueing tab closed before the write failed.
+                        // A critical failure must still reach the surviving
+                        // visible Library or the exit drain through the
+                        // shared state, or the user never learns the write
+                        // failed.
+                        critical_errors
+                            .lock()
+                            .expect("persistence critical errors")
+                            .note(message);
+                    }
                 }
             }
         }
@@ -349,5 +432,115 @@ mod tests {
             ["first", "last"],
             "coalesced middle write must never execute"
         );
+    }
+
+    /// Poll one `drain` future once with the given waker.
+    fn poll_drain(
+        drain: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+        waker: &Waker,
+    ) -> Poll<()> {
+        let mut context = std::task::Context::from_waker(waker);
+        drain.as_mut().poll(&mut context)
+    }
+
+    #[test]
+    fn drain_while_idle_registers_no_waker() {
+        let persistence = AsyncPersistence::default();
+        let mut drain = std::pin::pin!(persistence.drain());
+        assert!(poll_drain(&mut drain, Waker::noop()).is_ready());
+        assert!(
+            persistence.drain_waiters.lock().unwrap().is_empty(),
+            "an idle drain must not leave a stale waker behind"
+        );
+    }
+
+    struct CountWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn drain_waiter_is_woken_when_the_last_lane_finishes() {
+        let persistence = AsyncPersistence::default();
+        let lane = Arc::new(Mutex::new(LaneState {
+            pending: None,
+            running: true,
+        }));
+        persistence
+            .lanes
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from("drain-lane.json"), lane.clone());
+        let wake = Arc::new(CountWake(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(wake.clone());
+        let mut drain = std::pin::pin!(persistence.drain());
+        assert!(poll_drain(&mut drain, &waker).is_pending());
+        assert_eq!(persistence.drain_waiters.lock().unwrap().len(), 1);
+
+        // What `run_lane` does when its last job finishes.
+        lane.lock().unwrap().running = false;
+        let waiters = std::mem::take(&mut *persistence.drain_waiters.lock().unwrap());
+        assert_eq!(waiters.len(), 1);
+        for waiter in waiters {
+            waiter.wake();
+        }
+        assert_eq!(wake.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(poll_drain(&mut drain, &waker).is_ready());
+        assert!(persistence.drain_waiters.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn critical_error_from_a_closed_tab_reaches_the_shared_writer(cx: &mut TestAppContext) {
+        cx.update(initialize_app);
+        let persistence = AsyncPersistence::default();
+        cx.update(|app| {
+            for (path, critical) in [
+                ("critical-from-closed-tab.json", true),
+                ("best-effort-from-closed-tab.json", false),
+            ] {
+                let view = app.new(|_| Probe);
+                view.update(app, |_, pcx| {
+                    let enqueue = |pcx: &mut Context<Probe>| {
+                        if critical {
+                            persistence.enqueue_critical(
+                                pcx,
+                                PathBuf::from(path),
+                                "probe",
+                                || Err(io::Error::other("disk full")),
+                                |_, _| {},
+                                |_, _, _| unreachable!("the view is gone"),
+                            );
+                        } else {
+                            persistence.enqueue(
+                                pcx,
+                                PathBuf::from(path),
+                                "probe",
+                                || Err(io::Error::other("disk full")),
+                                |_, _| {},
+                                |_, _, _| unreachable!("the view is gone"),
+                            );
+                        }
+                    };
+                    enqueue(pcx);
+                });
+                // The tab closes before its background write fails.
+                drop(view);
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            persistence.critical_error_serial(),
+            1,
+            "only the critical write's lost error may enter the shared state"
+        );
+        assert_eq!(
+            persistence.take_critical_errors(),
+            ["probe disk full"],
+            "the closed tab's critical failure must survive for the visible Library"
+        );
+        assert!(!persistence.has_critical_errors());
     }
 }

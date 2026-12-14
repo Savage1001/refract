@@ -317,7 +317,7 @@ impl Library {
     pub(super) fn save_library_preferences(&mut self, cx: &mut Context<Self>) {
         let preferences = self.catalog.preferences;
         let path = self.catalog.path.clone();
-        self.persistence.enqueue(
+        self.persistence.enqueue_critical(
             cx,
             path.clone(),
             "Couldn’t save the project library preferences.",
