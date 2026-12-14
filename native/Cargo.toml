@@ -116,7 +116,7 @@ windows = { version = "=0.61.3", optional = true, features = ["Data_Pdf", "Found
 windows-sys = { version = "=0.101.0", features = ["Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-hayro = { version = "=0.9.0", optional = true }
+hayro = { version = "=0.10.0", optional = true }
 libc = "=0.2.191"
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
