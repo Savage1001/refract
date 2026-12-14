@@ -18,6 +18,12 @@ use zeroize::Zeroizing;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_BODY: usize = 6 * MAX_BYTES;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// Consecutive non-transient accept errors before the worker gives up.
+/// Transient errors retry at once; anything else (for example, running out
+/// of file descriptors) backs off first so a persistent failure cannot spin
+/// or silently kill tool calls for the rest of a warm session.
+const MAX_ACCEPT_ERRORS: u32 = 8;
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 struct ToolTurnState {
     tools: Option<AssistantTools>,
@@ -43,6 +49,37 @@ fn lock_state(state: &Arc<Mutex<ToolTurnState>>) -> MutexGuard<'_, ToolTurnState
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AcceptAction {
+    /// Give up on the listener.
+    Stop,
+    /// Retry at once: the error is transient and the listener is fine.
+    Retry,
+    /// Back off briefly and retry, unless too many errors happened in a row.
+    RetryAfterDelay,
+}
+
+/// Decide what the accept loop does after an error, given how many
+/// non-transient errors happened since the last successful accept.
+fn accept_error_action(
+    kind: io::ErrorKind,
+    stopped: bool,
+    consecutive_errors: u32,
+) -> AcceptAction {
+    if stopped {
+        return AcceptAction::Stop;
+    }
+    match kind {
+        io::ErrorKind::Interrupted
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::TimedOut => AcceptAction::Retry,
+        _ if consecutive_errors + 1 >= MAX_ACCEPT_ERRORS => AcceptAction::Stop,
+        _ => AcceptAction::RetryAfterDelay,
+    }
+}
+
 impl AssistantToolServer {
     pub fn start() -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -59,12 +96,32 @@ impl AssistantToolServer {
         let worker = thread::Builder::new()
             .name("refract-assistant-tools".into())
             .spawn(move || {
+                let mut consecutive_errors = 0_u32;
                 for stream in listener.incoming() {
                     if worker_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(mut stream) = stream else {
-                        break;
+                    let mut stream = match stream {
+                        Ok(stream) => {
+                            consecutive_errors = 0;
+                            stream
+                        }
+                        Err(error) => {
+                            let action = accept_error_action(
+                                error.kind(),
+                                worker_stop.load(Ordering::Acquire),
+                                consecutive_errors,
+                            );
+                            match action {
+                                AcceptAction::Stop => break,
+                                AcceptAction::Retry => continue,
+                                AcceptAction::RetryAfterDelay => {
+                                    consecutive_errors += 1;
+                                    thread::sleep(ACCEPT_RETRY_DELAY);
+                                    continue;
+                                }
+                            }
+                        }
                     };
                     if stream.set_read_timeout(Some(CONNECTION_TIMEOUT)).is_ok()
                         && stream.set_write_timeout(Some(CONNECTION_TIMEOUT)).is_ok()
@@ -285,13 +342,17 @@ fn response(request: Value, tools: &mut AssistantTools) -> Option<Value> {
         || method.is_none()
         || id
             .as_ref()
-            .is_some_and(|id| !id.is_string() && !id.is_i64())
+            .is_some_and(|id| !id.is_string() && !id.is_i64() && !id.is_u64())
     {
         return Some(rpc_error(
             id.unwrap_or(Value::Null),
             -32600,
             "Invalid request",
         ));
+    }
+    if id.is_none() && method == Some("notifications/cancelled") {
+        tools.cancel.store(true, Ordering::Release);
+        return None;
     }
     let id = id?;
     let data = match method.unwrap() {
@@ -608,6 +669,81 @@ mod tests {
             receive_request(&mut request(&length, ""), HOST, AUTHORIZATION.as_bytes()),
             Err(HttpFailure::TooLarge)
         ));
+    }
+
+    #[test]
+    fn accepts_and_echoes_unsigned_64_bit_request_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let mut tools = AssistantTools::new(
+            root.path().to_owned(),
+            project,
+            ConversationId::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let id = i64::MAX as u64 + 1;
+        let reply = response(json!({"jsonrpc":"2.0","method":"ping","id":id}), &mut tools)
+            .expect("an unsigned 64-bit id is a valid request");
+        assert_eq!(reply["id"].as_u64(), Some(id));
+        assert_eq!(reply["result"], json!({}));
+    }
+
+    #[test]
+    fn cancelled_notification_stops_the_active_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut tools = AssistantTools::new(
+            root.path().to_owned(),
+            project,
+            ConversationId::default(),
+            cancel.clone(),
+        );
+        // A notification has no id, so the server answers 202 Accepted.
+        assert!(
+            response(
+                json!({
+                    "jsonrpc":"2.0",
+                    "method":"notifications/cancelled",
+                    "params":{"requestId":1,"reason":"user stopped the turn"}
+                }),
+                &mut tools
+            )
+            .is_none()
+        );
+        assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn retries_transient_accept_errors_and_stops_after_persistent_ones() {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::TimedOut,
+        ] {
+            assert_eq!(accept_error_action(kind, false, 0), AcceptAction::Retry);
+            // A transient error never counts toward the give-up threshold.
+            assert_eq!(
+                accept_error_action(kind, false, MAX_ACCEPT_ERRORS),
+                AcceptAction::Retry
+            );
+        }
+        assert_eq!(
+            accept_error_action(io::ErrorKind::Other, true, 0),
+            AcceptAction::Stop
+        );
+        for errors in 0..MAX_ACCEPT_ERRORS - 1 {
+            assert_eq!(
+                accept_error_action(io::ErrorKind::Other, false, errors),
+                AcceptAction::RetryAfterDelay
+            );
+        }
+        assert_eq!(
+            accept_error_action(io::ErrorKind::Other, false, MAX_ACCEPT_ERRORS - 1),
+            AcceptAction::Stop
+        );
     }
 
     #[test]
