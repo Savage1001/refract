@@ -110,6 +110,7 @@ fn skip_space_and_comments(source: &str, mut index: usize) -> usize {
 
 fn skip_bracketed(source: &str, mut index: usize) -> Option<usize> {
     let mut depth = 0usize;
+    let mut brace_depth = 0usize;
     while let Some(character) = source[index..].chars().next() {
         match character {
             '\\' => {
@@ -123,11 +124,19 @@ fn skip_bracketed(source: &str, mut index: usize) -> Option<usize> {
                     .find(['\r', '\n'])
                     .unwrap_or(source.len() - index);
             }
-            '[' => {
+            '{' => {
+                brace_depth += 1;
+                index += 1;
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                index += 1;
+            }
+            '[' if brace_depth == 0 => {
                 depth += 1;
                 index += 1;
             }
-            ']' => {
+            ']' if brace_depth == 0 => {
                 depth = depth.checked_sub(1)?;
                 index += 1;
                 if depth == 0 {
@@ -315,6 +324,19 @@ mod tests {
         assert_eq!(
             rows.iter().map(|row| row.title).collect::<Vec<_>>(),
             ["Full Title", "Chapter title", "Paragraph title"]
+        );
+    }
+
+    #[test]
+    fn ignores_brackets_inside_braces_in_short_titles() {
+        let source = concat!(
+            "\\section[Interval {[0, 1)}]{Full Title}\n",
+            "\\section[Protected {unmatched ] brace}]{Other Title}\n",
+        );
+        let rows = sections(source);
+        assert_eq!(
+            rows.iter().map(|row| row.title).collect::<Vec<_>>(),
+            ["Full Title", "Other Title"]
         );
     }
 
