@@ -1951,7 +1951,7 @@ impl Library {
             self.settings.prepare_exit();
         }
         if matches!(navigation, Navigation::CloseProjectTab) {
-            self.cancel_project_turn(cx);
+            self.cancel_project_turn(window, cx);
         }
         if (self.build_task.is_some() || self.sync_task.is_some())
             && !matches!(navigation, Navigation::CloseFile(_))

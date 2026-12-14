@@ -1,6 +1,6 @@
 use super::{
-    AttachmentPreviews, ConversationPane, ExternalDropPreview, Library, Palette, Provider,
-    RunningTurn, WriteLane, chat_button,
+    AttachmentPreviews, ConversationPane, ExternalDropPreview, Library, Palette, PendingPrompt,
+    Provider, RunningTurn, WriteLane, chat_button,
 };
 use gpui::{
     AnyElement, App, BoxShadow, ClipboardEntry, Context, DragMoveEvent, Entity, EntityInputHandler,
@@ -104,6 +104,13 @@ pub(super) struct Composer {
     /// Last painted width of the controls row (model picker +
     /// send/stop), which renders in both capsule layouts.
     controls_width: Rc<Cell<Option<f32>>>,
+    /// Stop ↔ Send/Steer morph for the primary button while a turn runs:
+    /// `morph_mix` runs 0 (red Stop) → 1 (accent Steer) over
+    /// `workspace_motion::LAYOUT_DURATION` as the composer fills/empties.
+    pub(super) morph_active: Cell<bool>,
+    pub(super) morph_mix: Cell<f32>,
+    pub(super) morph_from: Cell<f32>,
+    pub(super) morph_start: Cell<Option<Instant>>,
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -156,6 +163,10 @@ impl Composer {
             two_row_latched: Cell::new(false),
             capsule_width: Rc::new(Cell::new(None)),
             controls_width: Rc::new(Cell::new(None)),
+            morph_active: Cell::new(false),
+            morph_mix: Cell::new(0.),
+            morph_from: Cell::new(0.),
+            morph_start: Cell::new(None),
             _subscriptions: [
                 events,
                 cx.on_focus(&input_focus, window, |_, _, cx| cx.notify()),
@@ -192,6 +203,22 @@ impl Composer {
 }
 
 impl ConversationPane {
+    /// Keep the composer placeholder in step with the turn state:
+    /// steering is available while a turn runs, and the stopping text
+    /// while a Stop is in flight.
+    pub(super) fn sync_composer_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match &self.running {
+            Some(running) if running.is_stopping() => "Stopping turn…",
+            Some(_) => "Steer the agent while it works…",
+            None => "Ask anything…",
+        };
+        if let Some(composer) = &self.composer {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        }
+    }
+
     /// Debounced draft save. Runs on the pane entity: typing notifies
     /// only the pane, and the flush bridges to the Library (which owns
     /// the project paths and sidebar list refresh).
@@ -521,8 +548,21 @@ impl Library {
                 return None;
             }
             let mut draft = composer.draft(pane.provider, cx);
-            if let Some(pending) = pane.running.as_ref().and_then(|turn| turn.pending.clone()) {
-                pending.prepend_to(&mut draft);
+            // While a turn runs, unsent text lives in the pending prompt
+            // and any not-yet-persisted steers; saving the draft must
+            // carry all of it, in chronological order, so closing or
+            // crashing the app never loses typed text.
+            let mut recovery: Vec<PendingPrompt> = Vec::new();
+            if let Some(running) = &pane.running {
+                if let Some(pending) = &running.pending {
+                    recovery.push(pending.clone());
+                }
+                for steer in running.steers.iter().filter(|steer| !steer.persisted) {
+                    recovery.push(steer.prompt.clone());
+                }
+            }
+            for prompt in recovery.into_iter().rev() {
+                prompt.prepend_to(&mut draft);
             }
             Some(draft)
         });
@@ -1240,7 +1280,7 @@ impl ConversationPane {
                 .absolute()
                 .inset_0()
             })
-            .child(self.assistant_controls(can_send, palette, cx, idle_busy));
+            .child(self.assistant_controls(can_send, palette, window, cx, idle_busy));
         let body = if two_row {
             div()
                 .flex()

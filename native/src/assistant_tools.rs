@@ -241,7 +241,9 @@ impl AssistantTools {
                 let mut lines = Vec::new();
                 for message in history.messages {
                     match message {
-                        Message::User { text, attachments } => {
+                        Message::User {
+                            text, attachments, ..
+                        } => {
                             let mut entry = format!("user: {text}");
                             if let Some(files) = attachments.filter(|files| !files.is_empty()) {
                                 let files = files

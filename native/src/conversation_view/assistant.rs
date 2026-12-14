@@ -13,8 +13,8 @@ use refract_native::{
     assistant_preferences::AssistantConnection,
     assistant_protocol::ToolConnection,
     assistant_runtime::{
-        AssistantProvider, CodexUpdate, CodexWarmSession, TurnRequest, WarmAssistantPool,
-        antigravity::PermissionRequest,
+        AssistantProvider, CodexUpdate, CodexWarmSession, SteerInput, TurnRequest,
+        WarmAssistantPool, antigravity::PermissionRequest,
     },
     assistant_tools::{AssistantToolServer, AssistantTools, claims_successful_build},
     codex_connection::CodexMode,
@@ -27,11 +27,14 @@ use refract_native::{
     versions::{Version, list_versions, snapshot_project},
 };
 use std::{
+    cell::RefCell,
     io,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender},
     },
     time::Instant,
 };
@@ -176,6 +179,35 @@ pub(super) struct RunningTurn {
     /// Turn start on the background executor's clock; drives the status
     /// pill's breathing dots deterministically (never wall-clock elapsed).
     started_at: Instant,
+    /// UI → worker steer queue. The worker persists each steer into the
+    /// conversation record before delivering it to the provider.
+    pub(super) steer_tx: Sender<QueuedSteer>,
+    /// Every steer submitted during this turn, in submission order.
+    /// Unpersisted entries render optimistically after the pending
+    /// prompt; persisted ones render from history with an index back to
+    /// their entry here for the acknowledgement marker.
+    pub(super) steers: Vec<ActiveSteer>,
+    pub(super) next_steer_id: u64,
+}
+
+/// A steer handed from the UI thread to the turn worker.
+pub(super) struct QueuedSteer {
+    pub(super) id: u64,
+    pub(super) prompt: PendingPrompt,
+}
+
+/// UI-side bookkeeping for one submitted steer.
+pub(super) struct ActiveSteer {
+    pub(super) id: u64,
+    pub(super) prompt: PendingPrompt,
+    /// True once the worker persisted the steer (`TurnNotice::SteerSaved`)
+    /// and it joined `pane.history.messages`.
+    pub(super) persisted: bool,
+    /// True once the provider accepted it (`TurnNotice::SteerAcknowledged`)
+    /// or it began executing as a chained follow-up.
+    pub(super) acknowledged: bool,
+    /// Index into `pane.history.messages` once persisted.
+    pub(super) message_index: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -185,6 +217,31 @@ pub(super) struct PendingPrompt {
 }
 
 impl RunningTurn {
+    pub(super) fn new(
+        cancel: Arc<AtomicBool>,
+        progress: &'static str,
+        stop_focus: FocusHandle,
+        pending: Option<PendingPrompt>,
+        started_at: Instant,
+        steer_tx: Sender<QueuedSteer>,
+    ) -> Self {
+        Self {
+            cancel,
+            progress,
+            stop_focus,
+            permission: None,
+            pending,
+            started_at,
+            steer_tx,
+            steers: Vec::new(),
+            next_steer_id: 1,
+        }
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     pub(super) fn pending_permission(&self) -> Option<&PermissionRequest> {
         self.permission
             .as_ref()
@@ -207,13 +264,15 @@ impl RunningTurn {
 #[cfg(all(test, feature = "ui-tests"))]
 impl ConversationPane {
     pub(crate) fn set_running_turn_for_test(&mut self, running: bool, cx: &mut Context<Self>) {
-        self.running = running.then(|| RunningTurn {
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: "Running",
-            stop_focus: cx.focus_handle(),
-            permission: None,
-            pending: None,
-            started_at: cx.background_executor().now(),
+        self.running = running.then(|| {
+            RunningTurn::new(
+                Arc::new(AtomicBool::new(false)),
+                "Running",
+                cx.focus_handle(),
+                None,
+                cx.background_executor().now(),
+                std::sync::mpsc::channel().0,
+            )
         });
         cx.notify();
     }
@@ -236,9 +295,18 @@ fn status_pulse(elapsed_secs: f32, animate: bool) -> ([f32; 3], f32) {
 
 impl PendingPrompt {
     fn into_message(self) -> Message {
+        self.into_message_with(false)
+    }
+
+    pub(super) fn into_steered_message(self) -> Message {
+        self.into_message_with(true)
+    }
+
+    fn into_message_with(self, steered: bool) -> Message {
         Message::User {
             text: self.text,
             attachments: Some(self.attachments),
+            steered,
         }
     }
 
@@ -269,6 +337,10 @@ enum TurnNotice {
     Progress(&'static str),
     Permission(PermissionRequest),
     ReloadAntigravityModels,
+    /// A steer was persisted into the conversation record by the worker.
+    SteerSaved(u64),
+    /// The provider accepted a steer, or a chained follow-up began.
+    SteerAcknowledged(u64),
 }
 
 struct TurnWork {
@@ -280,6 +352,7 @@ struct TurnWork {
     prompt: PendingPrompt,
     pool: Arc<WarmAssistantPool<CodexWarmSession>>,
     tool_server: Arc<AssistantToolServer>,
+    steer_rx: Receiver<QueuedSteer>,
 }
 
 struct CompletedTurn {
@@ -290,6 +363,11 @@ struct CompletedTurn {
     versions: io::Result<Vec<Version>>,
     checkpoint_error: Option<io::Error>,
     project: Project,
+    /// Persisted steers the provider never took (the turn failed, was
+    /// cancelled after persistence, or ended before delivery). They are
+    /// in history but the agent never read them, so completion puts
+    /// them back in the composer draft instead of dropping them.
+    undelivered_steer_ids: Vec<u64>,
 }
 
 fn run_turn(
@@ -349,6 +427,7 @@ fn run_turn(
         versions,
         checkpoint_error: finished.checkpoint_error,
         project,
+        undelivered_steer_ids: finished.undelivered_steer_ids,
     })
 }
 
@@ -358,6 +437,181 @@ struct FinishedTurn {
     history: io::Result<Conversation>,
     reply_text: Option<String>,
     checkpoint_error: Option<io::Error>,
+    undelivered_steer_ids: Vec<u64>,
+}
+
+/// Worker-thread owner of the conversation record for one turn. The
+/// provider update callback reaches it through `Rc<RefCell>` so the same
+/// thread can also persist steers and intermediate replies between
+/// provider calls without extracting the turn from the closure.
+struct TurnSink<'a> {
+    turn: refract_native::conversation::ConversationTurn,
+    steer_rx: &'a Receiver<QueuedSteer>,
+    provider_steer_tx: Sender<SteerInput>,
+    notices: async_channel::Sender<TurnNotice>,
+    cancel: Arc<AtomicBool>,
+    checkpoint_error: Option<io::Error>,
+    checkpointed_session: Option<String>,
+}
+
+impl TurnSink<'_> {
+    fn handle(&mut self, update: CodexUpdate<'_>) {
+        match update {
+            CodexUpdate::Session(session) => {
+                self.checkpointed_session = Some(session.to_owned());
+                self.checkpoint_error = self.turn.checkpoint_session(session).err();
+            }
+            CodexUpdate::Progress(progress) => {
+                let _ = self.notices.try_send(TurnNotice::Progress(progress));
+            }
+            CodexUpdate::Permission(request) => {
+                let _ = self.notices.send_blocking(TurnNotice::Permission(request));
+            }
+            CodexUpdate::SteerAcknowledged(id) => {
+                // State-changing notices are delivered reliably (the UI
+                // consumer is always draining); only progress is lossy.
+                let _ = self
+                    .notices
+                    .send_blocking(TurnNotice::SteerAcknowledged(id));
+            }
+            CodexUpdate::SteerDrain => {
+                for input in self.drain_ui_steers() {
+                    let _ = self.provider_steer_tx.send(input);
+                }
+            }
+        }
+    }
+
+    /// Persist every queued steer into the conversation record and
+    /// return the prepared inputs in submission order. Steers still
+    /// queued when the turn is cancelled stay unpersisted: the UI
+    /// recovers their drafts instead. A failed append likewise leaves
+    /// the steer unpersisted for recovery rather than delivering a
+    /// message that history does not contain.
+    fn drain_ui_steers(&mut self) -> Vec<SteerInput> {
+        let mut inputs = Vec::new();
+        while !self.cancel.load(Ordering::Acquire) {
+            let Ok(queued) = self.steer_rx.try_recv() else {
+                break;
+            };
+            if let Ok((prompt, images)) = self
+                .turn
+                .append_steer(&queued.prompt.text, &queued.prompt.attachments)
+            {
+                let _ = self
+                    .notices
+                    .send_blocking(TurnNotice::SteerSaved(queued.id));
+                inputs.push(SteerInput {
+                    id: queued.id,
+                    prompt,
+                    images,
+                });
+            }
+        }
+        inputs
+    }
+}
+
+fn drain_steer_channel(rx: &Receiver<SteerInput>) -> Vec<SteerInput> {
+    let mut inputs = Vec::new();
+    while let Ok(input) = rx.try_recv() {
+        inputs.push(input);
+    }
+    inputs
+}
+
+struct ProviderOutcome {
+    result: Result<String, ProviderError>,
+    session_id: Option<String>,
+    undelivered_steers: Vec<SteerInput>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_provider(
+    runtime: &dyn AssistantProvider,
+    work: &TurnWork,
+    workspace: &Path,
+    engine_instructions: &str,
+    token: &str,
+    cancel: &Arc<AtomicBool>,
+    update: &mut dyn FnMut(CodexUpdate<'_>),
+    steer_rx: &Receiver<SteerInput>,
+    prompt: &str,
+    session_id: Option<&str>,
+    images: &[PathBuf],
+    profile: Option<&Path>,
+    provider_name: &str,
+) -> ProviderOutcome {
+    match runtime.run_turn_warm(
+        &work.pool,
+        TurnRequest {
+            cwd: workspace,
+            session_id,
+            prompt,
+            images,
+            model: Some(work.model_selection.model.as_str()),
+            effort: work.model_selection.effort.as_deref(),
+            fast_mode: work.model_selection.fast_mode,
+            developer_instructions: Some(engine_instructions),
+            tools: Some(ToolConnection {
+                url: work.tool_server.url(),
+                token,
+            }),
+            title_only: false,
+            steer_rx: Some(steer_rx),
+        },
+        cancel,
+        update,
+    ) {
+        Ok(reply) => ProviderOutcome {
+            result: Ok(reply.text),
+            session_id: reply.session_id,
+            undelivered_steers: reply.undelivered_steers,
+        },
+        Err(error) => {
+            if error.diagnostics().is_some()
+                && let Some(profile) = profile
+            {
+                let _ = append_provider_diagnostic(profile, provider_name, &error);
+            }
+            let session_id = error.session_id().map(str::to_owned);
+            // Persisted steers the runtime already consumed but could
+            // not deliver ride on the error; process-per-turn providers
+            // never consume the channel, so theirs stays empty here and
+            // the caller drains the channel itself.
+            let undelivered_steers = error.undelivered_steers().to_vec();
+            ProviderOutcome {
+                result: Err(error),
+                session_id,
+                undelivered_steers,
+            }
+        }
+    }
+}
+
+/// Post-turn handling shared by the initial turn and every chained
+/// steer follow-up: an Antigravity auth failure refreshes the model
+/// list, and a missing provider session is cleared so the next turn
+/// starts fresh instead of reusing the stale id.
+fn apply_result_handling(
+    result: &Result<String, ProviderError>,
+    provider_kind: Provider,
+    notices: &async_channel::Sender<TurnNotice>,
+    sink: &Rc<RefCell<TurnSink<'_>>>,
+    session: &mut Option<String>,
+) {
+    if provider_kind == Provider::Antigravity
+        && result.as_ref().is_err_and(ProviderError::is_auth_required)
+    {
+        let _ = notices.send_blocking(TurnNotice::ReloadAntigravityModels);
+    }
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == ProviderErrorKind::SessionMissing)
+    {
+        sink.borrow_mut().turn.clear_session();
+        *session = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,7 +627,7 @@ fn run_turn_active(
     notices: async_channel::Sender<TurnNotice>,
 ) -> io::Result<FinishedTurn> {
     check_turn_cancellation(cancel)?;
-    let (mut turn, context) = begin_conversation_turn(
+    let (turn, context) = begin_conversation_turn(
         &work.projects,
         &work.project,
         &work.id,
@@ -385,60 +639,44 @@ fn run_turn_active(
             build_instructions: Some(instructions),
         },
     )?;
-    let _ = notices.try_send(TurnNotice::Saved);
+    let _ = notices.send_blocking(TurnNotice::Saved);
     let profile = work.projects.parent().map(Path::to_path_buf);
     let provider_name = work.provider.kind().as_str();
-    let mut checkpoint_error = None;
-    let mut checkpointed_session: Option<String> = None;
-    let mut update = |update: CodexUpdate<'_>| match update {
-        CodexUpdate::Session(session) => {
-            checkpointed_session = Some(session.to_owned());
-            checkpoint_error = turn.checkpoint_session(session).err();
-        }
-        CodexUpdate::Progress(progress) => {
-            let _ = notices.try_send(TurnNotice::Progress(progress));
-        }
-        CodexUpdate::Permission(request) => {
-            let _ = notices.send_blocking(TurnNotice::Permission(request));
-        }
+    let (provider_steer_tx, provider_steer_rx) = std::sync::mpsc::channel::<SteerInput>();
+    let sink = Rc::new(RefCell::new(TurnSink {
+        turn,
+        steer_rx: &work.steer_rx,
+        provider_steer_tx,
+        notices: notices.clone(),
+        cancel: cancel.clone(),
+        checkpoint_error: None,
+        checkpointed_session: None,
+    }));
+    let mut update = {
+        let sink = sink.clone();
+        move |update: CodexUpdate<'_>| sink.borrow_mut().handle(update)
     };
-    let mut execute = |prompt: &str, session_id: Option<&str>, images: &[PathBuf]| match runtime
-        .run_turn_warm(
-            &work.pool,
-            TurnRequest {
-                cwd: &context.workspace,
-                session_id,
-                prompt,
-                images,
-                model: Some(work.model_selection.model.as_str()),
-                effort: work.model_selection.effort.as_deref(),
-                fast_mode: work.model_selection.fast_mode,
-                developer_instructions: Some(engine_instructions),
-                tools: Some(ToolConnection {
-                    url: work.tool_server.url(),
-                    token,
-                }),
-                title_only: false,
-            },
-            cancel,
-            &mut update,
-        ) {
-        Ok(reply) => (Ok(reply.text), reply.session_id),
-        Err(error) => {
-            if error.diagnostics().is_some()
-                && let Some(profile) = &profile
-            {
-                let _ = append_provider_diagnostic(profile, provider_name, &error);
-            }
-            let session = error.session_id().map(str::to_owned);
-            (Err(error), session)
-        }
-    };
-    let (mut result, mut session) = execute(
+    // Persist (and queue for in-turn delivery) any steers submitted
+    // while the turn was being prepared.
+    sink.borrow_mut().handle(CodexUpdate::SteerDrain);
+    let mut outcome = execute_provider(
+        runtime,
+        work,
+        &context.workspace,
+        engine_instructions,
+        token,
+        cancel,
+        &mut update,
+        &provider_steer_rx,
         &context.prompt,
         context.session_id.as_deref(),
         &context.images,
+        profile.as_deref(),
+        provider_name,
     );
+    let mut result = outcome.result;
+    let mut session = outcome.session_id.take();
+    let mut pending_steers = outcome.undelivered_steers;
     let unverified_claim = |result: &Result<String, ProviderError>| {
         !successful_build.load(Ordering::Acquire)
             && result.as_deref().is_ok_and(claims_successful_build)
@@ -448,32 +686,135 @@ fn run_turn_active(
         && unverified_claim(&result)
     {
         if let Some(reference) = session.as_deref() {
-            let (corrected, updated_session) = execute(
+            let corrected = execute_provider(
+                runtime,
+                work,
+                &context.workspace,
+                engine_instructions,
+                token,
+                cancel,
+                &mut update,
+                &provider_steer_rx,
                 "Refract recorded no successful build for this turn. If the user requested compilation, call the Refract build tool and report its actual result. Otherwise correct the claim without building.",
                 Some(reference),
                 &[],
+                profile.as_deref(),
+                provider_name,
             );
-            result = corrected;
-            if updated_session.is_some() {
-                session = updated_session;
+            result = corrected.result;
+            if corrected.session_id.is_some() {
+                session = corrected.session_id;
             }
+            pending_steers.extend(corrected.undelivered_steers);
         }
         if unverified_claim(&result) {
             result = Ok("I couldn’t verify a successful Refract build for this turn.".into());
         }
     }
-    if work.provider.kind() == Provider::Antigravity
-        && result.as_ref().is_err_and(ProviderError::is_auth_required)
-    {
-        let _ = notices.send_blocking(TurnNotice::ReloadAntigravityModels);
+    apply_result_handling(&result, work.provider.kind(), &notices, &sink, &mut session);
+    // Lossless fallback for steers the provider could not take live
+    // (process-per-turn providers, unsupported/stale `turn/steer`, or a
+    // steer racing turn completion): chain them immediately on the same
+    // session and tool credential, in order.
+    loop {
+        sink.borrow_mut().handle(CodexUpdate::SteerDrain);
+        pending_steers.extend(drain_steer_channel(&provider_steer_rx));
+        if result.is_err() || cancel.load(Ordering::Acquire) || pending_steers.is_empty() {
+            break;
+        }
+        for steer in &pending_steers {
+            let _ = notices.send_blocking(TurnNotice::SteerAcknowledged(steer.id));
+        }
+        if let Ok(text) = &result
+            && !text.trim().is_empty()
+        {
+            sink.borrow_mut()
+                .turn
+                .append_assistant_reply(text, session.as_deref())
+                .ok();
+        }
+        let prompt = pending_steers
+            .iter()
+            .map(|steer| steer.prompt.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let images: Vec<PathBuf> = pending_steers
+            .iter()
+            .flat_map(|steer| steer.images.iter().cloned())
+            .collect();
+        pending_steers.clear();
+        let chained = execute_provider(
+            runtime,
+            work,
+            &context.workspace,
+            engine_instructions,
+            token,
+            cancel,
+            &mut update,
+            &provider_steer_rx,
+            &prompt,
+            session.as_deref(),
+            &images,
+            profile.as_deref(),
+            provider_name,
+        );
+        result = chained.result;
+        if chained.session_id.is_some() {
+            session = chained.session_id;
+        }
+        let mut chained_undelivered = chained.undelivered_steers;
+        // Chained follow-ups get the same handling as the initial turn:
+        // auth refresh, missing-session cleanup, and the unverified
+        // build-claim correction.
+        apply_result_handling(&result, work.provider.kind(), &notices, &sink, &mut session);
+        if work.provider.mode() == AssistantConnection::CodexCli
+            && !cancel.load(Ordering::Acquire)
+            && unverified_claim(&result)
+        {
+            if let Some(reference) = session.as_deref() {
+                let corrected = execute_provider(
+                    runtime,
+                    work,
+                    &context.workspace,
+                    engine_instructions,
+                    token,
+                    cancel,
+                    &mut update,
+                    &provider_steer_rx,
+                    "Refract recorded no successful build for this turn. If the user requested compilation, call the Refract build tool and report its actual result. Otherwise correct the claim without building.",
+                    Some(reference),
+                    &[],
+                    profile.as_deref(),
+                    provider_name,
+                );
+                result = corrected.result;
+                if corrected.session_id.is_some() {
+                    session = corrected.session_id;
+                }
+                chained_undelivered.extend(corrected.undelivered_steers);
+                apply_result_handling(&result, work.provider.kind(), &notices, &sink, &mut session);
+            }
+            if unverified_claim(&result) {
+                result = Ok("I couldn’t verify a successful Refract build for this turn.".into());
+            }
+        }
+        pending_steers = chained_undelivered;
     }
-    if result
-        .as_ref()
-        .is_err_and(|error| error.kind() == ProviderErrorKind::SessionMissing)
-    {
-        turn.clear_session();
-        session = None;
-    }
+    // Anything still pending was persisted but never delivered (the
+    // turn failed or was cancelled first): report it so completion can
+    // recover those steers into the composer draft.
+    let undelivered_steer_ids: Vec<u64> = pending_steers.iter().map(|steer| steer.id).collect();
+    drop(update);
+    let sink = match Rc::try_unwrap(sink) {
+        Ok(sink) => sink,
+        Err(_) => panic!("the provider update closure was dropped"),
+    };
+    let TurnSink {
+        turn,
+        checkpoint_error,
+        checkpointed_session,
+        ..
+    } = sink.into_inner();
     // Only the history-safe message is persisted; diagnostics were logged
     // above and never reach the chat file.
     let reply_text = result.as_ref().ok().cloned();
@@ -493,11 +834,12 @@ fn run_turn_active(
         history,
         reply_text,
         checkpoint_error,
+        undelivered_steer_ids,
     })
 }
 
 impl ConversationPane {
-    fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+    fn cancel_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(assistant) = &self.running else {
             return;
         };
@@ -511,17 +853,46 @@ impl ConversationPane {
             let _ = owner.update(cx, |library, _| library.invalidate_warm_process());
         }
         if first_stop {
+            self.sync_composer_placeholder(window, cx);
+        }
+        if first_stop {
             cx.notify();
+        }
+    }
+
+    /// Primary running-turn button: steer when the composer has text,
+    /// stop otherwise. Stopping is a no-op (the button is disabled).
+    fn running_primary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        if running.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let can_steer = self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| !composer.input.read(cx).value().trim().is_empty());
+        if can_steer {
+            if let Some(owner) = self.owner.clone() {
+                window.defer(cx, move |window, app| {
+                    let _ =
+                        owner.update(app, |library, cx| library.send_assistant_turn(window, cx));
+                });
+            }
+        } else {
+            self.cancel_turn(window, cx);
         }
     }
 }
 
 impl Library {
-    pub(crate) fn cancel_project_turn(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_project_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(selection) = &self.selection {
             let running = selection.conversation.update(cx, |pane, cx| {
                 if let Some(turn) = &pane.running {
                     turn.cancel.store(true, Ordering::Release);
+                    pane.sync_composer_placeholder(window, cx);
                     cx.notify();
                     true
                 } else {
@@ -551,7 +922,98 @@ impl Library {
         }
     }
 
+    /// Submit the composer contents as a live steer into the running
+    /// turn. The steer renders optimistically (waiting marker) until
+    /// the worker persists it; the now-empty composer morphs the
+    /// primary button back to Stop.
+    pub(super) fn steer_assistant_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_pending_navigation() {
+            return;
+        }
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let pane_entity = selection.conversation.clone();
+        let pane = pane_entity.read(cx);
+        let Some(running) = &pane.running else {
+            return;
+        };
+        if running.cancel.load(Ordering::Acquire) || pane.load_task.is_some() {
+            return;
+        }
+        let Some(input) = pane
+            .composer
+            .as_ref()
+            .map(|composer| composer.input.clone())
+        else {
+            return;
+        };
+        let prompt = input.read(cx).value().to_string();
+        if prompt.trim().is_empty() {
+            return;
+        }
+        pane_entity.update(cx, |pane, cx| {
+            let Some(composer) = &mut pane.composer else {
+                return;
+            };
+            let Some(running) = &mut pane.running else {
+                return;
+            };
+            if running.cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let id = running.next_steer_id;
+            running.next_steer_id += 1;
+            let prompt = PendingPrompt {
+                text: prompt.clone(),
+                attachments: std::mem::take(&mut composer.attachments),
+            };
+            composer.sync_attachment_focus(cx);
+            running.steers.push(ActiveSteer {
+                id,
+                prompt: prompt.clone(),
+                persisted: false,
+                acknowledged: false,
+                message_index: None,
+            });
+            let _ = running.steer_tx.send(QueuedSteer { id, prompt });
+            if let Some(history) = &pane.history {
+                let pending_count = usize::from(running.pending.is_some());
+                let unpersisted = running
+                    .steers
+                    .iter()
+                    .filter(|steer| !steer.persisted)
+                    .count()
+                    .saturating_sub(1);
+                let index = history.messages.len() + pending_count + unpersisted;
+                pane.prompt_anchor.set(Some((index, false)));
+                pane.arriving_message
+                    .set((!cx.reduce_motion()).then(|| (index, cx.background_executor().now())));
+            }
+            composer
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            composer.focus(window, cx);
+            composer.dirty = true;
+            pane.sync_composer_placeholder(window, cx);
+            cx.notify();
+        });
+        self.flush_chat_draft(cx);
+        cx.notify();
+    }
+
     pub(super) fn send_assistant_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Enter/click while a turn is running steers that turn instead of
+        // starting a new one. The running turn itself holds the entry
+        // write task, so this branch must precede the idle-busy guard.
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.conversation.read(cx).running.is_some())
+        {
+            self.steer_assistant_turn(window, cx);
+            return;
+        }
         if self.busy(WriteLane::PROJECT_IDLE) || self.has_pending_navigation() {
             return;
         }
@@ -616,6 +1078,7 @@ impl Library {
             },
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let (steer_tx, steer_rx) = std::sync::mpsc::channel::<QueuedSteer>();
         let (notify, events) = async_channel::bounded(8);
         let background_cancel = cancel.clone();
         let prompt_text = prompt.clone();
@@ -638,19 +1101,20 @@ impl Library {
                         .then(|| (history.messages.len(), cx.background_executor().now())),
                 );
             }
-            pane.running = Some(RunningTurn {
-                cancel: cancel.clone(),
-                progress: "Preparing…",
-                stop_focus: cx.focus_handle(),
-                permission: None,
-                pending: Some(pending.clone()),
-                started_at: cx.background_executor().now(),
-            });
+            pane.running = Some(RunningTurn::new(
+                cancel.clone(),
+                "Preparing…",
+                cx.focus_handle(),
+                Some(pending.clone()),
+                cx.background_executor().now(),
+                steer_tx,
+            ));
             composer
                 .input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             composer.focus(window, cx);
             composer.dirty = true;
+            pane.sync_composer_placeholder(window, cx);
             cx.notify();
             Some(pending)
         });
@@ -666,6 +1130,7 @@ impl Library {
             prompt: pending.clone(),
             pool: self.warm_pool.clone(),
             tool_server,
+            steer_rx,
         };
         self.flush_chat_draft(cx);
         let run = cx
@@ -725,6 +1190,48 @@ impl Library {
                                 cx.notify();
                             });
                         }
+                        TurnNotice::SteerSaved(id) => {
+                            let saved = pane_entity.update(cx, |pane, cx| {
+                                let Some(running) = &mut pane.running else {
+                                    return false;
+                                };
+                                let Some(steer) = running
+                                    .steers
+                                    .iter_mut()
+                                    .find(|steer| steer.id == id && !steer.persisted)
+                                else {
+                                    return false;
+                                };
+                                steer.persisted = true;
+                                if let Some(history) = &mut pane.history {
+                                    steer.message_index = Some(history.messages.len());
+                                    history
+                                        .messages
+                                        .push(steer.prompt.clone().into_steered_message());
+                                }
+                                if let Some(composer) = &mut pane.composer {
+                                    composer.dirty = true;
+                                }
+                                cx.notify();
+                                true
+                            });
+                            if saved {
+                                library.flush_chat_draft(cx);
+                                if pane_entity.read(cx).sidebar_open {
+                                    library.refresh_conversation_list(cx);
+                                }
+                            }
+                        }
+                        TurnNotice::SteerAcknowledged(id) => {
+                            pane_entity.update(cx, |pane, cx| {
+                                if let Some(steer) = pane.running.as_mut().and_then(|turn| {
+                                    turn.steers.iter_mut().find(|steer| steer.id == id)
+                                }) {
+                                    steer.acknowledged = true;
+                                }
+                                cx.notify();
+                            });
+                        }
                         TurnNotice::ReloadAntigravityModels => {
                             if let Some(picker) = pane_entity
                                 .read(cx)
@@ -769,19 +1276,32 @@ impl Library {
             {
                 composer.focus(window, cx);
             }
+            pane.sync_composer_placeholder(window, cx);
             cx.notify();
             running
+        });
+        // Steers the worker never persisted (cancelled or failed before
+        // persistence) return to the composer draft below, in order.
+        // Persisted-but-undelivered steers join them on the Ok path
+        // below, where the worker's undelivered ids are available; the
+        // Err path ends before the worker persisted anything.
+        let recovered_steers: Vec<PendingPrompt> = running.as_ref().map_or_else(Vec::new, |turn| {
+            turn.steers
+                .iter()
+                .filter(|steer| !steer.persisted)
+                .map(|steer| steer.prompt.clone())
+                .collect()
         });
         let result = match result {
             Ok(result) => result,
             Err(error) => {
                 pane_entity.update(cx, |pane, cx| {
                     let pending = running.as_mut().and_then(|turn| turn.pending.take());
-                    let stopped = pending.is_some()
+                    let stopped = (pending.is_some() || !recovered_steers.is_empty())
                         && running
                             .as_ref()
                             .is_some_and(|turn| turn.cancel.load(Ordering::Acquire));
-                    if pending.is_some() {
+                    if pending.is_some() || !recovered_steers.is_empty() {
                         pane.prompt_anchor.set(None);
                         pane.arriving_message.set(None);
                     }
@@ -790,11 +1310,16 @@ impl Library {
                             "Message stopped before sending. The composer contains your recovered draft.",
                         );
                     }
-                    if let Some(pending) = pending
+                    if (pending.is_some() || !recovered_steers.is_empty())
                         && let Some(composer) = &mut pane.composer
                     {
                         let mut draft = composer.draft(pane.provider, cx);
-                        pending.prepend_to(&mut draft);
+                        for steer in recovered_steers.iter().rev() {
+                            steer.clone().prepend_to(&mut draft);
+                        }
+                        if let Some(pending) = pending {
+                            pending.prepend_to(&mut draft);
+                        }
                         composer
                             .input
                             .update(cx, |input, cx| input.set_value(draft.text, window, cx));
@@ -820,7 +1345,17 @@ impl Library {
             versions,
             checkpoint_error,
             project,
+            undelivered_steer_ids,
         } = result;
+        // Recovery set for a completed turn: unpersisted steers plus
+        // persisted steers the provider never took, in submission order.
+        let recovered_steers: Vec<PendingPrompt> = running.as_ref().map_or_else(Vec::new, |turn| {
+            turn.steers
+                .iter()
+                .filter(|steer| !steer.persisted || undelivered_steer_ids.contains(&steer.id))
+                .map(|steer| steer.prompt.clone())
+                .collect()
+        });
         let (title_id, refresh_chats) = pane_entity.update(cx, |pane, cx| {
             let mut title_needed = false;
             let mut save_errors: Vec<String> = Vec::new();
@@ -863,6 +1398,31 @@ impl Library {
             if !save_errors.is_empty() {
                 pane.error = Some(save_errors.join(" "));
             }
+            if !recovered_steers.is_empty()
+                && let Some(composer) = &mut pane.composer
+            {
+                // A steered turn that ended (e.g. by Stop) before the
+                // worker persisted these steers: put them back in front
+                // of whatever is currently typed, in order.
+                let mut draft = composer.draft(pane.provider, cx);
+                for steer in recovered_steers.iter().rev() {
+                    steer.clone().prepend_to(&mut draft);
+                }
+                composer
+                    .input
+                    .update(cx, |input, cx| input.set_value(draft.text, window, cx));
+                composer.attachments = draft.attachments;
+                composer.sync_attachment_focus(cx);
+                composer.dirty = true;
+                if running
+                    .as_ref()
+                    .is_some_and(|turn| turn.cancel.load(Ordering::Acquire))
+                {
+                    pane.announcement = Some(
+                        "Message stopped before sending. The composer contains your recovered draft.",
+                    );
+                }
+            }
             let title_id = title_needed.then(|| pane.active.clone());
             let refresh_chats = pane.sidebar_open;
             cx.notify();
@@ -894,6 +1454,7 @@ impl ConversationPane {
         &self,
         can_send: bool,
         palette: Palette,
+        window: &Window,
         cx: &Context<Self>,
         write_busy: bool,
     ) -> impl IntoElement {
@@ -905,31 +1466,135 @@ impl ConversationPane {
             .child(self.model_picker_button(palette, cx));
         if let Some(running) = &self.running {
             let stopping = running.cancel.load(Ordering::Acquire);
+            // The single primary button morphs Stop ↔ Steer as the
+            // composer fills: red square while empty, accent send icon
+            // once there is text to steer with. `morph_mix` rides the
+            // shared layout ease on the executor clock (like the focus
+            // rim), snapping under reduced motion and requesting no
+            // frames once settled.
+            let steer_target = !stopping && can_send;
+            let mix =
+                self.composer
+                    .as_ref()
+                    .map_or(if steer_target { 1. } else { 0. }, |composer| {
+                        let mut mix = composer.morph_mix.get();
+                        if composer.morph_active.get() != steer_target {
+                            composer.morph_active.set(steer_target);
+                            composer.morph_from.set(mix);
+                            if cx.reduce_motion() {
+                                composer.morph_start.set(None);
+                                mix = if steer_target { 1. } else { 0. };
+                                composer.morph_mix.set(mix);
+                            } else {
+                                composer
+                                    .morph_start
+                                    .set(Some(cx.background_executor().now()));
+                            }
+                        }
+                        if let Some(start) = composer.morph_start.get() {
+                            let target = if steer_target { 1. } else { 0. };
+                            if cx.reduce_motion() {
+                                composer.morph_start.set(None);
+                                mix = target;
+                            } else if let Some(progress) = crate::workspace_motion::layout_progress(
+                                start,
+                                cx.background_executor().now(),
+                            ) {
+                                if window.is_visible() {
+                                    window.request_animation_frame();
+                                }
+                                let from = composer.morph_from.get();
+                                mix = from + (target - from) * progress;
+                            } else {
+                                composer.morph_start.set(None);
+                                mix = target;
+                            }
+                            composer.morph_mix.set(mix);
+                        }
+                        mix
+                    });
+            let background = crate::palette::mix_color(palette.error, palette.accent, mix);
             actions.child(
-                chat_button_base("stop-chat", palette, cx, |pane, _, cx| pane.cancel_turn(cx))
-                    .aria_label(if stopping { "Stopping…" } else { "Stop" })
-                    .track_focus(&running.stop_focus)
-                    .bg(rgb(palette.error))
-                    .when(!stopping, |button| {
-                        button.hover(move |style| style.bg(rgb(palette.error).opacity(0.85)))
+                chat_button_base("stop-chat", palette, cx, |pane, window, cx| {
+                    pane.running_primary_action(window, cx)
+                })
+                .aria_label(if stopping {
+                    "Stopping…"
+                } else if steer_target {
+                    "Steer agent"
+                } else {
+                    "Stop"
+                })
+                .track_focus(&running.stop_focus)
+                .bg(rgb(background))
+                .when(steer_target, |button| {
+                    button.hover(move |style| style.bg(rgb(palette.accent_hover)))
+                })
+                .when(!steer_target && !stopping, |button| {
+                    button.hover(move |style| style.bg(rgb(palette.error).opacity(0.85)))
+                })
+                .size(px(28.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(stopping, |button| button.cursor_default().opacity(0.5))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if stopping {
+                        "Stopping…"
+                    } else if steer_target {
+                        "Steer agent"
+                    } else {
+                        "Stop response"
                     })
-                    .size(px(28.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(stopping, |button| button.cursor_default().opacity(0.5))
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(if stopping {
-                            "Stopping…"
-                        } else {
-                            "Stop response"
-                        })
-                        .build(window, cx)
-                    })
-                    .child(div().size(px(10.)).rounded(px(2.)).bg(gpui::white())),
+                    .build(window, cx)
+                })
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .size(px(28.))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(1. - mix)
+                                .child(
+                                    div()
+                                        .size(px(10. - 4. * mix))
+                                        .rounded(px(2.))
+                                        .bg(gpui::white()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(mix)
+                                .child(
+                                    svg()
+                                        .path("refract/send.svg")
+                                        .size(px(10. + 6. * mix))
+                                        .text_color(gpui::white()),
+                                ),
+                        ),
+                ),
             )
         } else {
+            // Idle renders the plain Send button; reset the morph so the
+            // next running turn starts from Stop.
+            if let Some(composer) = &self.composer {
+                composer.morph_active.set(false);
+                composer.morph_mix.set(0.);
+                composer.morph_from.set(0.);
+                composer.morph_start.set(None);
+            }
             let model_issue =
                 provider.and_then(|provider| match self.models.get(&provider.kind()) {
                     Some(picker) => picker.read(cx).send_issue(),
@@ -1214,17 +1879,17 @@ mod tests {
                 let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
                 let stop_focus = cx.focus_handle();
                 pane_entity.update(cx, |pane, cx| {
-                    pane.running = Some(RunningTurn {
-                        cancel: cancel.clone(),
-                        progress: "Preparing…",
+                    pane.running = Some(RunningTurn::new(
+                        cancel.clone(),
+                        "Preparing…",
                         stop_focus,
-                        permission: None,
-                        pending: Some(PendingPrompt {
+                        Some(PendingPrompt {
                             text: "Hi".into(),
                             attachments: Vec::new(),
                         }),
-                        started_at: cx.background_executor().now(),
-                    });
+                        cx.background_executor().now(),
+                        std::sync::mpsc::channel().0,
+                    ));
                     cx.notify();
                 });
             });
@@ -1319,14 +1984,14 @@ mod tests {
                 view.entry_write_task = Some(gpui::Task::ready(()))
             });
             pane.update(app, |pane, cx| {
-                pane.running = Some(RunningTurn {
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    progress: "Preparing",
-                    stop_focus: cx.focus_handle(),
-                    permission: None,
-                    pending: None,
-                    started_at: cx.background_executor().now(),
-                });
+                pane.running = Some(RunningTurn::new(
+                    Arc::new(AtomicBool::new(false)),
+                    "Preparing",
+                    cx.focus_handle(),
+                    None,
+                    cx.background_executor().now(),
+                    std::sync::mpsc::channel().0,
+                ));
                 pane.composer.as_ref().unwrap().focus(window, cx);
                 cx.notify();
             });
@@ -1403,17 +2068,17 @@ mod tests {
                 let pane_entity = view.selection.as_mut().unwrap().conversation.clone();
                 let stop_focus = cx.focus_handle();
                 pane_entity.update(cx, |pane, cx| {
-                    pane.running = Some(RunningTurn {
-                        cancel: cancel.clone(),
-                        progress: "Preparing…",
+                    pane.running = Some(RunningTurn::new(
+                        cancel.clone(),
+                        "Preparing…",
                         stop_focus,
-                        permission: None,
-                        pending: Some(PendingPrompt {
+                        Some(PendingPrompt {
                             text: "First prompt".into(),
                             attachments: Vec::new(),
                         }),
-                        started_at: cx.background_executor().now(),
-                    });
+                        cx.background_executor().now(),
+                        std::sync::mpsc::channel().0,
+                    ));
                     pane.composer.as_ref().unwrap().focus(window, cx);
                 });
                 cx.notify();
@@ -1501,24 +2166,33 @@ mod tests {
         cx.update(|window, app| {
             library.update(app, |view, cx| {
                 assert!(view.flush_chat_draft(cx));
-                let pane = view.selection.as_ref().unwrap().conversation.read(cx);
-                assert_eq!(
-                    pane.composer
-                        .as_ref()
-                        .unwrap()
-                        .input
-                        .read(cx)
-                        .value()
-                        .as_ref(),
-                    "Second draft"
-                );
-                let stop_focus = pane.running.as_ref().unwrap().stop_focus.clone();
+                let (stop_focus, input_entity) = {
+                    let pane = view.selection.as_ref().unwrap().conversation.read(cx);
+                    assert_eq!(
+                        pane.composer
+                            .as_ref()
+                            .unwrap()
+                            .input
+                            .read(cx)
+                            .value()
+                            .as_ref(),
+                        "Second draft"
+                    );
+                    (
+                        pane.running.as_ref().unwrap().stop_focus.clone(),
+                        pane.composer.as_ref().unwrap().input.clone(),
+                    )
+                };
+                // With text in the composer the primary button is Steer;
+                // clearing it morphs the button back to Stop.
+                input_entity.update(cx, |input, cx| input.set_value("", window, cx));
                 window.focus(&stop_focus, cx);
             });
         });
         let draft =
             load_conversation_draft(&projects, &project, &ConversationId::default()).unwrap();
         assert_eq!(draft.text, "First prompt\n\nSecond draft");
+        cx.refresh().unwrap();
         cx.simulate_keystrokes("enter");
         assert!(cancel.load(Ordering::Acquire));
         assert_status(cx, "Stopping…");
@@ -1531,7 +2205,7 @@ mod tests {
                 );
                 let pane = view.selection.as_ref().unwrap().conversation.read(cx);
                 let input = pane.composer.as_ref().unwrap().input.read(cx);
-                assert_eq!(input.value().as_ref(), "First prompt\n\nSecond draft");
+                assert_eq!(input.value().as_ref(), "First prompt");
                 assert_eq!(
                     pane.error.as_deref(),
                     Some("Message stopped before sending.")
@@ -1560,6 +2234,7 @@ mod tests {
                         versions: Ok(Vec::new()),
                         checkpoint_error: None,
                         project,
+                        undelivered_steer_ids: Vec::new(),
                     }),
                     window,
                     cx,
@@ -1569,5 +2244,404 @@ mod tests {
         });
         cx.run_until_parked();
         assert_status(cx, "Assistant response ready.");
+    }
+
+    fn mount_running_pane<'a>(
+        cx: &'a mut TestAppContext,
+        projects: &Path,
+        project: &Project,
+        pending: Option<PendingPrompt>,
+    ) -> (
+        gpui::Entity<Library>,
+        gpui::Entity<ConversationPane>,
+        Arc<AtomicBool>,
+        &'a mut VisualTestContext,
+    ) {
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.to_path_buf());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pane = cx.update(|window, app| {
+            let pane_entity = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone();
+            pane_entity.update(app, |pane, cx| {
+                pane.running = Some(RunningTurn::new(
+                    cancel.clone(),
+                    "Preparing…",
+                    cx.focus_handle(),
+                    pending,
+                    cx.background_executor().now(),
+                    std::sync::mpsc::channel().0,
+                ));
+                pane.composer.as_ref().unwrap().focus(window, cx);
+                pane.sync_composer_placeholder(window, cx);
+                cx.notify();
+            });
+            pane_entity
+        });
+        cx.refresh().unwrap();
+        (library, pane, cancel, cx)
+    }
+
+    #[gpui::test]
+    fn morphs_stop_to_steer_and_enter_queues_a_steer_with_a_waiting_marker(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let (_library, pane, _cancel, cx) = mount_running_pane(
+            cx,
+            &projects,
+            &project,
+            Some(PendingPrompt {
+                text: "First prompt".into(),
+                attachments: Vec::new(),
+            }),
+        );
+
+        // Running + empty composer: Stop, no morph in flight.
+        assert!(cx.debug_bounds("stop-chat").is_some());
+        let morph = |cx: &mut VisualTestContext| {
+            cx.update(|_, app| {
+                let composer = pane.read(app).composer.as_ref().unwrap();
+                (
+                    composer.morph_mix.get(),
+                    composer.morph_start.get().is_some(),
+                    composer.morph_active.get(),
+                )
+            })
+        };
+        assert_eq!(morph(cx), (0., false, false));
+
+        // Typing morphs toward Steer over the layout duration.
+        cx.simulate_input("Steer the agent");
+        cx.refresh().unwrap();
+        assert!(morph(cx).2, "composer text targets Steer mode");
+        let (mix, animating, _) = morph(cx);
+        assert!(
+            animating || mix > 0.,
+            "morph must start after typing: {mix}"
+        );
+        cx.executor()
+            .advance_clock(crate::workspace_motion::LAYOUT_DURATION / 2);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        let (mix, _, _) = morph(cx);
+        assert!(mix > 0.05 && mix < 0.95, "mid-morph mix, got {mix}");
+        cx.executor()
+            .advance_clock(crate::workspace_motion::LAYOUT_DURATION);
+        cx.update(|window, app| window.simulate_next_frame(app));
+        cx.refresh().unwrap();
+        assert_eq!(morph(cx), (1., false, true), "morph settles at Steer");
+
+        // Enter steers: composer clears, the steer queues waiting, and
+        // the button morphs back toward Stop.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let pane = pane.read(app);
+            let running = pane.running.as_ref().unwrap();
+            assert_eq!(running.steers.len(), 1);
+            assert_eq!(running.steers[0].prompt.text, "Steer the agent");
+            assert!(!running.steers[0].persisted);
+            assert!(!running.steers[0].acknowledged);
+            assert_eq!(
+                pane.composer
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .read(app)
+                    .value()
+                    .as_ref(),
+                ""
+            );
+        });
+        assert!(!morph(cx).2, "empty composer targets Stop again");
+        cx.refresh().unwrap();
+        let marker = cx
+            .debug_bounds("steer-marker")
+            .expect("waiting steer marker renders above the steered bubble");
+        let bubble = cx
+            .debug_bounds("chat-message-1")
+            .expect("steer message item");
+        assert!(
+            marker.top() < bubble.bottom(),
+            "marker sits above its bubble"
+        );
+
+        // Acknowledged: the marker remains, now in its read state.
+        cx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.running.as_mut().unwrap().steers[0].acknowledged = true;
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        assert!(cx.debug_bounds("steer-marker").is_some());
+    }
+
+    #[gpui::test]
+    fn morph_snaps_immediately_under_reduced_motion(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| app.set_reduce_motion(true));
+        let (_library, pane, _cancel, cx) = mount_running_pane(cx, &projects, &project, None);
+        cx.simulate_input("Steer now");
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let composer = pane.read(app).composer.as_ref().unwrap();
+            assert_eq!(composer.morph_mix.get(), 1.);
+            assert!(composer.morph_start.get().is_none());
+        });
+        cx.update(|window, app| {
+            let input_entity = pane.read(app).composer.as_ref().unwrap().input.clone();
+            input_entity.update(app, |input, cx| input.set_value("", window, cx));
+        });
+        cx.refresh().unwrap();
+        cx.update(|_, app| {
+            let composer = pane.read(app).composer.as_ref().unwrap();
+            assert_eq!(composer.morph_mix.get(), 0.);
+            assert!(composer.morph_start.get().is_none());
+            assert!(!composer.morph_active.get());
+        });
+    }
+
+    #[gpui::test]
+    fn stopping_recovers_unpersisted_steers_into_the_draft_in_order(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let (library, pane, cancel, cx) = mount_running_pane(
+            cx,
+            &projects,
+            &project,
+            Some(PendingPrompt {
+                text: "First prompt".into(),
+                attachments: Vec::new(),
+            }),
+        );
+        cx.simulate_input("Current draft");
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| {
+                let running = pane.running.as_mut().unwrap();
+                running.steers.push(ActiveSteer {
+                    id: 1,
+                    prompt: PendingPrompt {
+                        text: "Steered fix".into(),
+                        attachments: Vec::new(),
+                    },
+                    persisted: false,
+                    acknowledged: false,
+                    message_index: None,
+                });
+                running.next_steer_id = 2;
+                cx.notify();
+            });
+            cancel.store(true, Ordering::Release);
+            library.update(app, |view, cx| {
+                view.complete_assistant_turn(
+                    Err(check_turn_cancellation(&cancel).unwrap_err()),
+                    window,
+                    cx,
+                );
+                let pane = view.selection.as_ref().unwrap().conversation.read(cx);
+                let input = pane.composer.as_ref().unwrap().input.read(cx);
+                assert_eq!(
+                    input.value().as_ref(),
+                    "First prompt\n\nSteered fix\n\nCurrent draft"
+                );
+                assert_eq!(
+                    pane.error.as_deref(),
+                    Some("Message stopped before sending.")
+                );
+            });
+        });
+        cx.run_until_parked();
+        let draft =
+            load_conversation_draft(&projects, &project, &ConversationId::default()).unwrap();
+        assert_eq!(draft.text, "First prompt\n\nSteered fix\n\nCurrent draft");
+    }
+
+    struct FailingSteerProvider;
+
+    impl AssistantProvider for FailingSteerProvider {
+        fn run_turn(
+            &self,
+            _request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            _update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            unreachable!("execute_provider goes through run_turn_warm")
+        }
+
+        fn run_turn_warm(
+            &self,
+            _pool: &WarmAssistantPool<CodexWarmSession>,
+            _request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            _update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            Err(
+                ProviderError::cancelled().with_undelivered_steers(vec![SteerInput {
+                    id: 9,
+                    prompt: "never delivered".into(),
+                    images: Vec::new(),
+                }]),
+            )
+        }
+
+        fn discover_models(
+            &self,
+            _workspace: &Path,
+            _cancel: &AtomicBool,
+        ) -> Result<
+            Vec<refract_native::assistant_runtime::CatalogModel>,
+            refract_native::assistant_runtime::CatalogError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[gpui::test]
+    fn worker_collects_undelivered_steers_from_a_failed_provider_turn(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let (library, _pane, _cancel, cx) = mount_running_pane(cx, &projects, &project, None);
+        let provider = cx.update(|_, app| {
+            library.update(app, |view, _| {
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                {
+                    InstalledProvider::CodexAccount(view.settings.account.service())
+                }
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                {
+                    InstalledProvider::CodexAccount
+                }
+            })
+        });
+        let (_steer_tx, steer_rx) = std::sync::mpsc::channel();
+        let work = TurnWork {
+            projects: projects.clone(),
+            project: project.clone(),
+            id: ConversationId::default(),
+            provider,
+            model_selection: ModelSelection {
+                model: "test-model".into(),
+                effort: None,
+                fast_mode: None,
+            },
+            prompt: PendingPrompt {
+                text: "First prompt".into(),
+                attachments: Vec::new(),
+            },
+            pool: Arc::new(WarmAssistantPool::default()),
+            tool_server: Arc::new(AssistantToolServer::start().unwrap()),
+            steer_rx,
+        };
+        let (notices, _notices_rx) = async_channel::bounded(8);
+        let finished = run_turn_active(
+            &work,
+            &FailingSteerProvider,
+            None,
+            "engine instructions",
+            "instructions",
+            &Arc::new(AtomicBool::new(false)),
+            "test-token",
+            &Arc::new(AtomicBool::new(false)),
+            notices,
+        )
+        .unwrap();
+        assert_eq!(finished.undelivered_steer_ids, [9]);
+        let history = finished.history.unwrap();
+        assert!(matches!(
+            history.messages.last(),
+            Some(Message::Error { text }) if text == "Assistant operation cancelled."
+        ));
+    }
+
+    #[gpui::test]
+    fn persisted_but_undelivered_steer_returns_to_the_draft_on_failure(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let (library, pane, _cancel, cx) = mount_running_pane(cx, &projects, &project, None);
+        cx.simulate_input("Typed draft");
+        cx.update(|window, app| {
+            pane.update(app, |pane, cx| {
+                let running = pane.running.as_mut().unwrap();
+                running.steers.push(ActiveSteer {
+                    id: 1,
+                    prompt: PendingPrompt {
+                        text: "Persisted but undelivered".into(),
+                        attachments: Vec::new(),
+                    },
+                    persisted: true,
+                    acknowledged: false,
+                    message_index: Some(0),
+                });
+                running.next_steer_id = 2;
+                cx.notify();
+            });
+            library.update(app, |view, cx| {
+                view.complete_assistant_turn(
+                    Ok(CompletedTurn {
+                        history: Ok(Conversation {
+                            messages: vec![
+                                Message::User {
+                                    text: "Persisted but undelivered".into(),
+                                    attachments: None,
+                                    steered: true,
+                                },
+                                Message::Error {
+                                    text: "Provider failed.".into(),
+                                },
+                            ],
+                            ..Default::default()
+                        }),
+                        reply_text: None,
+                        tree: Ok(project_tree(&projects, &project).unwrap()),
+                        versions: Ok(Vec::new()),
+                        checkpoint_error: None,
+                        project: project.clone(),
+                        undelivered_steer_ids: vec![1],
+                    }),
+                    window,
+                    cx,
+                );
+                let pane = view.selection.as_ref().unwrap().conversation.read(cx);
+                let input = pane.composer.as_ref().unwrap().input.read(cx);
+                assert_eq!(
+                    input.value().as_ref(),
+                    "Persisted but undelivered\n\nTyped draft",
+                    "a persisted steer the provider never read must not be lost"
+                );
+            });
+        });
+        cx.run_until_parked();
     }
 }

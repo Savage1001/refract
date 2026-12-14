@@ -212,6 +212,57 @@ impl ConversationTurn {
         self.record.insert("sessionId".into(), Value::Null);
     }
 
+    /// Persist a message submitted while this turn is still running and
+    /// return the prepared provider prompt and image paths, using the
+    /// same attachment handling as a normal turn. The caller must invoke
+    /// this on the worker thread that owns the turn, before delivering
+    /// the steer to the provider.
+    pub fn append_steer(
+        &mut self,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> io::Result<(String, Vec<PathBuf>)> {
+        if text.trim().is_empty() {
+            return Err(invalid("Message is empty"));
+        }
+        if attachments.len() > MAX_ATTACHMENTS {
+            return Err(invalid("Too many chat attachments"));
+        }
+        let (prompt, images) = prepare_attachments(
+            &self.root,
+            &StartTurn {
+                provider: Provider::Codex,
+                prompt: text,
+                attachments,
+                codex_account: None,
+                build_instructions: None,
+            },
+        )?;
+        let attachments: Vec<_> = attachments
+            .iter()
+            .map(|item| json!({"token": item.token, "name": truncate_utf16(&item.name, 255)}))
+            .collect();
+        messages(&mut self.record)?.push(json!({
+            "role": "user", "text": text, "attachments": attachments, "steered": true
+        }));
+        self.record
+            .insert("lastActivity".into(), json!(std::time::SystemTime::now()));
+        self.persist()?;
+        Ok((prompt, images))
+    }
+
+    /// Persist an assistant reply produced before a chained steer
+    /// follow-up runs on the same session, so the history stays ordered
+    /// (steer, reply, follow-up reply) instead of collapsing replies.
+    pub fn append_assistant_reply(&mut self, text: &str, session: Option<&str>) -> io::Result<()> {
+        if let Some(session) = session.filter(|session| !session.is_empty()) {
+            self.record.insert("sessionId".into(), json!(session));
+        }
+        messages(&mut self.record)?.push(json!({"role": "assistant", "text": text}));
+        self.persist()?;
+        Ok(())
+    }
+
     pub fn finish(
         mut self,
         result: Result<&str, &str>,
@@ -576,6 +627,62 @@ mod tests {
         turn.finish(Ok("Done"), None).unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["sessionId"], "replacement-thread");
+    }
+
+    #[test]
+    fn append_steer_persists_a_steered_message_with_its_attachments() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let (mut turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Check the abstract",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+        let notes = projects.join("steer-notes.txt");
+        fs::write(&notes, "Steer attachment contents.").unwrap();
+        let attachments = attach_conversation_files(projects, &project, &[notes], 1).unwrap();
+        let (prompt, images) = turn
+            .append_steer("Also check the references", &attachments)
+            .unwrap();
+        assert!(prompt.contains("Also check the references"));
+        assert!(prompt.contains("Steer attachment contents."));
+        assert!(images.is_empty());
+        assert!(turn.append_steer("  ", &[]).is_err());
+        turn.append_assistant_reply("Working on both.", Some("thread-1"))
+            .unwrap();
+        let history = turn.finish(Ok("Done"), Some("thread-1")).unwrap();
+        assert!(matches!(
+            &history.messages[1],
+            Message::User { text, steered: true, .. } if text == "Also check the references"
+        ));
+        assert!(matches!(
+            &history.messages[1],
+            Message::User { attachments: Some(files), .. } if files.len() == 1 && files[0].name == "steer-notes.txt"
+        ));
+        // The opening prompt is not a steer, and the intermediate reply
+        // stays ahead of the final one.
+        assert!(matches!(
+            &history.messages[0],
+            Message::User { steered: false, .. }
+        ));
+        assert!(matches!(
+            &history.messages[2],
+            Message::Assistant { text } if text == "Working on both."
+        ));
+        let path = projects.join(&project.id).join(".refract-chat.json");
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["messages"][1]["steered"], true);
+        assert!(saved["messages"][0].get("steered").is_none());
     }
 
     #[test]

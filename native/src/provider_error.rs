@@ -56,6 +56,10 @@ pub struct ProviderError {
     diagnostics: Option<String>,
     exit_code: Option<i32>,
     io_kind: Option<io::ErrorKind>,
+    /// Steers already persisted by the caller but not delivered into
+    /// the failed turn. Carried on the error (like `session_id`) so the
+    /// caller can recover them into the draft instead of losing them.
+    undelivered_steers: Vec<crate::assistant_runtime::SteerInput>,
 }
 
 impl ProviderError {
@@ -67,6 +71,7 @@ impl ProviderError {
             diagnostics: None,
             exit_code: None,
             io_kind: None,
+            undelivered_steers: Vec::new(),
         }
     }
 
@@ -132,6 +137,18 @@ impl ProviderError {
     pub fn with_session(mut self, session_id: Option<String>) -> Self {
         self.session_id = session_id;
         self
+    }
+
+    pub fn with_undelivered_steers(
+        mut self,
+        undelivered_steers: Vec<crate::assistant_runtime::SteerInput>,
+    ) -> Self {
+        self.undelivered_steers = undelivered_steers;
+        self
+    }
+
+    pub fn undelivered_steers(&self) -> &[crate::assistant_runtime::SteerInput] {
+        &self.undelivered_steers
     }
 
     pub fn with_diagnostics(mut self, diagnostics: Option<String>) -> Self {

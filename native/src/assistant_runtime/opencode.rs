@@ -793,6 +793,9 @@ mod tests {
                 updates.push(match update {
                     OpenCodeUpdate::Session(id) => id.to_owned(),
                     OpenCodeUpdate::Progress(progress) => progress.to_owned(),
+                    OpenCodeUpdate::SteerAcknowledged(_) | OpenCodeUpdate::SteerDrain => {
+                        unreachable!("OpenCode is process-per-turn and never steers live")
+                    }
                     #[cfg(feature = "desktop")]
                     OpenCodeUpdate::Permission(_) => {
                         unreachable!("OpenCode does not request ACP permissions")
