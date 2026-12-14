@@ -13,6 +13,14 @@ use std::{
     time::Instant,
 };
 
+fn image_extension(path: &Path) -> Option<&str> {
+    path.extension()?.to_str().filter(|ext| {
+        ["jpg", "jpeg", "png"]
+            .iter()
+            .any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
+
 fn paper(dir: &Path, case: &str, parts: usize, figures: &[PathBuf]) -> io::Result<()> {
     fs::create_dir(dir.join("sections"))?;
     let mut source =
@@ -34,10 +42,7 @@ fn paper(dir: &Path, case: &str, parts: usize, figures: &[PathBuf]) -> io::Resul
                  \\[ S_{{{part}}} = \\sum_{{i=1}}^{{{part}}} i^2 \\]\n"
             );
             if let Some(image) = figures.get(part - 1) {
-                let name = format!(
-                    "figure{part}.{}",
-                    image.extension().unwrap().to_str().unwrap()
-                );
+                let name = format!("figure{part}.{}", image_extension(image).unwrap());
                 fs::copy(image, dir.join(&name))?;
                 text.push_str(&format!(
                     "\\includegraphics[width=\\linewidth,height=0.5\\textheight,keepaspectratio]{{{name}}}\n"
@@ -83,10 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(folder) = args.next() {
         for entry in fs::read_dir(folder)? {
             let path = entry?.path();
-            if matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("jpg" | "jpeg" | "png")
-            ) {
+            if image_extension(&path).is_some() && path.is_file() {
                 figures.push(path);
             }
         }
@@ -104,9 +106,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("use positive counts and article, references, bibtex or biber".into());
     }
+    if args.next().is_some() {
+        return Err("expected [samples] [engine] [case] [sections] [image directory]".into());
+    }
     let toolchain = TexToolchain::discover()?;
     let cancel = AtomicBool::new(false);
-    println!("engine,case,sample,request,ms,cached,passes,pdf_bytes");
+    println!("engine,case,sections,figures,sample,request,ms,cached,passes,pdf_bytes");
     for sample in 1..=samples {
         for case in cases {
             if case_filter.as_ref().is_some_and(|filter| filter != case) {
@@ -153,9 +158,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     result.log.matches(&marker).count()
                 };
                 let bytes = fs::metadata(result.pdf.ok_or("missing PDF")?)?.len();
+                let sections = if case == "article" { 0 } else { parts };
                 println!(
-                    "{},{case},{sample},{request},{elapsed:.2},{},{passes},{bytes}",
+                    "{},{case},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes}",
                     engine.name(),
+                    figures.len(),
                     result.cached
                 );
             }

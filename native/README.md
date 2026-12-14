@@ -114,6 +114,10 @@ cargo run --release --locked --manifest-path native/Cargo.toml --no-default-feat
 
 The first two arguments select the sample count and engine (`pdflatex`, `xelatex` or `lualatex`). To limit the run to one case, append `article`, `references`, `bibtex` or `biber`. For multi-section cases you can then specify a section count and a directory of test images. For example, `3 pdflatex bibtex 512 figures` uses 512 section files and copies the directory's `.jpg`, `.jpeg` and `.png` files in filename order, one per section. Keep the images within the project and preview size limits.
 
+Compare the same request and image set across revisions. A first build starts with an empty project build directory, though TeX's system caches can already be warm. Report unchanged cache hits separately from edits. The pass count comes from a marker emitted near the end of the document in each retained LaTeX pass. It includes reference-only passes. A forced compile always runs the engine.
+
+On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
+
 ### Generated sources and CI
 
 To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.

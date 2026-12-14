@@ -55,6 +55,23 @@ pub(super) struct BuildKey {
     files: Sources,
 }
 
+impl BuildKey {
+    pub(super) fn has_large_figures(&self) -> bool {
+        self.files
+            .iter()
+            .filter(|(name, _)| {
+                Path::new(name).extension().is_some_and(|ext| {
+                    ["jpg", "jpeg", "png", "pdf"]
+                        .iter()
+                        .any(|kind| ext.eq_ignore_ascii_case(kind))
+                })
+            })
+            .map(|(_, (stamp, _))| stamp.size)
+            .sum::<u64>()
+            >= 8 * 1024 * 1024
+    }
+}
+
 type Sources = BTreeMap<String, (FileStamp, [u8; 32])>;
 type Dependencies = BTreeMap<PathBuf, Dependency>;
 

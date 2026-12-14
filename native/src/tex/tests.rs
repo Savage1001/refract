@@ -45,6 +45,21 @@ impl Fixture {
             |_| None,
         )
     }
+
+    fn illustrated() -> Self {
+        let fixture = Self::new();
+        fs::write(
+            fixture.dir.join("main.tex"),
+            r"\tableofcontents\input{chapter}",
+        )
+        .unwrap();
+        fs::write(fixture.dir.join("chapter.tex"), r"\section{First}").unwrap();
+        File::create(fixture.dir.join("figure.PNG"))
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        fixture
+    }
 }
 
 #[test]
@@ -977,6 +992,176 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
 }
 
 #[test]
+fn defers_graphics_only_until_the_final_pass_and_preserves_the_engine() {
+    for (engine, flag) in [
+        (LatexEngine::PdfLatex, "-draftmode"),
+        (LatexEngine::LuaLatex, "-draftmode"),
+        (LatexEngine::XeLatex, "-no-pdf"),
+    ] {
+        let f = Fixture::illustrated();
+        let mut settings = build_settings(&f.projects, &f.project).unwrap();
+        settings.engine = engine;
+        let mut passes = Vec::new();
+        let result = build(
+            &f.dir,
+            &settings,
+            &f.toolchain,
+            &AtomicBool::new(false),
+            false,
+            |command, _| {
+                assert_eq!(tool_name(&command), engine.name());
+                let deferred = command.get_args().any(|arg| arg == flag);
+                passes.push(deferred);
+                for file in ["main.pdf", "main.xdv", "main.synctex.gz", "main.fls"] {
+                    assert!(!f.output.join(file).exists());
+                }
+                let previous = if f.output.join("main.aux").exists() {
+                    "INPUT .refract-build/main.aux\nINPUT .refract-build/main.out\n"
+                } else {
+                    ""
+                };
+                fs::write(f.output.join("main.aux"), "labels")?;
+                fs::write(f.output.join("main.out"), "bookmarks")?;
+                fs::write(f.output.join("main.toc"), vec![b'a'; 4096])?;
+                fs::write(f.output.join("main.fls"),
+                    format!("INPUT main.tex\nINPUT chapter.tex\n{previous}OUTPUT .refract-build/main.aux\nOUTPUT .refract-build/main.toc\nOUTPUT .refract-build/main.out\n"))?;
+                if deferred {
+                    fs::write(f.output.join("main.xdv"), b"temporary")?;
+                    fs::write(f.output.join("main.synctex.gz"), b"temporary")?;
+                    return Ok(success(r"pdfTeX warning: \pdfdraftmode enabled, not changing output pdf"));
+                }
+                fs::write(f.output.join("main.pdf"), b"%PDF-final")?;
+                fs::write(f.output.join("main.synctex.gz"), b"final")?;
+                Ok(success("final"))
+            },
+            |_| None,
+        ).unwrap();
+        assert_eq!(passes, [true, true, false]);
+        assert!(!result.arguments.iter().any(|arg| arg == flag));
+        assert!(!result.log.contains("draftmode"));
+        assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-final");
+        assert_eq!(
+            fs::read(f.output.join("main.synctex.gz")).unwrap(),
+            b"final"
+        );
+    }
+}
+
+#[test]
+fn discards_unusable_reference_passes_and_does_not_retry_cancellation() {
+    for scenario in [
+        "unsupported flag",
+        "draft branch",
+        "missing recorder",
+        "cancel",
+        "cancel after exit",
+    ] {
+        let f = Fixture::illustrated();
+        if scenario == "draft branch" {
+            fs::write(
+                f.dir.join("chapter.tex"),
+                r"\ifnum\pdfdraftmode=1 Different\fi",
+            )
+            .unwrap();
+        }
+        let mut passes = Vec::new();
+        let result = f
+            .build(&AtomicBool::new(false), |command, cancel| {
+                let deferred = command.get_args().any(|arg| arg == "-draftmode");
+                passes.push(deferred);
+                let aux = f.output.join("main.aux");
+                if deferred {
+                    fs::write(aux, "stale")?;
+                    fs::write(f.output.join("main.xdv"), b"partial")?;
+                    fs::write(f.output.join("main.pdf"), b"%PDF-partial")?;
+                    if scenario != "missing recorder" {
+                        fs::write(
+                            f.output.join("main.fls"),
+                            "INPUT main.tex\nINPUT chapter.tex\nOUTPUT .refract-build/main.aux\n",
+                        )?;
+                    }
+                    if scenario.starts_with("cancel") {
+                        cancel.store(true, Ordering::Relaxed);
+                        return Ok(ProcessOutput {
+                            code: (scenario == "cancel after exit").then_some(0),
+                            log: "cancelled".into(),
+                        });
+                    }
+                    return Ok(ProcessOutput {
+                        code: Some(i32::from(scenario == "unsupported flag")),
+                        log: "speculative".into(),
+                    });
+                }
+                assert!(!aux.exists());
+                assert!(!f.output.join("main.xdv").exists());
+                assert!(!f.output.join("main.pdf").exists());
+                fs::write(aux, "\\relax\n\\gdef \\@abspage@last{1}\n")?;
+                fs::write(
+                    f.output.join("main.fls"),
+                    "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+                )?;
+                fs::write(f.output.join("main.pdf"), b"%PDF-recovered")?;
+                Ok(success("recovered"))
+            })
+            .unwrap();
+        if scenario.starts_with("cancel") {
+            assert_eq!(passes, [true]);
+            assert!(result.cancelled && result.pdf.is_none());
+            assert_eq!(result.exit_code, None);
+            assert!(!f.output.join("main.pdf").exists());
+            assert!(!f.output.join("main.xdv").exists());
+        } else {
+            assert_eq!(passes, [true, false], "{scenario}");
+            assert!(!result.log.contains("speculative"));
+            assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-recovered");
+        }
+    }
+}
+
+#[test]
+fn leaves_single_pass_and_user_draft_documents_alone() {
+    for draft_mode in [true, false] {
+        let f = Fixture::illustrated();
+        if !draft_mode {
+            fs::write(f.dir.join("main.tex"), r"\includegraphics{figure.PNG}").unwrap();
+        }
+        let mut settings = build_settings(&f.projects, &f.project).unwrap();
+        settings.draft_mode = draft_mode;
+        let mut passes = 0;
+        let result = build(
+            &f.dir,
+            &settings,
+            &f.toolchain,
+            &AtomicBool::new(false),
+            false,
+            |command, _| {
+                passes += 1;
+                assert!(!command.get_args().any(|arg| arg == "-draftmode"));
+                assert_eq!(
+                    command.get_args().last().unwrap()
+                        == "./.refract-build/refract-internal/draft.tex",
+                    draft_mode
+                );
+                fs::write(
+                    f.output.join("main.fls"),
+                    "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+                )?;
+                fs::write(
+                    f.output.join("main.aux"),
+                    "\\relax\n\\gdef \\@abspage@last{1}\n",
+                )?;
+                fs::write(f.output.join("main.pdf"), b"%PDF-final")?;
+                Ok(success("final"))
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert!(result.pdf.is_some());
+        assert_eq!(passes, 1);
+    }
+}
+
+#[test]
 fn runs_bibliography_tools_and_the_additional_latex_passes() {
     for bibliography in ["bibtex", "biber"] {
         let project = Fixture::new();
@@ -1123,6 +1308,106 @@ fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
     });
     assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
     drop(lock);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx, hyperref and BibTeX"]
+fn compiles_with_the_configured_toolchain_with_illustrations() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let cancel = AtomicBool::new(false);
+    // A real, uncompressed 2048 x 1536 RGB PNG, large enough to trigger
+    // the fast path without checking a binary fixture into the repository.
+    let mut image = File::create(f.dir.join("figure.png")).unwrap();
+    image.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        image.write_all(&(data.len() as u32).to_be_bytes()).unwrap();
+        image.write_all(kind).unwrap();
+        image.write_all(data).unwrap();
+        image.write_all(&crc.sum().to_be_bytes()).unwrap();
+    };
+    chunk(b"IHDR", &[0, 0, 8, 0, 0, 0, 6, 0, 8, 2, 0, 0, 0]);
+    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    for _ in 0..1536 {
+        pixels.write_all(&[0; 1 + 2048 * 3]).unwrap();
+    }
+    chunk(b"IDAT", &pixels.finish().unwrap());
+    chunk(b"IEND", &[]);
+    drop(image);
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,hyperref}
+\begin{document}
+\tableofcontents
+See Figure~\ref{result} and~\cite{source}.
+\input{chapter}
+\bibliographystyle{plain}\bibliography{refs}
+\end{document}",
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("chapter.tex"),
+        r"\clearpage\section{Results}
+\begin{figure}[ht]\includegraphics[width=\linewidth]{figure.png}
+\caption{Measurements}\label{result}\end{figure}",
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("refs.bib"),
+        "@misc{source,title={Measurements},year={2026}}",
+    )
+    .unwrap();
+    let mut flags = Vec::new();
+    let (result, preview) = compile_with_preview(
+        &f.projects,
+        &f.project,
+        &toolchain,
+        &cancel,
+        false,
+        |command, cancel| {
+            if tool_name(&command) == "pdflatex" {
+                flags.push(command.get_args().any(|arg| arg == "-draftmode"));
+            }
+            run_process(command, cancel)
+        },
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert_eq!(flags, [true, true, false], "{}", result.log);
+    let optimized = preview.unwrap().unwrap();
+    let references = reference_digest(&f.output).unwrap();
+    let sync = || {
+        let file = File::open(f.output.join("main.synctex.gz")).unwrap();
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(file)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    };
+    let positions = sync();
+    let settings = build_settings(&f.projects, &f.project).unwrap();
+    clear_build_outputs(&f.output, Start::Clean).unwrap();
+    let (clean, _) = execute_build(
+        &f.dir,
+        &f.output,
+        &f.dir.join("main.tex"),
+        &settings,
+        &toolchain,
+        &cancel,
+        Start::Clean,
+        run_process,
+    )
+    .unwrap();
+    assert_eq!(clean.exit_code, Some(0), "{}", clean.log);
+    let normal = retain_compiled_pdf(&f.projects, &f.project, &cancel).unwrap();
+    assert!(optimized.same_content(&normal));
+    assert_eq!(reference_digest(&f.output), Some(references));
+    assert_eq!(sync(), positions);
 }
 
 #[test]

@@ -50,7 +50,7 @@ const MAX_SNAPSHOT_PDF_BYTES: u64 = 512 * 1024 * 1024;
 /// Hard bound on retained LaTeX passes in one build, including the first.
 /// The loop stops earlier when rerun warnings clear or outputs stabilize.
 const MAX_LATEX_PASSES: usize = 5;
-const PASS_OUTPUTS: [&str; 3] = ["main.pdf", "main.log", "main.fls"];
+const PASS_OUTPUTS: [&str; 4] = ["main.pdf", "main.log", "main.fls", "main.xdv"];
 // Hyperref reads the previous outline before writing a replacement. Track
 // it alongside the contents and figure lists for both warm passes and reruns.
 const CONTENT_LISTS: [&str; 5] = [
@@ -523,7 +523,7 @@ fn build(
     toolchain: &TexToolchain,
     cancel: &AtomicBool,
     force: bool,
-    runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
+    mut runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
     mut capture: impl FnMut(&Path) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
     if cancel.load(Ordering::Relaxed) {
@@ -556,23 +556,54 @@ fn build(
         return Ok(cancelled_build());
     }
     build_cache::forget(&output);
-    clear_build_outputs(&output, previous)?;
-    let (result, bibliography) = execute_build(
-        dir, &output, &root, settings, toolchain, cancel, previous, runner,
-    )
-    .inspect_err(|_| {
-        // Cleanup after a failed step is best-effort: a partial PDF another
-        // process holds open must not mask the original error (for example a
-        // step timeout) with a sharing violation.
-        let _ = remove_outputs(&output, SYNC_FILES.into_iter().chain(["main.pdf"]));
-    })?;
+    let start = if let Some(previous) = previous {
+        Start::Warm(previous)
+    } else if !settings.draft_mode
+        && key
+            .as_ref()
+            .is_some_and(build_cache::BuildKey::has_large_figures)
+        && expects_multiple_passes(&root)
+    {
+        Start::ReferencesOnly
+    } else {
+        Start::Clean
+    };
+    let mut run = |start| {
+        clear_build_outputs(&output, start)?;
+        execute_build(
+            dir,
+            &output,
+            &root,
+            settings,
+            toolchain,
+            cancel,
+            start,
+            &mut runner,
+        )
+        .inspect_err(|_| {
+            // A sharing violation during cleanup must not mask a step error.
+            let _ = remove_outputs(
+                &output,
+                SYNC_FILES.into_iter().chain(["main.pdf", "main.xdv"]),
+            );
+        })
+    };
+    let (mut result, mut bibliography) = run(start)?;
+    if !matches!(start, Start::Clean) && result.pdf.is_none() && !cancel.load(Ordering::Relaxed) {
+        // A speculative pass may fail on old aux commands, an unsupported
+        // engine flag or a document that branches on the output mode.
+        (result, bibliography) = run(Start::Clean)?;
+    }
     if let Some(path) = result.pdf.as_deref() {
         let digest = capture(path);
         if let Some(key) = key {
             build_cache::record(dir, &output, key, &result, cancel, digest, bibliography);
         }
     } else {
-        remove_outputs(&output, SYNC_FILES.into_iter().chain(["main.pdf"]))?;
+        remove_outputs(
+            &output,
+            SYNC_FILES.into_iter().chain(["main.pdf", "main.xdv"]),
+        )?;
     }
     Ok(result)
 }
@@ -581,6 +612,34 @@ fn build(
 struct WarmStart {
     references: ReferenceFiles,
     bibliography: Option<Bibliography>,
+}
+
+#[derive(Clone, Copy)]
+enum Start {
+    Clean,
+    Warm(WarmStart),
+    ReferencesOnly,
+}
+
+// This is only a scheduling hint. An unnecessary reference pass costs a
+// little time, and a missed opportunity just runs the normal algorithm.
+fn expects_multiple_passes(root: &Path) -> bool {
+    static HINT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(
+            r"\\(?:tableofcontents|listoffigures|listoftables|bibliography|addbibresource|printbibliography|label|pageref|ref)\b",
+        ).unwrap()
+    });
+    let Ok(file) = build_file(root) else {
+        return false;
+    };
+    let mut text = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut text).is_ok() && HINT.is_match(&text)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Full,
+    ReferencesOnly,
 }
 
 // The build paths, toolchain, cancellation flag, and test runner are all
@@ -593,7 +652,7 @@ fn execute_build(
     settings: &BuildSettings,
     toolchain: &TexToolchain,
     cancel: &AtomicBool,
-    previous: Option<WarmStart>,
+    start: Start,
     runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
 ) -> io::Result<(BuildResult, Option<Bibliography>)> {
     // The draft wrapper reads the root path back through \input, where
@@ -639,16 +698,24 @@ fn execute_build(
         },
         last_step_log: String::new(),
     };
-    if let Some(previous) = previous {
+    let previous = if let Start::Warm(previous) = start {
         // Drop any leftover list files (for instance a stale main.out from an
         // older build) that were not verified as part of this warm start.
         remove_untracked_lists(output, previous.references.lists)?;
+        Some(previous)
+    } else {
+        None
+    };
+    let preliminary = matches!(start, Start::ReferencesOnly);
+    let initial = if preliminary {
+        Pass::ReferencesOnly
+    } else {
+        Pass::Full
+    };
+    if !build.latex(dir, output, settings.engine, initial)? {
+        return Ok((build.result, None));
     }
-    let first_pass_ok = build.latex(dir, settings.engine)?;
     let warm = previous.and_then(|previous| {
-        if !first_pass_ok {
-            return None;
-        }
         let pass = recorded_pass(dir, output, settings.engine)?;
         if uses_previous_page_count(&pass.sources).unwrap_or(true) {
             return None;
@@ -667,19 +734,11 @@ fn execute_build(
         }
         Some((previous.references, pass))
     });
-    if previous.is_some() && warm.is_none() && !cancel.load(Ordering::Relaxed) {
-        // A warm pass can fail on old aux commands, stop regenerating aux, or use the
-        // old page count to choose a layout that would not occur in a clean build.
-        clear_build_outputs(output, None)?;
-        build.result.log.clear();
-        if !build.latex(dir, settings.engine)? {
-            return Ok((build.result, None));
-        }
-    } else if !first_pass_ok {
+    if previous.is_some() && warm.is_none() {
         return Ok((build.result, None));
     }
     let aux = inspect_aux(&output.join("main.aux"))?;
-    let mut bibliography = warm.as_ref().and_then(|_| previous?.bibliography);
+    let mut bibliography = previous.and_then(|start| start.bibliography);
     let backend = if output.join("main.bcf").try_exists()? {
         Some(Backend::Biber)
     } else if aux.bibliography {
@@ -690,6 +749,9 @@ fn execute_build(
     let run_tool = backend.filter(|_| bibliography.is_none());
     if let Some(backend) = run_tool {
         let inputs = backend.inputs(dir, output, toolchain, settings.engine, cancel);
+        if preliminary && inputs.is_none() {
+            return Ok((build.result, None));
+        }
         if !build.bibliography(dir, output, backend)? {
             return Ok((build.result, None));
         }
@@ -709,7 +771,8 @@ fn execute_build(
     // reached a fixed point, so persistent warnings (for example a
     // permanently undefined reference) stop there instead of at the cap.
     let warm_lists = warm.as_ref().map(|(_, pass)| pass.lists);
-    let second_pass = run_tool.is_some()
+    let second_pass = preliminary
+        || run_tool.is_some()
         || (bibliography.is_none()
             && (!(aux.single_pass_candidate || warm.is_some())
                 || !first_pass_complete(dir, output, settings.engine, &build.last_step_log, warm)));
@@ -719,11 +782,26 @@ fn execute_build(
             // producing so they do not affect convergence or stay stale.
             remove_untracked_lists(output, lists)?;
         }
-        let minimum_additional = 1 + usize::from(run_tool.is_some());
+        // Embedding hundreds of figures into a PDF we immediately delete can
+        // dominate a build. Bibliographies always need another pass. A large
+        // contents list usually moves labels as it fills in on pass two.
+        let defer_second = preliminary
+            && (run_tool.is_some()
+                || ["main.toc", "main.lof", "main.lot"].iter().any(|name| {
+                    build_file(&output.join(name))
+                        .and_then(|f| f.metadata())
+                        .is_ok_and(|m| m.len() >= 2048)
+                }));
+        let minimum_additional = 1 + usize::from(run_tool.is_some() || defer_second);
         let mut previous_digest = reference_digest(output);
         for additional_passes in 1..MAX_LATEX_PASSES {
             remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
-            if !build.latex(dir, settings.engine)? {
+            let pass = if defer_second && additional_passes == 1 {
+                Pass::ReferencesOnly
+            } else {
+                Pass::Full
+            };
+            if !build.latex(dir, output, settings.engine, pass)? {
                 return Ok((build.result, None));
             }
             let minimum_met = additional_passes >= minimum_additional;
@@ -741,6 +819,20 @@ fn execute_build(
         build.result.exit_code = None;
         build.result.cancelled = true;
         build.result.log.push_str("\nCompilation cancelled.");
+        return Ok((build.result, None));
+    }
+    // A conditional citation or data source can change when TeX switches
+    // back to PDF output. Do not publish a bibliography based on a different
+    // request, or a full pass that stopped reading the generated file.
+    if preliminary
+        && (inspect_aux(&output.join("main.aux"))?.bibliography != aux.bibliography
+            || recorded_pass(dir, output, settings.engine)
+                .is_none_or(|pass| pass.backend != backend)
+            || backend.is_some()
+                && bibliography.is_none_or(|bib| {
+                    !bib.matches(dir, output, toolchain, settings.engine, cancel)
+                }))
+    {
         return Ok((build.result, None));
     }
     let pdf = output.join("main.pdf");
@@ -773,9 +865,41 @@ impl<R> BuildExecution<'_, R>
 where
     R: FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
 {
-    fn latex(&mut self, dir: &Path, engine: LatexEngine) -> io::Result<bool> {
-        let arguments = self.result.arguments.clone();
-        self.step(engine.name(), dir, arguments)
+    fn latex(
+        &mut self,
+        dir: &Path,
+        output: &Path,
+        engine: LatexEngine,
+        pass: Pass,
+    ) -> io::Result<bool> {
+        let mut arguments = self.result.arguments.clone();
+        if pass == Pass::Full {
+            return self.step(engine.name(), dir, arguments);
+        }
+        // These switches still typeset every page and measure each graphic.
+        // Unlike the user-facing draft wrapper, they only skip PDF emission.
+        let option = match engine {
+            LatexEngine::PdfLatex | LatexEngine::LuaLatex => "-draftmode",
+            LatexEngine::XeLatex => "-no-pdf",
+        };
+        arguments.insert(arguments.len() - 1, option.into());
+        if !self.step(engine.name(), dir, arguments)? {
+            return Ok(false);
+        }
+        // This expected engine notice would otherwise show up as a warning
+        // in the editor even after the final PDF was built successfully.
+        for notice in [
+            r"pdfTeX warning: \pdfdraftmode enabled, not changing output pdf",
+            "warning  (pdf backend): draftmode enabled, not changing output pdf",
+        ] {
+            if self.last_step_log.contains(notice) {
+                self.result.log = self.result.log.replace(notice, "");
+            }
+        }
+        let Some(record) = read_pass(dir, output, engine, pass) else {
+            return Ok(false);
+        };
+        Ok(!requires_full_passes(&record.sources, Some(dir)).unwrap_or(true))
     }
 
     fn bibliography(&mut self, dir: &Path, output: &Path, backend: Backend) -> io::Result<bool> {
@@ -810,7 +934,8 @@ where
         self.environment.apply(&mut command);
         let output = (self.runner)(command, self.cancel)?;
         self.result.exit_code = output.code;
-        if self.cancel.load(Ordering::Relaxed) && output.code.is_none() {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.result.exit_code = None;
             self.result.cancelled = true;
         }
         self.result.log.push('\n');
@@ -821,7 +946,7 @@ where
             trim += 1;
         }
         self.result.log.drain(..trim);
-        Ok(output.code == Some(0))
+        Ok(self.result.exit_code == Some(0))
     }
 }
 
@@ -1052,7 +1177,7 @@ fn write_draft_wrapper(output: &Path, root: &Path) -> io::Result<()> {
     fs::write(folder.join("draft.tex"), DRAFT_WRAPPER)
 }
 
-fn clear_build_outputs(output: &Path, previous: Option<WarmStart>) -> io::Result<()> {
+fn clear_build_outputs(output: &Path, start: Start) -> io::Result<()> {
     remove_outputs(
         output,
         SYNC_FILES
@@ -1060,10 +1185,16 @@ fn clear_build_outputs(output: &Path, previous: Option<WarmStart>) -> io::Result
             .chain(PASS_OUTPUTS)
             .chain(["main.bcf"]),
     )?;
-    if previous.and_then(|start| start.bibliography).is_none() {
+    if !matches!(
+        start,
+        Start::Warm(WarmStart {
+            bibliography: Some(_),
+            ..
+        })
+    ) {
         remove_outputs(output, ["main.bbl"])?;
     }
-    if previous.is_none() {
+    if !matches!(start, Start::Warm(_)) {
         remove_outputs(output, std::iter::once("main.aux").chain(CONTENT_LISTS))?;
     }
     Ok(())
@@ -1278,6 +1409,10 @@ struct RecordedPass {
 }
 
 fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<RecordedPass> {
+    read_pass(dir, output, engine, Pass::Full)
+}
+
+fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Option<RecordedPass> {
     let file = build_file(&output.join("main.fls")).ok()?;
     const RECORDER_LIMIT: u64 = 8 * 1024 * 1024;
     let mut text = String::new();
@@ -1354,7 +1489,7 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
             }
             // A read after the first write (e.g. rerunfilecheck) does not
             // establish that TeX used the previous bookmarks.
-            if path == outline && !read_outline {
+            if pass == Pass::Full && path == outline && !read_outline {
                 return None;
             }
             if let Some(index) = list_paths.iter().position(|list| *list == path) {
@@ -1375,6 +1510,8 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
         }
     }
     let backend = match (read_bbl, wrote_bcf, wrote_run_xml) {
+        // No .bbl or bookmarks exist on an initial reference pass.
+        (false, true, _) if pass == Pass::ReferencesOnly => Some(Backend::Biber),
         (true, true, _) => Some(Backend::Biber),
         (true, false, false) => Some(Backend::Bibtex),
         (false, false, false) => None,
@@ -1389,10 +1526,19 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
 }
 
 fn uses_previous_page_count(sources: &BTreeSet<PathBuf>) -> io::Result<bool> {
+    requires_full_passes(sources, None)
+}
+
+fn requires_full_passes(
+    sources: &BTreeSet<PathBuf>,
+    preliminary_dir: Option<&Path>,
+) -> io::Result<bool> {
     // LaTeX reads the previous page count from the aux file without warning
     // when it is missing.
     static PAGE_COUNT: LazyLock<regex::bytes::Regex> =
         LazyLock::new(|| regex::bytes::Regex::new("PreviousTotalPages|@abspage@last").unwrap());
+    static OUTPUT_DEPENDENT: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new("draftmode|savepos|last[xy]pos").unwrap());
     // LuaLaTeX can record several MiB of Unicode data and font-loading code.
     let mut remaining = 8 * 1024 * 1024;
     let mut contents = Vec::new();
@@ -1404,7 +1550,10 @@ fn uses_previous_page_count(sources: &BTreeSet<PathBuf>) -> io::Result<bool> {
         remaining = remaining
             .checked_sub(contents.len() as u64)
             .ok_or_else(|| invalid("Too much source to check for previous page counts"))?;
-        if PAGE_COUNT.is_match(&contents) {
+        if PAGE_COUNT.is_match(&contents)
+            || (preliminary_dir.is_some_and(|dir| path.starts_with(tool_path(dir)))
+                && OUTPUT_DEPENDENT.is_match(&contents))
+        {
             return Ok(true);
         }
     }
