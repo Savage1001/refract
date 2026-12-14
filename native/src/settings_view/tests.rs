@@ -2205,11 +2205,22 @@ fn settings_storage_move_with_open_project_tab_switches_every_view(cx: &mut Test
     cx.refresh().unwrap();
 
     cx.update(|_, app| {
-        assert_eq!(home.read(app).projects_dir, destination);
+        // The stored destination is normalized (Windows short-path
+        // components and macOS /var canonicalize), so compare against
+        // the completed move's destination, not the raw temp path.
+        let dest = home
+            .read(app)
+            .settings
+            .storage_completed
+            .as_ref()
+            .expect("completed move")
+            .destination
+            .clone();
+        assert_eq!(home.read(app).projects_dir, dest);
         let tab = tab_view.read(app);
-        assert_eq!(tab.projects_dir, destination);
+        assert_eq!(tab.projects_dir, dest);
         let selection = tab.selection.as_ref().expect("project still open");
-        assert_eq!(selection.project_directory, destination.join(&alpha.id));
+        assert_eq!(selection.project_directory, dest.join(&alpha.id));
     });
     assert_eq!(
         std::fs::read_to_string(destination.join(&alpha.id).join("main.tex")).unwrap(),
