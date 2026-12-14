@@ -344,7 +344,7 @@ mod tests {
                 link.as_ptr(),
                 target.as_ptr(),
                 SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-            )
+            ) != 0
         } {
             Ok(())
         } else {

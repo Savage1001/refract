@@ -108,15 +108,24 @@ if [[ $# == 1 ]]; then
     stem="Refract-$version-mac-arm64"
     mkdir "$stage/image"
     cp "$stage/$pkg" "$stage/image/$stem.pkg"
-    hdiutil create -volname 'Refract Installer' -srcfolder "$stage/image" -format UDZO "$stage/$stem.dmg"
-    for attempt in 1 2 3; do
+    for attempt in 1 2 3 4 5; do
+        if details=$(hdiutil create -volname 'Refract Installer' -srcfolder "$stage/image" -format UDZO "$stage/$stem.dmg" 2>&1); then
+            printf '%s\n' "$details"
+            break
+        fi
+        printf '%s\n' "$details" >&2
+        rm -f -- "$stage/$stem.dmg"
+        if [[ $attempt == 5 || ( "$details" != *'Resource busy'* && "$details" != *'Resource temporarily unavailable'* ) ]]; then exit 1; fi
+        sleep "$((attempt * 2))"
+    done
+    for attempt in 1 2 3 4 5; do
         if details=$(hdiutil verify "$stage/$stem.dmg" 2>&1); then
             printf '%s\n' "$details"
             break
         fi
         printf '%s\n' "$details" >&2
-        if [[ $attempt == 3 || "$details" != *'Resource temporarily unavailable'* ]]; then exit 1; fi
-        sleep "$attempt"
+        if [[ $attempt == 5 || ( "$details" != *'Resource busy'* && "$details" != *'Resource temporarily unavailable'* ) ]]; then exit 1; fi
+        sleep "$((attempt * 2))"
     done
     mv "$stage/$stem.dmg" dist/
 fi
