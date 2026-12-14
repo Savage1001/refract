@@ -8,9 +8,9 @@ use crate::account_settings_view::{AccountControls, AccountProfile, AccountSecti
 use crate::conversation_view::models::provider_logo;
 use crate::keybinds_catalog::{catalog as keybind_catalog, filter_catalog};
 use gpui::{
-    BoxShadow, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels,
-    ScrollHandle, SharedString, Size, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
-    actions, div, point, prelude::*, px, rgb, svg,
+    BoxShadow, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString, Size, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, actions, div, point, prelude::*, px, rgb, svg,
 };
 use gpui_component::{
     Disableable, Sizable, Theme, WindowExt,
@@ -31,19 +31,23 @@ use refract_native::{
     },
     conversation::Provider,
     profile_path::Profile,
+    projects_dir_migration::{
+        MoveError, MovePhase, ProjectsDirStats, open_directory, projects_dir_stats,
+        validate_destination,
+    },
     provider_error::ProviderError,
     theme_preference::{THEME_PREFERENCES, ThemePreference},
 };
 use std::{
     cell::Cell,
-    io,
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const DISABLED: &str =
@@ -127,6 +131,35 @@ impl AntigravityConnection {
 struct AntigravityWork {
     action: AntigravityAction,
     cancel: Arc<AtomicBool>,
+}
+
+/// A validated destination awaiting move confirmation in Settings.
+#[derive(Clone)]
+struct StorageConfirmation {
+    destination: PathBuf,
+    stats: ProjectsDirStats,
+}
+
+/// Live transfer state rendered inside the STORAGE card.
+#[derive(Clone)]
+struct StorageProgress {
+    phase: MovePhase,
+    percent: u8,
+    /// Human-readable current file (project UUIDs mapped to project
+    /// names) for the progress detail line.
+    display_file: Option<String>,
+    files_done: usize,
+    files_total: usize,
+    bytes_done: u64,
+    bytes_total: u64,
+}
+
+/// Completion state rendered inside the STORAGE card after a move.
+#[derive(Clone)]
+struct StorageCompleted {
+    destination: PathBuf,
+    stats: ProjectsDirStats,
+    cleanup_warning: Option<String>,
 }
 
 /// Which page of the Settings dialog is showing.
@@ -216,6 +249,37 @@ pub(super) struct SettingsView {
     work: Option<UpdateWork>,
     save: Option<Task<()>>,
     dialog_is_open: bool,
+    /// Active projects directory this view was opened for; synced from
+    /// the owning `Library` on open and after a completed move. The
+    /// profile is authoritative for configuration paths.
+    projects_dir: PathBuf,
+    storage_is_custom: bool,
+    storage_stats: Option<ProjectsDirStats>,
+    storage_stats_task: Option<Task<()>>,
+    storage_stats_generation: u64,
+    storage_error: Option<String>,
+    storage_confirmation: Option<StorageConfirmation>,
+    storage_progress: Option<StorageProgress>,
+    storage_completed: Option<StorageCompleted>,
+    storage_move_cancel: Option<Arc<AtomicBool>>,
+    storage_move_task: Option<Task<()>>,
+    storage_pick_task: Option<Task<()>>,
+    storage_validate_task: Option<Task<()>>,
+    storage_open_task: Option<Task<()>>,
+    storage_copy_task: Option<Task<()>>,
+    storage_copied: bool,
+    storage_copy_hovered: bool,
+    storage_reset_focus: FocusHandle,
+    storage_open_focus: FocusHandle,
+    storage_move_focus: FocusHandle,
+    storage_copy_focus: FocusHandle,
+    storage_choose_another_focus: FocusHandle,
+    storage_confirm_cancel_focus: FocusHandle,
+    storage_confirm_move_focus: FocusHandle,
+    storage_move_cancel_focus: FocusHandle,
+    storage_error_dismiss_focus: FocusHandle,
+    storage_completed_open_focus: FocusHandle,
+    storage_completed_done_focus: FocusHandle,
 }
 
 /// Transient render projection of [`SettingsView`], built fresh from live
@@ -254,6 +318,29 @@ struct SettingsDialog {
     check_available: bool,
     restart_visible: bool,
     restart_available: bool,
+    storage_projects_dir: PathBuf,
+    storage_is_custom: bool,
+    storage_stats: Option<ProjectsDirStats>,
+    storage_error: Option<String>,
+    storage_confirmation: Option<StorageConfirmation>,
+    storage_progress: Option<StorageProgress>,
+    storage_completed: Option<StorageCompleted>,
+    storage_move_active: bool,
+    storage_pick_active: bool,
+    storage_validate_active: bool,
+    storage_copied: bool,
+    storage_copy_hovered: bool,
+    storage_reset_focus: FocusHandle,
+    storage_open_focus: FocusHandle,
+    storage_move_focus: FocusHandle,
+    storage_copy_focus: FocusHandle,
+    storage_choose_another_focus: FocusHandle,
+    storage_confirm_cancel_focus: FocusHandle,
+    storage_confirm_move_focus: FocusHandle,
+    storage_move_cancel_focus: FocusHandle,
+    storage_error_dismiss_focus: FocusHandle,
+    storage_completed_open_focus: FocusHandle,
+    storage_completed_done_focus: FocusHandle,
 }
 
 /// A sliding-thumb movement between two theme segments, sampled during
@@ -336,6 +423,7 @@ enum ScrollEdge {
     TitleModel,
     Appearance,
     Startup,
+    Storage,
     Track,
     Updates,
     KeybindsEmptyClear,
@@ -378,6 +466,23 @@ impl SettingsScroll {
             .any(|focus| focus.is_focused(window))
         {
             Some(ScrollEdge::Appearance)
+        } else if [
+            &settings.storage_open_focus,
+            &settings.storage_move_focus,
+            &settings.storage_copy_focus,
+            &settings.storage_choose_another_focus,
+            &settings.storage_confirm_cancel_focus,
+            &settings.storage_confirm_move_focus,
+            &settings.storage_move_cancel_focus,
+            &settings.storage_error_dismiss_focus,
+            &settings.storage_completed_open_focus,
+            &settings.storage_completed_done_focus,
+            &settings.storage_reset_focus,
+        ]
+        .into_iter()
+        .any(|focus| focus.is_focused(window))
+        {
+            Some(ScrollEdge::Storage)
         } else if settings
             .startup_select
             .read(app)
@@ -539,12 +644,12 @@ impl SettingsView {
     }
 
     pub(super) fn new(
-        projects_dir: &Path,
+        profile: Profile,
+        projects_dir: PathBuf,
         account_profile: Option<AccountProfile>,
         window: &mut Window,
         cx: &mut Context<Library>,
     ) -> Self {
-        let profile = Profile::from_projects_dir(projects_dir);
         let track = UpdateTrack::load(profile.dir());
         let selector = cx.new(|cx| {
             let options = vec![
@@ -591,6 +696,7 @@ impl SettingsView {
         } else {
             DISABLED
         };
+        let storage_is_custom = profile.projects_dir_is_custom();
         let mut settings = Self {
             profile,
             title_controls: None,
@@ -646,6 +752,34 @@ impl SettingsView {
             work: None,
             save: None,
             dialog_is_open: false,
+            storage_is_custom,
+            projects_dir: projects_dir.clone(),
+            storage_stats: None,
+            storage_stats_task: None,
+            storage_stats_generation: 0,
+            storage_error: None,
+            storage_confirmation: None,
+            storage_progress: None,
+            storage_completed: None,
+            storage_move_cancel: None,
+            storage_move_task: None,
+            storage_pick_task: None,
+            storage_validate_task: None,
+            storage_open_task: None,
+            storage_copy_task: None,
+            storage_copied: false,
+            storage_copy_hovered: false,
+            storage_reset_focus: cx.focus_handle().tab_stop(true),
+            storage_open_focus: cx.focus_handle().tab_stop(true),
+            storage_move_focus: cx.focus_handle().tab_stop(true),
+            storage_copy_focus: cx.focus_handle().tab_stop(true),
+            storage_choose_another_focus: cx.focus_handle().tab_stop(true),
+            storage_confirm_cancel_focus: cx.focus_handle().tab_stop(true),
+            storage_confirm_move_focus: cx.focus_handle().tab_stop(true),
+            storage_move_cancel_focus: cx.focus_handle().tab_stop(true),
+            storage_error_dismiss_focus: cx.focus_handle().tab_stop(true),
+            storage_completed_open_focus: cx.focus_handle().tab_stop(true),
+            storage_completed_done_focus: cx.focus_handle().tab_stop(true),
         };
         settings.sync_theme_tab_stop();
         settings
@@ -701,6 +835,29 @@ impl SettingsView {
             check_available: self.updater.is_some() && !busy,
             restart_visible: self.prepared.is_some(),
             restart_available: self.prepared.is_some() && !busy,
+            storage_projects_dir: self.projects_dir.clone(),
+            storage_is_custom: self.storage_is_custom,
+            storage_stats: self.storage_stats,
+            storage_error: self.storage_error.clone(),
+            storage_confirmation: self.storage_confirmation.clone(),
+            storage_progress: self.storage_progress.clone(),
+            storage_completed: self.storage_completed.clone(),
+            storage_move_active: self.storage_move_task.is_some(),
+            storage_pick_active: self.storage_pick_task.is_some(),
+            storage_validate_active: self.storage_validate_task.is_some(),
+            storage_copied: self.storage_copied,
+            storage_copy_hovered: self.storage_copy_hovered,
+            storage_reset_focus: self.storage_reset_focus.clone(),
+            storage_open_focus: self.storage_open_focus.clone(),
+            storage_move_focus: self.storage_move_focus.clone(),
+            storage_copy_focus: self.storage_copy_focus.clone(),
+            storage_choose_another_focus: self.storage_choose_another_focus.clone(),
+            storage_confirm_cancel_focus: self.storage_confirm_cancel_focus.clone(),
+            storage_confirm_move_focus: self.storage_confirm_move_focus.clone(),
+            storage_move_cancel_focus: self.storage_move_cancel_focus.clone(),
+            storage_error_dismiss_focus: self.storage_error_dismiss_focus.clone(),
+            storage_completed_open_focus: self.storage_completed_open_focus.clone(),
+            storage_completed_done_focus: self.storage_completed_done_focus.clone(),
         }
     }
 
@@ -722,6 +879,9 @@ impl SettingsView {
         if let Some(work) = &self.work {
             work.cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = &self.storage_move_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn ready_to_exit(&self) -> bool {
@@ -731,6 +891,8 @@ impl SettingsView {
             && self.antigravity_work.is_none()
             && self.antigravity_refresh.is_none()
             && self.opencode_work.is_none()
+            && self.storage_move_task.is_none()
+            && self.storage_open_task.is_none()
     }
 }
 
@@ -978,11 +1140,20 @@ pub(super) fn settings_progress(percent: u8, palette: Palette) -> Div {
 }
 
 fn update_button(id: &'static str, palette: Palette, app: &gpui::App) -> Button {
+    accent_button(id, INSTALL_UPDATE, palette, app)
+}
+
+pub(super) fn accent_button(
+    id: &'static str,
+    label: &'static str,
+    palette: Palette,
+    app: &gpui::App,
+) -> Button {
     let accent = rgb(palette.accent);
     let hover = rgb(palette.accent_hover);
     let foreground = rgb(0xffffff);
     settings_button(id, palette)
-        .label(INSTALL_UPDATE)
+        .label(label)
         .custom(
             ButtonCustomVariant::new(app)
                 .color(accent.into())
@@ -1435,7 +1606,594 @@ impl Library {
             window,
             cx,
         ));
+        self.settings.projects_dir = self.projects_dir.clone();
+        self.settings.profile = self.profile.clone();
+        self.settings.storage_is_custom = self.profile.projects_dir_is_custom();
+        if self.settings.storage_move_task.is_none() {
+            self.discard_storage_confirmation();
+            self.settings.storage_completed = None;
+            self.settings.storage_error = None;
+            self.settings.storage_progress = None;
+        }
+        self.settings.storage_copied = false;
+        self.settings.storage_copy_hovered = false;
+        self.load_storage_stats(window, cx);
         self.show_settings_dialog(window, cx, |_| {});
+    }
+
+    fn load_storage_stats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.storage_stats_generation =
+            self.settings.storage_stats_generation.wrapping_add(1);
+        let generation = self.settings.storage_stats_generation;
+        let dir = self.projects_dir.clone();
+        let load = cx
+            .background_executor()
+            .spawn(async move { projects_dir_stats(&dir) });
+        self.settings.storage_stats_task = Some(cx.spawn_in(window, async move |library, cx| {
+            let result = load.await;
+            let _ = library.update_in(cx, |library, _, cx| {
+                if library.settings.storage_stats_generation != generation {
+                    return;
+                }
+                library.settings.storage_stats_task = None;
+                match result {
+                    Ok(stats) => library.settings.storage_stats = Some(stats),
+                    Err(error) => {
+                        library.settings.storage_stats = None;
+                        library.settings.storage_error =
+                            Some(format!("Couldn’t read the projects directory. {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn storage_move_active(&self) -> bool {
+        self.settings.storage_move_task.is_some()
+    }
+
+    fn storage_busy(&self) -> bool {
+        self.storage_move_active()
+            || self.settings.storage_pick_task.is_some()
+            || self.settings.storage_validate_task.is_some()
+    }
+
+    pub(super) fn has_active_assistant_turn(&self, cx: &gpui::App) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.conversation.read(cx).has_active_turn())
+    }
+
+    pub(super) fn prepare_projects_dir_move(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_chat_draft(cx);
+        // Queue every dirty editor explicitly: programmatic edits may
+        // not have emitted the Change event that normally queues a
+        // save, and the transfer must not start from a stale tree.
+        let dirty_files: Vec<_> = self
+            .selection
+            .as_ref()
+            .map(|selection| {
+                selection
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        tab.editor
+                            .as_ref()
+                            .and_then(|editor| editor.as_ref().ok())
+                            .is_some_and(|document| !document.matches_saved(cx))
+                    })
+                    .map(|tab| tab.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for file in dirty_files {
+            self.queue_save(&file, false, window, cx);
+        }
+        self.flush_pending_saves(window, cx);
+        self.interrupt_build_for_write();
+        self.build_task = None;
+        // Drop the snapshot debounce (not any running snapshot): a
+        // pending snapshot re-derives from the live directory after
+        // the switch instead of stalling the move for its interval.
+        // A snapshot already running reads the old tree concurrently
+        // with the copy, and cleanup preserves anything it writes.
+        self.snapshot_timer = None;
+        // Drop any warm assistant session rooted in the old tree: on
+        // Windows its process holds a handle on the project folder
+        // that would block cleanup, and a checked-out session is
+        // discarded on check-in instead of being reused there.
+        self.invalidate_warm_process();
+        self.thumbnails.cancel();
+        if let Some(selection) = &mut self.selection {
+            selection.file_thumbnails.tree_changed();
+        }
+    }
+
+    pub(super) fn projects_dir_idle(&self, cx: &gpui::App) -> bool {
+        self.save_task.is_none()
+            && self.save_queue.is_empty()
+            && self.save_debounce_timer.is_none()
+            && self.entry_write_task.is_none()
+            && self.snapshot_task.is_none()
+            && self.build_task.is_none()
+            && self.selection.as_ref().is_none_or(|selection| {
+                !selection.conversation.read(cx).has_active_turn()
+                    && selection.tabs.iter().all(|tab| {
+                        tab.editor
+                            .as_ref()
+                            .and_then(|editor| editor.as_ref().ok())
+                            .is_none_or(|document| document.matches_saved(cx))
+                    })
+            })
+    }
+
+    /// Returns an error when the save queue has completely settled yet
+    /// an open editor still has unsaved changes (for example, after a
+    /// disk conflict or failed write) so the move aborts instead of
+    /// waiting indefinitely.
+    pub(super) fn projects_dir_save_failed(&self, cx: &gpui::App) -> Option<String> {
+        if self.save_task.is_some()
+            || !self.save_queue.is_empty()
+            || self.save_debounce_timer.is_some()
+        {
+            return None;
+        }
+        let selection = self.selection.as_ref()?;
+        for tab in &selection.tabs {
+            if let Some(Ok(document)) = &tab.editor
+                && !document.matches_saved(cx)
+            {
+                return Some(match &document.save_error {
+                    Some(error) => {
+                        format!("Couldn’t save {} before moving: {error}", tab.path.as_str())
+                    }
+                    None => format!(
+                        "Couldn’t save {} before moving. Save or discard unsaved changes and try again.",
+                        tab.path.as_str()
+                    ),
+                });
+            }
+        }
+        None
+    }
+
+    /// Re-point this view at a verified new projects directory. The
+    /// profile never moves: configuration dotfiles stay in
+    /// `profile.dir()` regardless of where projects now live.
+    pub(super) fn apply_projects_dir_move(
+        &mut self,
+        new_dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_dir = new_dir.to_path_buf();
+        self.settings.projects_dir = new_dir.to_path_buf();
+        // Any warm session still rooted in the old tree is discarded
+        // (never shut down: that would retire the pool for the whole
+        // session; the next turn spawns fresh against the new tree).
+        self.invalidate_warm_process();
+        self.thumbnails.cancel();
+        if let Some(selection) = &mut self.selection {
+            selection.project_directory = new_dir.join(&selection.project.id);
+            selection.file_thumbnails.tree_changed();
+            selection.build.invalidate(cx);
+            let conversation = selection.conversation.clone();
+            conversation.update(cx, |_, cx| cx.notify());
+        }
+        self.outline
+            .update(cx, |outline, _| outline.reload_height());
+        if self.projects.is_some() {
+            let dir = new_dir.to_path_buf();
+            let load = cx
+                .background_executor()
+                .spawn(async move { refract_native::list_projects(&dir) });
+            self.project_library_task = Some(cx.spawn_in(window, async move |library, cx| {
+                let result = load.await;
+                let _ = library.update_in(cx, |library, window, cx| {
+                    library.project_library_task = None;
+                    library.set_projects(result, window, cx);
+                    library.refresh_project_thumbnails(window, cx);
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    fn open_projects_dir_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.storage_busy() || self.settings.storage_open_task.is_some() {
+            return;
+        }
+        self.settings.storage_error = None;
+        let dir = self.projects_dir.clone();
+        // Creating the folder and launching the file manager can stall
+        // on a slow or disconnected custom drive; keep both off the
+        // UI thread and surface failures in the card.
+        let operation = cx
+            .background_executor()
+            .spawn(async move { fs::create_dir_all(&dir).and_then(|()| open_directory(&dir)) });
+        self.settings.storage_open_task = Some(cx.spawn_in(window, async move |library, cx| {
+            let result = operation.await;
+            let _ = library.update_in(cx, |library, _, cx| {
+                library.settings.storage_open_task = None;
+                library.settings.storage_error = result
+                    .err()
+                    .map(|error| format!("Couldn’t open the projects folder. {error}"));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn mark_storage_path_copied(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.projects_dir.display().to_string(),
+        ));
+        self.settings.storage_copied = true;
+        let executor = cx.background_executor().clone();
+        self.settings.storage_copy_task = Some(cx.spawn_in(window, async move |library, cx| {
+            executor.timer(Duration::from_millis(1500)).await;
+            let _ = library.update_in(cx, |library, _, cx| {
+                library.settings.storage_copied = false;
+                library.settings.storage_copy_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn reset_projects_dir_to_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preparing_exit() || self.storage_busy() {
+            return;
+        }
+        let default = self.profile.default_projects_dir();
+        self.handle_picked_projects_dir(default, window, cx);
+    }
+
+    fn storage_display_file(&self, relative: &Path) -> String {
+        let mut components = relative.components();
+        if let Some(first) = components.next() {
+            let id = first.as_os_str().to_string_lossy();
+            let name = self
+                .projects
+                .as_ref()
+                .and_then(|projects| projects.as_ref().ok())
+                .and_then(|projects| projects.iter().find(|project| project.id == id))
+                .map(|project| project.name.clone())
+                .or_else(|| {
+                    self.open_projects
+                        .get(id.as_ref())
+                        .map(|project| project.name.clone())
+                });
+            if let Some(name) = name {
+                let rest: PathBuf = components.collect();
+                return if rest.as_os_str().is_empty() {
+                    name
+                } else {
+                    format!("{name}/{}", rest.display())
+                };
+            }
+        }
+        relative.display().to_string()
+    }
+
+    fn choose_projects_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preparing_exit() || self.storage_busy() {
+            return;
+        }
+        self.settings.storage_error = None;
+        let pick = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select new projects folder".into()),
+        });
+        self.settings.storage_pick_task = Some(cx.spawn_in(window, async move |library, cx| {
+            let picked = match pick.await {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => Some(paths.remove(0)),
+                _ => None,
+            };
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.settings.storage_pick_task = None;
+                if let Some(destination) = picked {
+                    library.handle_picked_projects_dir(destination, window, cx);
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Validate a picked destination and stage the confirmation panel.
+    /// Also the entry point the native picker continuation uses, so
+    /// tests can drive the exact production validation path.
+    pub(super) fn handle_picked_projects_dir(
+        &mut self,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.storage_move_active() {
+            return;
+        }
+        self.discard_storage_confirmation();
+        let source = self.projects_dir.clone();
+        let validate = cx
+            .background_executor()
+            .spawn(async move { validate_destination(&source, &destination) });
+        self.settings.storage_validate_task =
+            Some(cx.spawn_in(window, async move |library, cx| {
+                let result = validate.await;
+                let _ = library.update_in(cx, |library, window, cx| {
+                    library.settings.storage_validate_task = None;
+                    library.discard_storage_confirmation();
+                    match result {
+                        Ok(manifest) => {
+                            library.settings.storage_stats = Some(manifest.stats);
+                            library.settings.storage_confirmation = Some(StorageConfirmation {
+                                destination: manifest.destination,
+                                stats: manifest.stats,
+                            });
+                            library.settings.storage_error = None;
+                            let focus = library.settings.storage_confirm_move_focus.clone();
+                            window.focus(&focus, cx);
+                        }
+                        Err(error) => {
+                            library.settings.storage_error = Some(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+        cx.notify();
+    }
+
+    /// Drop the staged confirmation. Destination validation is
+    /// side-effect-free, so discarding never strands an empty folder.
+    fn discard_storage_confirmation(&mut self) {
+        self.settings.storage_confirmation = None;
+    }
+
+    fn cancel_projects_dir_confirmation(&mut self, cx: &mut Context<Self>) {
+        self.discard_storage_confirmation();
+        cx.notify();
+    }
+
+    fn choose_another_projects_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_storage_confirmation();
+        self.choose_projects_dir(window, cx);
+    }
+
+    fn cancel_projects_dir_move(&self) {
+        if let Some(cancel) = &self.settings.storage_move_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn confirm_projects_dir_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preparing_exit() || self.storage_move_active() {
+            return;
+        }
+        let has_active_turn = self.has_active_assistant_turn(cx)
+            || self
+                .tab
+                .as_ref()
+                .and_then(|tab| tab.tabs_entity().upgrade())
+                .is_some_and(|tabs| tabs.read(cx).has_active_project_turn(cx));
+        if has_active_turn {
+            self.settings.storage_error = Some(
+                "Finish or stop the active assistant response before moving the projects directory."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(confirmation) = self.settings.storage_confirmation.take() else {
+            return;
+        };
+        let destination = confirmation.destination;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.settings.storage_move_cancel = Some(cancel.clone());
+        self.settings.storage_error = None;
+        self.settings.storage_completed = None;
+        self.settings.storage_progress = Some(StorageProgress {
+            phase: MovePhase::Preparing,
+            percent: 0,
+            display_file: None,
+            files_done: 0,
+            files_total: confirmation.stats.file_count,
+            bytes_done: 0,
+            bytes_total: confirmation.stats.total_bytes,
+        });
+        if self.tab.is_none() {
+            self.prepare_projects_dir_move(window, cx);
+        }
+
+        let source = self.projects_dir.clone();
+        let profile = self.profile.clone();
+        let tabs_entity = self.tab.as_ref().map(|tab| tab.tabs_entity());
+        let executor = cx.background_executor().clone();
+        let cancel_flag = cancel.clone();
+        self.settings.storage_move_task = Some(cx.spawn_in(window, async move |library, cx| {
+            // Prepare every open view once before polling idleness:
+            // flush dirty editors, cancel builds and thumbnail scans,
+            // and invalidate warm assistant sessions without repeating
+            // that work on every 25ms tick.
+            if let Some(tabs) = &tabs_entity
+                && tabs
+                    .update_in(cx, |tabs, window, cx| {
+                        tabs.begin_projects_dir_move(window, cx)
+                    })
+                    .is_err()
+            {
+                return;
+            }
+
+            // Wait for queued saves, builds, and snapshots to settle.
+            // The tab idle read happens outside the home Library update:
+            // it reads the home entity, which GPUI refuses while that
+            // entity is already mutably borrowed by `update_in`.
+            while !cancel_flag.load(Ordering::Relaxed) {
+                let home_state = library.update_in(cx, |library, _, cx| {
+                    (
+                        library.projects_dir_save_failed(cx),
+                        library.projects_dir_idle(cx),
+                    )
+                });
+                let Ok((home_save_error, home_idle)) = home_state else {
+                    return;
+                };
+                let tabs_state = match &tabs_entity {
+                    Some(tabs) => tabs
+                        .update(cx, |tabs, cx| {
+                            (
+                                tabs.projects_dir_save_failed(cx),
+                                tabs.projects_dir_views_idle(cx),
+                            )
+                        })
+                        .unwrap_or((None, true)),
+                    None => (None, true),
+                };
+                if let Some(error) = home_save_error.or(tabs_state.0) {
+                    let _ = library.update_in(cx, |library, window, cx| {
+                        library.finish_projects_dir_move_failed(error, window, cx);
+                    });
+                    return;
+                }
+                if home_idle && tabs_state.1 {
+                    break;
+                }
+                executor.timer(Duration::from_millis(25)).await;
+            }
+
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = library.update_in(cx, |library, window, cx| {
+                    library.finish_projects_dir_move_cancelled(window, cx);
+                });
+                return;
+            }
+
+            let (progress_sender, progress_receiver) = async_channel::bounded(16);
+            let bg_cancel = cancel_flag.clone();
+            let operation = executor.spawn(async move {
+                refract_native::projects_dir_migration::move_projects_dir(
+                    &source,
+                    &destination,
+                    &profile,
+                    &bg_cancel,
+                    &mut |progress| {
+                        // Best-effort: dropping an intermediate update is
+                        // fine (percent stays monotonic), and a blocking
+                        // send would stall the transfer when the UI task
+                        // cannot drain the channel promptly.
+                        let _ = progress_sender.try_send(progress);
+                    },
+                )
+            });
+            while let Ok(mut progress) = progress_receiver.recv().await {
+                // Coalesce bursts to the latest value before notifying,
+                // so a fast transfer cannot queue a notify per chunk.
+                while let Ok(latest) = progress_receiver.try_recv() {
+                    progress = latest;
+                }
+                let _ = library.update_in(cx, |library, _, cx| {
+                    let display_file = progress
+                        .current_file
+                        .as_ref()
+                        .map(|file| library.storage_display_file(file));
+                    library.settings.storage_progress = Some(StorageProgress {
+                        phase: progress.phase,
+                        percent: progress.percent,
+                        display_file,
+                        files_done: progress.files_done,
+                        files_total: progress.files_total,
+                        bytes_done: progress.bytes_done,
+                        bytes_total: progress.bytes_total,
+                    });
+                    cx.notify();
+                });
+            }
+            let result = operation.await;
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.settings.storage_move_task = None;
+                library.settings.storage_move_cancel = None;
+                library.settings.storage_progress = None;
+                match result {
+                    Ok(outcome) => {
+                        let new_dir = outcome.destination.clone();
+                        library.settings.storage_completed = Some(StorageCompleted {
+                            destination: outcome.destination,
+                            stats: outcome.stats,
+                            cleanup_warning: outcome.cleanup_warning,
+                        });
+                        library.settings.storage_is_custom =
+                            library.profile.projects_dir_is_custom();
+                        library.settings.storage_stats = Some(outcome.stats);
+                        library.apply_projects_dir_move(&new_dir, window, cx);
+                        if let Some(tab) = &library.tab {
+                            tab.defer(window, cx, move |tabs, window, cx| {
+                                tabs.finish_projects_dir_move(&new_dir, window, cx)
+                            });
+                        }
+                    }
+                    Err(MoveError::Cancelled) => {
+                        library.finish_projects_dir_move_cancelled(window, cx);
+                    }
+                    Err(MoveError::Io(error)) => {
+                        library.settings.storage_error =
+                            Some(format!("Couldn’t move the projects directory. {error}"));
+                        library.abort_projects_dir_move_on_tabs(window, cx);
+                    }
+                }
+                library.resume_navigation(window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_projects_dir_move_failed(
+        &mut self,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.storage_move_task = None;
+        self.settings.storage_move_cancel = None;
+        self.settings.storage_progress = None;
+        self.settings.storage_error = Some(error);
+        self.abort_projects_dir_move_on_tabs(window, cx);
+        self.resume_navigation(window, cx);
+        cx.notify();
+    }
+
+    fn finish_projects_dir_move_cancelled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_projects_dir_move_failed(
+            "Move cancelled. Your projects directory is unchanged.".into(),
+            window,
+            cx,
+        );
+    }
+
+    fn abort_projects_dir_move_on_tabs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, |tabs, _, cx| tabs.abort_projects_dir_move(cx));
+        }
+    }
+
+    fn dismiss_storage_error(&mut self, cx: &mut Context<Self>) {
+        self.settings.storage_error = None;
+        cx.notify();
+    }
+
+    fn dismiss_storage_completed(&mut self, cx: &mut Context<Self>) {
+        self.settings.storage_completed = None;
+        cx.notify();
     }
 
     fn show_settings_dialog(
@@ -1461,14 +2219,23 @@ impl Library {
                     return;
                 }
                 let _ = escape_owner.update(app, |library, cx| {
-                    if !library.settings.dialog_is_open
-                        || library.settings.active_tab != SettingsTab::Keybinds
-                        || event.keystroke.key != "escape"
-                    {
+                    if !library.settings.dialog_is_open || event.keystroke.key != "escape" {
                         return;
                     }
                     let modifiers = &event.keystroke.modifiers;
                     if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
+                        return;
+                    }
+                    // While a projects-directory move is transferring,
+                    // swallow Escape in place: closing (and the
+                    // close-then-reopen safety net in settings_closed)
+                    // would flash the dialog and reset its scroll.
+                    if library.settings.storage_move_task.is_some() {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if library.settings.active_tab != SettingsTab::Keybinds {
                         return;
                     }
                     let query = library.settings.keybinds_query.clone();
@@ -1538,7 +2305,16 @@ impl Library {
     }
 
     pub(super) fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.storage_move_task.is_some() {
+            // A transfer owns the dialog until it finishes or is
+            // cancelled from the progress panel; keep Settings open.
+            self.settings.dialog_is_open = true;
+            self.show_settings_dialog(window, cx, |_| {});
+            return;
+        }
         self.settings.dialog_is_open = false;
+        self.discard_storage_confirmation();
+        self.settings.storage_validate_task = None;
         self.settings.theme_hovered = None;
         self.settings.theme_thumb_slide = None;
         self.settings.active_tab = SettingsTab::General;
@@ -1837,16 +2613,29 @@ impl Library {
     }
 }
 
-#[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
-#[derive(Clone, Copy)]
+#[cfg(all(
+    feature = "ui-tests",
+    any(test, target_os = "macos", target_os = "windows")
+))]
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // Variants serve different capture platforms.
 pub(super) enum SettingsFixture {
     Connected,
     Unavailable,
     Downloading(u8),
     Ready,
+    StorageDefault,
+    StorageCustom,
+    StorageConfirmation,
+    StorageProgress,
+    StorageCompleted,
+    StorageError,
 }
 
-#[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+#[cfg(all(
+    feature = "ui-tests",
+    any(test, target_os = "macos", target_os = "windows")
+))]
 impl Library {
     pub(super) fn open_settings_fixture(
         &mut self,
@@ -1868,6 +2657,65 @@ impl Library {
             dialog.titles = Some(titles.clone());
             dialog.check_available =
                 matches!(fixture, SettingsFixture::Connected | SettingsFixture::Ready);
+            let fixture_stats = ProjectsDirStats {
+                project_count: 3,
+                file_count: 42,
+                total_bytes: 12_400_000,
+            };
+            let moved_dir = dialog
+                .storage_projects_dir
+                .with_file_name("papers-moved");
+            match fixture {
+                SettingsFixture::StorageDefault => {
+                    dialog.storage_is_custom = false;
+                    dialog.storage_stats = Some(fixture_stats);
+                }
+                SettingsFixture::StorageCustom => {
+                    dialog.storage_projects_dir = moved_dir;
+                    dialog.storage_is_custom = true;
+                    dialog.storage_stats = Some(fixture_stats);
+                }
+                SettingsFixture::StorageConfirmation => {
+                    dialog.storage_stats = Some(fixture_stats);
+                    dialog.storage_confirmation = Some(StorageConfirmation {
+                        destination: moved_dir,
+                        stats: fixture_stats,
+                    });
+                }
+                SettingsFixture::StorageProgress => {
+                    dialog.storage_stats = Some(fixture_stats);
+                    dialog.storage_move_active = true;
+                    dialog.storage_progress = Some(StorageProgress {
+                        phase: MovePhase::Moving,
+                        percent: 46,
+                        display_file: Some(
+                            "Conference paper - autumn notes/sections/figures.tex".into(),
+                        ),
+                        files_done: 19,
+                        files_total: 42,
+                        bytes_done: 5_700_000,
+                        bytes_total: 12_400_000,
+                    });
+                }
+                SettingsFixture::StorageCompleted => {
+                    dialog.storage_projects_dir = moved_dir.clone();
+                    dialog.storage_is_custom = true;
+                    dialog.storage_stats = Some(fixture_stats);
+                    dialog.storage_completed = Some(StorageCompleted {
+                        destination: moved_dir,
+                        stats: fixture_stats,
+                        cleanup_warning: None,
+                    });
+                }
+                SettingsFixture::StorageError => {
+                    dialog.storage_stats = Some(fixture_stats);
+                    dialog.storage_error = Some(
+                        "The destination already contains a project folder and moving would overwrite it."
+                            .into(),
+                    );
+                }
+                _ => {}
+            }
             dialog.status = match fixture {
                 SettingsFixture::Connected => "Up to date · Checked automatically every 10 min",
                 SettingsFixture::Unavailable => DISABLED,
@@ -1880,6 +2728,14 @@ impl Library {
                     dialog.restart_available = true;
                     "An update is ready to install."
                 }
+                SettingsFixture::StorageDefault
+                | SettingsFixture::StorageCustom
+                | SettingsFixture::StorageConfirmation
+                | SettingsFixture::StorageProgress
+                | SettingsFixture::StorageCompleted
+                | SettingsFixture::StorageError => {
+                    "Up to date · Checked automatically every 10 min"
+                }
             }
             .into();
         });
@@ -1888,8 +2744,14 @@ impl Library {
     /// Focus the update-check button so the dialog scrolls it into view
     /// for offscreen captures at sizes where Updates starts below the
     /// fold (now that Appearance sits above it).
+    #[allow(dead_code)] // Used by the macOS capture harness.
     pub(super) fn focus_settings_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.settings.check_focus, cx);
+    }
+
+    /// Focus the storage move button so captures scroll STORAGE into view.
+    pub(super) fn focus_settings_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.settings.storage_move_focus, cx);
     }
 }
 

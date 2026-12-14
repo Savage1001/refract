@@ -83,6 +83,8 @@ mod project_tabs;
 mod project_thumbnails;
 mod project_view_transition;
 mod prompt_view;
+#[cfg(all(feature = "ui-tests", not(test), any(windows, target_os = "macos")))]
+mod settings_capture;
 mod settings_view;
 mod sidebar_disclosure;
 mod source_theme;
@@ -472,11 +474,13 @@ impl Library {
     }
 
     fn load_initial_projects(
+        profile: &Profile,
         projects_dir: &std::path::Path,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let path = projects_dir.to_path_buf();
+        let profile = profile.clone();
         let load = cx.background_executor().spawn(async move {
             if let Err(error) = refract_native::migrate_legacy_projects(&path) {
                 eprintln!(
@@ -484,7 +488,9 @@ impl Library {
                     error.kind()
                 );
             }
-            if let Err(error) = refract_native::legacy_profile::migrate_legacy_profile(&path) {
+            if let Err(error) =
+                refract_native::legacy_profile::migrate_legacy_profile(&profile, &path)
+            {
                 eprintln!(
                     "Couldn’t import saved Refract preferences ({:?}).",
                     error.kind()
@@ -544,7 +550,36 @@ impl Library {
         .detach();
     }
 
+    /// Default-layout constructor for tests and fixtures whose projects
+    /// directory lives directly inside the profile. Production code uses
+    /// [`Library::new_view_with_profile`] with the discovered profile so
+    /// a custom projects directory never relocates configuration.
+    #[cfg(all(test, feature = "ui-tests"))]
     fn new_view(
+        projects_dir: PathBuf,
+        persistence: AsyncPersistence,
+        editor_views: Rc<RefCell<EditorViews>>,
+        tab: Option<TabBinding>,
+        account_profile: Option<account_settings_view::AccountProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let profile = Profile::from_projects_dir(&projects_dir);
+        Self::new_view_with_profile(
+            profile,
+            projects_dir,
+            persistence,
+            editor_views,
+            tab,
+            account_profile,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_view_with_profile(
+        profile: Profile,
         projects_dir: PathBuf,
         persistence: AsyncPersistence,
         editor_views: Rc<RefCell<EditorViews>>,
@@ -555,7 +590,7 @@ impl Library {
     ) -> Self {
         let library_view = tab.as_ref().is_none_or(TabBinding::is_home);
         if library_view {
-            Self::load_initial_projects(&projects_dir, window, cx);
+            Self::load_initial_projects(&profile, &projects_dir, window, cx);
         }
         let focus_handle = cx.focus_handle();
         if library_view {
@@ -622,14 +657,19 @@ impl Library {
         })
         .detach();
         let outline_owner = cx.weak_entity();
-        let outline_dir = projects_dir.clone();
+        let outline_profile = profile.clone();
         // One writer shared with the outline pane, so the exit drain in
         // `navigate` also awaits pending outline-height writes (their
         // per-job callbacks keep reporting to the right entity) and sees
         // their failures in the writer's shared critical-error queue.
         let outline_persistence = persistence.clone();
         let outline = cx.new(move |cx| {
-            OutlinePane::new(&outline_dir, outline_owner.clone(), outline_persistence, cx)
+            OutlinePane::new(
+                &outline_profile,
+                outline_owner.clone(),
+                outline_persistence,
+                cx,
+            )
         });
         let project_query = cx.new(|cx| {
             InputState::new(window, cx)
@@ -641,10 +681,15 @@ impl Library {
                 cx.notify();
             }
         });
-        let catalog = ProjectCatalogView::new(&projects_dir, window, cx);
+        let catalog = ProjectCatalogView::new(&profile, &projects_dir, window, cx);
         let last_persisted_project_folders = catalog.folders.clone();
-        let settings = SettingsView::new(&projects_dir, account_profile, window, cx);
-        let profile = Profile::from_projects_dir(&projects_dir);
+        let settings = SettingsView::new(
+            profile.clone(),
+            projects_dir.clone(),
+            account_profile,
+            window,
+            cx,
+        );
         let workspace_layout = WorkspaceLayout::default();
         let warm_pool = std::sync::Arc::new(WarmAssistantPool::default());
         // GPUI quit paths may exit without dropping entities, which would
@@ -2334,13 +2379,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--capture-macos")) {
         return macos_capture::run();
     }
-    let projects_dir = bootstrap::projects_dir().ok_or_else(|| {
+    #[cfg(all(feature = "ui-tests", not(test), any(windows, target_os = "macos")))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--capture-settings-storage"))
+    {
+        return settings_capture::run();
+    }
+    #[cfg(all(feature = "ui-tests", not(test), any(windows, target_os = "macos")))]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--show-settings-storage"))
+    {
+        return settings_capture::show();
+    }
+    let (profile, projects_dir) = bootstrap::profile_and_projects_dir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "Couldn’t locate the Refract profile. Set REFRACT_DATA_DIR to its folder.",
         )
     })?;
-    let profile = Profile::from_projects_dir(&projects_dir);
     let Some(instance) = instance::Instance::claim(profile.dir())? else {
         return Ok(());
     };
@@ -2352,7 +2408,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         desktop_motion::watch(cx);
         quit_when_last_window_closes(cx, instance);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let profile = Profile::from_projects_dir(&projects_dir);
+        let profile = profile.clone();
         // Apply the saved appearance before the first window renders:
         // explicit Light/Dark switch now; Follow system resolves against
         // the window when the home tab is created.
@@ -2376,7 +2432,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_window_title("Refract");
                 #[cfg(windows)]
                 window_chrome::watch_motion_preference(window, cx);
-                let tabs = cx.new(|cx| ProjectTabs::new(projects_dir, window, cx));
+                let tabs =
+                    cx.new(|cx| ProjectTabs::with_profile(profile, projects_dir, window, cx));
                 tabs.update(cx, |tabs, cx| tabs.start_update_checks(window, cx));
                 ProjectTabs::guard_window_close(&tabs, window, cx);
                 cx.new(|cx| Root::new(tabs, window, cx))

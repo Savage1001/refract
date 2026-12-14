@@ -36,8 +36,8 @@ type FileStamp = (u64, SystemTime);
 ///
 /// The original database remains unopened by LevelDB. The snapshot and
 /// recovery logs exist only in a bounded in-memory LevelDB environment.
-pub fn migrate_legacy_profile(projects_dir: &Path) -> io::Result<()> {
-    let profile_dir = Profile::from_projects_dir(projects_dir);
+pub fn migrate_legacy_profile(profile: &Profile, projects_dir: &Path) -> io::Result<()> {
+    let profile_dir = profile.clone();
     let profile = if profile_dir.dir().as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -556,7 +556,7 @@ mod tests {
         let project = create_project(&projects, "Fixture").unwrap();
         let source = write_fixture(profile.path(), &project);
         let before = database_files(&source).unwrap();
-        migrate_legacy_profile(&projects).unwrap();
+        migrate_legacy_profile(&Profile::new(profile.path()), &projects).unwrap();
         assert_preferences(profile.path(), &projects, &project);
         let after = database_files(&source).unwrap();
         assert_eq!(before, after);
@@ -585,7 +585,7 @@ mod tests {
         };
         save_conversation_draft(&projects, &project, &id, &draft).unwrap();
 
-        migrate_legacy_profile(&projects).unwrap();
+        migrate_legacy_profile(&Profile::new(profile.path()), &projects).unwrap();
         assert_eq!(
             LibraryPreferences::read(&library),
             LibraryPreferences::default()
@@ -598,7 +598,7 @@ mod tests {
         );
 
         fs::write(source.join("CURRENT"), b"invalid manifest\n").unwrap();
-        migrate_legacy_profile(&projects).unwrap();
+        migrate_legacy_profile(&Profile::new(profile.path()), &projects).unwrap();
         assert_eq!(
             fs::read(source.join("CURRENT")).unwrap(),
             b"invalid manifest\n"

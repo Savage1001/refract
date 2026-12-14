@@ -316,6 +316,13 @@ impl ConversationPane {
         }
     }
 
+    /// Whether an assistant turn is currently running in this pane.
+    /// The projects-directory move waits for running turns (their
+    /// tool writes target the project tree) before transferring.
+    pub(super) fn has_active_turn(&self) -> bool {
+        self.running.is_some()
+    }
+
     pub(super) fn owner_project_sequence(&self, cx: &App) -> u64 {
         self.owner
             .as_ref()

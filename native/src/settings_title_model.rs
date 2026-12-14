@@ -183,7 +183,10 @@ fn pending_title_model_matches_gemini_catalog_label() {
 }
 
 impl Fields {
-    #[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+    #[cfg(all(
+        feature = "ui-tests",
+        any(test, target_os = "macos", target_os = "windows")
+    ))]
     pub(super) fn fixture(configured: bool, cx: &Context<Library>) -> Self {
         Self {
             anchor: Rc::default(),

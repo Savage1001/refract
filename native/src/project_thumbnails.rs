@@ -335,8 +335,7 @@ impl Library {
         );
         let queue_projects = scan_queue(&projects, &visible, &rendered);
         let root = self.projects_dir.clone();
-        let legacy_path = refract_native::profile_path::Profile::from_projects_dir(&root)
-            .project_thumbnails_file();
+        let legacy_path = self.profile.project_thumbnails_file();
         let cache_dir = cache_dir_for(&legacy_path);
         let existing = self
             .thumbnails
