@@ -12,7 +12,7 @@
 //! destination, leaving pre-existing destination files and the whole
 //! source directory untouched.
 
-use crate::profile_path::{Profile, normalized_absolute, paths_equal};
+use crate::profile_path::{Profile, normalized_absolute, path_starts_with, paths_equal};
 use crate::project_management::is_link;
 use std::{
     fmt,
@@ -174,7 +174,7 @@ pub fn scan_projects_dir(source: &Path) -> io::Result<ScannedProjects> {
         Err(error) => return Err(error),
     }
     let mut scanned = ScannedProjects::default();
-    scan_directory(source, Path::new(""), &mut scanned)?;
+    scan_directory(source, Path::new(""), 0, &mut scanned)?;
     scanned.stats.file_count = scanned.entries.iter().filter(|entry| !entry.is_dir).count();
     scanned.stats.total_bytes = scanned
         .entries
@@ -205,12 +205,24 @@ pub fn scan_projects_dir(source: &Path) -> io::Result<ScannedProjects> {
     Ok(scanned)
 }
 
-fn scan_directory(root: &Path, relative: &Path, scanned: &mut ScannedProjects) -> io::Result<()> {
+fn scan_directory(
+    root: &Path,
+    relative: &Path,
+    depth: usize,
+    scanned: &mut ScannedProjects,
+) -> io::Result<()> {
     let mut entries: Vec<_> = fs::read_dir(root.join(relative))?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name();
         let child_relative = relative.join(&name);
+        // Finder/Explorer sidecars are OS-generated, carry no user
+        // content, and the destination may hold its own copy: skipping
+        // them avoids an AlreadyExists collision when both folders
+        // contain a `.DS_Store` or `Thumbs.db`.
+        if is_os_metadata_file(&entry.path()) {
+            continue;
+        }
         let metadata = entry.path().symlink_metadata()?;
         if metadata.file_type().is_symlink() || is_link(&metadata) {
             return Err(io::Error::new(
@@ -221,13 +233,23 @@ fn scan_directory(root: &Path, relative: &Path, scanned: &mut ScannedProjects) -
                 ),
             ));
         }
+        let child_depth = depth + 1;
+        if child_depth > crate::MAX_PROJECT_FILE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Project folder is nested too deeply: {}",
+                    child_relative.display()
+                ),
+            ));
+        }
         if metadata.is_dir() {
             scanned.entries.push(ManifestEntry {
                 relative: child_relative.clone(),
                 is_dir: true,
                 size: 0,
             });
-            scan_directory(root, &child_relative, scanned)?;
+            scan_directory(root, &child_relative, child_depth, scanned)?;
         } else if metadata.is_file() {
             scanned.entries.push(ManifestEntry {
                 relative: child_relative,
@@ -288,12 +310,12 @@ fn prepare_destination(
             "The new projects directory is the same as the current directory.",
         ));
     }
-    if destination.starts_with(&source) {
+    if path_starts_with(&destination, &source) {
         return Err(invalid_input(
             "The new projects directory is inside the current projects directory.",
         ));
     }
-    if source.starts_with(&destination) {
+    if path_starts_with(&source, &destination) {
         return Err(invalid_input(
             "The new projects directory contains the current projects directory.",
         ));
@@ -681,9 +703,50 @@ fn clear_readonly(permissions: &mut fs::Permissions) {
     let _ = permissions;
 }
 
+/// Make a directory usable for removing its entries: clear the
+/// read-only attribute on Windows, or add owner read/write/execute on
+/// Unix. Best effort: a failure is reported by the retried removal.
+fn make_directory_writable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+    let mut permissions = metadata.permissions();
+    // This is the Windows read-only attribute, not Unix mode bits;
+    // the Unix branch below only adds owner access.
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o700);
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = &mut permissions;
+    let _ = fs::set_permissions(path, permissions);
+}
+
 /// Remove a file, clearing read-only permissions and retrying once
-/// (Windows refuses to delete read-only files).
+/// (Windows refuses to delete read-only files), then making the
+/// containing directory writable and retrying once more (a read-only
+/// directory blocks removal of its entries on Unix).
 fn remove_file_any(path: &Path) -> io::Result<()> {
+    match remove_file_once(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if let Some(parent) = path.parent() {
+                make_directory_writable(parent);
+            }
+            remove_file_once(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_file_once(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -701,6 +764,40 @@ fn remove_file_any(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Remove a directory, clearing read-only permissions on it and its
+/// parent and retrying once when the first attempt is refused.
+fn remove_dir_any(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_directory_writable(path);
+            if let Some(parent) = path.parent() {
+                make_directory_writable(parent);
+            }
+            match fs::remove_dir(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove OS sidecar files directly inside `dir` so a migrated source
+/// folder can still be removed.
+fn remove_os_metadata_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if is_os_metadata_file(&entry.path()) {
+            let _ = remove_file_any(&entry.path());
+        }
+    }
+}
+
 /// Remove only what this move created in the destination, deepest and
 /// newest first. Pre-existing destination entries are never touched:
 /// validation refused conflicts and creation tracked every new path.
@@ -709,7 +806,7 @@ fn rollback(created_files: &[PathBuf], created_dirs: &[PathBuf]) {
         let _ = remove_file_any(path);
     }
     for path in created_dirs.iter().rev() {
-        let _ = fs::remove_dir(path);
+        let _ = remove_dir_any(path);
     }
 }
 
@@ -772,9 +869,23 @@ fn cleanup_source(manifest: &ProjectsDirManifest, verified_hashes: &[String]) ->
     }
     for entry in manifest.entries.iter().rev().filter(|entry| entry.is_dir) {
         let target = manifest.source.join(&entry.relative);
-        match fs::remove_dir(&target) {
+        match remove_dir_any(&target) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                // OS sidecars were never migrated, so they are the only
+                // files a fully transferred folder may still hold.
+                remove_os_metadata_files(&target);
+                match remove_dir_any(&target) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => set_cleanup_warning(
+                        &mut warning,
+                        manifest,
+                        "some folders still contain files that were added or changed during the move",
+                    ),
+                }
+            }
             Err(_) => set_cleanup_warning(
                 &mut warning,
                 manifest,
@@ -783,7 +894,10 @@ fn cleanup_source(manifest: &ProjectsDirManifest, verified_hashes: &[String]) ->
         }
     }
     if let Ok(mut entries) = fs::read_dir(&manifest.source)
-        && entries.next().is_some()
+        && entries.any(|entry| match entry {
+            Ok(entry) => !is_os_metadata_file(&entry.path()),
+            Err(_) => true,
+        })
     {
         set_cleanup_warning(
             &mut warning,
@@ -862,6 +976,21 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, contents).unwrap();
         }
+    }
+
+    /// Make `path` read-only the way its platform enforces it: the
+    /// read-only attribute on Windows, an owner-only read/execute mode
+    /// on Unix.
+    fn set_readonly(path: &Path, readonly: bool) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        #[cfg(windows)]
+        permissions.set_readonly(readonly);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(if readonly { 0o500 } else { 0o700 });
+        }
+        fs::set_permissions(path, permissions).unwrap();
     }
 
     #[test]
@@ -1237,5 +1366,154 @@ mod tests {
         .unwrap();
         let error = scan_projects_dir(&source).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn validation_treats_case_variant_ancestors_like_the_platform_filesystem() {
+        let root = tempfile::tempdir().unwrap();
+        // Neither path exists yet, so normalization keeps the typed
+        // casing and the platform's case rule decides the answer.
+        let nested = validate_destination(
+            &root.path().join("later-projects"),
+            &root.path().join("LATER-PROJECTS").join("inner"),
+        );
+        let ancestor = validate_destination(
+            &root.path().join("OUTER").join("projects"),
+            &root.path().join("outer"),
+        );
+        if cfg!(windows) {
+            let error = nested.unwrap_err();
+            assert!(error.to_string().contains("inside"), "{error}");
+            let error = ancestor.unwrap_err();
+            assert!(error.to_string().contains("contains"), "{error}");
+        } else {
+            assert!(nested.is_ok(), "{:?}", nested.err());
+            assert!(ancestor.is_ok(), "{:?}", ancestor.err());
+        }
+    }
+
+    #[test]
+    fn moves_when_source_and_destination_both_contain_os_metadata() {
+        let source_root = tempfile::tempdir().unwrap();
+        let profile_root = tempfile::tempdir().unwrap();
+        let destination_root = tempfile::tempdir().unwrap();
+        let source = source_root.path().join("projects");
+        let id = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        write_project(&source, id, &[("main.tex", b"x")]);
+        fs::write(source.join(".DS_Store"), "source root").unwrap();
+        fs::write(source.join(id).join("Thumbs.db"), "source project").unwrap();
+        let destination = destination_root.path().join("target");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join(".DS_Store"), "destination root").unwrap();
+        fs::write(destination.join("Thumbs.db"), "destination folder").unwrap();
+
+        let profile = Profile::new(profile_root.path());
+        let outcome = move_projects_dir(
+            &source,
+            &destination,
+            &profile,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome.cleanup_warning, None);
+        // The destination's own sidecars are never touched or overwritten.
+        assert_eq!(
+            fs::read_to_string(destination.join(".DS_Store")).unwrap(),
+            "destination root"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("Thumbs.db")).unwrap(),
+            "destination folder"
+        );
+        // Sidecars are not migrated; the project's real files are.
+        assert!(!destination.join(id).join("Thumbs.db").exists());
+        assert_eq!(
+            fs::read_to_string(destination.join(id).join("main.tex")).unwrap(),
+            "x"
+        );
+        // The migrated source folder is cleaned despite its sidecar; the
+        // source root's sidecar is left safely without a warning.
+        assert!(!source.join(id).exists());
+        assert!(source.join(".DS_Store").exists());
+    }
+
+    #[test]
+    fn scan_rejects_trees_deeper_than_the_project_depth_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("projects");
+        fs::create_dir_all(&source).unwrap();
+        // Canonicalize the base so long Windows paths keep working.
+        let source = source.canonicalize().unwrap();
+        let mut deep = source.clone();
+        for _ in 0..=crate::MAX_PROJECT_FILE_DEPTH {
+            deep.push("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let error = scan_projects_dir(&source).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("deeply"), "{error}");
+    }
+
+    #[test]
+    fn cleanup_removes_a_read_only_source_directory() {
+        let source_root = tempfile::tempdir().unwrap();
+        let profile_root = tempfile::tempdir().unwrap();
+        let destination_root = tempfile::tempdir().unwrap();
+        let source = source_root.path().join("projects");
+        let id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        write_project(&source, id, &[("main.tex", b"content")]);
+        let project_dir = source.join(id);
+        set_readonly(&project_dir, true);
+        let destination = destination_root.path().join("target");
+        let profile = Profile::new(profile_root.path());
+        let outcome = move_projects_dir(
+            &source,
+            &destination,
+            &profile,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.cleanup_warning, None);
+        assert!(!project_dir.exists());
+        assert_eq!(
+            fs::read_to_string(destination.join(id).join("main.tex")).unwrap(),
+            "content"
+        );
+    }
+
+    #[test]
+    fn rollback_removes_files_inside_a_read_only_destination_directory() {
+        let source_root = tempfile::tempdir().unwrap();
+        let profile_root = tempfile::tempdir().unwrap();
+        let destination_root = tempfile::tempdir().unwrap();
+        let source = source_root.path().join("projects");
+        let id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        write_project(
+            &source,
+            id,
+            &[("a.tex", b"aaaa"), ("b.tex", b"bbbb"), ("c.tex", b"cccc")],
+        );
+        let destination = destination_root.path().join("target");
+        let profile = Profile::new(profile_root.path());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelling = cancel.clone();
+        let target_dir = destination.join(id);
+        let mut locked = false;
+        let error = move_projects_dir(&source, &destination, &profile, &cancel, &mut |progress| {
+            if progress.phase == MovePhase::Moving && progress.files_done > 0 && !locked {
+                locked = true;
+                set_readonly(&target_dir, true);
+                cancelling.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(error, MoveError::Cancelled), "{error}");
+        assert!(
+            !destination.exists(),
+            "rollback removes everything the move created"
+        );
     }
 }

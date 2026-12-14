@@ -298,6 +298,30 @@ pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Whether `path` is `base` itself or a descendant of it, comparing
+/// normalized components with the same platform casing rules as
+/// [`paths_equal`] (case-insensitively on Windows, exactly elsewhere).
+pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
+    let path = normalized_absolute(path);
+    let base = normalized_absolute(base);
+    let mut path_components = path.components();
+    base.components().all(|base_component| {
+        path_components
+            .next()
+            .is_some_and(|path_component| components_equal(path_component, base_component))
+    })
+}
+
+fn components_equal(left: Component<'_>, right: Component<'_>) -> bool {
+    if cfg!(windows) {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
 /// Resolve the configuration directory used by current and earlier releases.
 /// Prefer the profile with projects and use the lowercase spelling for ties.
 pub fn unix_profile_dir(config_dir: &Path) -> PathBuf {
@@ -583,6 +607,26 @@ mod tests {
         assert!(paths_equal(&root.path().join("a/b/.."), &dir));
         assert!(paths_equal(&root.path().join("missing/../a"), &dir));
         assert!(!paths_equal(&dir, &root.path().join("other")));
+    }
+
+    #[test]
+    fn path_starts_with_compares_components_with_platform_casing() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("Projects");
+        let child = base.join("inner");
+        fs::create_dir_all(&child).unwrap();
+        assert!(path_starts_with(&child, &base));
+        assert!(path_starts_with(&base, &base));
+        assert!(!path_starts_with(&base, &child));
+        assert!(!path_starts_with(&root.path().join("other"), &base));
+        // A missing path keeps its typed casing, so this shows the
+        // platform rule: Windows ignores case, everything else does not.
+        let missing_base = root.path().join("missing");
+        let missing_child = root.path().join("MISSING").join("child");
+        assert_eq!(
+            path_starts_with(&missing_child, &missing_base),
+            cfg!(windows)
+        );
     }
 
     #[test]
