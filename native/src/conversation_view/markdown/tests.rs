@@ -97,6 +97,50 @@ fn renders_nested_formulas_and_preserves_indented_code_and_references() {
 }
 
 #[test]
+fn deeply_nested_containers_fall_back_to_markdown_at_the_depth_cap() {
+    // Container parsing recurses once per nesting level; the depth cap
+    // stops it so hostile nesting cannot overflow the stack. Past the cap
+    // the rest of the block is plain Markdown, which keeps the formula
+    // text visible instead of rendering it.
+    for marker in ["> ", "+ "] {
+        for levels in [64, 512] {
+            let source = format!("{}$x$", marker.repeat(levels));
+            let parts = reply_parts(&source, 0x27272a);
+            let [ReplyPart::Markdown(markup)] = parts.as_slice() else {
+                panic!("expected one Markdown fallback part for {levels} levels of {marker:?}");
+            };
+            assert!(
+                markup.contains("$x$"),
+                "{levels} levels of {marker:?} must keep the source text"
+            );
+        }
+    }
+}
+
+#[test]
+fn parses_containers_below_the_depth_cap() {
+    // The cap must not change ordinary nesting: three quote levels still
+    // parse into three containers with the formula rendered innermost.
+    let parts = reply_parts("> > > $x$", 0x27272a);
+    let [ReplyPart::Container(container)] = parts.as_slice() else {
+        panic!("expected a quote container");
+    };
+    let mut container = Arc::clone(container);
+    for level in 1..=3 {
+        let math_containers::Container::Quote(parts) = container.as_ref() else {
+            panic!("expected quote container at level {level}");
+        };
+        match (level, parts.as_slice()) {
+            (1..=2, [ReplyPart::Container(next)]) => container = Arc::clone(next),
+            (3, [ReplyPart::Inline(line)]) => {
+                assert_eq!(line.formulas().collect::<Vec<_>>(), ["x"]);
+            }
+            _ => panic!("unexpected parts at level {level}"),
+        }
+    }
+}
+
+#[test]
 fn preserves_safe_markdown_including_links_and_literal_code() {
     let source = "# Reply\n\n1. **Bold** and *italic*\n2. [Guide][guide]\n\n\
                       | Column | Value |\n| ------ | ----- |\n| Code | `<img>` |\n\n\
@@ -747,7 +791,7 @@ fn formula_count_and_area_limits_apply_to_cached_and_fresh_renders() {
     // Too little remaining area: the formula stays literal Markdown.
     let mut math = ReplyMath::new(0x27272a);
     math.remaining_area = 1.0;
-    let parts = reply_parts_with_math("$$x_area_limit^2$$", &mut math);
+    let parts = reply_parts_with_math("$$x_area_limit^2$$", 0, &mut math);
     assert!(
         parts
             .iter()
@@ -764,7 +808,7 @@ fn formula_count_and_area_limits_apply_to_cached_and_fresh_renders() {
     // No formulas at all once the count budget is spent.
     let mut math = ReplyMath::new(0x27272a);
     math.remaining_formulas = 0;
-    let parts = reply_parts_with_math("$$x_area_limit^2$$", &mut math);
+    let parts = reply_parts_with_math("$$x_area_limit^2$$", 0, &mut math);
     assert!(matches!(parts.as_slice(), [ReplyPart::Markdown(_)]));
 }
 
