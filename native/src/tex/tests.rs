@@ -657,17 +657,32 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
                         "the bibliography build ran despite a current cache"
                     );
                     let tool = tool_name(&command);
+                    let mut log = "rendered";
                     if tool == "pdflatex" {
                         let mut recorder = String::from("INPUT main.tex\n");
                         if aux.exists() {
                             recorder.push_str("INPUT .refract-build/main.aux\n");
                         }
                         let text = fs::read_to_string(&source)?;
+                        let contents = fixture.output.join("main.toc");
+                        let late_citation = text == "late citation"
+                            && (contents.exists() || !bbl.exists());
+                        if matches!(text.as_str(), "new heading" | "late citation") {
+                            recorder.push_str("OUTPUT .refract-build/main.toc\n");
+                            fs::write(contents, "New section")?;
+                        }
+                        if text == "rerun" && runs.is_empty() {
+                            log = if bibliography == "biber" {
+                                "Package biblatex Warning: Please (re)run Biber on the file"
+                            } else {
+                                "Please re-run BibTeX"
+                            };
+                        }
                         if bbl.exists() && text != "not read" {
                             recorder.push_str("INPUT .refract-build/main.bbl\n");
                         }
                         recorder.push_str("OUTPUT .refract-build/main.aux\n");
-                        let key = if text == "new citation" { "second" } else { "first" };
+                        let key = if text == "new citation" || late_citation { "second" } else { "first" };
                         if bibliography == "bibtex" {
                             fs::write(&aux, format!(
                                 "\\relax\n\\citation{{{key}}}\n\\bibdata{{references}}\n\\bibstyle{{local}}\n"
@@ -695,7 +710,7 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
                         fs::write(&bbl, "bibliography")?;
                     }
                     runs.push(tool);
-                    Ok(success("rendered"))
+                    Ok(success(log))
                 })
                 .unwrap()
         };
@@ -720,6 +735,17 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         assert!(!compile(true, &mut runs).cached);
         assert_eq!(runs, ["pdflatex"]);
         runs.clear();
+        fs::write(&source, "new heading").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", "pdflatex"]);
+        runs.clear();
+        fs::write(&source, "rerun").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(
+            runs,
+            ["pdflatex", "pdflatex", bibliography, "pdflatex", "pdflatex"]
+        );
+        runs.clear();
         fs::write(&source, "new citation").unwrap();
         assert!(!compile(true, &mut runs).cached);
         assert_eq!(
@@ -741,6 +767,22 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         runs.clear();
         fs::write(&source, "restore").unwrap();
         compile(true, &mut runs);
+        runs.clear();
+        fs::write(&source, "late citation").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        // A citation only visible after the new TOC is read must still
+        // invalidate the retained bibliography on the second pass.
+        assert_eq!(
+            runs,
+            [
+                "pdflatex",
+                "pdflatex",
+                "pdflatex",
+                bibliography,
+                "pdflatex",
+                "pdflatex"
+            ]
+        );
         runs.clear();
         fs::write(fixture.dir.join("references.bib"), "bib v2 changed").unwrap();
         let third = compile(true, &mut runs);
@@ -1498,10 +1540,18 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
         assert!(passes >= 3);
         assert!(edited.same_content(&clean), "{backend}");
 
-        fs::write(&bib, book.replace("First", "Updated")).unwrap();
-        let (passes, changed) = compile("Revised.");
+        let heading = r"\subsection{Summary}\label{summary}Revised.";
+        let (passes, renamed) = compile(heading);
+        assert_eq!(passes, 2, "{backend}");
+        build_cache::take(&fixture.dir);
+        let (passes, rebuilt) = compile(heading);
         assert!(passes >= 3);
-        assert!(!changed.same_content(&clean));
+        assert!(renamed.same_content(&rebuilt), "{backend}");
+
+        fs::write(&bib, book.replace("First", "Updated")).unwrap();
+        let (passes, changed) = compile(heading);
+        assert!(passes >= 3);
+        assert!(!changed.same_content(&rebuilt));
         assert!(
             fs::read_to_string(fixture.output.join("main.bbl"))
                 .unwrap()

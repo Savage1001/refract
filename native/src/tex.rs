@@ -714,19 +714,18 @@ fn execute_build(
     if !build.latex(dir, output, settings.engine, initial)? {
         return Ok((build.result, None));
     }
+    let retained_bibliography = previous.and_then(|start| start.bibliography);
     let warm = previous.and_then(|previous| {
         let pass = recorded_pass(dir, output, settings.engine)?;
         if uses_previous_page_count(&pass.sources).unwrap_or(true) {
             return None;
         }
-        // A stale bibliography can change pagination or even select different
-        // citations. Only retain a pass that proves the old bibliography is
-        // still the one the tool would produce from the new document.
-        if let Some(bib) = previous.bibliography
+        // Changes to labels, pagination or the outline need more LaTeX
+        // passes, but the bibliography may still be exactly the same.
+        if let Some(bib) = retained_bibliography
             && (pass.backend != Some(bib.backend)
                 || !pass.read_aux
-                || needs_rerun(&build.last_step_log)
-                || ReferenceFiles::read(output, pass.lists) != Some(previous.references)
+                || requests_bibliography(&build.last_step_log)
                 || !bib.matches(dir, output, toolchain, settings.engine, cancel))
         {
             return None;
@@ -737,7 +736,7 @@ fn execute_build(
         return Ok((build.result, None));
     }
     let aux = inspect_aux(&output.join("main.aux"))?;
-    let mut bibliography = previous.and_then(|start| start.bibliography);
+    let mut bibliography = retained_bibliography;
     let backend = if output.join("main.bcf").try_exists()? {
         Some(Backend::Biber)
     } else if aux.bibliography {
@@ -763,7 +762,7 @@ fn execute_build(
         );
     }
     // Running a bibliography tool needs two passes after it. A verified
-    // bibliography has already converged in the warm pass.
+    // bibliography follows normal LaTeX convergence for the other files.
     // Beyond that minimum, keep passing while the last pass still asks for
     // a rerun, up to MAX_LATEX_PASSES retained passes in total. A pass
     // whose reference files are unchanged from the pass before it has
@@ -772,9 +771,8 @@ fn execute_build(
     let warm_lists = warm.as_ref().map(|(_, pass)| pass.lists);
     let second_pass = preliminary
         || run_tool.is_some()
-        || (bibliography.is_none()
-            && (!(aux.single_pass_candidate || warm.is_some())
-                || !first_pass_complete(dir, output, settings.engine, &build.last_step_log, warm)));
+        || !(aux.single_pass_candidate || warm.is_some())
+        || !first_pass_complete(dir, output, settings.engine, &build.last_step_log, warm);
     if second_pass {
         if let Some(lists) = warm_lists {
             // Remove list files from the prior build that this pass stopped
@@ -821,16 +819,17 @@ fn execute_build(
         return Ok((build.result, None));
     }
     // A conditional citation or data source can change when TeX switches
-    // back to PDF output. Do not publish a bibliography based on a different
-    // request, or a full pass that stopped reading the generated file.
-    if preliminary
+    // back to PDF output or reads a new contents list. Check the final
+    // request and ensure the generated file was actually read.
+    if (preliminary || (retained_bibliography.is_some() && second_pass))
         && (inspect_aux(&output.join("main.aux"))?.bibliography != aux.bibliography
             || recorded_pass(dir, output, settings.engine)
                 .is_none_or(|pass| pass.backend != backend)
             || backend.is_some()
-                && bibliography.is_none_or(|bib| {
-                    !bib.matches(dir, output, toolchain, settings.engine, cancel)
-                }))
+                && (requests_bibliography(&build.last_step_log)
+                    || bibliography.is_none_or(|bib| {
+                        !bib.matches(dir, output, toolchain, settings.engine, cancel)
+                    })))
     {
         return Ok((build.result, None));
     }
@@ -1572,6 +1571,12 @@ fn recorder_path(dir: &Path, name: &str) -> PathBuf {
         }
     }
     normalized
+}
+
+fn requests_bibliography(log: &str) -> bool {
+    static REQUEST: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:re-?)?run\s+(?:bibtex|biber)\b").unwrap());
+    REQUEST.is_match(log)
 }
 
 fn needs_rerun(log: &str) -> bool {
