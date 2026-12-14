@@ -644,10 +644,23 @@ impl ConversationPane {
                     - TEXTAREA_HORIZONTAL_INSET_PX)
                     .max(0.);
                 // Unwrapped width at the textarea's 13px text size.
-                // Very long pastes skip shaping (the textarea shapes
-                // them on layout anyway) and simply count as over
-                // budget.
-                let text_width = if text.len() > 256 {
+                // Drafts far too long for the budget skip shaping
+                // (the textarea shapes them on layout anyway) and
+                // simply count as over budget. The cutoff scales
+                // with the budget — as a heuristic, at 3px per
+                // character most glyphs cannot fit more on one line
+                // — because split mode has no 600px capsule cap, so
+                // a flat byte limit could condemn a draft that fits
+                // a wide pane. The byte-length pre-check keeps the
+                // character count off huge pastes. Zero-width and
+                // combining characters count toward the limit while
+                // adding no width, so a draft made mostly of them
+                // may stack unnecessarily; it stays stable and
+                // releases as soon as it is shortened.
+                let max_single_line_chars = (single_row_text_budget / 3.).ceil().max(256.) as usize;
+                let over_fast_path = text.len() > max_single_line_chars.saturating_mul(4)
+                    || text.chars().count() > max_single_line_chars;
+                let text_width = if over_fast_path {
                     f32::INFINITY
                 } else {
                     let run = window.text_style().to_run(text.len());
@@ -770,15 +783,32 @@ impl ConversationPane {
         // The canvas probe reports this row's painted width for the
         // next frame's single-row budget. It is absolutely
         // positioned inside the relative container, paints nothing,
-        // and is not hit-testable, so it cannot affect layout.
+        // and is not hit-testable, so it cannot affect layout. A
+        // changed width schedules one deferred re-render so the
+        // budget never stays stale until an unrelated repaint;
+        // neither probed width depends on `two_row`, so that
+        // follow-up frame cannot oscillate.
+        let view = cx.weak_entity();
         let controls = div()
             .flex_none()
             .relative()
             .child({
                 let controls_width = composer.controls_width.clone();
+                let view = view.clone();
                 canvas(
-                    move |bounds, _, _| {
-                        controls_width.set(Some(f32::from(bounds.size.width)));
+                    move |bounds, window, cx| {
+                        let width = f32::from(bounds.size.width);
+                        if width > 0.
+                            && controls_width
+                                .get()
+                                .is_none_or(|old| (old - width).abs() > 0.5)
+                        {
+                            controls_width.set(Some(width));
+                            let view = view.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                     },
                     |_, (), _, _| {},
                 )
@@ -851,13 +881,26 @@ impl ConversationPane {
                         spread_radius: px(0.),
                     }])
                     // Painted-width probe for the soft-wrap budget;
-                    // absolutely positioned, paints nothing, and
-                    // sits behind the capsule content.
+                    // absolutely positioned, paints nothing, sits
+                    // behind the capsule content, and schedules a
+                    // deferred re-render when the width changes.
                     .child({
                         let capsule_width = composer.capsule_width.clone();
+                        let view = view.clone();
                         canvas(
-                            move |bounds, _, _| {
-                                capsule_width.set(Some(f32::from(bounds.size.width)));
+                            move |bounds, window, cx| {
+                                let width = f32::from(bounds.size.width);
+                                if width > 0.
+                                    && capsule_width
+                                        .get()
+                                        .is_none_or(|old| (old - width).abs() > 0.5)
+                                {
+                                    capsule_width.set(Some(width));
+                                    let view = view.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = view.update(cx, |_, cx| cx.notify());
+                                    });
+                                }
                             },
                             |_, (), _, _| {},
                         )
@@ -881,6 +924,40 @@ mod tests {
         create_project,
     };
     use std::io::Cursor;
+
+    /// Open a fresh project at desktop width with its composer
+    /// painted. The caller keeps the returned temp profile alive
+    /// (and, on Windows, the `pdf_worker_test_lock` guard) through
+    /// its last assertion.
+    fn open_composer_fixture(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        refract_native::Project,
+        Entity<Library>,
+        &mut VisualTestContext,
+        Entity<ConversationPane>,
+    ) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let pane = conversation_pane(cx, &library);
+        (profile, projects, project, library, cx, pane)
+    }
 
     fn conversation_pane(
         cx: &mut VisualTestContext,
@@ -972,22 +1049,7 @@ mod tests {
     fn composer_stacks_two_rows_for_multiline_drafts_and_narrow_panes(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
-        cx.update(|app| {
-            initialize_app(app);
-            app.set_reduce_motion(true);
-        });
-        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
-        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.open_project(project.clone(), window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
+        let (_profile, _projects, _project, library, cx, _pane) = open_composer_fixture(cx);
 
         // Single line at desktop width: every control shares the input center.
         let input = cx.debug_bounds("chat-input").unwrap();
@@ -1078,22 +1140,7 @@ mod tests {
     fn composer_stacks_two_rows_when_a_tool_narrows_the_agent_column(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
-        cx.update(|app| {
-            initialize_app(app);
-            app.set_reduce_motion(true);
-        });
-        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
-        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.open_project(project.clone(), window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
+        let (_profile, _projects, _project, library, cx, _pane) = open_composer_fixture(cx);
 
         // Narrow the left column, then open Versions: with no preview
         // displayed, the agent pane is still that narrow column.
@@ -1148,21 +1195,7 @@ mod tests {
     fn pastes_and_removes_a_screenshot_without_losing_draft_text(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
-        cx.update(|app| {
-            initialize_app(app);
-            app.set_reduce_motion(true);
-        });
-        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.open_project(project.clone(), window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
+        let (_profile, projects, project, library, cx, _pane) = open_composer_fixture(cx);
         let input = cx.debug_bounds("chat-input").unwrap();
         assert_eq!(input.size.height, px(36.));
         cx.simulate_click(input.center(), Modifiers::none());
@@ -1268,23 +1301,7 @@ mod tests {
     ) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
-        cx.update(|app| {
-            initialize_app(app);
-            app.set_reduce_motion(true);
-        });
-        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
-        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.open_project(project.clone(), window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        let pane = conversation_pane(cx, &library);
+        let (_profile, _projects, _project, _library, cx, pane) = open_composer_fixture(cx);
 
         // ~215 characters, one paragraph: the exact reported case.
         let draft = "word ".repeat(43);
@@ -1311,23 +1328,7 @@ mod tests {
     fn composer_dead_zone_draft_stays_two_rows_without_oscillating(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
-        cx.update(|app| {
-            initialize_app(app);
-            app.set_reduce_motion(true);
-        });
-        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
-        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.open_project(project.clone(), window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        let pane = conversation_pane(cx, &library);
+        let (_profile, _projects, _project, _library, cx, pane) = open_composer_fixture(cx);
 
         // In this window the capsule paints 550px wide, leaving
         // ~343px for text in single-row mode and ~506px in two-row
@@ -1346,6 +1347,22 @@ mod tests {
             cx.run_until_parked();
             assert_composer_two_row(cx, &format!("dead-zone draft pass {pass}"));
         }
+
+        // Self-verify the dead zone: at two-row width the draft
+        // must fit on a single visual line, which is exactly the
+        // shape that oscillated when the widened height fed the
+        // exit decision.
+        let (content_height, line_height) = cx.update(|_, app| {
+            let input = pane.read(app).composer.as_ref().unwrap().input.read(app);
+            (
+                input.content_height_f64(),
+                input.line_height().expect("textarea must have laid out"),
+            )
+        });
+        assert!(
+            content_height <= f64::from(f32::from(line_height)) * 1.5,
+            "dead-zone draft must fit one line at two-row width: content {content_height} line_height {line_height:?}"
+        );
 
         // The probes feeding the budget must report the painted
         // geometry: the capsule probe fills the padding box inside
@@ -1377,23 +1394,7 @@ mod tests {
     fn composer_soft_wrap_latch_releases_on_shorten_and_clear(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
-        let profile = tempfile::tempdir().unwrap();
-        let projects = profile.path().join("projects");
-        let project = create_project(&projects, "Paper").unwrap();
-        cx.update(|app| {
-            initialize_app(app);
-            app.set_reduce_motion(true);
-        });
-        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
-        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
-        cx.update(|window, app| {
-            library.update(app, |view, cx| {
-                view.open_project(project.clone(), window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-        let pane = conversation_pane(cx, &library);
+        let (_profile, _projects, _project, _library, cx, pane) = open_composer_fixture(cx);
 
         // Enter the latched two-row state first.
         let draft = "word ".repeat(12);
@@ -1414,5 +1415,82 @@ mod tests {
         set_composer_draft(cx, &pane, "");
         refresh_cycles(cx, 2);
         assert_composer_single_row(cx, "cleared draft");
+    }
+
+    /// Regression for the stale-probe bug: the painted capsule
+    /// width only reaches the next render, so without a deferred
+    /// re-render on probe change a resize left the composer
+    /// deciding from the previous frame's budget until some
+    /// unrelated event repainted. Widening the window must settle
+    /// the layout on its own — no extra edit, no manual refresh.
+    #[gpui::test]
+    fn composer_settles_to_single_row_after_widening_resize(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let (_profile, _projects, _project, _library, cx, pane) = open_composer_fixture(cx);
+
+        // The dead-zone draft stacks two-row at the fixture width
+        // (capsule paints 550px there; see the dead-zone test).
+        let draft = "word ".repeat(12);
+        set_composer_draft(cx, &pane, &draft);
+        for pass in 0..2 {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            assert_composer_two_row(cx, &format!("before resize pass {pass}"));
+        }
+        let capsule_before = cx
+            .update(|_, app| {
+                pane.read(app)
+                    .composer
+                    .as_ref()
+                    .unwrap()
+                    .capsule_width
+                    .get()
+            })
+            .expect("capsule probe must have painted");
+        let capsule_bounds = cx.debug_bounds("chat-composer").unwrap();
+        assert_eq!(
+            capsule_before,
+            f32::from(capsule_bounds.size.width) - 2.,
+            "capsule probe must report the width inside its border"
+        );
+
+        // Widen the window: the split editor column (and with it
+        // the capsule) grows, single-row budget now fits the
+        // draft with the hysteresis deadband to spare.
+        cx.simulate_resize(gpui::size(px(2200.), px(900.)));
+        cx.run_until_parked();
+
+        // No refresh or edit since the resize: the deferred probe
+        // notification alone must have re-rendered and released
+        // the latch into the single row.
+        assert_composer_single_row(cx, "after widening resize");
+        let capsule_after = cx
+            .update(|_, app| {
+                pane.read(app)
+                    .composer
+                    .as_ref()
+                    .unwrap()
+                    .capsule_width
+                    .get()
+            })
+            .expect("capsule probe must have repainted");
+        assert!(
+            capsule_after > capsule_before + 100.,
+            "capsule probe must report the widened width: before {capsule_before} after {capsule_after}"
+        );
+        let capsule_bounds = cx.debug_bounds("chat-composer").unwrap();
+        assert_eq!(
+            capsule_after,
+            f32::from(capsule_bounds.size.width) - 2.,
+            "capsule probe must report the widened width inside its border"
+        );
+
+        // And it stays settled, frame after frame.
+        for pass in 0..3 {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            assert_composer_single_row(cx, &format!("after resize pass {pass}"));
+        }
     }
 }
