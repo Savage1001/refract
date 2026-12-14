@@ -8,6 +8,10 @@ use std::{collections::HashMap, io, panic::AssertUnwindSafe};
 use url::Url;
 
 const MAX_PAGE_LINKS: usize = 256;
+// Raw annotations read per page. The link cap counts links only, so
+// this cap has to be separate: pages with long highlight or comment
+// lists must still reach the links after them.
+const MAX_PAGE_ANNOTATIONS: usize = 4096;
 const MAX_DOCUMENT_LINKS: usize = 16_384;
 const MAX_DESTINATION_NODES: usize = 4096;
 const MAX_URL_BYTES: usize = 8192;
@@ -91,7 +95,7 @@ fn links_from_pdf(pdf: &Pdf) -> Vec<Vec<PdfLink>> {
             };
             let links: Vec<_> = annotations
                 .iter::<Dict<'_>>()
-                .take(MAX_PAGE_LINKS)
+                .take(MAX_PAGE_ANNOTATIONS)
                 .filter_map(|annotation| {
                     read_link(
                         catalog.as_ref(),
@@ -444,6 +448,62 @@ mod tests {
                 &LinkTarget::Page(1),
                 &LinkTarget::Page(2),
             ]
+        );
+    }
+
+    #[test]
+    fn reads_links_after_more_non_link_annotations_than_the_link_cap() {
+        // Page 0 puts one link behind a long highlight list, and page 1
+        // puts more links than the cap behind the same list, so the cap
+        // has to apply after the non-link annotations are filtered.
+        let highlights = MAX_PAGE_LINKS + 44;
+        let links = MAX_PAGE_LINKS + 44;
+        let first_annotation = 5;
+        let annotation_refs = |count: usize| {
+            (0..count)
+                .map(|index| format!("{} 0 R", first_annotation + index))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let first_link = first_annotation + highlights;
+        let link_refs = (0..links)
+            .map(|index| format!("{} 0 R", first_link + index))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Annots [{} {first_link} 0 R] >>",
+                annotation_refs(highlights),
+            ),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Annots [{} {link_refs}] >>",
+                annotation_refs(highlights),
+            ),
+        ];
+        objects.extend(
+            (0..highlights)
+                .map(|_| "<< /Type /Annot /Subtype /Highlight /Rect [10 10 20 20] >>".to_string()),
+        );
+        objects.extend((0..links).map(|index| {
+            format!(
+                "<< /Type /Annot /Subtype /Link /Rect [10 10 20 20] /A << /S /URI /URI (https://example.org/{index}) >> >>"
+            )
+        }));
+        let bytes = crate::pdf_test_fixture::document(&objects);
+        let links = retained_document_links(&RetainedPdf::Bytes(Arc::new(bytes))).unwrap();
+        assert_eq!(
+            links.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, MAX_PAGE_LINKS]
+        );
+        assert_eq!(
+            links[0][0].target,
+            LinkTarget::External("https://example.org/0".into())
+        );
+        assert_eq!(
+            links[1][MAX_PAGE_LINKS - 1].target,
+            LinkTarget::External(format!("https://example.org/{}", MAX_PAGE_LINKS - 1))
         );
     }
 }
