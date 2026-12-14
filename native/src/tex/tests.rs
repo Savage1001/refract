@@ -416,6 +416,33 @@ fn chapter_references_require_a_complete_recorder_and_matching_bytes() {
 }
 
 #[test]
+fn slide_navigation_and_listing_indexes_participate_in_reference_checks() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    fs::write(f.output.join("main.aux"), r"\relax").unwrap();
+    let recorder = f.output.join("main.fls");
+    for name in ["main.nav", "main.snm", "main.lol"] {
+        let path = f.output.join(name);
+        fs::write(&path, "first").unwrap();
+        fs::write(
+            &recorder,
+            format!(
+                "INPUT main.tex\nINPUT .refract-build/main.aux\nOUTPUT .refract-build/main.aux\n\
+                 INPUT .refract-build/{name}\nOUTPUT .refract-build/{name}\n"
+            ),
+        )
+        .unwrap();
+        let pass = recorded_pass(&f.dir, &f.output, LatexEngine::PdfLatex).unwrap();
+        let read = || ReferenceFiles::read(&f.output, pass.lists);
+        let original = read().unwrap();
+        fs::write(&path, "other").unwrap();
+        assert!(read().is_some_and(|changed| changed != original));
+        fs::remove_file(path).unwrap();
+        assert!(read().is_none());
+    }
+}
+
+#[test]
 fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
     let fixture = Fixture::new();
     fs::create_dir_all(&fixture.output).unwrap();
@@ -1900,6 +1927,81 @@ See Figure~\ref{result}.
         assert!(!optimized.same_content(&previous));
         assert_full_output_matches(&f, &toolchain, &optimized);
         previous = optimized;
+    }
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, Beamer, listings and graphicx"]
+fn illustrated_slides_and_listings_match_full_passes() {
+    let toolchain = TexToolchain::discover().unwrap();
+    for (class, source, extra, lists) in [
+        (
+            "slides",
+            r"\documentclass[aspectratio=169]{beamer}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usetheme{Madrid}
+\setbeamertemplate{footline}[frame number]
+\begin{document}
+\begin{frame}{Contents}\tableofcontents\end{frame}
+\section{Approach}
+\begin{frame}[label=observed]{Observations}
+\includegraphics[width=3cm]{plot.png}
+\pause Results from revision REVISION on slide \ref{observed}.
+\end{frame}
+EXTRA
+\begin{frame}{Results}
+Slide \insertframenumber{} of \inserttotalframenumber.
+\end{frame}
+\end{document}",
+            r"\section{New results}\begin{frame}{Analysis}Extra slide.\end{frame}",
+            &["main.nav", "main.snm"][..],
+        ),
+        (
+            "listings",
+            r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,listings,hyperref}
+\begin{document}
+\lstlistoflistings
+\includegraphics[width=3cm]{plot.png}
+Revision REVISION.
+EXTRA
+\begin{lstlisting}[caption={Count},label={code:count}]
+count = 1
+\end{lstlisting}
+See Listing~\ref{code:count}.
+\end{document}",
+            r"\begin{lstlisting}[caption={Example}]
+name = 'Book'
+\end{lstlisting}",
+            &["main.lol"][..],
+        ),
+    ] {
+        let f = Fixture::new();
+        write_large_png(&f.dir.join("plot.png"), 120);
+        let mut previous = None;
+        for (revision, addition) in [("one", ""), ("two", ""), ("three", extra)] {
+            eprintln!("Testing {class} revision {revision}");
+            fs::write(
+                f.dir.join("main.tex"),
+                source
+                    .replace("REVISION", revision)
+                    .replace("EXTRA", addition),
+            )
+            .unwrap();
+            let (steps, preview) = measured_preview(&f, &toolchain, false);
+            assert!(lists.iter().all(|name| f.output.join(name).is_file()));
+            assert!(
+                previous
+                    .as_ref()
+                    .is_none_or(|old| !preview.same_content(old))
+            );
+            if revision == "two" {
+                assert_eq!(steps, ["pdflatex"]);
+            }
+            assert_full_output_matches(&f, &toolchain, &preview);
+            previous = Some(preview);
+        }
     }
 }
 

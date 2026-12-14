@@ -172,12 +172,12 @@ impl BuildKey {
         });
         static MULTIPLE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
             regex::bytes::Regex::new(
-                r"\\(?:tableofcontents|listoffigures|listoftables|bibliography|addbibresource|printbibliography|label|pageref|ref|include)\b",
+                r"\\(?:tableofcontents|listoffigures|listoftables|lstlistoflistings|bibliography|addbibresource|printbibliography|label|pageref|ref|include)\b|\\documentclass(?:\[[^\]\r\n]*\])?\s*\{beamer\}",
             ).unwrap()
         });
         static OUTLINE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
             regex::bytes::Regex::new(
-                r"\\(?:newpage|clearpage|cleardoublepage|pagebreak)\b|\\(?:[a-zA-Z]*cite[a-zA-Z]*|(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
+                r"\\(?:newpage|clearpage|cleardoublepage|pagebreak|pause)\b|\\begin\s*\{frame\}|\\(?:[a-zA-Z]*cite[a-zA-Z]*|(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
             ).unwrap()
         });
         let scan = |name: &str, (stamp, key): &(FileStamp, [u8; 32])| -> io::Result<Outline> {

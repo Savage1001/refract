@@ -126,6 +126,8 @@ cargo test --locked --manifest-path native/Cargo.toml --no-default-features --li
 
 Use `large_prose_book` in the same command for the book without images or a bibliography. The test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
 
+With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare a slide deck and a paper with a code index. The test checks both a text edit and adding a slide or listing that changes the index.
+
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
 
 ### Generated sources and CI

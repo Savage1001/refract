@@ -54,12 +54,17 @@ const MAX_LATEX_PASSES: usize = 5;
 const PASS_OUTPUTS: [&str; 4] = ["main.pdf", "main.log", "main.fls", "main.xdv"];
 // Hyperref reads the previous outline before writing a replacement. Track
 // it alongside the contents and figure lists for both warm passes and reruns.
-const CONTENT_LISTS: [&str; 5] = [
+const CONTENT_LISTS: [&str; 8] = [
     "main.toc",
     "main.lof",
     "main.lot",
     "main.out",
     "main.run.xml",
+    // Beamer's frame navigation, slide names and listings' code index
+    // are generated from the aux file and can affect the next pass.
+    "main.nav",
+    "main.snm",
+    "main.lol",
 ];
 
 const DRAFT_WRAPPER: &str = r"\PassOptionsToPackage{draft}{graphics}
