@@ -1518,9 +1518,15 @@ impl Library {
                 }
                 Err(error) => {
                     save_errors.push(format!("Couldn’t save the conversation. {error}"));
-                    // Keep the reply visible even though history did not save.
+                    // Keep the reply visible even though history did not
+                    // save — unless it is already on screen as an
+                    // intermediate reply from a chained turn.
                     if let Some(text) = &reply_text
                         && let Some(history) = &mut pane.history
+                        && !matches!(
+                            history.messages.last(),
+                            Some(Message::Assistant { text: shown }) if shown == text
+                        )
                     {
                         history
                             .messages

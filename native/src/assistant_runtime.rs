@@ -1706,6 +1706,8 @@ mod tests {
             outgoing,
             next_id: AtomicU64::new(1),
         };
+        let seen_methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let feeder_seen = seen_methods.clone();
         let feeder = thread::spawn(move || {
             let send = |wire: &str| {
                 let mut messages = CodexMessages::new(wire.as_bytes());
@@ -1722,9 +1724,35 @@ mod tests {
             send(
                 "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
             );
-            // Hold completion (and the late steer ack) well past the
-            // 50 ms steer deadline so only the timeout path can return
-            // the steer.
+            // Synchronize on the actual `turn/steer` request, then hold
+            // the late ack and completion well past the 50 ms steer
+            // deadline so only the timeout path can return the steer.
+            let record =
+                |outgoing: &Outgoing, seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+                    let mut bytes = Vec::new();
+                    let method = match outgoing {
+                        Outgoing::Request(request) => {
+                            request.write_to(&mut bytes).ok();
+                            serde_json::from_slice::<Value>(&bytes)
+                                .map(|value| value["method"].as_str().unwrap_or("?").to_owned())
+                                .unwrap_or_default()
+                        }
+                        Outgoing::Denial(request) => {
+                            request.deny(&mut bytes).ok();
+                            "deny".to_owned()
+                        }
+                    };
+                    seen.lock().unwrap().push(method.clone());
+                    method
+                };
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < wait_deadline {
+                if let Ok(outgoing) = requests.recv_timeout(Duration::from_millis(10))
+                    && record(&outgoing, &feeder_seen) == "turn/steer"
+                {
+                    break;
+                }
+            }
             thread::sleep(Duration::from_millis(200));
             send("{\"id\":4,\"result\":{}}\n");
             send(
@@ -1733,6 +1761,9 @@ mod tests {
             send(
                 "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
             );
+            while let Ok(outgoing) = requests.try_recv() {
+                record(&outgoing, &feeder_seen);
+            }
         });
         let (steer_tx, steer_rx) = mpsc::channel();
         steer_tx.send(steer(7, "Ignored steer")).unwrap();
@@ -1764,9 +1795,11 @@ mod tests {
             "no acknowledgement is recorded for a timed-out steer: {updates:?}"
         );
         assert!(
-            methods(requests)
-                .into_iter()
-                .any(|method| method == "turn/steer"),
+            seen_methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "turn/steer"),
             "the steer was dispatched before timing out"
         );
     }

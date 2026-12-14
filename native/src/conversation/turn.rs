@@ -251,6 +251,7 @@ impl ConversationTurn {
         messages(&mut self.record)?.push(json!({
             "role": "user", "text": text, "attachments": attachments, "steered": true
         }));
+        let previous_activity = self.record.get("lastActivity").cloned();
         self.record
             .insert("lastActivity".into(), json!(std::time::SystemTime::now()));
         // Roll the record mutation back when the write fails: leaving
@@ -262,6 +263,7 @@ impl ConversationTurn {
                 if let Ok(messages) = messages(&mut self.record) {
                     messages.pop();
                 }
+                restore_record_value(&mut self.record, "lastActivity", previous_activity);
                 Err(error)
             }
         }
@@ -271,18 +273,20 @@ impl ConversationTurn {
     /// follow-up runs on the same session, so the history stays ordered
     /// (steer, reply, follow-up reply) instead of collapsing replies.
     pub fn append_assistant_reply(&mut self, text: &str, session: Option<&str>) -> io::Result<()> {
+        let previous_session = self.record.get("sessionId").cloned();
         if let Some(session) = session.filter(|session| !session.is_empty()) {
             self.record.insert("sessionId".into(), json!(session));
         }
         messages(&mut self.record)?.push(json!({"role": "assistant", "text": text}));
         // As in `append_steer`: a failed write must not leave the reply
-        // in memory for `finish()` to save a second copy of.
+        // (or its session metadata) in memory for `finish()` to save.
         match self.persist() {
             Ok(_) => Ok(()),
             Err(error) => {
                 if let Ok(messages) = messages(&mut self.record) {
                     messages.pop();
                 }
+                restore_record_value(&mut self.record, "sessionId", previous_session);
                 Err(error)
             }
         }
@@ -332,6 +336,19 @@ impl ConversationTurn {
             &content,
         )?;
         Ok(self.last_saved.insert(content))
+    }
+}
+
+/// Restore a record key mutated for a write that then failed, so a
+/// later successful save cannot persist the failed attempt's metadata.
+fn restore_record_value(record: &mut Map<String, Value>, key: &str, previous: Option<Value>) {
+    match previous {
+        Some(value) => {
+            record.insert(key.into(), value);
+        }
+        None => {
+            record.remove(key);
+        }
     }
 }
 
@@ -745,23 +762,48 @@ mod tests {
         )
         .unwrap();
         let original = fs::read(&path).unwrap();
+        let original_record: Value = serde_json::from_slice(&original).unwrap();
         // External write makes the next persist fail its CAS check.
         fs::write(&path, "{}\n").unwrap();
         assert!(turn.append_steer("Steer once", &[]).is_err());
-        assert!(turn.append_assistant_reply("Reply once", None).is_err());
-        // Restoring the file lets later writes succeed, and neither
-        // failed message may appear twice (or at all from the failed
-        // attempts) once the steer is appended for real.
+        assert!(
+            turn.append_assistant_reply("Reply once", Some("thread-9"))
+                .is_err()
+        );
+        // Restoring the file lets later writes succeed. The failed
+        // attempts must leave nothing behind: no messages, and no
+        // mutated lastActivity/sessionId metadata for the next save.
         fs::write(&path, &original).unwrap();
+        let history = turn.finish(Ok("Done"), None).unwrap();
+        assert_eq!(history.messages.len(), 2);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sessionId"], original_record["sessionId"]);
+        assert_eq!(saved["lastActivity"], original_record["lastActivity"]);
+
+        // A fresh turn on the same record appends the steer for real,
+        // exactly once.
+        let (mut turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Again",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
         turn.append_steer("Steer once", &[]).unwrap();
         let history = turn.finish(Ok("Reply once"), None).unwrap();
-        assert_eq!(history.messages.len(), 3);
+        assert_eq!(history.messages.len(), 5);
         assert!(matches!(
-            &history.messages[1],
+            &history.messages[3],
             Message::User { text, steered: true, .. } if text == "Steer once"
         ));
         assert!(matches!(
-            &history.messages[2],
+            &history.messages[4],
             Message::Assistant { text } if text == "Reply once"
         ));
     }
