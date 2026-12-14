@@ -552,22 +552,14 @@ fn build(
     let previous = build_cache::take(dir)
         .zip(key.as_ref())
         .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, cancel));
+    let start = Start {
+        previous,
+        layout: key.as_ref().and_then(|key| key.layout_hint(dir, cancel)),
+    };
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
     build_cache::forget(&output);
-    let start = if let Some(previous) = previous {
-        Start::Warm(previous)
-    } else if !settings.draft_mode
-        && key
-            .as_ref()
-            .is_some_and(build_cache::BuildKey::has_large_figures)
-        && expects_multiple_passes(&root)
-    {
-        Start::ReferencesOnly
-    } else {
-        Start::Clean
-    };
     let mut run = |start| {
         clear_build_outputs(&output, start)?;
         execute_build(
@@ -589,10 +581,13 @@ fn build(
         })
     };
     let (mut result, mut references) = run(start)?;
-    if !matches!(start, Start::Clean) && result.pdf.is_none() && !cancel.load(Ordering::Relaxed) {
+    if (previous.is_some() || start.preliminary())
+        && result.pdf.is_none()
+        && !cancel.load(Ordering::Relaxed)
+    {
         // A speculative pass may fail on old aux commands, an unsupported
         // engine flag or a document that branches on the output mode.
-        (result, references) = run(Start::Clean)?;
+        (result, references) = run(Start::default())?;
     }
     if let Some(path) = result.pdf.as_deref() {
         let digest = capture(path);
@@ -612,35 +607,45 @@ fn build(
 struct WarmStart {
     references: ReferenceFiles,
     bibliography: Option<Bibliography>,
+    outline: Option<blake3::Hash>,
 }
 
 // A successful one-pass edit already verified the recorder, the sources
 // and every reference file. Only a further pass can change that evidence.
 enum ReferenceState {
     Verified(WarmStart),
-    Inspect(Option<Bibliography>),
+    Inspect {
+        bibliography: Option<Bibliography>,
+        outline: Option<blake3::Hash>,
+    },
 }
 
 #[derive(Clone, Copy)]
-enum Start {
-    Clean,
-    Warm(WarmStart),
-    ReferencesOnly,
+struct LayoutHint {
+    multiple_passes: bool,
+    outline: blake3::Hash,
 }
 
-// This is only a scheduling hint. An unnecessary reference pass costs a
-// little time, and a missed opportunity just runs the normal algorithm.
-fn expects_multiple_passes(root: &Path) -> bool {
-    static HINT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
-        regex::bytes::Regex::new(
-            r"\\(?:tableofcontents|listoffigures|listoftables|bibliography|addbibresource|printbibliography|label|pageref|ref)\b",
-        ).unwrap()
-    });
-    let Ok(file) = build_file(root) else {
-        return false;
-    };
-    let mut text = Vec::new();
-    file.take(256 * 1024).read_to_end(&mut text).is_ok() && HINT.is_match(&text)
+#[derive(Clone, Copy, Default)]
+struct Start {
+    previous: Option<WarmStart>,
+    layout: Option<LayoutHint>,
+}
+
+impl Start {
+    // A scheduling hint can avoid an expensive discarded PDF. It never
+    // proves convergence or decides whether to reuse a bibliography.
+    fn preliminary(self) -> bool {
+        let Some(layout) = self.layout else {
+            return false;
+        };
+        match self.previous {
+            None => layout.multiple_passes,
+            Some(last) => last
+                .outline
+                .is_some_and(|outline| outline != layout.outline),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -705,15 +710,13 @@ fn execute_build(
         },
         last_step_log: String::new(),
     };
-    let previous = if let Start::Warm(previous) = start {
+    let previous = start.previous;
+    if let Some(previous) = previous {
         // Drop any leftover list files (for instance a stale main.out from an
         // older build) that were not verified as part of this warm start.
         remove_untracked_lists(output, previous.references.lists)?;
-        Some(previous)
-    } else {
-        None
-    };
-    let preliminary = matches!(start, Start::ReferencesOnly);
+    }
+    let preliminary = start.preliminary();
     let initial = if preliminary {
         Pass::ReferencesOnly
     } else {
@@ -801,9 +804,11 @@ fn execute_build(
         // Embedding hundreds of figures into a PDF we immediately delete can
         // dominate a build. Bibliographies always need another pass. A large
         // contents list usually moves labels as it fills in on pass two.
-        let defer_second = preliminary
-            && (run_tool.is_some()
-                || ["main.toc", "main.lof", "main.lot"].iter().any(|name| {
+        let defer_second = (run_tool.is_some()
+            && (preliminary || (start.layout.is_some() && retained_bibliography.is_some())))
+            || (preliminary
+                && previous.is_none()
+                && ["main.toc", "main.lof", "main.lot"].iter().any(|name| {
                     build_file(&output.join(name))
                         .and_then(|f| f.metadata())
                         .is_ok_and(|m| m.len() >= 2048)
@@ -866,10 +871,14 @@ fn execute_build(
             .log
             .insert_str(0, "Compilation finished without producing a PDF.\n");
     }
+    let outline = start.layout.map(|layout| layout.outline);
     let references = if second_pass {
-        Some(ReferenceState::Inspect(bibliography))
+        Some(ReferenceState::Inspect {
+            bibliography,
+            outline,
+        })
     } else {
-        previous.map(ReferenceState::Verified)
+        previous.map(|last| ReferenceState::Verified(WarmStart { outline, ..last }))
     };
     Ok((build.result, references))
 }
@@ -1207,16 +1216,10 @@ fn clear_build_outputs(output: &Path, start: Start) -> io::Result<()> {
             .chain(PASS_OUTPUTS)
             .chain(["main.bcf"]),
     )?;
-    if !matches!(
-        start,
-        Start::Warm(WarmStart {
-            bibliography: Some(_),
-            ..
-        })
-    ) {
+    if start.previous.and_then(|last| last.bibliography).is_none() {
         remove_outputs(output, ["main.bbl"])?;
     }
-    if !matches!(start, Start::Warm(_)) {
+    if start.previous.is_none() {
         remove_outputs(output, std::iter::once("main.aux").chain(CONTENT_LISTS))?;
     }
     Ok(())

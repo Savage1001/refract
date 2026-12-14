@@ -57,7 +57,7 @@ pub(super) struct BuildKey {
 }
 
 impl BuildKey {
-    pub(super) fn has_large_figures(&self) -> bool {
+    fn has_large_figures(&self) -> bool {
         self.files
             .iter()
             .filter(|(name, _)| {
@@ -70,6 +70,72 @@ impl BuildKey {
             .map(|(_, (stamp, _))| stamp.size)
             .sum::<u64>()
             >= 8 * 1024 * 1024
+    }
+
+    pub(super) fn layout_hint(&self, dir: &Path, cancel: &AtomicBool) -> Option<super::LayoutHint> {
+        if self.settings.draft_mode || !self.has_large_figures() {
+            return None;
+        }
+        // Only look beyond the root if it may read other chapters. A
+        // standalone letter can live beside a book in the same project.
+        static INPUT: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+            regex::bytes::Regex::new(r"\\(?:input|include|subfile|(?:sub)?import|includefrom)\b")
+                .unwrap()
+        });
+        static MULTIPLE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+            regex::bytes::Regex::new(
+                r"\\(?:tableofcontents|listoffigures|listoftables|bibliography|addbibresource|printbibliography|label|pageref|ref|include)\b",
+            ).unwrap()
+        });
+        static OUTLINE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+            regex::bytes::Regex::new(
+                r"\\(?:newpage|clearpage|cleardoublepage|pagebreak)\b|\\(?:[a-zA-Z]*cite[a-zA-Z]*|(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
+            ).unwrap()
+        });
+        let scan = |name: &str, size: u64| -> io::Result<_> {
+            check_preview_cancel(cancel)?;
+            let file = build_file(&source_path(dir, name)?)?;
+            let mut bytes = Vec::with_capacity(size as usize + 1);
+            file.take(size + 1).read_to_end(&mut bytes)?;
+            let mut hash = blake3::Hasher::new();
+            for token in OUTLINE.find_iter(&bytes) {
+                hash.update(token.as_bytes());
+            }
+            Ok((
+                MULTIPLE.is_match(&bytes),
+                hash.finalize(),
+                name == self.settings.root_file && INPUT.is_match(&bytes),
+            ))
+        };
+        let root = &self.settings.root_file;
+        let root_size = self.files.get(root)?.0.size;
+        let budget = (AUX_SCAN_LIMIT as u64).checked_sub(root_size)?;
+        let (mut multiple_passes, root_outline, nested) = scan(root, root_size).ok()?;
+        let files: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(path, _)| {
+                nested
+                    && *path != root
+                    && Path::new(path)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("tex"))
+            })
+            .collect();
+        if files.iter().map(|(_, (stamp, _))| stamp.size).sum::<u64>() > budget {
+            return None;
+        }
+        let hints = verify_files(&files, |&(name, (stamp, _))| scan(name, stamp.size)).ok()?;
+        let mut outline = blake3::Hasher::new();
+        outline.update(root_outline.as_bytes());
+        for (multiple, hash, _) in hints {
+            multiple_passes |= multiple;
+            outline.update(hash.as_bytes());
+        }
+        Some(super::LayoutHint {
+            multiple_passes,
+            outline: outline.finalize(),
+        })
     }
 }
 
@@ -278,19 +344,21 @@ pub(super) fn record(
     }
     let start = match references {
         Some(ReferenceState::Verified(start)) => Some(start),
-        Some(ReferenceState::Inspect(bibliography)) => {
-            recorded_pass(dir, output, key.settings.engine)
-                .filter(|pass| {
-                    pass.read_aux
-                        && pass.backend == bibliography.map(|bib| bib.backend)
-                        && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
-                })
-                .and_then(|pass| ReferenceFiles::read(output, pass.lists))
-                .map(|references| WarmStart {
-                    references,
-                    bibliography,
-                })
-        }
+        Some(ReferenceState::Inspect {
+            bibliography,
+            outline,
+        }) => recorded_pass(dir, output, key.settings.engine)
+            .filter(|pass| {
+                pass.read_aux
+                    && pass.backend == bibliography.map(|bib| bib.backend)
+                    && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
+            })
+            .and_then(|pass| ReferenceFiles::read(output, pass.lists))
+            .map(|references| WarmStart {
+                references,
+                bibliography,
+                outline,
+            }),
         None => None,
     };
     if let Some(start) = start

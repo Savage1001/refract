@@ -1296,6 +1296,39 @@ fn discards_unusable_reference_passes_and_does_not_retry_cancellation() {
 }
 
 #[test]
+fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
+    let f = Fixture::illustrated();
+    fs::write(f.dir.join("main.tex"), r"\input{chapter}").unwrap();
+    let settings = build_settings(&f.projects, &f.project).unwrap();
+    let cancel = AtomicBool::new(false);
+    let hint = |source| {
+        fs::write(f.dir.join("chapter.tex"), source).unwrap();
+        build_cache::build_key(&f.dir, &settings, &f.toolchain, &cancel)
+            .unwrap()
+            .layout_hint(&f.dir, &cancel)
+            .unwrap()
+    };
+    let first = hint(r"\section{Methods}\label{intro}Text. \parencite{one}.");
+    assert!(first.multiple_passes);
+    assert_eq!(
+        first.outline,
+        hint(r"\section{Methods}\label{intro}Other text. \parencite{one}.").outline
+    );
+    for edit in [
+        r"\section{Results}\label{intro}Text. \parencite{one}.",
+        r"\section{Methods}\label{intro}Text. \parencite{two}.",
+        r"\section{Methods}\label{intro}Text.",
+        r"\section{Methods}\label{intro}\newpage Text. \parencite{one}.",
+    ] {
+        assert_ne!(first.outline, hint(edit).outline);
+    }
+    fs::write(f.dir.join("main.tex"), "A standalone letter.").unwrap();
+    let letter = hint(r"\tableofcontents\section{Afterword}");
+    assert!(!letter.multiple_passes);
+    assert_eq!(letter.outline, hint(r"\chapter{Elsewhere}").outline);
+}
+
+#[test]
 fn leaves_single_pass_and_user_draft_documents_alone() {
     for draft_mode in [true, false] {
         let f = Fixture::illustrated();
@@ -1540,7 +1573,8 @@ See Figure~\ref{result}.
     .unwrap();
     fs::write(
         f.dir.join("refs.bib"),
-        "@misc{source,title={Measurements},year={2026}}",
+        "@misc{source,title={Measurements},year={2026}}\n\
+         @misc{extra,title={Another study},year={2025}}",
     )
     .unwrap();
     let mut flags = Vec::new();
@@ -1579,7 +1613,7 @@ See Figure~\ref{result}.
     let compare_to_clean = |optimized: &RetainedPdf| {
         let references = reference_digest(&f.output).unwrap();
         let positions = sync();
-        clear_build_outputs(&f.output, Start::Clean).unwrap();
+        clear_build_outputs(&f.output, Start::default()).unwrap();
         fs::remove_file(f.output.join("chapter.aux")).unwrap();
         let (clean, _) = execute_build(
             &f.dir,
@@ -1588,7 +1622,7 @@ See Figure~\ref{result}.
             &settings,
             &toolchain,
             &cancel,
-            Start::Clean,
+            Start::default(),
             run_process,
         )
         .unwrap();
@@ -1599,29 +1633,50 @@ See Figure~\ref{result}.
         assert_eq!(sync(), positions);
     };
     compare_to_clean(&initial);
-    fs::write(
-        f.dir.join("chapter.tex"),
-        r"\section{Results}Revised text. See~\cite{source}.\input{measurement}",
-    )
-    .unwrap();
-    let mut tools = Vec::new();
-    let (result, preview) = compile_with_preview(
-        &f.projects,
-        &f.project,
-        &toolchain,
-        &cancel,
-        false,
-        |command, cancel| {
-            tools.push(tool_name(&command));
-            run_process(command, cancel)
-        },
-    )
-    .unwrap();
-    assert_eq!(result.exit_code, Some(0), "{}", result.log);
-    assert_eq!(tools, ["pdflatex"], "{}", result.log);
-    let optimized = preview.unwrap().unwrap();
-    assert!(!optimized.same_content(&initial));
-    compare_to_clean(&optimized);
+    let mut previous = initial;
+    for (chapter, expected) in [
+        (
+            r"\section{Results}Revised text. See~\cite{source}.",
+            &["pdflatex"][..],
+        ),
+        (
+            r"\section{Findings}Revised text. See~\cite{source}.",
+            &["layout", "pdflatex"],
+        ),
+        (
+            r"\section{Findings}Revised text. See~\cite{source,extra}.",
+            &["layout", "bibtex", "layout", "pdflatex"],
+        ),
+    ] {
+        fs::write(
+            f.dir.join("chapter.tex"),
+            format!(r"{chapter}\input{{measurement}}"),
+        )
+        .unwrap();
+        let mut tools = Vec::new();
+        let (result, preview) = compile_with_preview(
+            &f.projects,
+            &f.project,
+            &toolchain,
+            &cancel,
+            false,
+            |command, cancel| {
+                tools.push(if command.get_args().any(|arg| arg == "-draftmode") {
+                    "layout".to_owned()
+                } else {
+                    tool_name(&command)
+                });
+                run_process(command, cancel)
+            },
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, Some(0), "{}", result.log);
+        assert_eq!(tools, expected, "{}", result.log);
+        let optimized = preview.unwrap().unwrap();
+        assert!(!optimized.same_content(&previous));
+        compare_to_clean(&optimized);
+        previous = optimized;
+    }
 }
 
 #[test]
