@@ -606,10 +606,9 @@ impl PdfViewport {
                                         .pending_sync
                                         .as_ref()
                                         .is_some_and(|pending| pending.index == index)
-                                    || preview
-                                        .pending_drag
-                                        .as_ref()
-                                        .is_some_and(|pending| pending.index == index)) =>
+                                    || preview.pending_drag.as_ref().is_some_and(|pending| {
+                                        pending.index == index || pending.current_page == index
+                                    })) =>
                         {
                             preview.text_pages.insert(index, text);
                             preview.invalidate_highlight_cache();
@@ -1839,7 +1838,7 @@ fn read_retained_text(_: &RetainedPdf, _: u32, _: u64) -> io::Result<TextPage> {
 mod tests {
     use super::*;
     use crate::{asset_image, initialize_app};
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Modifiers, MouseMoveEvent, TestAppContext, VisualTestContext};
     use refract_native::{
         Project, create_project,
         tex::{BuildResult, disk_pdf_fixture},
@@ -2345,6 +2344,368 @@ mod tests {
                 Some("Retained text")
             );
         });
+    }
+
+    /// Open a project with the two-page fixture PDF and return the
+    /// mounted library with its test context. The caller owns the
+    /// temporary profile for the lifetime of the test.
+    fn open_two_page_preview<'a>(
+        cx: &'a mut TestAppContext,
+        name: &str,
+    ) -> (
+        Entity<Library>,
+        &'a mut VisualTestContext,
+        tempfile::TempDir,
+    ) {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, name).unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(compile_then_fail);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                // Exercise the disk-backed path with a fixture small enough for UI tests.
+                let preview = view.selection.as_mut().unwrap().build.preview.clone();
+                preview.update(cx, |preview, _| preview.document = None);
+                view.load_built_pdf(disk_pdf_fixture(&two_page_pdf()), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        (library, cx, profile)
+    }
+
+    fn preview_of(app: &App, library: &Entity<Library>) -> Entity<PdfViewport> {
+        library
+            .read(app)
+            .selection
+            .as_ref()
+            .unwrap()
+            .build
+            .preview
+            .clone()
+    }
+
+    /// The pointer state of the preview in one read: a pending drag and
+    /// the attached text selection.
+    fn selection_state(
+        app: &App,
+        library: &Entity<Library>,
+    ) -> (Option<PendingDrag>, Option<TextSelection>) {
+        let preview = preview_of(app, library);
+        let pane = preview.read(app);
+        (pane.pending_drag, pane.text_selection)
+    }
+
+    #[gpui::test]
+    fn shift_click_on_cold_page_resolves_after_early_release(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
+        let (library, cx, _profile) = open_two_page_preview(cx, "Cold shift click");
+        click(cx, "pdf-next");
+        let preview = cx.update(|_, app| preview_of(app, &library));
+        let (first, last) = cx.update(|_, app| {
+            let pane = preview.read(app);
+            assert_eq!(pane.page, 1);
+            let text = pane.text_pages.get(&1).unwrap();
+            assert_eq!(text.text(0..text.len()), "Retained text");
+            let first = text.bounds(0..1).next().unwrap();
+            let last = text.bounds(text.len() - 1..text.len()).next().unwrap();
+            (first, last)
+        });
+        let page = cx.debug_bounds("pdf-page-1").unwrap();
+        let glyph = |x: f32, y: f32| page.origin + point(page.size.width * x, page.size.height * y);
+        let anchor = glyph(
+            first.left * 0.75 + first.right * 0.25,
+            (first.top + first.bottom) * 0.5,
+        );
+        let extend = glyph(
+            last.left * 0.25 + last.right * 0.75,
+            (last.top + last.bottom) * 0.5,
+        );
+        // A warm click leaves a collapsed selection whose anchor the
+        // Shift+Click extends from.
+        cx.simulate_mouse_down(anchor, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(anchor, MouseButton::Left, Modifiers::none());
+        // Make the page cold again, keeping that selection: lazy
+        // extraction has not caught up with the Shift+Click.
+        cx.update(|_, app| {
+            preview.update(app, |preview, _| {
+                preview.text_pages.remove(&1);
+                preview.text_requests.clear();
+                preview.pending_drag = None;
+                preview.pending_sync = None;
+            });
+        });
+        cx.update(|window, app| {
+            preview.update(app, |preview, cx| {
+                preview.begin_selection(
+                    1,
+                    page,
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: extend,
+                        modifiers: Modifiers::shift(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (pending, selected) = cx.update(|_, app| selection_state(app, &library));
+        assert!(pending.is_some());
+        assert!(selected.is_none());
+        // Pointer-up before the text arrives: the Shift+Click keeps its
+        // pending drag instead of discarding the extension.
+        cx.update(|_, app| preview.update(app, |preview, cx| preview.finish_selection(cx)));
+        let (pending, _) = cx.update(|_, app| selection_state(app, &library));
+        assert!(
+            pending.is_some(),
+            "a released Shift+Click should survive until its text lands"
+        );
+        cx.run_until_parked();
+        let (pending, selected) = cx.update(|_, app| selection_state(app, &library));
+        assert!(pending.is_none());
+        let selected = selected.expect("Shift+Click should attach");
+        assert!(
+            !selected.dragging(),
+            "a released Shift+Click must not come back dragging"
+        );
+        let copied =
+            cx.update(|_, app| preview.update(app, |preview, cx| preview.copy_selection(cx)));
+        assert!(copied);
+        cx.update(|_, app| {
+            assert_eq!(
+                app.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("Retained text")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn cold_drag_onto_adjacent_page_requests_and_extends(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
+        let (library, cx, _profile) = open_two_page_preview(cx, "Cold cross-page drag");
+        click(cx, "pdf-next");
+        let preview = cx.update(|_, app| preview_of(app, &library));
+        let first = cx.update(|_, app| {
+            let pane = preview.read(app);
+            assert_eq!(pane.page, 1);
+            let text = pane.text_pages.get(&1).unwrap();
+            text.bounds(0..1).next().unwrap()
+        });
+        let page = cx.debug_bounds("pdf-page-1").unwrap();
+        let start = page.origin
+            + point(
+                page.size.width * (first.left * 0.75 + first.right * 0.25),
+                page.size.height * ((first.top + first.bottom) * 0.5),
+            );
+        // Both pages cold again: the drag has to request the adjacent
+        // page's text lazily.
+        cx.update(|_, app| {
+            preview.update(app, |preview, _| {
+                preview.text_pages.clear();
+                preview.text_requests.clear();
+                preview.pending_drag = None;
+                preview.pending_sync = None;
+                preview.text_selection = None;
+            });
+        });
+        cx.update(|window, app| {
+            preview.update(app, |preview, cx| {
+                preview.begin_selection(
+                    1,
+                    page,
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: start,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (pending, _) = cx.update(|_, app| selection_state(app, &library));
+        assert!(pending.is_some());
+        // Drag onto the adjacent page while the first page's text is
+        // still pending. Synthetic bounds: the page may be scrolled out
+        // of view, and only the normalized position matters here.
+        let adjacent = Bounds::new(point(px(0.), px(0.)), size(px(300.), px(450.)));
+        let position = point(px(150.), px(225.));
+        cx.update(|window, app| {
+            preview.update(app, |preview, cx| {
+                preview.move_selection(
+                    0,
+                    adjacent,
+                    &MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.update(|_, app| {
+            let (pending, _) = selection_state(app, &library);
+            let pending = pending.expect("drag should stay pending");
+            assert_eq!(pending.current_page, 0);
+            let pane = preview.read(app);
+            assert!(
+                pane.text_requests.contains(&0) || pane.text_tasks.contains_key(&0),
+                "the adjacent page's text should be requested"
+            );
+        });
+        cx.run_until_parked();
+        let (pending, selected) = cx.update(|_, app| selection_state(app, &library));
+        assert!(pending.is_none());
+        let selected = selected.expect("cross-page drag should attach");
+        assert!(selected.contains_page(0));
+        assert!(selected.dragging());
+        cx.update(|_, app| {
+            assert!(preview.read(app).text_pages.contains_key(&0));
+            preview.update(app, |preview, cx| preview.finish_selection(cx));
+        });
+    }
+
+    /// A drag that starts on a cold page and crosses onto another cold
+    /// page only after the first page's text landed must still extend the
+    /// end when the second page's text arrives, with no further pointer
+    /// movement.
+    #[gpui::test]
+    fn cold_drag_crosses_after_origin_text_lands(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = pdf_worker_test_lock();
+        let (library, cx, _profile) = open_two_page_preview(cx, "Cold drag after attach");
+        click(cx, "pdf-next");
+        let preview = cx.update(|_, app| preview_of(app, &library));
+        let first = cx.update(|_, app| {
+            let text = preview.read(app).text_pages.get(&1).unwrap();
+            text.bounds(0..1).next().unwrap()
+        });
+        let page = cx.debug_bounds("pdf-page-1").unwrap();
+        let start = page.origin
+            + point(
+                page.size.width * (first.left * 0.75 + first.right * 0.25),
+                page.size.height * ((first.top + first.bottom) * 0.5),
+            );
+        cx.update(|_, app| {
+            preview.update(app, |preview, _| {
+                preview.text_pages.clear();
+                preview.text_requests.clear();
+                preview.pending_drag = None;
+                preview.pending_sync = None;
+                preview.text_selection = None;
+            });
+        });
+        cx.update(|window, app| {
+            preview.update(app, |preview, cx| {
+                preview.begin_selection(
+                    1,
+                    page,
+                    &MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: start,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        // The origin page's text lands before the pointer crosses.
+        cx.run_until_parked();
+        let (pending, selected) = cx.update(|_, app| selection_state(app, &library));
+        assert!(pending.is_none());
+        assert!(selected.is_some());
+        // Extend the selection within the origin page first, so the
+        // fallback is observable: crossing onto a cold page must collapse
+        // the end back to the anchor until that page's text lands.
+        let last = cx.update(|_, app| {
+            let text = preview.read(app).text_pages.get(&1).unwrap();
+            text.bounds(text.len() - 1..text.len()).next().unwrap()
+        });
+        let extended = page.origin
+            + point(
+                page.size.width * (last.left * 0.25 + last.right * 0.75),
+                page.size.height * ((last.top + last.bottom) * 0.5),
+            );
+        cx.update(|window, app| {
+            preview.update(app, |preview, cx| {
+                preview.move_selection(
+                    1,
+                    page,
+                    &MouseMoveEvent {
+                        position: extended,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (_, selected) = cx.update(|_, app| selection_state(app, &library));
+        assert!(
+            selected.is_some_and(|selected| !selected.collapsed()),
+            "the in-page move should extend the selection"
+        );
+        // Keep the adjacent page cold while crossing, then stop moving.
+        cx.update(|_, app| {
+            preview.update(app, |preview, _| {
+                preview.text_pages.remove(&0);
+                preview.text_requests.clear();
+            });
+        });
+        let adjacent = Bounds::new(point(px(0.), px(0.)), size(px(300.), px(450.)));
+        let position = point(px(150.), px(225.));
+        cx.update(|window, app| {
+            preview.update(app, |preview, cx| {
+                preview.move_selection(
+                    0,
+                    adjacent,
+                    &MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Modifiers::none(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        let (pending, selected) = cx.update(|_, app| selection_state(app, &library));
+        assert!(pending.is_some());
+        assert!(
+            selected.is_some_and(|selected| selected.collapsed()),
+            "the end should fall back to the anchor until the adjacent page's text lands"
+        );
+        cx.run_until_parked();
+        let (pending, selected) = cx.update(|_, app| selection_state(app, &library));
+        assert!(pending.is_none());
+        let selected = selected.expect("drag should attach");
+        assert!(
+            selected.contains_page(0),
+            "the end should extend when the adjacent page's text lands"
+        );
+        cx.update(|_, app| preview.update(app, |preview, cx| preview.finish_selection(cx)));
     }
 
     #[gpui::test]
