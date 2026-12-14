@@ -2,10 +2,9 @@
 //! evidence in memory so a build directory cannot supply its own proof.
 use super::{
     AUX_SCAN_LIMIT, LatexEngine, TexToolchain,
-    build_cache::{bibliography_dependencies, read_bounded_text},
+    build_cache::{Dependency, bibliography_dependencies, read_bounded_text},
     build_file,
 };
-use crate::file_hash::file_stamp;
 use std::{
     collections::BTreeSet,
     io::Read,
@@ -61,9 +60,8 @@ impl Backend {
                 "bibtex"
             }
         };
-        let executable = toolchain.executable(tool).canonicalize().ok()?;
-        let stamp = file_stamp(&build_file(&executable).ok()?).ok()?;
-        serde_json::to_writer(&mut hash, &(executable, stamp)).ok()?;
+        let executable = Dependency::tool(&toolchain.executable(tool), cancel).ok()?;
+        serde_json::to_writer(&mut hash, &executable).ok()?;
 
         let mut paths = BTreeSet::new();
         bibliography_dependencies(

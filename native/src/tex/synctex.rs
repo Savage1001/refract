@@ -42,7 +42,7 @@ impl QueryError {
         }
     }
 }
-const MAX_SYNC_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_SYNC_BYTES: u64 = 64 * 1024 * 1024;
 const UNICODE_ALIAS: &str = "refract-sync-source.tex";
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -705,6 +705,14 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         assert!(!first.cached);
         assert!(first.pdf.is_some());
         runs.clear();
+        for tool in ["pdflatex", bibliography] {
+            File::options()
+                .write(true)
+                .open(fixture.toolchain.executable(tool))
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
         let second = compile(false, &mut runs);
         assert!(second.cached, "{bibliography} build was not reused");
         assert!(runs.is_empty());
@@ -752,11 +760,20 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
             assert!(!fourth.cached, "build ignored an output .bst change");
             assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
         }
+        for tool in ["pdflatex", bibliography] {
+            runs.clear();
+            fs::write(fixture.toolchain.executable(tool), "enginX").unwrap();
+            assert!(
+                !compile(true, &mut runs).cached,
+                "build ignored a changed {tool}"
+            );
+            assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        }
     }
 }
 
 #[test]
-fn toc_tampering_and_same_size_pdf_replacement_invalidate_reuse() {
+fn toc_tampering_and_same_size_output_replacement_invalidate_reuse() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.toolchain.bin()).unwrap();
     fs::write(fixture.toolchain.executable("pdflatex"), "engine").unwrap();
@@ -787,19 +804,23 @@ fn toc_tampering_and_same_size_pdf_replacement_invalidate_reuse() {
     assert!(!compile(true).cached);
     assert!(compile(false).cached);
     // Metadata alone cannot invalidate an otherwise identical snapshot.
-    // A change to even one byte of the PDF still must invalidate it.
-    let pdf = fixture.output.join("main.pdf");
-    let mut replaced = fs::read(&pdf).unwrap();
-    File::options()
-        .write(true)
-        .open(&pdf)
-        .unwrap()
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap();
-    assert!(compile(false).cached);
-    replaced[10] = b'X';
-    fs::write(&pdf, &replaced).unwrap();
-    assert!(!compile(true).cached);
+    // A change to even one byte of either output still must invalidate it.
+    for name in ["main.pdf", "main.synctex.gz"] {
+        let output = fixture.output.join(name);
+        let mut replaced = fs::read(&output).unwrap();
+        File::options()
+            .write(true)
+            .open(&output)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(compile(false).cached);
+        replaced[6] = b'X';
+        fs::write(&output, &replaced).unwrap();
+        assert!(!compile(true).cached);
+        fs::remove_file(&output).unwrap();
+        assert!(!compile(true).cached);
+    }
 }
 
 #[test]

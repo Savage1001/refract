@@ -47,8 +47,8 @@ fn remember_hash(path: PathBuf, stamp: FileStamp, hash: [u8; 32], recorded_at: S
     }
 }
 
-#[derive(PartialEq)]
 pub(super) struct BuildKey {
+    toolchain: TexToolchain,
     executable: PathBuf,
     settings: BuildSettings,
     environment: Vec<(OsString, OsString)>,
@@ -75,10 +75,33 @@ impl BuildKey {
 type Sources = BTreeMap<String, (FileStamp, [u8; 32])>;
 type Dependencies = BTreeMap<PathBuf, Dependency>;
 
-#[derive(Serialize)]
-struct Dependency {
-    resolved: PathBuf,
-    stamp: FileStamp,
+#[derive(PartialEq, Serialize)]
+pub(super) enum Dependency {
+    File { resolved: PathBuf, stamp: FileStamp },
+    Content { resolved: PathBuf, hash: [u8; 32] },
+}
+
+impl Dependency {
+    // An NTFS change time can advance independently of an executable's
+    // bytes. Check the actual tool at its resolved path. Reuse hashes for
+    // settled installations under the same rules as project sources.
+    pub(super) fn tool(path: &Path, cancel: &AtomicBool) -> io::Result<Self> {
+        let resolved = path.canonicalize()?;
+        let mut file = build_file(&resolved)?;
+        let stamp = file_stamp(&file)?;
+        const MAX_TOOL_BYTES: u64 = 64 * 1024 * 1024;
+        if stamp.size > MAX_TOOL_BYTES {
+            return Ok(Self::File { resolved, stamp });
+        }
+        let hash = hash_source_file(
+            &resolved,
+            &mut file,
+            &stamp,
+            &AtomicU64::new(MAX_TOOL_BYTES),
+            cancel,
+        )?;
+        Ok(Self::Content { resolved, hash })
+    }
 }
 
 // Warm passes need the engine identity and reference digest. Release the
@@ -113,7 +136,6 @@ impl CachedBuild {
         dir: &Path,
         output: &Path,
         key: &BuildKey,
-        toolchain: &TexToolchain,
         cancel: &AtomicBool,
     ) -> Option<WarmStart> {
         if self.settings != key.settings
@@ -122,16 +144,13 @@ impl CachedBuild {
         {
             return None;
         }
-        let dependency = &self.compiler;
-        if key.executable.canonicalize().ok()?.as_path() != dependency.resolved
-            || file_stamp(&build_file(&dependency.resolved).ok()?).ok()? != dependency.stamp
-        {
+        if Dependency::tool(&key.executable, cancel).ok()? != self.compiler {
             return None;
         }
         let aux = self.start.references;
         if ReferenceFiles::read(output, aux.lists)? != aux
             || self.start.bibliography.is_some_and(|bib| {
-                !bib.matches(dir, output, toolchain, key.settings.engine, cancel)
+                !bib.matches(dir, output, &key.toolchain, key.settings.engine, cancel)
             })
         {
             return None;
@@ -180,7 +199,7 @@ pub(super) fn try_reuse(
     }
     let saved: SavedPreview =
         serde_json::from_reader(BufReader::new(file.take(MAX_CACHE_BYTES))).ok()?;
-    let current = dependencies(dir, output, &key.executable, cancel).ok()?;
+    let current = dependencies(dir, output, key, cancel).ok()?;
     if saved.fingerprint != fingerprint(key, &current)? || check_preview_cancel(cancel).is_err() {
         return None;
     }
@@ -220,7 +239,7 @@ pub(super) fn record(
     if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
         return;
     }
-    let Ok(mut dependencies) = dependencies(dir, output, &key.executable, cancel) else {
+    let Ok(mut dependencies) = dependencies(dir, output, &key, cancel) else {
         return;
     };
     // Verify inputs by stamp instead of rehashing the whole project: the
@@ -273,14 +292,15 @@ pub(super) fn record(
 pub(super) fn build_key(
     dir: &Path,
     settings: &BuildSettings,
-    executable: &Path,
+    toolchain: &TexToolchain,
     cancel: &AtomicBool,
 ) -> Option<BuildKey> {
     let environment = tracked_environment(env::vars_os());
     let entries = read_project_entries(dir, &crate::ProjectFilePath::ROOT).ok()?;
     let files = read_sources(dir, &entries, cancel).ok()?;
     Some(BuildKey {
-        executable: executable.to_owned(),
+        executable: toolchain.executable(settings.engine.name()),
+        toolchain: toolchain.clone(),
         settings: settings.clone(),
         environment,
         files,
@@ -458,9 +478,10 @@ fn hash_source_file(
 fn dependencies(
     dir: &Path,
     output: &Path,
-    executable: &Path,
+    key: &BuildKey,
     cancel: &AtomicBool,
 ) -> io::Result<Dependencies> {
+    let executable = &key.executable;
     let recorder = output.join("main.fls");
     let mut text = String::new();
     build_file(&recorder)?
@@ -472,11 +493,12 @@ fn dependencies(
     // The PDF gets a full content check under the build lock. Its NTFS
     // change time can advance after TeX exits with every byte unchanged.
     // Keep any PDF that TeX actually read in the recorder inputs below.
+    let sync = output.join("main.synctex.gz");
     let mut paths = BTreeSet::from([
         executable.to_owned(),
         recorder,
         output.join("main.log"),
-        output.join("main.synctex.gz"),
+        sync.clone(),
     ]);
     // Reference outputs are stamped unconditionally (when present) instead
     // of only when a later pass happens to record them as inputs: a toc
@@ -503,8 +525,14 @@ fn dependencies(
     // bibliography build is only cacheable when every .bib/.bst input can
     // be named from the aux/bcf and resolved to one regular file. Any
     // doubt fails here and the build simply runs again.
+    let mut bibliography_tool = None;
     if has_bcf || has_bbl {
         bibliography_dependencies(dir, output, executable, has_bcf, &mut paths)?;
+        let tool = key
+            .toolchain
+            .executable(if has_bcf { "biber" } else { "bibtex" });
+        paths.insert(tool.clone());
+        bibliography_tool = Some(tool);
     }
     let mut last_input = None;
     for line in text.lines().filter_map(|line| line.strip_prefix("INPUT ")) {
@@ -524,11 +552,24 @@ fn dependencies(
     let paths: Vec<_> = paths.into_iter().collect();
     let values = verify_files(&paths, |path| {
         check_preview_cancel(cancel)?;
+        if path == executable || Some(path) == bibliography_tool.as_ref() {
+            return Dependency::tool(path, cancel);
+        }
         // System TeX distributions can use symlinks for engines and fonts.
         // Include the target path in the stamp so a retargeted link misses.
         let resolved = path.canonicalize()?;
+        if path == &sync {
+            // SyncTeX's final rename can also settle after the process
+            // exits. Verify all compressed bytes under the build lock.
+            let hash = content_hash(
+                &mut build_file(&resolved)?,
+                super::synctex::MAX_SYNC_BYTES,
+                cancel,
+            )?;
+            return Ok(Dependency::Content { resolved, hash });
+        }
         let stamp = file_stamp(&build_file(&resolved)?)?;
-        Ok(Dependency { resolved, stamp })
+        Ok(Dependency::File { resolved, stamp })
     })?;
     Ok(paths.into_iter().zip(values).collect())
 }
@@ -536,11 +577,11 @@ fn dependencies(
 // Preview builds already hashed the exact bytes retained under the build
 // lock. Headless builds still need a bounded streaming digest.
 fn pdf_hash(path: &Path, captured: Option<[u8; 32]>, cancel: &AtomicBool) -> Option<[u8; 32]> {
-    captured.or_else(|| content_hash(&mut build_file(path).ok()?, cancel).ok())
+    captured
+        .or_else(|| content_hash(&mut build_file(path).ok()?, MAX_SNAPSHOT_PDF_BYTES, cancel).ok())
 }
 
-fn content_hash(file: &mut File, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
-    let mut remaining = MAX_SNAPSHOT_PDF_BYTES;
+fn content_hash(file: &mut File, mut remaining: u64, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
     let mut hash = blake3::Hasher::new();
     let mut chunk = [0; 64 * 1024];
     loop {
@@ -551,7 +592,7 @@ fn content_hash(file: &mut File, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
         }
         remaining = remaining
             .checked_sub(bytes as u64)
-            .ok_or_else(|| invalid("The compiled PDF is too large to cache"))?;
+            .ok_or_else(|| invalid("The build output is too large to cache"))?;
         hash.update(&chunk[..bytes]);
     }
     Ok(*hash.finalize().as_bytes())
@@ -831,6 +872,7 @@ mod tests {
     fn a_windir_change_changes_the_cache_fingerprint() {
         let key = |windir: &str| BuildKey {
             executable: PathBuf::from("pdflatex"),
+            toolchain: TexToolchain::from_bin(std::env::current_dir().unwrap()).unwrap(),
             settings: BuildSettings {
                 root_file: "main.tex".into(),
                 engine: LatexEngine::PdfLatex,

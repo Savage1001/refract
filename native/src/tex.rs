@@ -541,8 +541,7 @@ fn build(
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
-    let executable = toolchain.executable(settings.engine.name());
-    let key = build_cache::build_key(dir, settings, &executable, cancel);
+    let key = build_cache::build_key(dir, settings, toolchain, cancel);
     if !force
         && let Some(key) = &key
         && let Some(result) = build_cache::try_reuse(dir, &output, key, cancel, &mut capture)
@@ -551,7 +550,7 @@ fn build(
     }
     let previous = build_cache::take(dir)
         .zip(key.as_ref())
-        .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, toolchain, cancel));
+        .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, cancel));
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
     }
