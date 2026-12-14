@@ -121,10 +121,12 @@ Compare the same request and image set across revisions. A first build starts wi
 For a correctness check with generated images, run the large book test with pdfLaTeX, graphicx, BibTeX and at least 1 GiB of free temporary space. It compares an edit in a 1,024-section book with 256 image placements against a fresh build, including the PDF, references and decompressed SyncTeX data.
 
 ```sh
-cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib large_illustrated_book -- --ignored
+cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib large_illustrated_book -- --ignored --nocapture
 ```
 
-On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
+Use `large_prose_book` in the same command for the book without images or a bibliography. The test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
+
+On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
 
 ### Generated sources and CI
 

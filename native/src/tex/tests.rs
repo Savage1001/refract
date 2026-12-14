@@ -444,7 +444,13 @@ fn source_scans_share_one_budget_and_check_every_chapter() {
     assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
     fs::write(last, r"\ifnum\pdfdraftmode=1").unwrap();
     assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
-    assert!(requires_full_passes(&sources, Some(&fixture.dir), &cancel).unwrap());
+    let needs_full =
+        |engine| requires_full_passes(&sources, Some((&fixture.dir, engine)), &cancel).unwrap();
+    assert!(needs_full(LatexEngine::PdfLatex));
+    fs::write(last, r"\ifnum\synctex=0").unwrap();
+    assert!(needs_full(LatexEngine::PdfLatex));
+    assert!(!needs_full(LatexEngine::LuaLatex));
+    assert!(!needs_full(LatexEngine::XeLatex));
     fs::write(last, r"\PreviousTotalPages").unwrap();
     assert!(uses_previous_page_count(&sources, &cancel).unwrap());
     cancel.store(true, Ordering::Relaxed);
@@ -1251,6 +1257,9 @@ fn defers_graphics_only_until_the_final_pass_and_preserves_the_engine() {
             |command, _| {
                 assert_eq!(tool_name(&command), engine.name());
                 let deferred = command.get_args().any(|arg| arg == flag);
+                let skip_sync = deferred && engine == LatexEngine::PdfLatex;
+                assert_eq!(command.get_args().any(|arg| arg == "-synctex=0"), skip_sync);
+                assert_eq!(command.get_args().any(|arg| arg == "-synctex=1"), !skip_sync);
                 passes.push(deferred);
                 for file in ["main.pdf", "main.xdv", "main.synctex.gz", "main.fls"] {
                     assert!(!f.output.join(file).exists());
@@ -1278,6 +1287,7 @@ fn defers_graphics_only_until_the_final_pass_and_preserves_the_engine() {
         ).unwrap();
         assert_eq!(passes, [true, true, false]);
         assert!(!result.arguments.iter().any(|arg| arg == flag));
+        assert!(result.arguments.iter().any(|arg| arg == "-synctex=1"));
         assert!(!result.log.contains("draftmode"));
         assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-final");
         assert_eq!(
@@ -1292,17 +1302,19 @@ fn discards_unusable_reference_passes_and_does_not_retry_cancellation() {
     for scenario in [
         "unsupported flag",
         "draft branch",
+        "sync branch",
         "missing recorder",
         "cancel",
         "cancel after exit",
     ] {
         let f = Fixture::illustrated();
-        if scenario == "draft branch" {
-            fs::write(
-                f.dir.join("chapter.tex"),
-                r"\ifnum\pdfdraftmode=1 Different\fi",
-            )
-            .unwrap();
+        if scenario.ends_with("branch") {
+            let condition = if scenario == "sync branch" {
+                r"\ifnum\synctex=0 Different\fi"
+            } else {
+                r"\ifnum\pdfdraftmode=1 Different\fi"
+            };
+            fs::write(f.dir.join("chapter.tex"), condition).unwrap();
         }
         let mut passes = Vec::new();
         let result = f
@@ -1389,6 +1401,33 @@ fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
     let letter = hint(r"\tableofcontents\section{Afterword}");
     assert!(!letter.multiple_passes);
     assert_eq!(letter.outline, hint(r"\chapter{Elsewhere}").outline);
+}
+
+#[test]
+fn long_prose_uses_layout_passes_only_for_multipass_pdflatex_documents() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let mut settings = build_settings(&f.projects, &f.project).unwrap();
+    let hint = |root: &str, settings: &BuildSettings| {
+        fs::write(f.dir.join("main.tex"), root).unwrap();
+        let key = build_cache::build_key(&f.dir, settings, &f.toolchain, &cancel).unwrap();
+        key.layout_hint(&f.dir, &cancel)
+            .is_some_and(|hint| hint.multiple_passes)
+    };
+    let text = "Long paragraph. ".repeat(20_000);
+    fs::write(f.dir.join("chapter.tex"), &text).unwrap();
+    assert!(!hint(r"\tableofcontents Short article.", &settings));
+    assert!(!hint(r"\input{chapter}", &settings));
+    let book = r"\tableofcontents\input{chapter}";
+    assert!(hint(book, &settings));
+    assert!(hint(&format!("\\label{{x}}{text}"), &settings));
+    settings.draft_mode = true;
+    assert!(!hint(book, &settings));
+    settings.draft_mode = false;
+    for engine in [LatexEngine::XeLatex, LatexEngine::LuaLatex] {
+        settings.engine = engine;
+        assert!(!hint(book, &settings));
+    }
 }
 
 #[test]
@@ -1788,6 +1827,16 @@ See Figure~\ref{result}.
 #[test]
 #[ignore = "large integration test, requires pdfLaTeX, graphicx, BibTeX and 1 GiB of temporary space"]
 fn large_illustrated_book_matches_full_output_after_editing() {
+    check_large_book(true);
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX and graphicx"]
+fn large_prose_book_matches_full_output_after_editing() {
+    check_large_book(false);
+}
+
+fn check_large_book(illustrated: bool) {
     let f = Fixture::new();
     let toolchain = TexToolchain::discover().unwrap();
     let cancel = AtomicBool::new(false);
@@ -1805,15 +1854,20 @@ See Section~\ref{result:16:64}.
         Each chapter includes the measurements and estimates for one site. \
         The following section compares the observed values and the estimated mean. ";
     for chapter in 1..=16 {
-        write_large_png(&f.dir.join(format!("site{chapter}.png")), chapter * 15);
+        if illustrated {
+            write_large_png(&f.dir.join(format!("site{chapter}.png")), chapter * 15);
+        }
         root.push_str(&format!("\\include{{site{chapter}}}\n"));
-        let mut text = format!("\\chapter{{Site {chapter}}}See~\\cite{{source}}.\n");
+        let mut text = format!("\\chapter{{Site {chapter}}}");
+        if illustrated {
+            text.push_str("See~\\cite{source}.\n");
+        }
         for section in 1..=64 {
             text.push_str(&format!(
                 "\\clearpage\\section{{Day {section}}}\\label{{result:{chapter}:{section}}}\n\
                 \\[S = \\sum_{{i=1}}^{{{section}}} x_i\\]\n"
             ));
-            if section % 4 == 0 {
+            if illustrated && section % 4 == 0 {
                 text.push_str(&format!(
                     "\\includegraphics[width=0.6\\linewidth]{{site{chapter}.png}}\\par\n"
                 ));
@@ -1823,13 +1877,16 @@ See Section~\ref{result:16:64}.
         }
         fs::write(f.dir.join(format!("site{chapter}.tex")), text).unwrap();
     }
-    root.push_str(r"\bibliographystyle{plain}\bibliography{refs}\end{document}");
+    if illustrated {
+        root.push_str(r"\bibliographystyle{plain}\bibliography{refs}");
+        fs::write(
+            f.dir.join("refs.bib"),
+            "@misc{source,author={A. Writer},title={Observations},year={2026}}",
+        )
+        .unwrap();
+    }
+    root.push_str(r"\end{document}");
     fs::write(f.dir.join("main.tex"), root).unwrap();
-    fs::write(
-        f.dir.join("refs.bib"),
-        "@misc{source,author={A. Writer},title={Observations},year={2026}}",
-    )
-    .unwrap();
     let compile = |summary, expected: &[&str]| {
         fs::write(f.dir.join("summary.tex"), summary).unwrap();
         let mut steps = Vec::new();
@@ -1853,10 +1910,13 @@ See Section~\ref{result:16:64}.
         assert!(!needs_rerun(&log));
         preview.unwrap().unwrap()
     };
-    let first = compile(
-        "First edition.",
-        &["layout", "bibtex", "layout", "pdflatex"],
-    );
+    let initial: &[&str] = if illustrated {
+        &["layout", "bibtex", "layout", "pdflatex"]
+    } else {
+        &["layout", "layout", "pdflatex"]
+    };
+    let first = compile("First edition.", initial);
+    assert_full_output_matches(&f, &toolchain, &first);
     let edited = compile("Second edition.", &["pdflatex"]);
     assert!(!edited.same_content(&first));
     drop(first);

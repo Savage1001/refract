@@ -1,8 +1,8 @@
 use super::{
-    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, MAX_SNAPSHOT_PDF_BYTES, PreviewFile,
-    ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain, WarmStart, build_file, chapters,
-    check_preview_cancel, invalid, recorded_pass, recorder_path, uses_previous_page_count,
-    write_transfer,
+    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, LatexEngine, MAX_SNAPSHOT_PDF_BYTES,
+    PreviewFile, ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain, WarmStart, build_file,
+    chapters, check_preview_cancel, invalid, recorded_pass, recorder_path,
+    uses_previous_page_count, write_transfer,
 };
 use crate::file_hash::{FileStamp, HashMemo, file_stamp};
 use crate::{ProjectEntry, read_project_entries, source_path};
@@ -119,7 +119,23 @@ impl BuildKey {
     }
 
     pub(super) fn layout_hint(&self, dir: &Path, cancel: &AtomicBool) -> Option<super::LayoutHint> {
-        if self.settings.draft_mode || !self.has_large_figures() {
+        if self.settings.draft_mode {
+            return None;
+        }
+        // On long pdfLaTeX documents, writing the position map for every
+        // line can cost more than the disposable PDF. Avoid reading even
+        // the root when the entire project falls below the threshold.
+        const LONG_TEXT: u64 = 256 * 1024;
+        let illustrated = self.has_large_figures();
+        if !illustrated
+            && (self.settings.engine != LatexEngine::PdfLatex
+                || self
+                    .files
+                    .values()
+                    .map(|(stamp, _)| stamp.size)
+                    .sum::<u64>()
+                    < LONG_TEXT)
+        {
             return None;
         }
         // Only look beyond the root if it may read other chapters. A
@@ -168,7 +184,8 @@ impl BuildKey {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("tex"))
             })
             .collect();
-        if files.iter().map(|(_, (stamp, _))| stamp.size).sum::<u64>() > budget {
+        let chapter_bytes = files.iter().map(|(_, (stamp, _))| stamp.size).sum::<u64>();
+        if chapter_bytes > budget || (!illustrated && root_size + chapter_bytes < LONG_TEXT) {
             return None;
         }
         let hints = verify_files(&files, |&(name, (stamp, _))| scan(name, stamp.size)).ok()?;

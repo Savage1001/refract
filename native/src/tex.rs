@@ -918,13 +918,20 @@ where
         if pass == Pass::Full {
             return self.step(engine.name(), dir, arguments);
         }
-        // These switches still typeset every page and measure each graphic.
-        // Unlike the user-facing draft wrapper, they only skip PDF emission.
+        // These engine switches still typeset every page and measure each
+        // graphic without changing the document's graphicx options.
         let option = match engine {
             LatexEngine::PdfLatex | LatexEngine::LuaLatex => "-draftmode",
             LatexEngine::XeLatex => "-no-pdf",
         };
         arguments.insert(arguments.len() - 1, option.into());
+        // pdfTeX still generates a full SyncTeX map in draft mode. It is
+        // discarded before the next pass, just like the intermediate PDF.
+        if engine == LatexEngine::PdfLatex
+            && let Some(sync) = arguments.iter_mut().find(|arg| *arg == "-synctex=1")
+        {
+            *sync = "-synctex=0".into();
+        }
         if !self.step(engine.name(), dir, arguments)? {
             return Ok(false);
         }
@@ -941,7 +948,10 @@ where
         let Some(record) = read_pass(dir, output, engine, pass) else {
             return Ok(false);
         };
-        Ok(!requires_full_passes(&record.sources, Some(dir), self.cancel).unwrap_or(true))
+        Ok(
+            !requires_full_passes(&record.sources, Some((dir, engine)), self.cancel)
+                .unwrap_or(true),
+        )
     }
 
     fn bibliography(&mut self, dir: &Path, output: &Path, backend: Backend) -> io::Result<bool> {
@@ -1623,7 +1633,7 @@ fn uses_previous_page_count(sources: &BTreeSet<PathBuf>, cancel: &AtomicBool) ->
 
 fn requires_full_passes(
     sources: &BTreeSet<PathBuf>,
-    preliminary_dir: Option<&Path>,
+    preliminary: Option<(&Path, LatexEngine)>,
     cancel: &AtomicBool,
 ) -> io::Result<bool> {
     // LaTeX reads the previous page count from the aux file without warning
@@ -1632,6 +1642,8 @@ fn requires_full_passes(
         LazyLock::new(|| regex::bytes::Regex::new("PreviousTotalPages|@abspage@last").unwrap());
     static OUTPUT_DEPENDENT: LazyLock<regex::bytes::Regex> =
         LazyLock::new(|| regex::bytes::Regex::new("draftmode|savepos|last[xy]pos").unwrap());
+    static SYNCTEX: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new("synctex").unwrap());
     // LuaLaTeX can record several MiB of Unicode data and font-loading code.
     // Reserve each read against one shared bound, even for parallel scans.
     let remaining = AtomicU64::new(8 * 1024 * 1024);
@@ -1654,8 +1666,10 @@ fn requires_full_passes(
             return Err(invalid("A source changed during verification"));
         }
         if PAGE_COUNT.is_match(&contents)
-            || (preliminary_dir.is_some_and(|dir| path.starts_with(tool_path(dir)))
-                && OUTPUT_DEPENDENT.is_match(&contents))
+            || preliminary.is_some_and(|(dir, engine)| {
+                (engine == LatexEngine::PdfLatex && SYNCTEX.is_match(&contents))
+                    || path.starts_with(tool_path(dir)) && OUTPUT_DEPENDENT.is_match(&contents)
+            })
         {
             required.store(true, Ordering::Relaxed);
         }
