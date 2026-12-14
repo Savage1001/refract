@@ -105,8 +105,9 @@ pub fn list_projects(projects_dir: &Path) -> io::Result<Vec<Project>> {
     }
     projects.sort_by(|left, right| {
         right
-            .created
-            .cmp(&left.created)
+            .created_utc
+            .cmp(&left.created_utc)
+            .then_with(|| right.created.cmp(&left.created))
             .then_with(|| left.name_lower.cmp(&right.name_lower))
             .then(left.id.cmp(&right.id))
     });
@@ -138,13 +139,20 @@ pub(crate) fn read_project_entries(
             continue;
         };
         let path = parent.join_component(name)?;
-        let file_type = entry.file_type()?;
-        let children = if file_type.is_dir() {
-            if crate::project_management::is_link(&entry.metadata()?) {
-                continue;
-            }
+        // Inspect the entry itself, not its target: `symlink_metadata` never
+        // follows the link, so a linked folder or Windows junction is
+        // skipped instead of being traversed into.
+        let info = match fs::symlink_metadata(entry.path()) {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if info.file_type().is_symlink() || crate::project_management::is_link(&info) {
+            continue;
+        }
+        let children = if info.is_dir() {
             Some(read_project_entries(root, &path)?)
-        } else if file_type.is_file() {
+        } else if info.is_file() {
             None
         } else {
             continue;
@@ -435,6 +443,23 @@ mod tests {
         folder
     }
 
+    /// Make a directory link that does not need Developer Mode on Windows: a
+    /// junction is a reparse point, so it is skipped like a symlink.
+    fn link_directory(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("Could not run mklink for the test link");
+            assert!(status.success(), "Could not create the test junction");
+        }
+    }
+
     #[test]
     fn opens_legacy_and_imported_projects_without_creating_files() {
         let root = tempfile::tempdir().unwrap();
@@ -531,6 +556,63 @@ mod tests {
         let projects = list_projects(root.path()).unwrap();
         assert_eq!(projects[0].id, IMPORTED_ID);
         assert_eq!(projects[1].id, LEGACY_ID);
+    }
+
+    #[test]
+    fn skips_linked_folders_in_the_project_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = write_metadata(
+            root.path(),
+            LEGACY_ID,
+            json!({"id": LEGACY_ID, "name": "Paper"}),
+        );
+        fs::write(folder.join("main.tex"), "Main document").unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.tex"), "Outside document").unwrap();
+        link_directory(&outside, &folder.join("linked"));
+        let project = list_projects(root.path()).unwrap().pop().unwrap();
+
+        let tree = project_tree(root.path(), &project).unwrap();
+        let names = tree
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["main.tex"], "linked folder was traversed");
+    }
+
+    #[test]
+    fn sorts_projects_by_utc_instant_across_timezone_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        // 02:00+02:00 is 00:00Z, one hour before 01:00Z, but the raw RFC 3339
+        // strings compare the other way around.
+        write_metadata(
+            root.path(),
+            LEGACY_ID,
+            json!({
+                "id": LEGACY_ID,
+                "name": "Earlier",
+                "created": "2026-01-01T02:00:00+02:00",
+            }),
+        );
+        write_metadata(
+            root.path(),
+            IMPORTED_ID,
+            json!({
+                "id": IMPORTED_ID,
+                "name": "Later",
+                "created": "2026-01-01T01:00:00Z",
+            }),
+        );
+
+        let projects = list_projects(root.path()).unwrap();
+        assert_eq!(
+            projects
+                .iter()
+                .map(|project| project.id.as_str())
+                .collect::<Vec<_>>(),
+            [IMPORTED_ID, LEGACY_ID]
+        );
     }
 
     #[test]

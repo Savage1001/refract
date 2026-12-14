@@ -51,7 +51,7 @@ Refract uses its existing configuration profile. On Windows, the default is `%AP
 
 The workspace builds LaTeX from saved project files using the installed TeX toolchain. Use **Compile** to rebuild and **Download PDF** to save the result. Scroll through the compiled pages or use the page navigation and zoom controls. The preview renders the pages in view and releases their bitmaps as they scroll away. Use **Show in PDF** to jump from the current source line. Double-click a PDF page or focus it and press Enter to jump back to the source.
 
-Open **Tools** for **Project Info**, **Versions**, **Comments**, and **Logs**. Use **Expand panel** for more room or **Tools** to return to the PDF. In Project Info, select the root file to open it, choose the LaTeX engine, or turn on draft mode to compile with image placeholders.
+Open **Tools** for **Project Info**, **Versions**, **Comments**, and **Logs**. Use **Expand panel** for more room or **Tools** to return to the PDF. In Project Info, select the root file to open it or choose the LaTeX engine. Use the Draft mode button in the PDF preview toolbar, to the left of the **Width** / **Page** fit controls, to compile with image placeholders for faster compilation.
 
 While working in a project, use **Agent**, **Editor**, and **Preview** in the tab row to switch panes. Refract remembers the choice for each project. At widths up to 1,200 pixels, the PDF and writing panes share the same space. On wider windows, drag the divider between them or focus it and press the arrow keys. The sidebar has its own divider and collapse control.
 

@@ -109,14 +109,13 @@ pub(crate) fn discover(
 }
 
 pub(super) fn selection(
-    projects: &Path,
+    profile_root: &Path,
     providers: &[InstalledProvider],
     fallback: Option<Provider>,
     app: &App,
     chat_models: &HashMap<Provider, Entity<ModelPicker>>,
 ) -> Option<TitleModel> {
-    let profile = refract_native::profile_path::Profile::from_projects_dir(projects);
-    let root = profile.dir();
+    let root = profile_root;
     let configured = TitleSettings::load(root);
     let kind = match &configured {
         Some(settings) => Provider::parse(&settings.provider).ok()?,
@@ -192,7 +191,7 @@ impl Library {
         };
         let providers = pane.providers.clone();
         let models = pane.models.clone();
-        let Some(model) = selection(&self.projects_dir, &providers, fallback, cx, &models) else {
+        let Some(model) = selection(self.profile.dir(), &providers, fallback, cx, &models) else {
             if !automatic {
                 pane_entity.update(cx, |pane, _| {
                     pane.error =

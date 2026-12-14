@@ -50,6 +50,7 @@ pub mod project_file_path;
 mod project_management;
 pub mod project_search;
 mod project_store;
+pub mod projects_dir_migration;
 pub mod provider_error;
 pub mod retention;
 pub mod startup_tabs;

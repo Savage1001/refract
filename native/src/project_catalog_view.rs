@@ -116,9 +116,13 @@ impl Drop for EditScan {
 }
 
 impl ProjectCatalogView {
-    pub(super) fn new(projects_dir: &Path, window: &mut Window, cx: &mut Context<Library>) -> Self {
-        let path = refract_native::profile_path::Profile::from_projects_dir(projects_dir)
-            .library_preferences_file();
+    pub(super) fn new(
+        profile: &refract_native::profile_path::Profile,
+        _projects_dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<Library>,
+    ) -> Self {
+        let path = profile.library_preferences_file();
         let preferences = LibraryPreferences::read(&path);
         let choices = [
             ProjectSort::Newest,
@@ -151,7 +155,7 @@ impl ProjectCatalogView {
             .or_else(|_| Collator::try_new(Default::default(), Default::default()))
             .ok();
         Self {
-            folders: ProjectFolders::read(projects_dir),
+            folders: ProjectFolders::read_for_profile(profile),
             expanded_folders: Default::default(),
             folder_grab_y: px(0.),
             project_landing: None,

@@ -86,12 +86,15 @@ impl Search<'_> {
                 else {
                     continue;
                 };
-                let info = match entry.metadata() {
+                // Inspect the entry itself, not its target: `symlink_metadata`
+                // never follows the link, so a linked folder or Windows
+                // junction is skipped instead of being searched through.
+                let info = match fs::symlink_metadata(entry.path()) {
                     Ok(info) => info,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(error),
                 };
-                if project_management::is_link(&info) {
+                if info.file_type().is_symlink() || project_management::is_link(&info) {
                     continue;
                 }
                 let Ok(path) = folder.join_component(name) else {
@@ -222,6 +225,23 @@ mod tests {
     use super::*;
     use crate::create_project;
 
+    /// Make a directory link that does not need Developer Mode on Windows: a
+    /// junction is a reparse point, so it is skipped like a symlink.
+    fn link_directory(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("Could not run mklink for the test link");
+            assert!(status.success(), "Could not create the test junction");
+        }
+    }
+
     #[test]
     fn finds_literal_unicode_matches_in_nested_files() {
         let projects = tempfile::tempdir().unwrap();
@@ -291,6 +311,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn skips_linked_folders() {
+        let projects = tempfile::tempdir().unwrap();
+        let project = create_project(projects.path(), "Paper").unwrap();
+        let folder = projects.path().join(&project.id);
+        fs::write(folder.join("main.tex"), "needle at home\n").unwrap();
+        let outside = projects.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.tex"), "needle outside\n").unwrap();
+        link_directory(&outside, &folder.join("linked"));
+        let cancelled = AtomicBool::new(false);
+
+        let hits = search_project(projects.path(), &project, "needle", &cancelled).unwrap();
+        let files = hits.iter().map(|hit| hit.file.as_str()).collect::<Vec<_>>();
+        assert_eq!(files, ["main.tex"], "linked folder was searched");
     }
 
     #[test]

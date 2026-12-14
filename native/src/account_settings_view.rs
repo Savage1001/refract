@@ -387,7 +387,10 @@ impl AccountControls {
 }
 
 impl AccountSection {
-    #[cfg(all(feature = "ui-tests", any(test, target_os = "macos")))]
+    #[cfg(all(
+        feature = "ui-tests",
+        any(test, target_os = "macos", target_os = "windows")
+    ))]
     pub(super) fn set_fixture_runtime(&mut self, installed: bool, signed_in: bool) {
         self.display = AccountDisplay {
             installed,

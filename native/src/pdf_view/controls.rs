@@ -10,7 +10,7 @@ use gpui_component::{
 };
 use std::time::Instant;
 
-const FIT_SEGMENT_WIDTH: f32 = 61.;
+const FIT_SEGMENT_WIDTH: f32 = 58.;
 const FIT_SEGMENT_HEIGHT: f32 = 28.;
 
 #[derive(Clone, Copy)]
@@ -87,12 +87,12 @@ impl FitIndicator {
     }
 }
 
-const PAGE_EDIT_WIDTH: f32 = 40.;
-const PAGE_SEPARATOR_WIDTH: f32 = 8.;
-const PAGE_READOUT_GAP: f32 = 3.;
+const PAGE_EDIT_WIDTH: f32 = 36.;
+const PAGE_SEPARATOR_WIDTH: f32 = 6.;
+const PAGE_READOUT_GAP: f32 = 2.;
 
 fn page_number_width(count: usize) -> f32 {
-    (count.max(1).ilog10() + 1) as f32 * 8. + 16.
+    (count.max(1).ilog10() + 1) as f32 * 8. + 10.
 }
 
 #[derive(Clone, Copy)]
@@ -353,24 +353,76 @@ impl Library {
         download: impl IntoElement,
     ) -> Vec<gpui::Div> {
         let count = view.layout.pages.len() as u32;
+        let (draft_mode, draft_pending) =
+            self.selection.as_ref().map_or((false, false), |selection| {
+                (
+                    selection
+                        .project_settings
+                        .draft_mode(selection.project.draft_mode()),
+                    selection.project_settings.draft_pending(),
+                )
+            });
+        let narrow = pane_width <= 680.;
+        let very_narrow = pane_width <= 560.;
         if count == 0 {
-            return vec![div().ml_auto().child(download)];
+            return vec![
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(draft_mode_button(
+                        draft_mode,
+                        draft_pending,
+                        very_narrow,
+                        palette,
+                        cx,
+                    ))
+                    .child(download),
+            ];
         }
         let compact_page_width = page_number_width(count as usize);
-        let page_readout_width = PAGE_EDIT_WIDTH.max(compact_page_width)
-            + compact_page_width
-            + PAGE_SEPARATOR_WIDTH
-            + 2. * PAGE_READOUT_GAP;
-        let narrow = pane_width <= 650.;
-        let group_margin = if narrow { 6. } else { 12. };
+        // Only reserve the wider edit width while the page editor is open
+        // (or outside the very-narrow tier, where keeping the readout
+        // width stable matters more than the saved pixels); otherwise
+        // the readout matches the compact current-page button.
+        let current_page_width = if view.page_edit.is_some() || !very_narrow {
+            PAGE_EDIT_WIDTH.max(compact_page_width)
+        } else {
+            compact_page_width
+        };
+        let page_readout_width =
+            current_page_width + compact_page_width + PAGE_SEPARATOR_WIDTH + 2. * PAGE_READOUT_GAP;
+        let group_margin = if very_narrow {
+            0.
+        } else if narrow {
+            1.
+        } else {
+            12.
+        };
         let zoom = view.zoom.percentage();
         let label = if view.zoom == Zoom::FitWidth {
             "Fit".to_owned()
         } else {
             format!("{zoom}%")
         };
-        let zoom_readout_width = 34.;
-        let zoom_group_width = 28. * 2. + 6. * 2. + zoom_readout_width;
+        let zoom_gap = if very_narrow {
+            2.
+        } else if narrow {
+            3.
+        } else {
+            6.
+        };
+        let zoom_readout_width = if very_narrow {
+            28.
+        } else if narrow {
+            30.
+        } else {
+            34.
+        };
+        let icon_button_size = if very_narrow { 24. } else { 28. };
+        let zoom_group_width = icon_button_size * 2. + zoom_gap * 2. + zoom_readout_width;
+        let fit_segment_width = if very_narrow { 54. } else { FIT_SEGMENT_WIDTH };
         let fit_mode = match view.zoom {
             Zoom::FitWidth => FitMode::Width,
             Zoom::FitPage(_) => FitMode::Page,
@@ -399,6 +451,7 @@ impl Library {
                         "pdf-prev",
                         "Previous compiled PDF page",
                         view.page > 0,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.change_pdf_page(-1, window, cx),
@@ -432,6 +485,7 @@ impl Library {
                         "pdf-next",
                         "Next compiled PDF page",
                         view.page < count - 1,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.change_pdf_page(1, window, cx),
@@ -443,13 +497,14 @@ impl Library {
                 .flex_none()
                 .w(px(zoom_group_width))
                 .items_center()
-                .gap(px(6.))
+                .gap(px(zoom_gap))
                 .ml(px(group_margin))
                 .child(
                     pdf_button(
                         "pdf-zoom-out",
                         "Zoom out compiled PDF",
                         zoom > 25,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.step_pdf_zoom(-25, window, cx),
@@ -468,6 +523,7 @@ impl Library {
                         "pdf-zoom-in",
                         "Zoom in compiled PDF",
                         zoom < 250,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.step_pdf_zoom(25, window, cx),
@@ -480,13 +536,19 @@ impl Library {
                 .items_center()
                 .ml_auto()
                 .gap(px(6.))
+                .child(draft_mode_button(
+                    draft_mode,
+                    draft_pending,
+                    very_narrow,
+                    palette,
+                    cx,
+                ))
                 .child(
                     div()
                         .relative()
                         .flex()
                         .flex_none()
                         .items_center()
-                        .ml(px(group_margin))
                         .p(px(2.))
                         .border_1()
                         .border_color(rgb(palette.border))
@@ -495,9 +557,9 @@ impl Library {
                             group.child(
                                 div()
                                     .absolute()
-                                    .left(px(2. + FIT_SEGMENT_WIDTH * indicator.position))
+                                    .left(px(2. + fit_segment_width * indicator.position))
                                     .top(px(2.))
-                                    .w(px(FIT_SEGMENT_WIDTH))
+                                    .w(px(fit_segment_width))
                                     .h(px(FIT_SEGMENT_HEIGHT))
                                     .rounded(px(5.))
                                     .border_1()
@@ -520,6 +582,7 @@ impl Library {
                             "Width",
                             "refract/fit-width.svg",
                             fit_mode == FitMode::Width,
+                            fit_segment_width,
                             palette,
                         ))
                         .child(fit_button(
@@ -534,6 +597,7 @@ impl Library {
                             "Page",
                             "refract/fit-page.svg",
                             fit_mode == FitMode::Page,
+                            fit_segment_width,
                             palette,
                         )),
                 )
@@ -612,6 +676,7 @@ impl Library {
             "pdf-current-page",
             "Change compiled PDF page",
             true,
+            false,
             palette,
             cx,
             Self::edit_pdf_page,
@@ -635,13 +700,18 @@ fn pdf_button(
     id: &'static str,
     title: &'static str,
     enabled: bool,
+    compact: bool,
     palette: Palette,
     cx: &Context<Library>,
     activate: fn(&mut Library, &mut Window, &mut Context<Library>),
 ) -> gpui::Stateful<gpui::Div> {
-    pdf_button_base(id, title, enabled, palette, cx, activate).when(enabled, |button| {
-        button.hover(move |style| style.bg(rgb(palette.selection)))
-    })
+    pdf_button_base(id, title, enabled, palette, cx, activate)
+        .when(compact, |button| {
+            button.w(px(24.)).h(px(24.)).min_w(px(24.)).min_h(px(24.))
+        })
+        .when(enabled, |button| {
+            button.hover(move |style| style.bg(rgb(palette.selection)))
+        })
 }
 
 fn pdf_button_base(
@@ -701,6 +771,65 @@ fn pdf_button_base(
         })
 }
 
+fn draft_mode_button(
+    draft_mode: bool,
+    draft_pending: bool,
+    very_narrow: bool,
+    palette: Palette,
+    cx: &Context<Library>,
+) -> gpui::Stateful<gpui::Div> {
+    let title = if draft_mode {
+        "Draft mode: On — image placeholders for faster compilation"
+    } else {
+        "Draft mode: Off — image placeholders for faster compilation"
+    };
+    let icon_color = if draft_mode {
+        palette.text
+    } else {
+        palette.muted
+    };
+    pdf_button_base(
+        "pdf-draft-mode",
+        title,
+        !draft_pending,
+        palette,
+        cx,
+        Library::toggle_draft_mode,
+    )
+    .w(px(if very_narrow { 24. } else { 28. }))
+    .h(px(if very_narrow { 24. } else { 28. }))
+    .group("pdf-draft-mode")
+    .aria_toggled(draft_mode.into())
+    .text_color(rgb(icon_color))
+    .border_1()
+    .when(!draft_mode, |button| {
+        button.border_color(gpui::transparent_black())
+    })
+    .when(draft_mode, |button| {
+        button
+            .bg(rgb(palette.selection))
+            .border_color(rgb(palette.input_border))
+    })
+    .when(!draft_pending, |button| {
+        if draft_mode {
+            button.hover(move |style| style.bg(rgb(palette.hover)))
+        } else {
+            button.hover(move |style| style.bg(rgb(palette.selection)))
+        }
+    })
+    .child(
+        svg()
+            .path("refract/draft-mode.svg")
+            .size(px(16.))
+            .text_color(rgb(icon_color))
+            .when(!draft_pending && !draft_mode, |icon| {
+                icon.group_hover("pdf-draft-mode", move |style| {
+                    style.text_color(rgb(palette.text))
+                })
+            }),
+    )
+}
+
 fn pdf_icon(path: &'static str, palette: Palette) -> impl IntoElement {
     svg()
         .path(path)
@@ -713,11 +842,12 @@ fn fit_button(
     label: &'static str,
     icon: &'static str,
     active: bool,
+    width: f32,
     palette: Palette,
 ) -> impl IntoElement {
     let color = rgb(if active { palette.text } else { palette.muted });
     button
-        .w(px(FIT_SEGMENT_WIDTH))
+        .w(px(width))
         .h(px(FIT_SEGMENT_HEIGHT))
         .gap(px(4.))
         .text_size(px(11.))
@@ -772,7 +902,10 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::{Modifiers, TestAppContext, px};
-    use refract_native::{Project, create_project, tex::BuildResult};
+    use refract_native::{
+        Project, create_project,
+        tex::{BuildResult, build_settings},
+    };
     use std::{fs, io, path::Path, sync::atomic::AtomicBool};
 
     fn fixture_compile(
@@ -781,9 +914,13 @@ mod tests {
         _: &AtomicBool,
         _: bool,
     ) -> io::Result<BuildResult> {
+        let config = build_settings(projects, project)?;
         let path = projects.join(&project.id).join(".refract-build/main.pdf");
         let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 900] /Resources << >> /Contents 6 0 R >>";
-        let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
+        let stream = format!(
+            "% draft={}\n0.2 0.4 0.7 rg\n10 30 170 100 re f\n",
+            config.draft_mode
+        );
         let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
@@ -792,6 +929,54 @@ mod tests {
             page.into(),
             format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
         ];
+        let bytes = crate::pdf_test_fixture::document(&objects);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, bytes)?;
+        Ok(BuildResult {
+            cached: false,
+            arguments: Vec::new(),
+            exit_code: Some(0),
+            log: String::new(),
+            pdf: Some(path),
+            cancelled: false,
+        })
+    }
+
+    fn fixture_failed_compile(
+        _: &Path,
+        _: &Project,
+        _: &AtomicBool,
+        _: bool,
+    ) -> io::Result<BuildResult> {
+        Err(io::Error::other("fixture build failure"))
+    }
+
+    fn fixture_compile_100_pages(
+        projects: &Path,
+        project: &Project,
+        _: &AtomicBool,
+        _: bool,
+    ) -> io::Result<BuildResult> {
+        let config = build_settings(projects, project)?;
+        let path = projects.join(&project.id).join(".refract-build/main.pdf");
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 900] /Resources << >> /Contents 103 0 R >>";
+        let kids = (0..100)
+            .map(|index| format!("{} 0 R", index + 3))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let stream = format!(
+            "% draft={}\n0.2 0.4 0.7 rg\n10 30 170 100 re f\n",
+            config.draft_mode
+        );
+        let mut objects: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count 100 >>"),
+        ];
+        objects.extend((0..100).map(|_| page.to_string()));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}endstream",
+            stream.len()
+        ));
         let bytes = crate::pdf_test_fixture::document(&objects);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(&path, bytes)?;
@@ -929,7 +1114,7 @@ mod tests {
         let download = cx.debug_bounds("download-pdf").unwrap();
         assert_eq!(compile.center().y, previous.center().y);
         let page_gap = previous.origin.x - (compile.origin.x + compile.size.width);
-        assert!(page_gap == px(12.) || page_gap == px(18.), "{page_gap:?}");
+        assert!(page_gap == px(3.) || page_gap == px(18.), "{page_gap:?}");
         assert_eq!(previous.center().y, zoom.center().y);
         assert_eq!(zoom.center().y, fit.center().y);
         assert!(zoom.origin.x + zoom.size.width <= fit.origin.x);
@@ -1101,5 +1286,320 @@ mod tests {
                 assert!(preview.fit_indicator.get().unwrap().mode == expected);
             });
         }
+    }
+
+    #[gpui::test]
+    fn draft_mode_toggle_in_the_pdf_toolbar_compiles_without_project_info(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // With pages compiled, the toggle sits immediately to the left of
+        // the Width | Page pill, and the pill-to-download spacing is intact.
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        let fit_width = cx.debug_bounds("pdf-fit-width").unwrap();
+        let fit_page = cx.debug_bounds("pdf-fit-page").unwrap();
+        let download = cx.debug_bounds("download-pdf").unwrap();
+        assert_eq!(draft.center().y, fit_width.center().y);
+        assert!(draft.origin.x + draft.size.width <= fit_width.origin.x);
+        assert_eq!(
+            download.origin.x - (fit_page.origin.x + fit_page.size.width),
+            px(9.)
+        );
+        let assert_draft = |app: &mut App, expected: bool, marker: &str| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(selection.project_info.is_none());
+            assert_eq!(selection.project.draft_mode(), expected);
+            assert!(!selection.project_settings.draft_pending());
+            let pdf = selection.build.pdf().expect("draft mode should build");
+            let bytes = fs::read(pdf).unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains(marker));
+            let stored = refract_native::list_projects(&projects)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert_eq!(stored.draft_mode(), expected);
+        };
+        cx.update(|_, app| assert_draft(app, false, "% draft=false"));
+
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| assert_draft(app, true, "% draft=true"));
+
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| assert_draft(app, false, "% draft=false"));
+    }
+
+    #[gpui::test]
+    fn draft_mode_toggle_is_available_without_a_compiled_pdf(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_failed_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // Before any page compiles the toggle renders beside Download PDF.
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        let download = cx.debug_bounds("download-pdf").unwrap();
+        assert_eq!(draft.center().y, download.center().y);
+        assert_eq!(
+            download.origin.x - (draft.origin.x + draft.size.width),
+            px(6.)
+        );
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(selection.build.preview.read(app).layout.pages.is_empty());
+            assert!(selection.project_info.is_none());
+            assert!(!selection.project.draft_mode());
+        });
+
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(selection.build.preview.read(app).layout.pages.is_empty());
+            assert!(selection.project.draft_mode());
+            let stored = refract_native::list_projects(&projects)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert!(stored.draft_mode());
+        });
+        assert!(cx.debug_bounds("pdf-draft-mode").is_some());
+
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(!selection.project.draft_mode());
+            let stored = refract_native::list_projects(&projects)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert!(!stored.draft_mode());
+        });
+    }
+
+    #[gpui::test]
+    fn pdf_toolbar_stays_on_one_row_at_laptop_widths(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        for width in [1320., 1220.] {
+            cx.simulate_resize(gpui::size(px(width), px(900.)));
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            cx.refresh().unwrap();
+            let compile = cx.debug_bounds("compile").unwrap();
+            let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+            let fit_width = cx.debug_bounds("pdf-fit-width").unwrap();
+            let fit_page = cx.debug_bounds("pdf-fit-page").unwrap();
+            let download = cx.debug_bounds("download-pdf").unwrap();
+            assert_eq!(
+                compile.center().y,
+                draft.center().y,
+                "toolbar wrapped at window width {width}"
+            );
+            assert_eq!(draft.center().y, fit_width.center().y);
+            assert_eq!(fit_width.center().y, download.center().y);
+            // Draft Mode, Width | Page, and Download share one uniform gap:
+            // group gap + pill border + pill padding on both sides.
+            assert_eq!(
+                fit_width.origin.x - (draft.origin.x + draft.size.width),
+                px(9.),
+                "draft-to-pill gap at window width {width}"
+            );
+            assert_eq!(
+                download.origin.x - (fit_page.origin.x + fit_page.size.width),
+                px(9.),
+                "pill-to-download gap at window width {width}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn pdf_toolbar_stays_on_one_row_with_three_digit_page_counts(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
+        cx.simulate_resize(gpui::size(px(1220.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile_100_pages);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let preview = library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .build
+                .preview
+                .read(app);
+            assert_eq!(preview.layout.pages.len(), 100);
+        });
+        let compile = cx.debug_bounds("compile").unwrap();
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        let fit_width = cx.debug_bounds("pdf-fit-width").unwrap();
+        let download = cx.debug_bounds("download-pdf").unwrap();
+        assert_eq!(compile.center().y, draft.center().y);
+        assert_eq!(draft.center().y, fit_width.center().y);
+        assert_eq!(fit_width.center().y, download.center().y);
+        assert_eq!(
+            fit_width.origin.x - (draft.origin.x + draft.size.width),
+            px(9.)
+        );
+    }
+
+    #[gpui::test]
+    fn draft_mode_keyboard_activation_toggles_draft_mode(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects);
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        let assert_draft = |app: &mut App, expected: bool| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert_eq!(selection.project.draft_mode(), expected);
+            assert!(!selection.project_settings.draft_pending());
+        };
+        cx.update(|_, app| assert_draft(app, true));
+
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        cx.update(|_, app| assert_draft(app, false));
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, app| assert_draft(app, true));
+    }
+
+    #[gpui::test]
+    fn failed_draft_mode_write_surfaces_the_error_in_the_preview_pane(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        // Corrupt the metadata on disk so persisting draftMode fails.
+        let metadata = projects.join(&id).join(".refract.json");
+        let original = fs::read(&metadata).unwrap();
+        fs::write(&metadata, b"not json").unwrap();
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(!selection.project.draft_mode());
+            let error = selection.project_settings.error.as_deref().unwrap();
+            assert!(
+                error.contains("Couldn’t update project settings."),
+                "{error}"
+            );
+        });
+        assert!(cx.debug_bounds("project-settings-error").is_some());
+
+        // Restoring valid metadata lets the next toggle succeed and clear it.
+        fs::write(&metadata, &original).unwrap();
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(selection.project.draft_mode());
+            assert!(selection.project_settings.error.is_none());
+        });
+        assert!(cx.debug_bounds("project-settings-error").is_none());
     }
 }

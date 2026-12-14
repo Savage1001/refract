@@ -7,6 +7,10 @@ use gpui::{AnyElement, App, Pixels, Role, SharedString, Window, div, prelude::*,
 use std::borrow::Cow;
 
 const LIST_INDENT: Pixels = px(40.);
+/// Deepest container nesting parsed into math-aware parts. Deeper levels
+/// fall back to standard Markdown, so hostile nesting cannot overflow the
+/// stack through `parse` -> `reply_parts_with_math` -> `parse`.
+const MAX_CONTAINER_DEPTH: usize = 16;
 
 #[derive(Clone)]
 pub(super) enum Container {
@@ -143,8 +147,12 @@ pub(super) fn parse(
     source: &str,
     block: &Node,
     definitions: &[&str],
+    depth: usize,
     math: &mut ReplyMath,
 ) -> Option<Container> {
+    if depth >= MAX_CONTAINER_DEPTH {
+        return None;
+    }
     if !contains_math_delimiter(source.get(span(block)?)?) {
         return None;
     }
@@ -154,13 +162,14 @@ pub(super) fn parse(
             body.push_str(definition);
         }
         match safe_markdown(&body) {
-            Some(markup) => reply_parts_with_math(&markup, math),
+            Some(markup) => reply_parts_with_math(&markup, depth + 1, math),
             None => vec![ReplyPart::Markdown(literal_markdown(&body).into())],
         }
     };
     match block {
         Node::Blockquote(_) => {
-            let body = source[span(block)?]
+            let body = source
+                .get(span(block)?)?
                 .split_inclusive('\n')
                 .map(unquote)
                 .collect();
@@ -173,8 +182,8 @@ pub(super) fn parse(
                 let Node::ListItem(item) = child else {
                     return None;
                 };
-                let indent = child.position()?.start.column - 1;
-                let body = list_item_source(&source[span(child)?], indent, item.checked)?;
+                let indent = child.position()?.start.column.saturating_sub(1);
+                let body = list_item_source(source.get(span(child)?)?, indent, item.checked)?;
                 items.push(ListItem {
                     parts: parts(body, math),
                     checked: item.checked,

@@ -127,6 +127,10 @@ impl TabBinding {
             let _ = tabs.update(app, |tabs, cx| f(tabs, window, cx));
         });
     }
+
+    pub(super) fn tabs_entity(&self) -> WeakEntity<ProjectTabs> {
+        self.tabs.clone()
+    }
 }
 
 pub(super) struct ProjectTab {
@@ -160,7 +164,11 @@ struct WindowExit {
 }
 
 pub(super) struct ProjectTabs {
+    profile: Profile,
     projects_dir: PathBuf,
+    /// True while a projects-directory move is transferring: blocks
+    /// creating, opening, closing, and switching project tabs.
+    moving_projects_dir: bool,
     persistence: AsyncPersistence,
     editor_views: Rc<RefCell<EditorViews>>,
     pub(super) home: Entity<Library>,
@@ -195,12 +203,29 @@ pub(super) struct ProjectTabs {
 }
 
 impl ProjectTabs {
+    /// Default-layout constructor for tests and captures whose projects
+    /// directory lives directly inside the profile.
+    #[cfg(all(
+        feature = "ui-tests",
+        any(test, target_os = "windows", target_os = "macos")
+    ))]
     pub(super) fn new(projects_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let profile = Profile::from_projects_dir(&projects_dir);
+        Self::with_profile(profile, projects_dir, window, cx)
+    }
+
+    pub(super) fn with_profile(
+        profile: Profile,
+        projects_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let persistence = AsyncPersistence::default();
         let editor_views = Rc::default();
         let tabs = cx.weak_entity();
         let home = cx.new(|cx| {
-            Library::new_view(
+            Library::new_view_with_profile(
+                profile.clone(),
                 projects_dir.clone(),
                 persistence.clone(),
                 Rc::clone(&editor_views),
@@ -260,13 +285,15 @@ impl ProjectTabs {
             cx.notify();
         })
         .detach();
-        let startup_tabs_path = Profile::from_projects_dir(&projects_dir).startup_tabs_file();
+        let startup_tabs_path = profile.startup_tabs_file();
         // Restoration itself happens when the home tab finishes its
         // initial load (`restore_saved_tabs`), after legacy migration
         // and project recovery have settled the project list.
         let startup_tabs = StartupTabs::load(&startup_tabs_path);
         Self {
+            profile,
             projects_dir,
+            moving_projects_dir: false,
             persistence,
             pending_layouts: HashMap::new(),
             comment_drafts: HashMap::new(),
@@ -470,7 +497,69 @@ impl ProjectTabs {
     }
 
     pub(super) fn can_switch(&self) -> bool {
-        self.closing.is_none() && self.exit.is_none()
+        self.closing.is_none() && self.exit.is_none() && !self.moving_projects_dir
+    }
+
+    /// Flush dirty editors in every tab, cancel builds and thumbnail
+    /// scans touching the projects directory, and block tab changes
+    /// while a move transfers.
+    pub(super) fn begin_projects_dir_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.moving_projects_dir = true;
+        self.home
+            .update(cx, |view, cx| view.prepare_projects_dir_move(window, cx));
+        for tab in &self.projects {
+            tab.view
+                .update(cx, |view, cx| view.prepare_projects_dir_move(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn has_active_project_turn(&self, cx: &App) -> bool {
+        self.projects
+            .iter()
+            .any(|tab| tab.view.read(cx).has_active_assistant_turn(cx))
+    }
+
+    pub(super) fn projects_dir_views_idle(&self, cx: &App) -> bool {
+        self.home.read(cx).projects_dir_idle(cx)
+            && self
+                .projects
+                .iter()
+                .all(|tab| tab.view.read(cx).projects_dir_idle(cx))
+    }
+
+    pub(super) fn projects_dir_save_failed(&self, cx: &App) -> Option<String> {
+        self.home.read(cx).projects_dir_save_failed(cx).or_else(|| {
+            self.projects
+                .iter()
+                .find_map(|tab| tab.view.read(cx).projects_dir_save_failed(cx))
+        })
+    }
+
+    /// Re-point every open view at the verified new directory.
+    pub(super) fn finish_projects_dir_move(
+        &mut self,
+        new_dir: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.projects_dir = new_dir.to_path_buf();
+        self.moving_projects_dir = false;
+        self.home.update(cx, |view, cx| {
+            view.apply_projects_dir_move(new_dir, window, cx)
+        });
+        for tab in &self.projects {
+            tab.view.update(cx, |view, cx| {
+                view.apply_projects_dir_move(new_dir, window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn abort_projects_dir_move(&mut self, cx: &mut Context<Self>) {
+        self.moving_projects_dir = false;
+        self.home.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     pub(super) fn blocks_active_input(&self) -> bool {
@@ -821,7 +910,8 @@ impl ProjectTabs {
         let tabs = cx.weak_entity();
         let account_profile = self.home.read(cx).settings.account.profile();
         let view = cx.new(|cx| {
-            Library::new_view(
+            Library::new_view_with_profile(
+                self.profile.clone(),
                 self.projects_dir.clone(),
                 self.persistence.clone(),
                 Rc::clone(&self.editor_views),
