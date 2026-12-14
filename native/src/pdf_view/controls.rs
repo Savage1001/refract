@@ -353,8 +353,25 @@ impl Library {
         download: impl IntoElement,
     ) -> Vec<gpui::Div> {
         let count = view.layout.pages.len() as u32;
+        let (draft_mode, draft_pending) =
+            self.selection.as_ref().map_or((false, false), |selection| {
+                (
+                    selection
+                        .project_settings
+                        .draft_mode(selection.project.draft_mode()),
+                    selection.project_settings.draft_pending(),
+                )
+            });
         if count == 0 {
-            return vec![div().ml_auto().child(download)];
+            return vec![
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(draft_mode_button(draft_mode, draft_pending, palette, cx))
+                    .child(download),
+            ];
         }
         let compact_page_width = page_number_width(count as usize);
         let page_readout_width = PAGE_EDIT_WIDTH.max(compact_page_width)
@@ -480,6 +497,7 @@ impl Library {
                 .items_center()
                 .ml_auto()
                 .gap(px(6.))
+                .child(draft_mode_button(draft_mode, draft_pending, palette, cx))
                 .child(
                     div()
                         .relative()
@@ -701,6 +719,59 @@ fn pdf_button_base(
         })
 }
 
+fn draft_mode_button(
+    draft_mode: bool,
+    draft_pending: bool,
+    palette: Palette,
+    cx: &Context<Library>,
+) -> gpui::Stateful<gpui::Div> {
+    let title = if draft_mode {
+        "Draft mode: On — image placeholders for faster compilation"
+    } else {
+        "Draft mode: Off — image placeholders for faster compilation"
+    };
+    let icon_color = if draft_mode {
+        palette.accent
+    } else {
+        palette.muted
+    };
+    pdf_button_base(
+        "pdf-draft-mode",
+        title,
+        !draft_pending,
+        palette,
+        cx,
+        Library::toggle_draft_mode,
+    )
+    .w(px(28.))
+    .h(px(28.))
+    .aria_toggled(draft_mode.into())
+    .text_color(rgb(icon_color))
+    .when(draft_mode, |button| {
+        button
+            .bg(rgb(palette.selection))
+            .border_1()
+            .border_color(rgb(palette.accent))
+    })
+    .when(!draft_pending, |button| {
+        if draft_mode {
+            button.hover(move |style| style.bg(rgb(palette.selection)))
+        } else {
+            button.hover(move |style| {
+                style
+                    .bg(rgb(palette.selection))
+                    .text_color(rgb(palette.text))
+            })
+        }
+    })
+    .child(
+        svg()
+            .path("refract/draft-mode.svg")
+            .size(px(16.))
+            .text_color(rgb(icon_color)),
+    )
+}
+
 fn pdf_icon(path: &'static str, palette: Palette) -> impl IntoElement {
     svg()
         .path(path)
@@ -772,7 +843,10 @@ mod tests {
     use super::*;
     use crate::initialize_app;
     use gpui::{Modifiers, TestAppContext, px};
-    use refract_native::{Project, create_project, tex::BuildResult};
+    use refract_native::{
+        Project, create_project,
+        tex::{BuildResult, build_settings},
+    };
     use std::{fs, io, path::Path, sync::atomic::AtomicBool};
 
     fn fixture_compile(
@@ -781,9 +855,13 @@ mod tests {
         _: &AtomicBool,
         _: bool,
     ) -> io::Result<BuildResult> {
+        let config = build_settings(projects, project)?;
         let path = projects.join(&project.id).join(".refract-build/main.pdf");
         let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 900] /Resources << >> /Contents 6 0 R >>";
-        let stream = "0.2 0.4 0.7 rg\n10 30 170 100 re f\n";
+        let stream = format!(
+            "% draft={}\n0.2 0.4 0.7 rg\n10 30 170 100 re f\n",
+            config.draft_mode
+        );
         let objects: [String; _] = [
             "<< /Type /Catalog /Pages 2 0 R >>".into(),
             "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
@@ -803,6 +881,15 @@ mod tests {
             pdf: Some(path),
             cancelled: false,
         })
+    }
+
+    fn fixture_failed_compile(
+        _: &Path,
+        _: &Project,
+        _: &AtomicBool,
+        _: bool,
+    ) -> io::Result<BuildResult> {
+        Err(io::Error::other("fixture build failure"))
     }
 
     #[gpui::test]
@@ -1101,5 +1188,139 @@ mod tests {
                 assert!(preview.fit_indicator.get().unwrap().mode == expected);
             });
         }
+    }
+
+    #[gpui::test]
+    fn draft_mode_toggle_in_the_pdf_toolbar_compiles_without_project_info(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // With pages compiled, the toggle sits immediately to the left of
+        // the Width | Page pill, and the pill-to-download spacing is intact.
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        let fit_width = cx.debug_bounds("pdf-fit-width").unwrap();
+        let fit_page = cx.debug_bounds("pdf-fit-page").unwrap();
+        let download = cx.debug_bounds("download-pdf").unwrap();
+        assert_eq!(draft.center().y, fit_width.center().y);
+        assert!(draft.origin.x + draft.size.width <= fit_width.origin.x);
+        assert_eq!(
+            download.origin.x - (fit_page.origin.x + fit_page.size.width),
+            px(9.)
+        );
+        let assert_draft = |app: &mut App, expected: bool, marker: &str| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(selection.project_info.is_none());
+            assert_eq!(selection.project.draft_mode(), expected);
+            assert!(!selection.project_settings.draft_pending());
+            let pdf = selection.build.pdf().expect("draft mode should build");
+            let bytes = fs::read(pdf).unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains(marker));
+            let stored = refract_native::list_projects(&projects)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert_eq!(stored.draft_mode(), expected);
+        };
+        cx.update(|_, app| assert_draft(app, false, "% draft=false"));
+
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| assert_draft(app, true, "% draft=true"));
+
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| assert_draft(app, false, "% draft=false"));
+    }
+
+    #[gpui::test]
+    fn draft_mode_toggle_is_available_without_a_compiled_pdf(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_failed_compile);
+                view.open_project(project, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // Before any page compiles the toggle renders beside Download PDF.
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        let download = cx.debug_bounds("download-pdf").unwrap();
+        assert_eq!(draft.center().y, download.center().y);
+        assert_eq!(
+            download.origin.x - (draft.origin.x + draft.size.width),
+            px(6.)
+        );
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(selection.build.preview.read(app).layout.pages.is_empty());
+            assert!(selection.project_info.is_none());
+            assert!(!selection.project.draft_mode());
+        });
+
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(selection.build.preview.read(app).layout.pages.is_empty());
+            assert!(selection.project.draft_mode());
+            let stored = refract_native::list_projects(&projects)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert!(stored.draft_mode());
+        });
+        assert!(cx.debug_bounds("pdf-draft-mode").is_some());
+
+        let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
+        cx.simulate_click(draft.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            assert!(!selection.project.draft_mode());
+            let stored = refract_native::list_projects(&projects)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.id == id)
+                .unwrap();
+            assert!(!stored.draft_mode());
+        });
     }
 }

@@ -1,14 +1,10 @@
 use super::{DESKTOP_SCROLLBAR_WIDTH, Library, Palette, Selection, WriteLane, desktop_scrollbar};
 use chrono::Local;
 use gpui::{
-    BoxShadow, Context, Entity, KeyDownEvent, ScrollHandle, SharedString, Subscription, Window,
-    base::{Checkbox, CheckboxState},
-    div, point,
-    prelude::*,
-    px, rgb, svg,
+    Context, Entity, KeyDownEvent, ScrollHandle, SharedString, Subscription, Window, div,
+    prelude::*, px, rgb,
 };
 use gpui_component::{
-    Theme, ThemeMode,
     scroll::ScrollbarAxis,
     select::{Select, SelectEvent, SelectItem, SelectState},
 };
@@ -38,14 +34,23 @@ impl SelectItem for EngineChoice {
 pub(super) struct ProjectInfoState {
     engine: Entity<SelectState<Vec<EngineChoice>>>,
     scroll: ScrollHandle,
-    pending: VecDeque<ProjectSetting>,
-    writing: Option<ProjectSetting>,
-    error: Option<String>,
     _engine_change: Subscription,
 }
 
-impl ProjectInfoState {
-    fn draft_mode(&self, saved: bool) -> bool {
+/// The lightweight queue behind project-setting writes (the LaTeX engine
+/// and draft mode). It lives on `Selection`, not on
+/// [`ProjectInfoState`], so settings such as draft mode can be changed
+/// from the PDF preview toolbar before Project Info is ever opened;
+/// `ProjectInfoState` only holds the Project Info widgets.
+#[derive(Default)]
+pub(super) struct ProjectSettingsState {
+    pub(super) pending: VecDeque<ProjectSetting>,
+    pub(super) writing: Option<ProjectSetting>,
+    pub(super) error: Option<String>,
+}
+
+impl ProjectSettingsState {
+    pub(super) fn draft_mode(&self, saved: bool) -> bool {
         self.pending
             .iter()
             .rev()
@@ -56,6 +61,22 @@ impl ProjectInfoState {
                 ProjectSetting::Engine(_) => None,
             })
             .unwrap_or(saved)
+    }
+
+    pub(super) fn is_pending(&self, mut matches: impl FnMut(ProjectSetting) -> bool) -> bool {
+        self.pending
+            .iter()
+            .copied()
+            .chain(self.writing)
+            .any(&mut matches)
+    }
+
+    pub(super) fn draft_pending(&self) -> bool {
+        self.is_pending(|setting| matches!(setting, ProjectSetting::DraftMode(_)))
+    }
+
+    pub(super) fn engine_pending(&self) -> bool {
+        self.is_pending(|setting| matches!(setting, ProjectSetting::Engine(_)))
     }
 }
 
@@ -93,9 +114,6 @@ impl Library {
             selection.project_info = Some(ProjectInfoState {
                 engine,
                 scroll: ScrollHandle::new(),
-                pending: VecDeque::new(),
-                writing: None,
-                error: None,
                 _engine_change: engine_change,
             });
         }
@@ -111,23 +129,35 @@ impl Library {
         let Some(selection) = &mut self.selection else {
             return;
         };
-        let Some(info) = &mut selection.project_info else {
-            return;
-        };
         let saved = match setting {
             ProjectSetting::Engine(engine) => selection.project.latex_engine().ok() == Some(engine),
             ProjectSetting::DraftMode(enabled) => selection.project.draft_mode() == enabled,
         };
-        if saved && info.writing.is_none() && info.pending.is_empty() {
-            return;
+        {
+            let queue = &mut selection.project_settings;
+            if saved && queue.writing.is_none() && queue.pending.is_empty() {
+                return;
+            }
+            queue.pending.retain(|queued| {
+                std::mem::discriminant(queued) != std::mem::discriminant(&setting)
+            });
+            queue.pending.push_back(setting);
+            queue.error = None;
         }
-        info.pending
-            .retain(|queued| std::mem::discriminant(queued) != std::mem::discriminant(&setting));
-        info.pending.push_back(setting);
-        info.error = None;
         selection.build.invalidate(cx);
         self.start_pending_project_setting(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn toggle_draft_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.selection.as_ref().map(|selection| {
+            !selection
+                .project_settings
+                .draft_mode(selection.project.draft_mode())
+        }) else {
+            return;
+        };
+        self.queue_project_setting(ProjectSetting::DraftMode(next), window, cx);
     }
 
     pub(super) fn start_pending_project_setting(
@@ -141,13 +171,10 @@ impl Library {
         let Some(selection) = &mut self.selection else {
             return;
         };
-        let Some(info) = &mut selection.project_info else {
+        let Some(setting) = selection.project_settings.pending.pop_front() else {
             return;
         };
-        let Some(setting) = info.pending.pop_front() else {
-            return;
-        };
-        info.writing = Some(setting);
+        selection.project_settings.writing = Some(setting);
         let project = selection.project.clone();
         let id = project.id.clone();
         let projects = self.projects_dir.clone();
@@ -160,9 +187,8 @@ impl Library {
                 library.entry_write_task = None;
                 if let Some(selection) = &mut library.selection
                     && selection.project.id == id
-                    && let Some(info) = &mut selection.project_info
                 {
-                    info.writing = None;
+                    selection.project_settings.writing = None;
                     match updated {
                         Ok(project) => {
                             // Mirror project rename: a tabbed Library does
@@ -181,18 +207,20 @@ impl Library {
                             selection.project = project;
                         }
                         Err(error) => {
-                            if matches!(setting, ProjectSetting::Engine(_))
-                                && !info
-                                    .pending
-                                    .iter()
-                                    .any(|setting| matches!(setting, ProjectSetting::Engine(_)))
+                            let revert_engine = matches!(setting, ProjectSetting::Engine(_))
+                                && !selection.project_settings.engine_pending()
+                                && selection.project_info.is_some();
+                            selection.project_settings.error =
+                                Some(format!("Couldn’t update project settings. {error}"));
+                            if revert_engine
+                                && let Some(info) = &selection.project_info
                                 && let Ok(engine) = selection.project.latex_engine()
                             {
-                                info.engine.update(cx, |state, cx| {
+                                let engine_state = info.engine.clone();
+                                engine_state.update(cx, |state, cx| {
                                     state.set_selected_value(&engine, window, cx)
                                 });
                             }
-                            info.error = Some(format!("Couldn’t update project settings. {error}"));
                         }
                     }
                 }
@@ -286,19 +314,7 @@ impl Library {
             .child(div().mb(px(20.)).child(crate::tool_heading("Project Info")))
             .child(facts)
             .children(selection.project_info.as_ref().map(|info| {
-                let library = cx.weak_entity();
-                let mut updating = info.pending.iter().copied().chain(info.writing);
-                let engine_pending = updating
-                    .clone()
-                    .any(|setting| matches!(setting, ProjectSetting::Engine(_)));
-                let draft_pending =
-                    updating.any(|setting| matches!(setting, ProjectSetting::DraftMode(_)));
-                let draft_mode = info.draft_mode(project.draft_mode());
-                let draft_label = "Draft mode (image placeholders for faster compilation)";
-                let (draft_fill, draft_border) = match Theme::global(cx).mode {
-                    ThemeMode::Dark => (0x3b3b3b, 0x858585),
-                    _ => (0xffffff, 0x767676),
-                };
+                let engine_pending = selection.project_settings.engine_pending();
                 div()
                     .flex()
                     .flex_col()
@@ -323,73 +339,10 @@ impl Library {
                             .text_color(rgb(palette.muted))
                             .child("Choose the compiler used to build this project."),
                     )
-                    .child(
-                        div()
-                            .mt(px(12.))
-                            .p(px(14.))
-                            .border_1()
-                            .border_color(rgb(palette.border))
-                            .rounded(px(8.))
-                            .bg(rgb(palette.surface))
-                            .child(
-                                Checkbox::new("draft-mode")
-                                    .when(!draft_pending, |checkbox| checkbox.cursor_pointer())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .disabled(draft_pending)
-                                    .checked(draft_mode)
-                                    .accessibility_label(draft_label)
-                                    .focus_visible(move |style| {
-                                        style.shadow(vec![BoxShadow {
-                                            color: rgb(palette.focus).into(),
-                                            offset: point(px(0.), px(0.)),
-                                            blur_radius: px(0.),
-                                            spread_radius: px(2.),
-                                            inset: false,
-                                        }])
-                                    })
-                                    .child(
-                                        div()
-                                            .size(px(15.))
-                                            .flex_none()
-                                            .border_1()
-                                            .border_color(rgb(draft_border))
-                                            .rounded(px(3.))
-                                            .bg(rgb(draft_fill))
-                                            .when(draft_mode, |indicator| {
-                                                indicator
-                                                    .bg(rgb(palette.accent))
-                                                    .border_color(rgb(palette.accent))
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/check.svg")
-                                                            .size(px(13.))
-                                                            .text_color(rgb(0xffffff)),
-                                                    )
-                                            })
-                                            .when(draft_pending, |indicator| {
-                                                indicator.opacity(0.5)
-                                            }),
-                                    )
-                                    .child(draft_label)
-                                    .on_change(move |state, _, window, cx| {
-                                        let _ = library.update(cx, |library, cx| {
-                                            library.queue_project_setting(
-                                                ProjectSetting::DraftMode(
-                                                    state == CheckboxState::Checked,
-                                                ),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            ),
-                    )
                     .children(
-                        info.error
+                        selection
+                            .project_settings
+                            .error
                             .clone()
                             .map(|error| div().text_color(rgb(palette.warning)).child(error)),
                     )
@@ -474,7 +427,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn project_info_applies_saved_engine_and_draft_mode_to_the_next_build(cx: &mut TestAppContext) {
+    fn project_info_applies_saved_engine_to_the_next_build(cx: &mut TestAppContext) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
@@ -502,9 +455,6 @@ mod tests {
                 state.set_selected_value(&LatexEngine::XeLatex, window, cx);
                 cx.emit(SelectEvent::Confirm(Some(LatexEngine::XeLatex)));
             });
-            library.update(app, |view, cx| {
-                view.queue_project_setting(ProjectSetting::DraftMode(true), window, cx)
-            });
         });
         cx.run_until_parked();
         cx.update(|_, app| {
@@ -513,7 +463,7 @@ mod tests {
                 selection.project.latex_engine().unwrap(),
                 LatexEngine::XeLatex
             );
-            assert!(selection.project.draft_mode());
+            assert!(!selection.project.draft_mode());
             let pdf = selection
                 .build
                 .pdf()
@@ -521,7 +471,7 @@ mod tests {
             assert!(
                 fs::read_to_string(pdf)
                     .unwrap()
-                    .contains("xelatex draft=true")
+                    .contains("xelatex draft=false")
             );
         });
     }
@@ -598,6 +548,81 @@ mod tests {
                     .unwrap(),
                 LatexEngine::XeLatex
             );
+        });
+    }
+
+    #[gpui::test]
+    fn draft_mode_without_project_info_updates_the_home_record_of_an_open_tab(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let id = project.id.clone();
+        cx.update(initialize_app);
+        let mut tabs = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| crate::project_tabs::ProjectTabs::new(projects.clone(), window, cx));
+            tabs = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let tabs = tabs.unwrap();
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| tabs.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        let tab_view = cx.update(|_, app| tabs.read(app).active_view().clone());
+        // Draft mode is toggled without ever opening Project Info: the
+        // settings queue lives on the selection, not on the (absent)
+        // Project Info state.
+        cx.update(|window, app| {
+            tab_view.update(app, |view, cx| {
+                view.test_compiler = Some(fixture_compile);
+                assert!(view.selection.as_ref().unwrap().project_info.is_none());
+                view.toggle_draft_mode(window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let home = cx.update(|_, app| tabs.read(app).home.clone());
+        cx.update(|_, app| {
+            let home = home.read(app);
+            assert!(home.open_projects[&id].draft_mode());
+            let records = home.projects.as_ref().unwrap().as_ref().unwrap();
+            assert!(
+                records
+                    .iter()
+                    .find(|record| record.id == id)
+                    .unwrap()
+                    .draft_mode()
+            );
+            let selection = tab_view.read(app).selection.as_ref().unwrap();
+            assert!(selection.project_info.is_none());
+            assert!(selection.project.draft_mode());
+            let pdf = selection
+                .build
+                .pdf()
+                .expect("draft mode should trigger a build");
+            assert!(fs::read_to_string(pdf).unwrap().contains("draft=true"));
+        });
+
+        cx.update(|window, app| {
+            tab_view.update(app, |view, cx| view.toggle_draft_mode(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let home = home.read(app);
+            assert!(!home.open_projects[&id].draft_mode());
+            let selection = tab_view.read(app).selection.as_ref().unwrap();
+            assert!(!selection.project.draft_mode());
+            let pdf = selection
+                .build
+                .pdf()
+                .expect("draft mode should trigger a build");
+            assert!(fs::read_to_string(pdf).unwrap().contains("draft=false"));
         });
     }
 }
