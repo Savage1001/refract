@@ -232,7 +232,12 @@ fn prompt_content(request: &TurnRequest<'_>) -> Result<Vec<Value>, ProviderError
     let mut prompt = vec![json!({"type": "text", "text": request.prompt})];
     let mut remaining = IMAGE_BYTES_LIMIT;
     for path in request.images {
-        let mime = match path.extension().and_then(|value| value.to_str()) {
+        let mime = match path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("png") => "image/png",
             Some("jpg" | "jpeg") => "image/jpeg",
             Some("webp") => "image/webp",
@@ -1023,6 +1028,45 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(answer, permission_outcome(Some("no")));
+    }
+
+    #[test]
+    fn image_attachment_extensions_match_any_case() {
+        let folder = tempfile::tempdir().unwrap();
+        let prompt_for = |name: &str| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, b"image").unwrap();
+            prompt_content(&TurnRequest {
+                cwd: folder.path(),
+                session_id: None,
+                prompt: "Describe this image",
+                images: &[path],
+                model: None,
+                effort: None,
+                fast_mode: None,
+                developer_instructions: None,
+                tools: None,
+                title_only: false,
+            })
+        };
+        for (name, mime) in [
+            ("Figure.PNG", "image/png"),
+            ("IMG_001.JPG", "image/jpeg"),
+            ("Photo.JPEG", "image/jpeg"),
+            ("Scan.WEBP", "image/webp"),
+        ] {
+            let prompt = prompt_for(name).unwrap();
+            assert_eq!(prompt[1]["type"], "image", "{name}");
+            assert_eq!(prompt[1]["mimeType"], mime, "{name}");
+        }
+        for name in ["Sketch.BMP", "Notes.TXT"] {
+            let error = prompt_for(name).unwrap_err();
+            assert_eq!(
+                error.message(),
+                "Unsupported Antigravity image format.",
+                "{name}"
+            );
+        }
     }
 
     #[test]
