@@ -36,14 +36,15 @@ pub fn diagnostic_source(line: &str) -> Option<SourcePosition> {
     })
 }
 
-/// A diagnostic prefix is a project-relative path, never prose. Whitespace is
-/// only plausible in a path the log marked with `./` or one ending in a known
-/// TeX extension, so `Package foo:12:` does not become a source link.
+/// A diagnostic prefix is a project-relative path, never prose. A path the log
+/// marked with `./` is taken as written; an unprefixed one must end in a known
+/// TeX extension, so `Package foo:12:`, `12:34:56` and `token:12:` do not
+/// become source links.
 fn plausible_source_file(raw: &str, prefixed: bool) -> bool {
     if raw.is_empty() {
         return false;
     }
-    !(raw.chars().any(char::is_whitespace) && !prefixed && !has_tex_extension(raw))
+    prefixed || has_tex_extension(raw)
 }
 
 fn has_tex_extension(raw: &str) -> bool {
@@ -72,8 +73,11 @@ pub fn diagnostic_level(line: &str) -> Option<DiagnosticLevel> {
 fn is_warning_line(lower: &str) -> bool {
     lower.contains("overfull \\hbox")
         || lower.contains("underfull \\hbox")
+        || lower.contains("overfull \\vbox")
+        || lower.contains("underfull \\vbox")
         || lower.contains("warn -")
         || lower.contains("warning--")
+        || lower.contains("warning (")
         || lower.match_indices("warning:").any(|(index, _)| {
             lower[index + "warning:".len()..]
                 .chars()
@@ -169,6 +173,30 @@ mod tests {
             diagnostic_level("WARN - Biber could not find an entry."),
             Some(DiagnosticLevel::Warning)
         );
+    }
+
+    #[test]
+    fn keeps_box_and_backend_warnings_as_warnings() {
+        for line in [
+            r"Overfull \vbox (10.0pt too high)",
+            r"Underfull \vbox (badness 10000)",
+            "pdfTeX warning (ext4): destination with the same identifier (dest) has been already used, duplicate ignored",
+            "LuaTeX warning (pdf backend): ignoring duplicate destination",
+        ] {
+            assert_eq!(
+                diagnostic_level(line),
+                Some(DiagnosticLevel::Warning),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unprefixed_prefixes_without_a_tex_extension() {
+        for line in ["12:34:56", "token:12: something", "bibtex:12: message"] {
+            assert_eq!(diagnostic_source(line), None, "{line}");
+            assert_eq!(diagnostic_level(line), None, "{line}");
+        }
     }
 
     #[test]
