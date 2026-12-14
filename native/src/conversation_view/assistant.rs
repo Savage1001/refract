@@ -28,6 +28,7 @@ use refract_native::{
 };
 use std::{
     cell::RefCell,
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
     rc::Rc,
@@ -341,6 +342,15 @@ enum TurnNotice {
     SteerSaved(u64),
     /// The provider accepted a steer, or a chained follow-up began.
     SteerAcknowledged(u64),
+    /// A steer could not be prepared or persisted; the UI returns it to
+    /// the composer with this message as the pane error.
+    SteerFailed(u64, String),
+    /// An assistant reply produced before a chained follow-up; render it
+    /// now instead of waiting for the whole turn to finish.
+    IntermediateReply(String),
+    /// Saving the conversation record failed mid-turn (shown as the
+    /// pane error; the final finish reports the same failure again).
+    PersistError(String),
 }
 
 struct TurnWork {
@@ -363,10 +373,10 @@ struct CompletedTurn {
     versions: io::Result<Vec<Version>>,
     checkpoint_error: Option<io::Error>,
     project: Project,
-    /// Persisted steers the provider never took (the turn failed, was
-    /// cancelled after persistence, or ended before delivery). They are
-    /// in history but the agent never read them, so completion puts
-    /// them back in the composer draft instead of dropping them.
+    /// Steers the provider never took (the turn failed, was cancelled,
+    /// or ended before delivery). With deferred persistence they were
+    /// never recorded, so completion simply puts them back in the
+    /// composer draft instead of dropping them.
     undelivered_steer_ids: Vec<u64>,
 }
 
@@ -452,6 +462,13 @@ struct TurnSink<'a> {
     cancel: Arc<AtomicBool>,
     checkpoint_error: Option<io::Error>,
     checkpointed_session: Option<String>,
+    /// Prepared steers not yet written to the record, keyed by steer
+    /// id. A steer is persisted only once the provider acknowledges it
+    /// or it is chained after the intermediate reply (see
+    /// `ConversationTurn::prepare_steer`), so undelivered steers never
+    /// appear in history and causal order stays intact.
+    pending_persist: HashMap<u64, PendingPrompt>,
+    last_progress: Option<&'static str>,
 }
 
 impl TurnSink<'_> {
@@ -462,17 +479,25 @@ impl TurnSink<'_> {
                 self.checkpoint_error = self.turn.checkpoint_session(session).err();
             }
             CodexUpdate::Progress(progress) => {
-                let _ = self.notices.try_send(TurnNotice::Progress(progress));
+                // The notice channel is unbounded, so progress stays
+                // lossy by coalescing repeats instead of blocking.
+                if self.last_progress != Some(progress) {
+                    self.last_progress = Some(progress);
+                    let _ = self.notices.try_send(TurnNotice::Progress(progress));
+                }
             }
             CodexUpdate::Permission(request) => {
                 let _ = self.notices.send_blocking(TurnNotice::Permission(request));
             }
             CodexUpdate::SteerAcknowledged(id) => {
-                // State-changing notices are delivered reliably (the UI
-                // consumer is always draining); only progress is lossy.
-                let _ = self
-                    .notices
-                    .send_blocking(TurnNotice::SteerAcknowledged(id));
+                // Persist now that delivery is confirmed, then tell the
+                // UI. A persistence failure fails the steer back into
+                // composer recovery instead of acknowledging it.
+                if self.persist_steers(&[id]).contains(&id) {
+                    let _ = self
+                        .notices
+                        .send_blocking(TurnNotice::SteerAcknowledged(id));
+                }
             }
             CodexUpdate::SteerDrain => {
                 for input in self.drain_ui_steers() {
@@ -482,33 +507,66 @@ impl TurnSink<'_> {
         }
     }
 
-    /// Persist every queued steer into the conversation record and
-    /// return the prepared inputs in submission order. Steers still
-    /// queued when the turn is cancelled stay unpersisted: the UI
-    /// recovers their drafts instead. A failed append likewise leaves
-    /// the steer unpersisted for recovery rather than delivering a
-    /// message that history does not contain.
+    /// Prepare every queued steer (validating attachments, folding
+    /// text previews into the prompt) without recording it yet, and
+    /// return the prepared inputs in submission order. The originals
+    /// are kept in `pending_persist` for recording at delivery time.
+    /// A steer that fails preparation is reported with `SteerFailed`
+    /// for composer recovery; steers still queued at cancellation are
+    /// left untouched in the channel for the UI draft recovery.
     fn drain_ui_steers(&mut self) -> Vec<SteerInput> {
         let mut inputs = Vec::new();
         while !self.cancel.load(Ordering::Acquire) {
             let Ok(queued) = self.steer_rx.try_recv() else {
                 break;
             };
-            if let Ok((prompt, images)) = self
+            match self
                 .turn
-                .append_steer(&queued.prompt.text, &queued.prompt.attachments)
+                .prepare_steer(&queued.prompt.text, &queued.prompt.attachments)
             {
-                let _ = self
-                    .notices
-                    .send_blocking(TurnNotice::SteerSaved(queued.id));
-                inputs.push(SteerInput {
-                    id: queued.id,
-                    prompt,
-                    images,
-                });
+                Ok((prompt, images)) => {
+                    self.pending_persist
+                        .insert(queued.id, queued.prompt.clone());
+                    inputs.push(SteerInput {
+                        id: queued.id,
+                        prompt,
+                        images,
+                    });
+                }
+                Err(error) => {
+                    let _ = self.notices.send_blocking(TurnNotice::SteerFailed(
+                        queued.id,
+                        format!("Couldn’t prepare a steered message. {error}"),
+                    ));
+                }
             }
         }
         inputs
+    }
+
+    /// Record the given prepared steers, emitting `SteerSaved` per
+    /// success and `SteerFailed` per failure. Returns the ids that
+    /// were persisted.
+    fn persist_steers(&mut self, ids: &[u64]) -> Vec<u64> {
+        let mut saved = Vec::new();
+        for &id in ids {
+            let Some(prompt) = self.pending_persist.remove(&id) else {
+                continue;
+            };
+            match self.turn.append_steer(&prompt.text, &prompt.attachments) {
+                Ok(_) => {
+                    let _ = self.notices.send_blocking(TurnNotice::SteerSaved(id));
+                    saved.push(id);
+                }
+                Err(error) => {
+                    let _ = self.notices.send_blocking(TurnNotice::SteerFailed(
+                        id,
+                        format!("Couldn’t save a steered message. {error}"),
+                    ));
+                }
+            }
+        }
+        saved
     }
 }
 
@@ -535,7 +593,7 @@ fn execute_provider(
     token: &str,
     cancel: &Arc<AtomicBool>,
     update: &mut dyn FnMut(CodexUpdate<'_>),
-    steer_rx: &Receiver<SteerInput>,
+    steer_rx: Option<&Receiver<SteerInput>>,
     prompt: &str,
     session_id: Option<&str>,
     images: &[PathBuf],
@@ -558,7 +616,7 @@ fn execute_provider(
                 token,
             }),
             title_only: false,
-            steer_rx: Some(steer_rx),
+            steer_rx,
         },
         cancel,
         update,
@@ -651,14 +709,17 @@ fn run_turn_active(
         cancel: cancel.clone(),
         checkpoint_error: None,
         checkpointed_session: None,
+        pending_persist: HashMap::new(),
+        last_progress: None,
     }));
     let mut update = {
         let sink = sink.clone();
         move |update: CodexUpdate<'_>| sink.borrow_mut().handle(update)
     };
-    // Persist (and queue for in-turn delivery) any steers submitted
-    // while the turn was being prepared.
-    sink.borrow_mut().handle(CodexUpdate::SteerDrain);
+    // Steers submitted while the turn was being prepared stay queued:
+    // the Codex runtime drains them once the turn has started, and
+    // process-per-turn providers leave them for the chaining loop
+    // below. Nothing is recorded before delivery (see `TurnSink`).
     let mut outcome = execute_provider(
         runtime,
         work,
@@ -667,7 +728,7 @@ fn run_turn_active(
         token,
         cancel,
         &mut update,
-        &provider_steer_rx,
+        Some(&provider_steer_rx),
         &context.prompt,
         context.session_id.as_deref(),
         &context.images,
@@ -694,7 +755,9 @@ fn run_turn_active(
                 token,
                 cancel,
                 &mut update,
-                &provider_steer_rx,
+                // Internal correction turn: queued user steers stay
+                // untouched for the chaining loop below.
+                None,
                 "Refract recorded no successful build for this turn. If the user requested compilation, call the Refract build tool and report its actual result. Otherwise correct the claim without building.",
                 Some(reference),
                 &[],
@@ -717,21 +780,38 @@ fn run_turn_active(
     // steer racing turn completion): chain them immediately on the same
     // session and tool credential, in order.
     loop {
-        sink.borrow_mut().handle(CodexUpdate::SteerDrain);
+        // Collect queued steers without recording them yet: the
+        // intermediate reply they follow must land in the record (and
+        // on screen) first, or causal history inverts.
+        let prepared = sink.borrow_mut().drain_ui_steers();
+        pending_steers.extend(prepared);
         pending_steers.extend(drain_steer_channel(&provider_steer_rx));
         if result.is_err() || cancel.load(Ordering::Acquire) || pending_steers.is_empty() {
             break;
         }
-        for steer in &pending_steers {
-            let _ = notices.send_blocking(TurnNotice::SteerAcknowledged(steer.id));
-        }
         if let Ok(text) = &result
             && !text.trim().is_empty()
         {
-            sink.borrow_mut()
+            match sink
+                .borrow_mut()
                 .turn
                 .append_assistant_reply(text, session.as_deref())
-                .ok();
+            {
+                Ok(()) => {
+                    let _ = notices.send_blocking(TurnNotice::IntermediateReply(text.clone()));
+                }
+                Err(error) => {
+                    let _ = notices.send_blocking(TurnNotice::PersistError(format!(
+                        "Couldn’t save the conversation. {error}"
+                    )));
+                }
+            }
+        }
+        // Now record the steers being chained, after the reply above,
+        // and acknowledge the ones that saved.
+        let chained_ids: Vec<u64> = pending_steers.iter().map(|steer| steer.id).collect();
+        for id in sink.borrow_mut().persist_steers(&chained_ids) {
+            let _ = notices.send_blocking(TurnNotice::SteerAcknowledged(id));
         }
         let prompt = pending_steers
             .iter()
@@ -751,7 +831,7 @@ fn run_turn_active(
             token,
             cancel,
             &mut update,
-            &provider_steer_rx,
+            Some(&provider_steer_rx),
             &prompt,
             session.as_deref(),
             &images,
@@ -780,7 +860,7 @@ fn run_turn_active(
                     token,
                     cancel,
                     &mut update,
-                    &provider_steer_rx,
+                    None,
                     "Refract recorded no successful build for this turn. If the user requested compilation, call the Refract build tool and report its actual result. Otherwise correct the claim without building.",
                     Some(reference),
                     &[],
@@ -800,9 +880,10 @@ fn run_turn_active(
         }
         pending_steers = chained_undelivered;
     }
-    // Anything still pending was persisted but never delivered (the
-    // turn failed or was cancelled first): report it so completion can
-    // recover those steers into the composer draft.
+    // Anything still pending was prepared but never delivered (the
+    // turn failed or was cancelled first) and was never recorded:
+    // report it so completion can recover those steers into the
+    // composer draft with no phantom history copy.
     let undelivered_steer_ids: Vec<u64> = pending_steers.iter().map(|steer| steer.id).collect();
     drop(update);
     let sink = match Rc::try_unwrap(sink) {
@@ -1079,7 +1160,10 @@ impl Library {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let (steer_tx, steer_rx) = std::sync::mpsc::channel::<QueuedSteer>();
-        let (notify, events) = async_channel::bounded(8);
+        // Unbounded: state-changing notices use blocking sends and must
+        // never deadlock the worker behind a full queue. Progress is
+        // coalesced in `TurnSink` instead of relying on backpressure.
+        let (notify, events) = async_channel::unbounded();
         let background_cancel = cancel.clone();
         let prompt_text = prompt.clone();
         let pending = pane_entity.update(cx, |pane, cx| {
@@ -1138,7 +1222,7 @@ impl Library {
             .spawn(async move { run_turn(work, &background_cancel, notify) });
         self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
             while let Ok(notice) = events.recv().await {
-                let _ = library.update_in(cx, |library, _, cx| {
+                let _ = library.update_in(cx, |library, window, cx| {
                     if library.project_open_sequence != sequence {
                         return;
                     }
@@ -1229,6 +1313,49 @@ impl Library {
                                 }) {
                                     steer.acknowledged = true;
                                 }
+                                cx.notify();
+                            });
+                        }
+                        TurnNotice::IntermediateReply(text) => {
+                            pane_entity.update(cx, |pane, cx| {
+                                if let Some(history) = &mut pane.history {
+                                    history.messages.push(Message::Assistant { text });
+                                }
+                                cx.notify();
+                            });
+                        }
+                        TurnNotice::SteerFailed(id, message) => {
+                            let failed = pane_entity.update(cx, |pane, cx| {
+                                let Some(running) = &mut pane.running else {
+                                    return false;
+                                };
+                                let Some(position) =
+                                    running.steers.iter().position(|steer| steer.id == id)
+                                else {
+                                    return false;
+                                };
+                                let steer = running.steers.remove(position);
+                                pane.error = Some(message);
+                                if let Some(composer) = &mut pane.composer {
+                                    let mut draft = composer.draft(pane.provider, cx);
+                                    steer.prompt.prepend_to(&mut draft);
+                                    composer.input.update(cx, |input, cx| {
+                                        input.set_value(draft.text, window, cx)
+                                    });
+                                    composer.attachments = draft.attachments;
+                                    composer.sync_attachment_focus(cx);
+                                    composer.dirty = true;
+                                }
+                                cx.notify();
+                                true
+                            });
+                            if failed {
+                                library.flush_chat_draft(cx);
+                            }
+                        }
+                        TurnNotice::PersistError(message) => {
+                            pane_entity.update(cx, |pane, cx| {
+                                pane.error = Some(message);
                                 cx.notify();
                             });
                         }
@@ -1444,6 +1571,11 @@ impl Library {
         }
         if let Some(id) = title_id {
             self.generate_chat_title(id, true, window, cx);
+        }
+        if !recovered_steers.is_empty() {
+            // Recovered steers are already in the composer; save the
+            // draft now instead of waiting for the debounce timer.
+            self.flush_chat_draft(cx);
         }
         self.refresh_file_thumbnails(window, cx);
     }
@@ -2583,7 +2715,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn persisted_but_undelivered_steer_returns_to_the_draft_on_failure(cx: &mut TestAppContext) {
+    fn undelivered_steer_recovers_without_a_history_copy_and_flushes_the_draft(
+        cx: &mut TestAppContext,
+    ) {
         #[cfg(windows)]
         let _guard = crate::pdf_view::pdf_worker_test_lock();
         let profile = tempfile::tempdir().unwrap();
@@ -2597,12 +2731,12 @@ mod tests {
                 running.steers.push(ActiveSteer {
                     id: 1,
                     prompt: PendingPrompt {
-                        text: "Persisted but undelivered".into(),
+                        text: "Undelivered steer".into(),
                         attachments: Vec::new(),
                     },
-                    persisted: true,
+                    persisted: false,
                     acknowledged: false,
-                    message_index: Some(0),
+                    message_index: None,
                 });
                 running.next_steer_id = 2;
                 cx.notify();
@@ -2613,9 +2747,9 @@ mod tests {
                         history: Ok(Conversation {
                             messages: vec![
                                 Message::User {
-                                    text: "Persisted but undelivered".into(),
+                                    text: "First prompt".into(),
                                     attachments: None,
-                                    steered: true,
+                                    steered: false,
                                 },
                                 Message::Error {
                                     text: "Provider failed.".into(),
@@ -2637,11 +2771,387 @@ mod tests {
                 let input = pane.composer.as_ref().unwrap().input.read(cx);
                 assert_eq!(
                     input.value().as_ref(),
-                    "Persisted but undelivered\n\nTyped draft",
-                    "a persisted steer the provider never read must not be lost"
+                    "Undelivered steer\n\nTyped draft",
+                    "a steer the provider never read must return to the draft"
+                );
+                assert!(
+                    !pane
+                        .history
+                        .as_ref()
+                        .unwrap()
+                        .messages
+                        .iter()
+                        .any(|message| matches!(message, Message::User { steered: true, .. })),
+                    "no phantom steered bubble may remain in history"
                 );
             });
         });
+        // The recovered draft is flushed synchronously on completion,
+        // without waiting for the debounce timer.
+        let draft =
+            load_conversation_draft(&projects, &project, &ConversationId::default()).unwrap();
+        assert_eq!(draft.text, "Undelivered steer\n\nTyped draft");
         cx.run_until_parked();
+    }
+
+    fn account_provider(
+        cx: &mut VisualTestContext,
+        library: &gpui::Entity<Library>,
+    ) -> InstalledProvider {
+        cx.update(|_, app| {
+            library.update(app, |view, _| {
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                {
+                    InstalledProvider::CodexAccount(view.settings.account.service())
+                }
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                {
+                    InstalledProvider::CodexAccount
+                }
+            })
+        })
+    }
+
+    fn test_turn_work(
+        projects: &Path,
+        project: &Project,
+        provider: InstalledProvider,
+        steer_rx: Receiver<QueuedSteer>,
+    ) -> TurnWork {
+        TurnWork {
+            projects: projects.to_path_buf(),
+            project: project.clone(),
+            id: ConversationId::default(),
+            provider,
+            model_selection: ModelSelection {
+                model: "test-model".into(),
+                effort: None,
+                fast_mode: None,
+            },
+            prompt: PendingPrompt {
+                text: "First prompt".into(),
+                attachments: Vec::new(),
+            },
+            pool: Arc::new(WarmAssistantPool::default()),
+            tool_server: Arc::new(AssistantToolServer::start().unwrap()),
+            steer_rx,
+        }
+    }
+
+    struct ChainProvider {
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl AssistantProvider for ChainProvider {
+        fn run_turn(
+            &self,
+            _request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            _update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            unreachable!("execute_provider goes through run_turn_warm")
+        }
+
+        fn run_turn_warm(
+            &self,
+            _pool: &WarmAssistantPool<CodexWarmSession>,
+            request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            _update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(request.prompt.to_owned());
+            let text = if prompts.len() == 1 {
+                "Assistant one"
+            } else {
+                "Assistant two"
+            };
+            Ok(refract_native::assistant_runtime::TurnReply {
+                session_id: Some("thread-1".into()),
+                text: text.into(),
+                undelivered_steers: Vec::new(),
+            })
+        }
+
+        fn discover_models(
+            &self,
+            _workspace: &Path,
+            _cancel: &AtomicBool,
+        ) -> Result<
+            Vec<refract_native::assistant_runtime::CatalogModel>,
+            refract_native::assistant_runtime::CatalogError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[gpui::test]
+    fn chained_steer_records_causal_order_and_shows_the_intermediate_reply(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let (library, _pane, _cancel, cx) = mount_running_pane(cx, &projects, &project, None);
+        let provider = account_provider(cx, &library);
+        let (steer_tx, steer_rx) = std::sync::mpsc::channel();
+        steer_tx
+            .send(QueuedSteer {
+                id: 1,
+                prompt: PendingPrompt {
+                    text: "Steer one".into(),
+                    attachments: Vec::new(),
+                },
+            })
+            .unwrap();
+        drop(steer_tx);
+        let work = test_turn_work(&projects, &project, provider, steer_rx);
+        let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = ChainProvider {
+            prompts: prompts.clone(),
+        };
+        let (notices, notices_rx) = async_channel::unbounded();
+        let finished = run_turn_active(
+            &work,
+            &runtime,
+            None,
+            "engine instructions",
+            "instructions",
+            &Arc::new(AtomicBool::new(true)),
+            "test-token",
+            &Arc::new(AtomicBool::new(false)),
+            notices,
+        )
+        .unwrap();
+        assert!(finished.undelivered_steer_ids.is_empty());
+        assert_eq!(finished.reply_text.as_deref(), Some("Assistant two"));
+        {
+            let prompts = prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2, "initial turn plus one chained turn");
+            assert!(prompts[0].contains("First prompt"));
+            assert_eq!(prompts[1], "Steer one");
+        }
+        // Persisted causal order: the steer lands after the reply it
+        // did not influence, not before it.
+        let history = refract_native::conversation::load_conversation(
+            &projects,
+            &project,
+            &ConversationId::default(),
+        )
+        .unwrap();
+        assert_eq!(history.messages.len(), 4, "{:?}", history.messages.len());
+        assert!(matches!(
+            &history.messages[0],
+            Message::User { text, steered: false, .. } if text == "First prompt"
+        ));
+        assert!(matches!(
+            &history.messages[1],
+            Message::Assistant { text } if text == "Assistant one"
+        ));
+        assert!(matches!(
+            &history.messages[2],
+            Message::User { text, steered: true, .. } if text == "Steer one"
+        ));
+        assert!(matches!(
+            &history.messages[3],
+            Message::Assistant { text } if text == "Assistant two"
+        ));
+        // The intermediate reply is announced before the steer is
+        // recorded/acknowledged for chaining.
+        let mut drained = Vec::new();
+        while let Ok(notice) = notices_rx.try_recv() {
+            drained.push(notice);
+        }
+        let described: Vec<String> = drained
+            .into_iter()
+            .map(|notice| match notice {
+                TurnNotice::Saved => "saved".to_owned(),
+                TurnNotice::IntermediateReply(text) => format!("intermediate:{text}"),
+                TurnNotice::SteerSaved(id) => format!("steer-saved:{id}"),
+                TurnNotice::SteerAcknowledged(id) => format!("steer-ack:{id}"),
+                _ => "other".to_owned(),
+            })
+            .collect();
+        let position = |needle: &str| {
+            described
+                .iter()
+                .position(|entry| entry == needle)
+                .unwrap_or_else(|| panic!("{needle} missing from {described:?}"))
+        };
+        assert!(
+            position("intermediate:Assistant one") < position("steer-saved:1"),
+            "intermediate reply must be recorded and shown first: {described:?}"
+        );
+        assert!(position("steer-saved:1") < position("steer-ack:1"));
+    }
+
+    struct RecordingProvider {
+        seen: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl AssistantProvider for RecordingProvider {
+        fn run_turn(
+            &self,
+            _request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            _update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            unreachable!("execute_provider goes through run_turn_warm")
+        }
+
+        fn run_turn_warm(
+            &self,
+            _pool: &WarmAssistantPool<CodexWarmSession>,
+            request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            _update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            self.seen.lock().unwrap().push(request.steer_rx.is_none());
+            Ok(refract_native::assistant_runtime::TurnReply {
+                session_id: Some("session-1".into()),
+                text: "ok".into(),
+                undelivered_steers: Vec::new(),
+            })
+        }
+
+        fn discover_models(
+            &self,
+            _workspace: &Path,
+            _cancel: &AtomicBool,
+        ) -> Result<
+            Vec<refract_native::assistant_runtime::CatalogModel>,
+            refract_native::assistant_runtime::CatalogError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[gpui::test]
+    fn build_claim_correction_receives_no_steer_channel(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let (library, _pane, _cancel, cx) = mount_running_pane(cx, &projects, &project, None);
+        let provider = account_provider(cx, &library);
+        let (_steer_tx, steer_rx) = std::sync::mpsc::channel();
+        let work = test_turn_work(&projects, &project, provider, steer_rx);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runtime = RecordingProvider { seen: seen.clone() };
+        let (_provider_tx, provider_rx) = std::sync::mpsc::channel::<SteerInput>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let workspace = projects.clone();
+        // User-facing turns may consume steers; the internal build-claim
+        // correction passes `None` (its call sites) so queued user
+        // steers stay untouched for the chaining loop.
+        let _ = execute_provider(
+            &runtime,
+            &work,
+            &workspace,
+            "engine",
+            "token",
+            &cancel,
+            &mut |_| {},
+            Some(&provider_rx),
+            "user prompt",
+            None,
+            &[],
+            None,
+            "test",
+        );
+        let _ = execute_provider(
+            &runtime,
+            &work,
+            &workspace,
+            "engine",
+            "token",
+            &cancel,
+            &mut |_| {},
+            None,
+            "correction prompt",
+            Some("session-1"),
+            &[],
+            None,
+            "test",
+        );
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
+    }
+
+    struct BurstProvider;
+
+    impl AssistantProvider for BurstProvider {
+        fn run_turn(
+            &self,
+            _request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            _update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            unreachable!("execute_provider goes through run_turn_warm")
+        }
+
+        fn run_turn_warm(
+            &self,
+            _pool: &WarmAssistantPool<CodexWarmSession>,
+            _request: TurnRequest<'_>,
+            _cancel: &AtomicBool,
+            update: &mut dyn FnMut(CodexUpdate<'_>),
+        ) -> Result<refract_native::assistant_runtime::TurnReply, ProviderError> {
+            for _ in 0..24 {
+                let (request, _response) = PermissionRequest::new("burst".to_owned());
+                update(CodexUpdate::Permission(request));
+            }
+            Err(ProviderError::cancelled())
+        }
+
+        fn discover_models(
+            &self,
+            _workspace: &Path,
+            _cancel: &AtomicBool,
+        ) -> Result<
+            Vec<refract_native::assistant_runtime::CatalogModel>,
+            refract_native::assistant_runtime::CatalogError,
+        > {
+            unreachable!()
+        }
+    }
+
+    #[gpui::test]
+    fn notice_burst_without_draining_does_not_deadlock_the_worker(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let (library, _pane, _cancel, cx) = mount_running_pane(cx, &projects, &project, None);
+        let provider = account_provider(cx, &library);
+        let (_steer_tx, steer_rx) = std::sync::mpsc::channel();
+        let work = test_turn_work(&projects, &project, provider, steer_rx);
+        let (notices, notices_rx) = async_channel::unbounded();
+        // The receiver is deliberately not drained while the worker
+        // runs: with the old bounded(8) + blocking sends this would
+        // deadlock; completion itself is the assertion.
+        let finished = run_turn_active(
+            &work,
+            &BurstProvider,
+            None,
+            "engine instructions",
+            "instructions",
+            &Arc::new(AtomicBool::new(false)),
+            "test-token",
+            &Arc::new(AtomicBool::new(false)),
+            notices,
+        )
+        .unwrap();
+        assert!(finished.undelivered_steer_ids.is_empty());
+        let mut permissions = 0;
+        while let Ok(notice) = notices_rx.try_recv() {
+            if matches!(notice, TurnNotice::Permission(_)) {
+                permissions += 1;
+            }
+        }
+        assert_eq!(permissions, 24);
     }
 }

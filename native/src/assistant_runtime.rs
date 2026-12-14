@@ -660,6 +660,7 @@ fn run_connection(
         TurnDeadline::default(),
         initialize,
         undelivered_steers,
+        RPC_TIMEOUT,
     )
 }
 
@@ -674,6 +675,7 @@ fn run_connection_with_deadline(
     deadline: TurnDeadline,
     initialize: bool,
     undelivered_steers: &mut Vec<SteerInput>,
+    steer_timeout: Duration,
 ) -> Result<String, ProviderError> {
     let images = request
         .images
@@ -733,6 +735,7 @@ fn run_connection_with_deadline(
         turn_request_id,
         request.steer_rx,
         undelivered_steers,
+        steer_timeout,
     )
 }
 
@@ -792,20 +795,28 @@ fn run_turn_with_deadline(
     turn_request_id: u64,
     steer_rx: Option<&Receiver<SteerInput>>,
     undelivered_steers: &mut Vec<SteerInput>,
+    steer_timeout: Duration,
 ) -> Result<String, ProviderError> {
     let startup_deadline = Instant::now() + RPC_TIMEOUT;
     let mut stop_deadline = None;
     let mut started = false;
     let mut interrupt_id: Option<u64> = None;
     let mut pending_steers: VecDeque<SteerInput> = VecDeque::new();
-    let mut in_flight_steer: Option<(u64, SteerInput)> = None;
+    let mut in_flight_steer: Option<(u64, SteerInput, Instant)> = None;
     // Once a `turn/steer` is rejected (stale turn or an older CLI without
     // the method), stop dispatching: queued steers are returned to the
     // caller, which chains them as a follow-up turn instead of dropping.
     let mut steer_dispatch_failed = false;
     macro_rules! collect_undelivered {
         () => {
-            if let Some((_, steer)) = in_flight_steer.take() {
+            // Steers never drained from the channel (dispatch failed,
+            // gated off, or cancelled first) belong at the tail.
+            if let Some(rx) = steer_rx {
+                while let Ok(steer) = rx.try_recv() {
+                    pending_steers.push_back(steer);
+                }
+            }
+            if let Some((_, steer, _)) = in_flight_steer.take() {
                 undelivered_steers.push(steer);
             }
             undelivered_steers.extend(pending_steers.drain(..));
@@ -848,11 +859,29 @@ fn run_turn_with_deadline(
             collect_undelivered!();
             return Err(ProviderError::timeout("Codex turn timed out"));
         }
-        if !stopping {
-            // Let the worker persist and forward freshly submitted steers,
-            // then dispatch at most one `turn/steer` at a time. Incoming
-            // notifications and server requests keep flowing through
-            // `poll` below while a steer reply is outstanding.
+        // An unanswered `turn/steer` must not wedge later steers: past
+        // its deadline it is treated like a rejection and handed back
+        // for a chained follow-up while this turn runs on.
+        if !stopping
+            && in_flight_steer
+                .as_ref()
+                .is_some_and(|(_, _, steer_deadline)| Instant::now() >= *steer_deadline)
+        {
+            if let Some((_, steer, _)) = in_flight_steer.take() {
+                undelivered_steers.push(steer);
+            }
+            undelivered_steers.extend(pending_steers.drain(..));
+            steer_dispatch_failed = true;
+        }
+        // Only drain/forward steers while live in-turn delivery is
+        // actually eligible; otherwise they stay in the channel (or
+        // the pending queue) for the caller to chain after the
+        // intermediate reply is recorded.
+        if !stopping && !steer_dispatch_failed && started && turn.outcome.is_none() {
+            // Let the worker prepare and forward freshly submitted
+            // steers, then dispatch at most one `turn/steer` at a time.
+            // Incoming notifications and server requests keep flowing
+            // through `poll` below while a steer reply is outstanding.
             if let Some(rx) = steer_rx {
                 update(CodexUpdate::SteerDrain);
                 while let Ok(steer) = rx.try_recv() {
@@ -883,7 +912,7 @@ fn run_turn_with_deadline(
                         )) {
                             Ok(()) => {
                                 pending_steers.pop_front();
-                                in_flight_steer = Some((id, steer));
+                                in_flight_steer = Some((id, steer, Instant::now() + steer_timeout));
                             }
                             Err(_) => {
                                 pending_steers.pop_front();
@@ -901,7 +930,17 @@ fn run_turn_with_deadline(
                 }
             }
         }
-        let poll_deadline = stop_deadline.or((!started).then_some(startup_deadline));
+        let mut poll_deadline = stop_deadline;
+        if !started {
+            poll_deadline = Some(
+                poll_deadline.map_or(startup_deadline, |deadline| deadline.min(startup_deadline)),
+            );
+        }
+        if let Some((_, _, steer_deadline)) = &in_flight_steer {
+            poll_deadline = Some(
+                poll_deadline.map_or(*steer_deadline, |deadline| deadline.min(*steer_deadline)),
+            );
+        }
         let (active, message) = match connection.poll(poll_deadline) {
             Ok(polled) => polled,
             Err(error) => {
@@ -920,9 +959,9 @@ fn run_turn_with_deadline(
             Some(CodexMessage::Reply { id, result })
                 if in_flight_steer
                     .as_ref()
-                    .is_some_and(|(steer_id, _)| *steer_id == id) =>
+                    .is_some_and(|(steer_id, _, _)| *steer_id == id) =>
             {
-                let (_, steer) = in_flight_steer.take().expect("matched in flight");
+                let (_, steer, _) = in_flight_steer.take().expect("matched in flight");
                 match result {
                     Ok(_) => {
                         update(CodexUpdate::SteerAcknowledged(steer.id));
@@ -1654,6 +1693,51 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_steer_times_out_and_is_returned_without_stalling_the_turn() {
+        // The server never replies to `turn/steer` (no id-4 reply in
+        // the fixture): the in-flight steer must time out, come back
+        // as undelivered, and the turn itself must still complete.
+        let (connection, requests) = fixture(concat!(
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Done anyway.\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+        ));
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "Ignored steer")).unwrap();
+        let mut session = None;
+        let mut updates = Vec::new();
+        let mut undelivered = Vec::new();
+        let text = run_connection_with_deadline(
+            &connection,
+            "test-project",
+            steered_request("Improve the introduction", &steer_rx),
+            &AtomicBool::new(false),
+            &mut session,
+            &mut |update| updates.push(describe(&update)),
+            TurnDeadline::default(),
+            true,
+            &mut undelivered,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(text, "Done anyway.");
+        assert_eq!(
+            undelivered.iter().map(|steer| steer.id).collect::<Vec<_>>(),
+            [7]
+        );
+        assert!(!updates.iter().any(|u| u.starts_with("steer-ack")));
+        assert!(
+            methods(requests)
+                .into_iter()
+                .any(|method| method == "turn/steer"),
+            "the steer was dispatched before timing out"
+        );
+    }
+
+    #[test]
     fn a_handled_server_request_counts_as_activity_and_is_denied() {
         let (connection, requests) =
             fixture("{\"id\":\"approval\",\"method\":\"item/requestApproval\"}\n");
@@ -1715,6 +1799,7 @@ mod tests {
             TurnDeadline::new(Duration::from_secs(30), Duration::from_millis(150)),
             true,
             &mut undelivered,
+            RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(error.kind(), ProviderErrorKind::Timeout);

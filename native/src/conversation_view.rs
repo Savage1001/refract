@@ -1632,6 +1632,10 @@ impl Library {
     ) -> f32 {
         let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let has_messages = pending.is_some()
+            || pane
+                .running
+                .as_ref()
+                .is_some_and(|turn| turn.steers.iter().any(|steer| !steer.persisted))
             || pane.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(
@@ -1689,6 +1693,10 @@ impl Render for ConversationPane {
             .as_ref()
             .and_then(RunningTurn::pending_message)
             .is_some()
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|turn| turn.steers.iter().any(|steer| !steer.persisted))
             || self.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(

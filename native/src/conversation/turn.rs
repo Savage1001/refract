@@ -82,7 +82,7 @@ pub fn begin_conversation_turn(
     let workspace_text = workspace
         .to_str()
         .ok_or_else(|| invalid("Project path is not valid UTF-8"))?;
-    let (with_files, images) = prepare_attachments(&root, &options)?;
+    let (with_files, images) = prepare_attachments(&root, options.prompt, options.attachments)?;
     let path = conversation_file(&root, id, true)?;
     let last_saved = read_conversation(&root, &path)?;
     let mut record: Map<String, Value> = match &last_saved {
@@ -212,13 +212,16 @@ impl ConversationTurn {
         self.record.insert("sessionId".into(), Value::Null);
     }
 
-    /// Persist a message submitted while this turn is still running and
-    /// return the prepared provider prompt and image paths, using the
-    /// same attachment handling as a normal turn. The caller must invoke
-    /// this on the worker thread that owns the turn, before delivering
-    /// the steer to the provider.
-    pub fn append_steer(
-        &mut self,
+    /// Validate and prepare a steer submitted while this turn is still
+    /// running, without recording it yet. A steer only enters the
+    /// conversation record when the provider acknowledges it (live
+    /// `turn/steer`) or when it is chained as a follow-up after the
+    /// intermediate reply — persisting earlier would invert causal
+    /// history for process-per-turn providers and leave phantom
+    /// bubbles for steers that are never delivered. The caller must
+    /// invoke this on the worker thread that owns the turn.
+    pub fn prepare_steer(
+        &self,
         text: &str,
         attachments: &[Attachment],
     ) -> io::Result<(String, Vec<PathBuf>)> {
@@ -228,16 +231,19 @@ impl ConversationTurn {
         if attachments.len() > MAX_ATTACHMENTS {
             return Err(invalid("Too many chat attachments"));
         }
-        let (prompt, images) = prepare_attachments(
-            &self.root,
-            &StartTurn {
-                provider: Provider::Codex,
-                prompt: text,
-                attachments,
-                codex_account: None,
-                build_instructions: None,
-            },
-        )?;
+        prepare_attachments(&self.root, text, attachments)
+    }
+
+    /// Persist a steered message that is being delivered now (live
+    /// acknowledgement or chaining) and return the prepared provider
+    /// prompt and image paths. Recording happens at delivery time so
+    /// the record stays in causal order.
+    pub fn append_steer(
+        &mut self,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> io::Result<(String, Vec<PathBuf>)> {
+        let (prompt, images) = self.prepare_steer(text, attachments)?;
         let attachments: Vec<_> = attachments
             .iter()
             .map(|item| json!({"token": item.token, "name": truncate_utf16(&item.name, 255)}))
@@ -360,13 +366,17 @@ fn portable_history(messages: &[Value], excerpt: bool) -> String {
     history
 }
 
-fn prepare_attachments(root: &Path, options: &StartTurn<'_>) -> io::Result<(String, Vec<PathBuf>)> {
-    let mut prompt = options.prompt.to_owned();
+fn prepare_attachments(
+    root: &Path,
+    prompt_text: &str,
+    attachments: &[Attachment],
+) -> io::Result<(String, Vec<PathBuf>)> {
+    let mut prompt = prompt_text.to_owned();
     let mut documents = Vec::new();
     let mut images = Vec::new();
     let mut previews = Vec::new();
     let mut remaining = TEXT_PREVIEW_TOTAL;
-    for item in options.attachments {
+    for item in attachments {
         let extension =
             attachment_extension(&item.token).ok_or_else(|| invalid("Invalid attachment"))?;
         let (path, file) = open_attachment(root, &item.token)?;
