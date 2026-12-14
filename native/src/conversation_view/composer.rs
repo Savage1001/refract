@@ -5,7 +5,7 @@ use super::{
 use gpui::{
     App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
     ImageFormat, KeyBinding, PathPromptOptions, SharedString, Subscription, Task,
-    TestSupportExt as _, Window, div, point, prelude::*, px, rgb, rgba, svg,
+    TestSupportExt as _, Window, canvas, div, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Sizable, Size,
@@ -19,8 +19,60 @@ use refract_native::conversation::{
 use std::{
     cell::Cell,
     collections::HashMap,
+    rc::Rc,
     time::{Duration, Instant},
 };
+
+/// Hysteresis deadband (px) for the soft-wrap two-row latch: once
+/// stacked, a draft only returns to the single row when its
+/// unwrapped width fits the single-row budget with this much to
+/// spare, so widths in the dead zone between the single-row and
+/// full-width budgets cannot flip-flop the layout every repaint.
+const SOFT_WRAP_HYSTERESIS_PX: f32 = 16.;
+
+/// Horizontal space the textarea itself consumes around its text:
+/// `Size::XSmall` editor padding is `input_px() == 4px` per side in
+/// gpui-component 0.11.0, and gpui-base reserves a further 10px
+/// right margin (`RIGHT_MARGIN`) that the wrap width subtracts.
+const TEXTAREA_HORIZONTAL_INSET_PX: f32 = 18.;
+
+/// Assumed model-picker + send/stop width before the first paint
+/// probes it. Slightly above the ~131px observed with the default
+/// model so a restored long draft stacks immediately instead of
+/// crushing for a frame; borderline drafts self-correct once the
+/// measured width lands.
+const FALLBACK_CONTROLS_WIDTH_PX: f32 = 160.;
+
+/// Pure soft-wrap latch decision. `text_width` is the draft shaped
+/// on one line; entering needs it past the single-row budget (or
+/// the laid-out `wrapped` fallback, consulted only while currently
+/// single-row). Exiting a latched state additionally requires
+/// fresh painted measurements, so a stale or missing probe can
+/// hold the stack but never release it.
+///
+/// The `wrapped` fallback only counts inside the hysteresis
+/// deadband (`text_width > budget - hysteresis`). Entered that way
+/// it cannot immediately release next frame, because releasing
+/// requires `text_width <= budget - hysteresis`, and outside the
+/// deadband it never enters at all — so estimator disagreement
+/// beyond the deadband settles in the single row instead of
+/// recreating the oscillation, and identical inputs always reach
+/// a fixed point.
+fn soft_wrap_stacked(
+    was_latched: bool,
+    text_width: f32,
+    single_row_text_budget: f32,
+    wrapped_in_single_row: bool,
+    measurements_ready: bool,
+) -> bool {
+    let exit_threshold = (single_row_text_budget - SOFT_WRAP_HYSTERESIS_PX).max(0.);
+    if was_latched {
+        !(measurements_ready && text_width <= exit_threshold)
+    } else {
+        text_width > single_row_text_budget
+            || (wrapped_in_single_row && text_width > exit_threshold)
+    }
+}
 
 pub(super) struct Composer {
     pub(super) input: Entity<TextareaState>,
@@ -37,6 +89,17 @@ pub(super) struct Composer {
     focus_mix: Cell<f32>,
     focus_from: Cell<f32>,
     focus_start: Cell<Option<Instant>>,
+    /// Latched two-row state for single-paragraph soft-wrapped
+    /// drafts; see `soft_wrap_stacked`. Unconditional triggers
+    /// (explicit newlines, narrow panes, permission cards) never
+    /// touch it.
+    two_row_latched: Cell<bool>,
+    /// Last painted width of the `#chat-composer` capsule, reported
+    /// by an absolute canvas probe during paint.
+    capsule_width: Rc<Cell<Option<f32>>>,
+    /// Last painted width of the controls row (model picker +
+    /// send/stop), which renders in both capsule layouts.
+    controls_width: Rc<Cell<Option<f32>>>,
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -86,6 +149,9 @@ impl Composer {
             focus_mix: Cell::new(0.),
             focus_from: Cell::new(0.),
             focus_start: Cell::new(None),
+            two_row_latched: Cell::new(false),
+            capsule_width: Rc::new(Cell::new(None)),
+            controls_width: Rc::new(Cell::new(None)),
             _subscriptions: [
                 events,
                 cx.on_focus(&input_focus, window, |_, _, cx| cx.notify()),
@@ -493,25 +559,21 @@ impl ConversationPane {
         // layout would crush the textarea between the paperclip and a
         // long model label. Stack the input on top and keep the actions
         // on their own row inside the same capsule.
+        //
+        // The soft-wrap case cannot be read back from the laid-out
+        // height statelessly: stacking widens the textarea, so a
+        // draft that wrapped narrow can report one line (or, with
+        // the height check alone, flip between two and three lines)
+        // at the wide width — deciding from that height oscillates
+        // on every repaint (cursor blink, mouse move, focus
+        // animation, typing) and clips a line on single-row frames.
+        // Instead the decision compares the draft shaped on one line
+        // against the width the single row would give it, latched
+        // with a hysteresis deadband (`soft_wrap_stacked`).
         let two_row = {
             let input_state = composer.input.read(cx);
-            let explicit_lines = input_state.value().matches('\n').count() + 1;
-            // Soft-wrapped second line: the laid-out element height
-            // (what `content_height_f64` reports) past both a line and
-            // a half and the 36px single-line minimum, so one padded
-            // line never reads as wrapped.
-            let wrapped = match input_state.line_height() {
-                Some(line_height) if f32::from(line_height) > 0. => {
-                    let height = input_state.content_height_f64();
-                    height > f64::from(f32::from(line_height)) * 1.5 && height > 40.
-                }
-                _ => false,
-            };
-            let visual_lines = if wrapped {
-                explicit_lines.max(2)
-            } else {
-                explicit_lines
-            };
+            let text = input_state.value();
+            let explicit_lines = text.matches('\n').count() + 1;
             let viewport_width = f32::from(window.viewport_size().width);
             let pane_width = self
                 .owner
@@ -541,10 +603,88 @@ impl ConversationPane {
                         .ok()
                 })
                 .unwrap_or(viewport_width);
-            // While a permission card is up the input and attachments are
-            // height-capped so the stop control stays visible in short
-            // panes; stacking a second row would defeat the cap.
-            !permission_pending && (visual_lines >= 2 || pane_width < 480.)
+            if permission_pending {
+                // While a permission card is up the input and
+                // attachments are height-capped so the stop control
+                // stays visible in short panes; stacking a second
+                // row would defeat the cap. The soft-wrap latch is
+                // left untouched so it resumes correctly afterwards.
+                false
+            } else if explicit_lines >= 2 || pane_width < 480. {
+                // Unconditional stacking; the latch is not consulted
+                // or modified on this path.
+                true
+            } else if text.is_empty() {
+                composer.two_row_latched.set(false);
+                false
+            } else {
+                let was_latched = composer.two_row_latched.get();
+                let capsule_measured = composer.capsule_width.get();
+                let controls_measured = composer.controls_width.get();
+                // The capsule probe fills the padding box inside the
+                // 1px border, so a measured width already excludes
+                // the border; the fallback is the outer width, which
+                // still has to subtract it.
+                let (capsule_w, border_px) = match capsule_measured {
+                    Some(width) => (width, 0.),
+                    None if editor_shown => ((pane_width - 32.).max(0.), 2.),
+                    None => ((pane_width - 32.).clamp(0., 600.), 2.),
+                };
+                let controls_w = controls_measured.unwrap_or(FALLBACK_CONTROLS_WIDTH_PX);
+                // Width available for text in single-row mode:
+                // capsule minus border, the row's `px(8.)` padding,
+                // the 28px attach button, the two `gap(px(6.))`
+                // gaps, the controls, and the textarea inset.
+                let single_row_text_budget = (capsule_w
+                    - border_px
+                    - 16.
+                    - 28.
+                    - 12.
+                    - controls_w
+                    - TEXTAREA_HORIZONTAL_INSET_PX)
+                    .max(0.);
+                // Unwrapped width at the textarea's 13px text size.
+                // Very long pastes skip shaping (the textarea shapes
+                // them on layout anyway) and simply count as over
+                // budget.
+                let text_width = if text.len() > 256 {
+                    f32::INFINITY
+                } else {
+                    let run = window.text_style().to_run(text.len());
+                    f32::from(
+                        window
+                            .text_system()
+                            .shape_line(text, px(13.), &[run], None)
+                            .width,
+                    )
+                };
+                // Belt-and-suspenders entry trigger from the last
+                // layout: `content_height_f64()` reports
+                // lines × line height (verified in gpui-base
+                // 0.11.0: 20/40/60px for 1/2/3 lines at the laid-out
+                // 20px line height, 19.5/39px at the nominal 19.5px),
+                // so 1.5 × line height separates one line from two
+                // or more. The previous extra `> 40.` floor missed
+                // every exactly-two-line wrap. Consulted only to
+                // enter from single-row mode, and there only inside
+                // the hysteresis deadband (see `soft_wrap_stacked`);
+                // the widened two-row height never decides the exit.
+                let wrapped = match input_state.line_height() {
+                    Some(line_height) if f32::from(line_height) > 0. => {
+                        input_state.content_height_f64() > f64::from(f32::from(line_height)) * 1.5
+                    }
+                    _ => false,
+                };
+                let stacked = soft_wrap_stacked(
+                    was_latched,
+                    text_width,
+                    single_row_text_budget,
+                    wrapped,
+                    capsule_measured.is_some() && controls_measured.is_some(),
+                );
+                composer.two_row_latched.set(stacked);
+                stacked
+            }
         };
         let input_field = div()
             .id("chat-input")
@@ -627,8 +767,24 @@ impl ConversationPane {
                 .size(px(18.))
                 .text_color(rgb(palette.muted)),
         );
+        // The canvas probe reports this row's painted width for the
+        // next frame's single-row budget. It is absolutely
+        // positioned inside the relative container, paints nothing,
+        // and is not hit-testable, so it cannot affect layout.
         let controls = div()
             .flex_none()
+            .relative()
+            .child({
+                let controls_width = composer.controls_width.clone();
+                canvas(
+                    move |bounds, _, _| {
+                        controls_width.set(Some(f32::from(bounds.size.width)));
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            })
             .child(self.assistant_controls(can_send, palette, cx, idle_busy));
         let body = if two_row {
             div()
@@ -677,6 +833,7 @@ impl ConversationPane {
                     .debug_selector(|| "chat-composer".into())
                     .test_support()
                     .track_focus(&composer.focus_scope)
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_none()
@@ -693,6 +850,20 @@ impl ConversationPane {
                         blur_radius: px(16.),
                         spread_radius: px(0.),
                     }])
+                    // Painted-width probe for the soft-wrap budget;
+                    // absolutely positioned, paints nothing, and
+                    // sits behind the capsule content.
+                    .child({
+                        let capsule_width = composer.capsule_width.clone();
+                        canvas(
+                            move |bounds, _, _| {
+                                capsule_width.set(Some(f32::from(bounds.size.width)));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    })
                     .children(attachments_block)
                     .child(body),
             )
@@ -703,13 +874,99 @@ impl ConversationPane {
 mod tests {
     use super::*;
     use crate::initialize_app;
-    use gpui::{ClipboardItem, Image, Modifiers, TestAppContext};
+    use gpui::{ClipboardItem, Image, Modifiers, TestAppContext, VisualTestContext};
     use gpui_component::WindowExt as _;
     use refract_native::{
         conversation::{ConversationId, load_conversation_draft},
         create_project,
     };
     use std::io::Cursor;
+
+    fn conversation_pane(
+        cx: &mut VisualTestContext,
+        library: &Entity<Library>,
+    ) -> Entity<ConversationPane> {
+        cx.update(|_, app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .clone()
+        })
+    }
+
+    fn set_composer_draft(cx: &mut VisualTestContext, pane: &Entity<ConversationPane>, text: &str) {
+        let text = text.to_owned();
+        cx.update(|window, app| {
+            pane.clone().update(app, |pane, cx| {
+                pane.composer
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                    });
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+    }
+
+    fn refresh_cycles(cx: &mut VisualTestContext, cycles: usize) {
+        for _ in 0..cycles {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+        }
+        cx.refresh().unwrap();
+    }
+
+    fn assert_composer_two_row(cx: &mut VisualTestContext, context: &str) {
+        let input = cx.debug_bounds("chat-input").unwrap();
+        let attach = cx.debug_bounds("attach").unwrap();
+        let send = cx.debug_bounds("send").unwrap();
+        assert!(
+            input.bottom() <= attach.top() + px(1.),
+            "{context}: composer must stay in two-row layout: input {input:?} attach {attach:?}"
+        );
+        assert_eq!(
+            attach.center().y,
+            send.center().y,
+            "{context}: attach and send must share the action row: attach {attach:?} send {send:?}"
+        );
+    }
+
+    fn assert_composer_single_row(cx: &mut VisualTestContext, context: &str) {
+        let input = cx.debug_bounds("chat-input").unwrap();
+        let attach = cx.debug_bounds("attach").unwrap();
+        assert!(
+            input.top() < attach.bottom() && attach.top() < input.bottom(),
+            "{context}: composer must be in single-row layout: input {input:?} attach {attach:?}"
+        );
+    }
+
+    #[test]
+    fn soft_wrap_hysteresis_enters_over_budget_and_stays_in_deadband() {
+        // Budget 300px, deadband 16px: exit only at or below 284px.
+        assert!(!soft_wrap_stacked(false, 300., 300., false, true));
+        assert!(soft_wrap_stacked(false, 301., 300., false, true));
+        // The wrapped fallback enters only inside the deadband,
+        // where it cannot release again under identical inputs.
+        assert!(soft_wrap_stacked(false, 290., 300., true, true));
+        assert!(!soft_wrap_stacked(false, 100., 300., true, true));
+        assert!(soft_wrap_stacked(true, 290., 300., false, true));
+        assert!(!soft_wrap_stacked(true, 284., 300., false, true));
+        assert!(soft_wrap_stacked(true, 400., 300., false, true));
+        // Without fresh painted measurements a latch can hold but
+        // never release, even for a draft that now fits easily.
+        assert!(soft_wrap_stacked(true, 100., 300., false, false));
+        // The wrapped fallback never holds a latch open by itself:
+        // exiting is decided by width against the deadband.
+        assert!(!soft_wrap_stacked(true, 100., 300., true, true));
+    }
 
     #[gpui::test]
     fn composer_stacks_two_rows_for_multiline_drafts_and_narrow_panes(cx: &mut TestAppContext) {
@@ -995,5 +1252,167 @@ mod tests {
         let draft = load_conversation_draft(&projects, &project, &id).unwrap();
         assert_eq!(draft.text, "Continue the draft");
         assert!(draft.attachments.is_empty());
+    }
+
+    /// Regression for the layout oscillation: a long single-paragraph
+    /// draft (no explicit newline) soft-wraps in the single-row slot,
+    /// stacks to two rows, reflows narrower there, and must not flip
+    /// back on the next repaint. The pre-fix height check missed
+    /// exactly-two-line wraps (`content_height` 40px at a 20px line
+    /// height in this test font, and 39px at the nominal 19.5px),
+    /// so the capsule flip-flopped between layouts on every repaint
+    /// (cursor blink, mouse move, focus animation, typing).
+    #[gpui::test]
+    fn composer_soft_wrapped_long_draft_stays_two_rows_without_flip_flopping(
+        cx: &mut TestAppContext,
+    ) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let pane = conversation_pane(cx, &library);
+
+        // ~215 characters, one paragraph: the exact reported case.
+        let draft = "word ".repeat(43);
+        assert_eq!(draft.len(), 215);
+        assert!(!draft.contains('\n'));
+        set_composer_draft(cx, &pane, &draft);
+
+        // At least four consecutive repaints must all stay stacked;
+        // assert after each single refresh so an alternating
+        // layout cannot hide between observations.
+        for pass in 0..4 {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            assert_composer_two_row(cx, &format!("long draft pass {pass}"));
+        }
+    }
+
+    /// Dead-zone draft: wide enough to wrap to two visual lines in
+    /// the single-row slot but narrow enough to fit one line at
+    /// full two-row width. Deciding from the widened two-row height
+    /// would exit two-row mode and wrap again next frame; the
+    /// latched decision must stay stacked.
+    #[gpui::test]
+    fn composer_dead_zone_draft_stays_two_rows_without_oscillating(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let pane = conversation_pane(cx, &library);
+
+        // In this window the capsule paints 550px wide, leaving
+        // ~343px for text in single-row mode and ~506px in two-row
+        // mode; 60 test-font characters shape to 468px, between the
+        // two. No explicit newline, so only the soft-wrap path can
+        // stack the composer.
+        let draft = "word ".repeat(12);
+        assert_eq!(draft.len(), 60);
+        assert!(!draft.contains('\n'));
+        set_composer_draft(cx, &pane, &draft);
+
+        // Assert after each single refresh, as in the long-draft
+        // regression test, so no alternating frame is skipped.
+        for pass in 0..4 {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            assert_composer_two_row(cx, &format!("dead-zone draft pass {pass}"));
+        }
+
+        // The probes feeding the budget must report the painted
+        // geometry: the capsule probe fills the padding box inside
+        // the 1px border, and the controls probe spans the picker,
+        // the 6px gap, and the send button.
+        let (capsule_w, controls_w) = cx.update(|_, app| {
+            let composer = pane.read(app).composer.as_ref().unwrap();
+            (composer.capsule_width.get(), composer.controls_width.get())
+        });
+        let capsule = cx.debug_bounds("chat-composer").unwrap();
+        assert_eq!(
+            capsule_w,
+            Some(f32::from(capsule.size.width) - 2.),
+            "capsule probe must report the width inside its border"
+        );
+        let picker_w = f32::from(cx.debug_bounds("model-picker-trigger").unwrap().size.width);
+        let send_w = f32::from(cx.debug_bounds("send").unwrap().size.width);
+        assert_eq!(
+            controls_w,
+            Some(picker_w + 6. + send_w),
+            "controls probe must span picker, gap, and send button"
+        );
+    }
+
+    /// The soft-wrap latch is not sticky forever: shortening the
+    /// draft past the hysteresis deadband, or clearing it, returns
+    /// the composer to its single row.
+    #[gpui::test]
+    fn composer_soft_wrap_latch_releases_on_shorten_and_clear(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        let pane = conversation_pane(cx, &library);
+
+        // Enter the latched two-row state first.
+        let draft = "word ".repeat(12);
+        set_composer_draft(cx, &pane, &draft);
+        refresh_cycles(cx, 2);
+        assert_composer_two_row(cx, "latched draft");
+
+        // Shortening back to a short string releases the latch,
+        // because it fits the single row with room to spare.
+        set_composer_draft(cx, &pane, "short");
+        refresh_cycles(cx, 2);
+        assert_composer_single_row(cx, "shortened draft");
+
+        // Re-entering and then clearing the draft also releases it.
+        set_composer_draft(cx, &pane, &draft);
+        refresh_cycles(cx, 2);
+        assert_composer_two_row(cx, "re-latched draft");
+        set_composer_draft(cx, &pane, "");
+        refresh_cycles(cx, 2);
+        assert_composer_single_row(cx, "cleared draft");
     }
 }
