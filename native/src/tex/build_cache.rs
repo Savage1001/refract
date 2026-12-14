@@ -161,6 +161,7 @@ impl CachedBuild {
 
 #[derive(Serialize, Deserialize)]
 struct SavedPreview {
+    project: String,
     fingerprint: String,
     // Always verify the actual bytes, even if size and timestamps match.
     pdf_hash: [u8; 32],
@@ -168,22 +169,23 @@ struct SavedPreview {
     log: String,
 }
 
-fn fingerprint(key: &BuildKey, dependencies: &Dependencies) -> Option<String> {
-    let mut hash = blake3::Hasher::new();
-    serde_json::to_writer(
-        &mut hash,
-        &(
-            &key.executable,
-            &key.settings.root_file,
-            key.settings.engine.name(),
-            key.settings.draft_mode,
-            &key.environment,
-            &key.files,
-            dependencies,
-        ),
-    )
-    .ok()?;
-    Some(hash.finalize().to_hex().to_string())
+fn fingerprint(value: &impl Serialize) -> Option<String> {
+    // Buffer the serializer's many tiny writes, especially for large
+    // projects with thousands of file stamps and hash bytes.
+    let mut writer = BufWriter::new(blake3::Hasher::new());
+    serde_json::to_writer(&mut writer, value).ok()?;
+    Some(writer.into_inner().ok()?.finalize().to_hex().to_string())
+}
+
+fn project_fingerprint(key: &BuildKey) -> Option<String> {
+    fingerprint(&(
+        &key.executable,
+        &key.settings.root_file,
+        key.settings.engine.name(),
+        key.settings.draft_mode,
+        &key.environment,
+        &key.files,
+    ))
 }
 
 pub(super) fn try_reuse(
@@ -199,8 +201,16 @@ pub(super) fn try_reuse(
     }
     let saved: SavedPreview =
         serde_json::from_reader(BufReader::new(file.take(MAX_CACHE_BYTES))).ok()?;
+    // A normal edit already proves this is a miss. Avoid probing all the
+    // package, font and figure paths from the previous TeX run in that case.
+    let project = project_fingerprint(key)?;
+    if project != saved.project || check_preview_cancel(cancel).is_err() {
+        return None;
+    }
     let current = dependencies(dir, output, key, cancel).ok()?;
-    if saved.fingerprint != fingerprint(key, &current)? || check_preview_cancel(cancel).is_err() {
+    if saved.fingerprint != fingerprint(&(project, current))?
+        || check_preview_cancel(cancel).is_err()
+    {
         return None;
     }
     // Check stamps and source hashes first. An ordinary edit should not
@@ -248,10 +258,12 @@ pub(super) fn record(
     if !sources_unchanged(dir, &key, cancel) {
         return;
     }
-    if let Some(fingerprint) = fingerprint(&key, &dependencies)
+    if let Some(project) = project_fingerprint(&key)
+        && let Some(fingerprint) = fingerprint(&(&project, &dependencies))
         && let Some(pdf_hash) = pdf_hash(&output.join("main.pdf"), captured_hash, cancel)
     {
         let saved = SavedPreview {
+            project,
             fingerprint,
             pdf_hash,
             arguments: build.arguments.clone(),
@@ -267,7 +279,7 @@ pub(super) fn record(
         .filter(|pass| {
             pass.read_aux
                 && pass.backend == bibliography.map(|bib| bib.backend)
-                && !uses_previous_page_count(&pass.sources).unwrap_or(true)
+                && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
         })
         .and_then(|pass| ReferenceFiles::read(output, pass.lists));
     if let Some(aux) = aux
@@ -362,7 +374,7 @@ fn sources_unchanged(dir: &Path, key: &BuildKey, cancel: &AtomicBool) -> bool {
 
 // Large documents have many independent figure reads and TeX dependency
 // probes. Bound worker threads and keep small projects serial.
-fn verify_files<T: Sync, U: Send>(
+pub(super) fn verify_files<T: Sync, U: Send>(
     paths: &[T],
     verify: impl Fn(&T) -> io::Result<U> + Sync,
 ) -> io::Result<Vec<U>> {
@@ -370,32 +382,38 @@ fn verify_files<T: Sync, U: Send>(
         return paths.iter().map(verify).collect();
     }
     let workers = thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let mut chunks = paths.chunks(paths.len().div_ceil(workers));
-    let Some(first) = chunks.next() else {
-        return Ok(Vec::new());
+    if workers == 1 {
+        return paths.iter().map(verify).collect();
+    }
+    // A whole directory of photos often precedes a much larger number of
+    // tiny .tex files. Fixed slices can leave one worker hashing all the
+    // photos. Claim one file at a time, writing to its original position.
+    let mut results: Vec<_> = std::iter::repeat_with(|| None).take(paths.len()).collect();
+    let queue = Mutex::new(paths.iter().zip(&mut results));
+    let work = || loop {
+        let job = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some((path, slot)) = job else {
+            return Ok::<_, io::Error>(());
+        };
+        *slot = Some(verify(path)?);
     };
-    let verify = &verify;
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers - 1);
-        for chunk in chunks {
-            let handle = thread::Builder::new().spawn_scoped(scope, move || {
-                chunk.iter().map(verify).collect::<io::Result<Vec<U>>>()
-            })?;
-            handles.push(handle);
+        for _ in 1..workers {
+            handles.push(thread::Builder::new().spawn_scoped(scope, work)?);
         }
-        let mut results = Vec::with_capacity(paths.len());
-        for path in first {
-            results.push(verify(path)?);
-        }
+        work()?;
         for handle in handles {
-            results.extend(
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("File verification failed"))??,
-            );
+            handle
+                .join()
+                .map_err(|_| io::Error::other("File verification failed"))??;
         }
-        Ok(results)
-    })
+        Ok::<_, io::Error>(())
+    })?;
+    results
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| io::Error::other("Incomplete file verification"))
 }
 
 fn read_sources(dir: &Path, entries: &[ProjectEntry], cancel: &AtomicBool) -> io::Result<Sources> {
@@ -881,10 +899,9 @@ mod tests {
             environment: vec![(OsString::from("WINDIR"), OsString::from(windir))],
             files: BTreeMap::new(),
         };
-        let dependencies = Dependencies::new();
-        let before = fingerprint(&key(r"C:\Windows"), &dependencies).unwrap();
-        let same = fingerprint(&key(r"C:\Windows"), &dependencies).unwrap();
-        let changed = fingerprint(&key(r"D:\WinNT"), &dependencies).unwrap();
+        let before = project_fingerprint(&key(r"C:\Windows")).unwrap();
+        let same = project_fingerprint(&key(r"C:\Windows")).unwrap();
+        let changed = project_fingerprint(&key(r"D:\WinNT")).unwrap();
         assert_eq!(before, same);
         assert_ne!(before, changed);
     }

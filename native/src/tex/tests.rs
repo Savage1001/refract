@@ -286,6 +286,46 @@ fn candidate_digest_mismatch_never_publishes_stale_preview_on_failed_rebuild() {
 }
 
 #[test]
+fn source_scans_share_one_budget_and_check_every_chapter() {
+    let fixture = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let sources: BTreeSet<_> = (0..64)
+        .map(|n| {
+            let path = fixture.dir.join(format!("chapter-{n:02}.tex"));
+            fs::write(&path, "A chapter").unwrap();
+            tool_path(&path).to_owned()
+        })
+        .collect();
+    let last = sources.last().unwrap();
+    assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
+    fs::write(last, r"\ifnum\pdfdraftmode=1").unwrap();
+    assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
+    assert!(requires_full_passes(&sources, Some(&fixture.dir), &cancel).unwrap());
+    fs::write(last, r"\PreviousTotalPages").unwrap();
+    assert!(uses_previous_page_count(&sources, &cancel).unwrap());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        uses_previous_page_count(&sources, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    cancel.store(false, Ordering::Relaxed);
+    for path in sources.iter().rev().take(2) {
+        File::create(path)
+            .unwrap()
+            .set_len(4 * 1024 * 1024)
+            .unwrap();
+    }
+    assert_eq!(
+        uses_previous_page_count(&sources, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn uses_one_pass_only_when_warm_references_stay_stable() {
     let fixture = Fixture::new();
     let root = fixture.dir.join("main.tex");

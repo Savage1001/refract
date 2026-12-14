@@ -15,7 +15,7 @@ use std::{
     process::Command,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -717,7 +717,7 @@ fn execute_build(
     let retained_bibliography = previous.and_then(|start| start.bibliography);
     let warm = previous.and_then(|previous| {
         let pass = recorded_pass(dir, output, settings.engine)?;
-        if uses_previous_page_count(&pass.sources).unwrap_or(true) {
+        if uses_previous_page_count(&pass.sources, cancel).unwrap_or(true) {
             return None;
         }
         // Changes to labels, pagination or the outline need more LaTeX
@@ -772,7 +772,14 @@ fn execute_build(
     let second_pass = preliminary
         || run_tool.is_some()
         || !(aux.single_pass_candidate || warm.is_some())
-        || !first_pass_complete(dir, output, settings.engine, &build.last_step_log, warm);
+        || !first_pass_complete(
+            dir,
+            output,
+            settings.engine,
+            &build.last_step_log,
+            warm,
+            cancel,
+        );
     if second_pass {
         if let Some(lists) = warm_lists {
             // Remove list files from the prior build that this pass stopped
@@ -897,7 +904,7 @@ where
         let Some(record) = read_pass(dir, output, engine, pass) else {
             return Ok(false);
         };
-        Ok(!requires_full_passes(&record.sources, Some(dir)).unwrap_or(true))
+        Ok(!requires_full_passes(&record.sources, Some(dir), self.cancel).unwrap_or(true))
     }
 
     fn bibliography(&mut self, dir: &Path, output: &Path, backend: Backend) -> io::Result<bool> {
@@ -1385,6 +1392,7 @@ fn first_pass_complete(
     engine: LatexEngine,
     log: &str,
     warm: Option<(ReferenceFiles, RecordedPass)>,
+    cancel: &AtomicBool,
 ) -> bool {
     if needs_rerun(log) {
         return false;
@@ -1396,7 +1404,7 @@ fn first_pass_complete(
         return false;
     };
     !pass.lists.into_iter().any(|present| present)
-        && !uses_previous_page_count(&pass.sources).unwrap_or(true)
+        && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
 }
 
 struct RecordedPass {
@@ -1523,13 +1531,14 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
     })
 }
 
-fn uses_previous_page_count(sources: &BTreeSet<PathBuf>) -> io::Result<bool> {
-    requires_full_passes(sources, None)
+fn uses_previous_page_count(sources: &BTreeSet<PathBuf>, cancel: &AtomicBool) -> io::Result<bool> {
+    requires_full_passes(sources, None, cancel)
 }
 
 fn requires_full_passes(
     sources: &BTreeSet<PathBuf>,
     preliminary_dir: Option<&Path>,
+    cancel: &AtomicBool,
 ) -> io::Result<bool> {
     // LaTeX reads the previous page count from the aux file without warning
     // when it is missing.
@@ -1538,24 +1547,35 @@ fn requires_full_passes(
     static OUTPUT_DEPENDENT: LazyLock<regex::bytes::Regex> =
         LazyLock::new(|| regex::bytes::Regex::new("draftmode|savepos|last[xy]pos").unwrap());
     // LuaLaTeX can record several MiB of Unicode data and font-loading code.
-    let mut remaining = 8 * 1024 * 1024;
-    let mut contents = Vec::new();
-    for path in sources {
-        contents.clear();
-        build_file(&path.canonicalize()?)?
-            .take(remaining + 1)
-            .read_to_end(&mut contents)?;
-        remaining = remaining
-            .checked_sub(contents.len() as u64)
-            .ok_or_else(|| invalid("Too much source to check for previous page counts"))?;
+    // Reserve each read against one shared bound, even for parallel scans.
+    let remaining = AtomicU64::new(8 * 1024 * 1024);
+    let required = AtomicBool::new(false);
+    let paths: Vec<_> = sources.iter().collect();
+    build_cache::verify_files(&paths, |&path| {
+        check_preview_cancel(cancel)?;
+        if required.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let file = build_file(&path.canonicalize()?)?;
+        let len = file.metadata()?.len();
+        remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(len)
+            })
+            .map_err(|_| invalid("Too much source to check for previous page counts"))?;
+        let mut contents = Vec::with_capacity(len as usize + 1);
+        if file.take(len + 1).read_to_end(&mut contents)? as u64 != len {
+            return Err(invalid("A source changed during verification"));
+        }
         if PAGE_COUNT.is_match(&contents)
             || (preliminary_dir.is_some_and(|dir| path.starts_with(tool_path(dir)))
                 && OUTPUT_DEPENDENT.is_match(&contents))
         {
-            return Ok(true);
+            required.store(true, Ordering::Relaxed);
         }
-    }
-    Ok(false)
+        Ok(())
+    })?;
+    Ok(required.into_inner())
 }
 
 fn recorder_path(dir: &Path, name: &str) -> PathBuf {
