@@ -816,20 +816,13 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         assert!(!compile(true, &mut runs).cached);
         assert_eq!(runs, ["pdflatex", "pdflatex"]);
         runs.clear();
-        fs::write(&source, "rerun").unwrap();
-        assert!(!compile(true, &mut runs).cached);
-        assert_eq!(
-            runs,
-            ["pdflatex", "pdflatex", bibliography, "pdflatex", "pdflatex"]
-        );
-        runs.clear();
-        fs::write(&source, "new citation").unwrap();
-        assert!(!compile(true, &mut runs).cached);
-        assert_eq!(
-            runs,
-            ["pdflatex", "pdflatex", bibliography, "pdflatex", "pdflatex"]
-        );
-        runs.clear();
+        for edit in ["rerun", "new citation"] {
+            fs::write(&source, edit).unwrap();
+            assert!(!compile(true, &mut runs).cached);
+            // The first LaTeX pass has already produced the new request.
+            assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+            runs.clear();
+        }
         fs::write(&bbl, "bibliographX").unwrap();
         fs::write(&source, "another edit").unwrap();
         assert!(!compile(true, &mut runs).cached);
@@ -1621,7 +1614,8 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
         )
         .unwrap();
         let bib = fixture.dir.join("refs.bib");
-        let book = "@book{a,author={A. Writer},title={First},year={2025},publisher={Press}}";
+        let book = "@book{a,author={A. Writer},title={First},year={2025},publisher={Press}}\n\
+                    @book{b,author={B. Writer},title={Second},year={2026},publisher={Press}}";
         fs::write(&bib, book).unwrap();
         let compile = |text: &str| {
             fs::write(
@@ -1629,12 +1623,17 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
                 format!(r"{text} See~\ref{{results}} and~\cite{{a}}."),
             )
             .unwrap();
-            let (result, preview) = compile_project_with_preview(
+            let mut passes = 0;
+            let (result, preview) = compile_with_preview(
                 &fixture.projects,
                 &fixture.project,
                 &toolchain,
                 &AtomicBool::new(false),
                 true,
+                |command, cancel| {
+                    passes += usize::from(tool_name(&command) == "pdflatex");
+                    run_process(command, cancel)
+                },
             )
             .unwrap();
             assert_eq!(result.exit_code, Some(0), "{}", result.log);
@@ -1643,7 +1642,6 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
             let log = fs::read_to_string(fixture.output.join("main.log")).unwrap();
             assert!(!log.contains("undefined on input line"), "{backend}: {log}");
             assert!(!log.contains("Please (re)run Biber"), "{backend}: {log}");
-            let passes = result.log.matches("This is pdfTeX").count();
             (passes, preview.unwrap().unwrap())
         };
         assert!(compile("Initial.").0 >= 3);
@@ -1662,10 +1660,22 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
         assert!(passes >= 3);
         assert!(renamed.same_content(&rebuilt), "{backend}");
 
+        let citation = r"\subsection{Summary}\label{summary}See also~\cite{b}.";
+        let (passes, cited) = compile(citation);
+        assert_eq!(passes, 3, "{backend}");
+        assert!(!cited.same_content(&rebuilt));
+        let references = reference_digest(&fixture.output);
+        let bbl = fs::read(fixture.output.join("main.bbl")).unwrap();
+        build_cache::take(&fixture.dir);
+        let (_, clean) = compile(citation);
+        assert!(cited.same_content(&clean), "{backend}");
+        assert_eq!(references, reference_digest(&fixture.output));
+        assert_eq!(bbl, fs::read(fixture.output.join("main.bbl")).unwrap());
+
         fs::write(&bib, book.replace("First", "Updated")).unwrap();
-        let (passes, changed) = compile(heading);
+        let (passes, changed) = compile(citation);
         assert!(passes >= 3);
-        assert!(!changed.same_content(&rebuilt));
+        assert!(!changed.same_content(&clean));
         assert!(
             fs::read_to_string(fixture.output.join("main.bbl"))
                 .unwrap()

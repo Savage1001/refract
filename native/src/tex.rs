@@ -715,19 +715,22 @@ fn execute_build(
     if !build.latex(dir, output, settings.engine, initial)? {
         return Ok((build.result, None));
     }
+    let aux = inspect_aux(&output.join("main.aux"))?;
+    let backend = if output.join("main.bcf").try_exists()? {
+        Some(Backend::Biber)
+    } else if aux.bibliography {
+        Some(Backend::Bibtex)
+    } else {
+        None
+    };
     let retained_bibliography = previous.and_then(|start| start.bibliography);
     let warm = previous.and_then(|previous| {
         let pass = recorded_pass(dir, output, settings.engine)?;
         if uses_previous_page_count(&pass.sources, cancel).unwrap_or(true) {
             return None;
         }
-        // Changes to labels, pagination or the outline need more LaTeX
-        // passes, but the bibliography may still be exactly the same.
         if let Some(bib) = retained_bibliography
-            && (pass.backend != Some(bib.backend)
-                || !pass.read_aux
-                || requests_bibliography(&build.last_step_log)
-                || !bib.matches(dir, output, toolchain, settings.engine, cancel))
+            && (backend != Some(bib.backend) || pass.backend != backend || !pass.read_aux)
         {
             return None;
         }
@@ -736,20 +739,21 @@ fn execute_build(
     if previous.is_some() && warm.is_none() {
         return Ok((build.result, None));
     }
-    let aux = inspect_aux(&output.join("main.aux"))?;
-    let mut bibliography = retained_bibliography;
-    let backend = if output.join("main.bcf").try_exists()? {
-        Some(Backend::Biber)
-    } else if aux.bibliography {
-        Some(Backend::Bibtex)
-    } else {
-        None
-    };
+    // A new citation changes the bibliography request, but LaTeX already
+    // wrote the new control file. Feed it directly to the same backend.
+    // The final pass must confirm the new request, even on a warm start.
+    let mut bibliography = retained_bibliography.filter(|bib| {
+        !requests_bibliography(&build.last_step_log)
+            && bib.matches(dir, output, toolchain, settings.engine, cancel)
+    });
     let run_tool = backend.filter(|_| bibliography.is_none());
     if let Some(backend) = run_tool {
         let inputs = backend.inputs(dir, output, toolchain, settings.engine, cancel);
-        if preliminary && inputs.is_none() {
+        if (preliminary || retained_bibliography.is_some()) && inputs.is_none() {
             return Ok((build.result, None));
+        }
+        if retained_bibliography.is_some() {
+            remove_outputs(output, ["main.bbl"])?;
         }
         if !build.bibliography(dir, output, backend)? {
             return Ok((build.result, None));
