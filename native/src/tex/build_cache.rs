@@ -1,6 +1,6 @@
 use super::{
-    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, MAX_SNAPSHOT_PDF_BYTES,
-    ReferenceFiles, ReferenceState, TexToolchain, WarmStart, build_file, chapters,
+    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, MAX_SNAPSHOT_PDF_BYTES, PreviewFile,
+    ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain, WarmStart, build_file, chapters,
     check_preview_cancel, invalid, recorded_pass, recorder_path, uses_previous_page_count,
     write_transfer,
 };
@@ -15,7 +15,7 @@ use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -32,6 +32,52 @@ const CACHE_FILE: &str = "preview-v1.json";
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
 static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new());
+
+// Reopening an unchanged preview can otherwise write a second temporary
+// copy of a several-hundred-MiB PDF. Weak references never keep a snapshot
+// or its file handle alive after the renderer releases it.
+enum OpenPdf {
+    Memory(Weak<Vec<u8>>),
+    File(Weak<PreviewFile>),
+}
+
+struct OpenPreview {
+    path: PathBuf,
+    hash: [u8; 32],
+    pdf: OpenPdf,
+}
+
+static PREVIEWS: Mutex<VecDeque<OpenPreview>> = Mutex::new(VecDeque::new());
+
+pub(super) fn remember_preview(path: &Path, hash: [u8; 32], pdf: &RetainedPdf) {
+    let Ok(mut previews) = PREVIEWS.lock() else {
+        return;
+    };
+    previews.retain(|entry| entry.path != path);
+    if previews.len() == MAX_ENTRIES {
+        previews.pop_front();
+    }
+    previews.push_back(OpenPreview {
+        path: path.to_owned(),
+        hash,
+        pdf: match pdf {
+            RetainedPdf::Bytes(bytes) => OpenPdf::Memory(Arc::downgrade(bytes)),
+            RetainedPdf::File(file) => OpenPdf::File(Arc::downgrade(file)),
+        },
+    });
+}
+
+pub(super) fn open_preview(path: &Path, hash: [u8; 32]) -> Option<RetainedPdf> {
+    if path.canonicalize().ok()? != path {
+        return None;
+    }
+    let previews = PREVIEWS.lock().ok()?;
+    let entry = previews.iter().find(|p| p.path == path && p.hash == hash)?;
+    match &entry.pdf {
+        OpenPdf::Memory(bytes) => bytes.upgrade().map(RetainedPdf::Bytes),
+        OpenPdf::File(file) => file.upgrade().map(RetainedPdf::File),
+    }
+}
 
 // Leave room for the compiler and bibliography tool for each build. A
 // cyclic scan larger than the memo would evict every hit before use.
@@ -260,7 +306,7 @@ pub(super) fn try_reuse(
     output: &Path,
     key: &BuildKey,
     cancel: &AtomicBool,
-    capture: &mut impl FnMut(&Path) -> Option<[u8; 32]>,
+    capture: &mut impl FnMut(&Path, Option<[u8; 32]>) -> Option<[u8; 32]>,
 ) -> Option<BuildResult> {
     let file = build_file(&output.join(CACHE_FILE)).ok()?;
     if file.metadata().ok()?.len() > MAX_CACHE_BYTES {
@@ -283,7 +329,7 @@ pub(super) fn try_reuse(
     // Check stamps and source hashes first. An ordinary edit should not
     // copy or hash the old PDF just to discover a cache miss.
     let pdf = output.join("main.pdf");
-    if pdf_hash(&pdf, capture(&pdf), cancel)? != saved.pdf_hash
+    if pdf_hash(&pdf, capture(&pdf, Some(saved.pdf_hash)), cancel)? != saved.pdf_hash
         || check_preview_cancel(cancel).is_err()
     {
         return None;

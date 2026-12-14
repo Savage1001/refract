@@ -42,7 +42,7 @@ impl Fixture {
             cancel,
             false,
             runner,
-            |_| None,
+            |_, _| None,
         )
     }
 
@@ -135,7 +135,8 @@ fn captures_the_pdf_while_the_build_lock_is_held() {
             fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
             Ok(success("rendered"))
         },
-        |pdf| {
+        |pdf, expected| {
+            assert!(expected.is_none());
             let error = lock_build_directory(&fixture.output).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
             let (retained, digest) = snapshot_with_digest(pdf, &cancel).unwrap();
@@ -187,7 +188,7 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
                 )?;
                 Ok(success("rendered"))
             },
-            |path| {
+            |path, _| {
                 assert!(lock_build_directory(path.parent().unwrap()).is_err());
                 None
             },
@@ -252,6 +253,68 @@ fn source_changes_during_compilation_prevent_recording_even_for_unread_files() {
         assert!(result.pdf.is_some());
         assert!(!f.output.join("preview-v1.json").exists(), "{changed}");
     }
+}
+
+#[test]
+fn shares_live_previews_only_after_checking_the_current_pdf() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.toolchain.bin()).unwrap();
+    fs::write(f.toolchain.executable("pdflatex"), "engine").unwrap();
+    let cancel = AtomicBool::new(false);
+    let output = f.output.join("main.pdf");
+    let compile = |bytes: &[u8]| {
+        let (build, preview) = compile_with_preview(
+            &f.projects,
+            &f.project,
+            &f.toolchain,
+            &cancel,
+            false,
+            |_, _| {
+                fs::write(&output, bytes)?;
+                fs::write(f.output.join("main.log"), "Build log")?;
+                fs::write(f.output.join("main.synctex.gz"), "Sync data")?;
+                fs::write(f.output.join("main.fls"), "INPUT ./main.tex\n")?;
+                Ok(success("rendered"))
+            },
+        )
+        .unwrap();
+        (build.cached, preview.unwrap().unwrap())
+    };
+    let (false, RetainedPdf::Bytes(original)) = compile(b"%PDF-v1") else {
+        panic!()
+    };
+    let (true, RetainedPdf::Bytes(hit)) = compile(b"unused") else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&hit, &original));
+
+    // Force the disk representation without allocating a large fixture.
+    let (disk, hash) = snapshot_pdf(build_file(&output).unwrap(), 0, &cancel).unwrap();
+    build_cache::remember_preview(&output, hash, &disk);
+    let RetainedPdf::File(first) = disk else {
+        panic!()
+    };
+    let (true, RetainedPdf::File(hit)) = compile(b"unused") else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&hit, &first));
+    let weak = Arc::downgrade(&hit);
+    drop(hit);
+    drop(first);
+    assert!(weak.upgrade().is_none());
+
+    let (true, RetainedPdf::Bytes(reopened)) = compile(b"unused") else {
+        panic!()
+    };
+    assert_eq!(reopened.as_slice(), original.as_slice());
+    // Even with the verified snapshot still open, new bytes of the same
+    // length at the compiler's output path must force a real rebuild.
+    fs::write(&output, b"%PDF-v2").unwrap();
+    let (false, RetainedPdf::Bytes(fresh)) = compile(b"%PDF-v3") else {
+        panic!()
+    };
+    assert_eq!(fresh.as_slice(), b"%PDF-v3");
+    assert_eq!(reopened.as_slice(), b"%PDF-v1");
 }
 
 #[test]
@@ -1211,7 +1274,7 @@ fn defers_graphics_only_until_the_final_pass_and_preserves_the_engine() {
                 fs::write(f.output.join("main.synctex.gz"), b"final")?;
                 Ok(success("final"))
             },
-            |_| None,
+            |_, _| None,
         ).unwrap();
         assert_eq!(passes, [true, true, false]);
         assert!(!result.arguments.iter().any(|arg| arg == flag));
@@ -1363,7 +1426,7 @@ fn leaves_single_pass_and_user_draft_documents_alone() {
                 fs::write(f.output.join("main.pdf"), b"%PDF-final")?;
                 Ok(success("final"))
             },
-            |_| None,
+            |_, _| None,
         )
         .unwrap();
         assert!(result.pdf.is_some());
@@ -1495,6 +1558,28 @@ fn a_cleanup_failure_does_not_mask_the_step_error() {
     assert_eq!(error.to_string(), "TeX step timed out");
 }
 
+#[cfg(windows)]
+#[test]
+fn output_cleanup_tolerates_brief_windows_readers_and_reports_persistent_locks() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("main.pdf");
+    fs::write(&pdf, b"%PDF-locked").unwrap();
+    let lock = File::options().read(true).share_mode(1).open(&pdf).unwrap();
+    let error = remove_outputs(dir.path(), ["main.pdf"]).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(32));
+    assert!(pdf.exists());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            drop(lock);
+        });
+        remove_outputs(dir.path(), ["main.pdf"]).unwrap();
+    });
+    assert!(!pdf.exists());
+}
+
 #[test]
 fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
     let project = Fixture::new();
@@ -1520,15 +1605,10 @@ fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
     drop(lock);
 }
 
-#[test]
-#[ignore = "requires pdfLaTeX, graphicx, hyperref and BibTeX"]
-fn compiles_with_the_configured_toolchain_with_illustrations() {
-    let f = Fixture::new();
-    let toolchain = TexToolchain::discover().unwrap();
-    let cancel = AtomicBool::new(false);
+fn write_large_png(path: &Path, shade: u8) {
     // A real, uncompressed 2048 x 1536 RGB PNG, large enough to trigger
     // the fast path without checking a binary fixture into the repository.
-    let mut image = File::create(f.dir.join("figure.png")).unwrap();
+    let mut image = File::create(path).unwrap();
     image.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
     let mut chunk = |kind: &[u8; 4], data: &[u8]| {
         let mut crc = flate2::Crc::new();
@@ -1541,12 +1621,76 @@ fn compiles_with_the_configured_toolchain_with_illustrations() {
     };
     chunk(b"IHDR", &[0, 0, 8, 0, 0, 0, 6, 0, 8, 2, 0, 0, 0]);
     let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    let mut row = [shade; 1 + 2048 * 3];
+    row[0] = 0;
     for _ in 0..1536 {
-        pixels.write_all(&[0; 1 + 2048 * 3]).unwrap();
+        pixels.write_all(&row).unwrap();
     }
     chunk(b"IDAT", &pixels.finish().unwrap());
     chunk(b"IEND", &[]);
-    drop(image);
+}
+
+fn measured_tex_step(
+    command: Command,
+    cancel: &AtomicBool,
+    steps: &mut Vec<String>,
+) -> io::Result<ProcessOutput> {
+    let step = if command.get_args().any(|arg| arg == "-draftmode") {
+        "layout".to_owned()
+    } else {
+        tool_name(&command)
+    };
+    let start = std::time::Instant::now();
+    let result = run_process(command, cancel);
+    eprintln!("{step} took {:.3} s", start.elapsed().as_secs_f64());
+    steps.push(step);
+    result
+}
+
+fn assert_full_output_matches(f: &Fixture, toolchain: &TexToolchain, optimized: &RetainedPdf) {
+    let sync = || {
+        let file = File::open(f.output.join("main.synctex.gz")).unwrap();
+        let mut hash = blake3::Hasher::new();
+        let len = io::copy(&mut flate2::read::GzDecoder::new(file), &mut hash).unwrap();
+        assert!(len > 0);
+        hash.finalize()
+    };
+    let cancel = AtomicBool::new(false);
+    let settings = build_settings(&f.projects, &f.project).unwrap();
+    let references = reference_digest(&f.output).unwrap();
+    let positions = sync();
+    let aux = fs::read_to_string(f.output.join("main.aux")).unwrap();
+    for chapter in chapters::names(&aux).unwrap() {
+        fs::remove_file(f.output.join(chapter)).unwrap();
+    }
+    clear_build_outputs(&f.output, Start::default()).unwrap();
+    let mut steps = Vec::new();
+    let (clean, _) = execute_build(
+        &f.dir,
+        &f.output,
+        &f.dir.join("main.tex"),
+        &settings,
+        toolchain,
+        &cancel,
+        Start::default(),
+        |command, cancel| measured_tex_step(command, cancel, &mut steps),
+    )
+    .unwrap();
+    assert_eq!(clean.exit_code, Some(0), "{}", clean.log);
+    assert!(!steps.iter().any(|step| step == "layout"));
+    let normal = retain_compiled_pdf(&f.projects, &f.project, &cancel).unwrap();
+    assert!(optimized.same_content(&normal));
+    assert_eq!(reference_digest(&f.output), Some(references));
+    assert_eq!(sync(), positions);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx, hyperref and BibTeX"]
+fn compiles_with_the_configured_toolchain_with_illustrations() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let cancel = AtomicBool::new(false);
+    write_large_png(&f.dir.join("figure.png"), 0);
     fs::write(
         f.dir.join("main.tex"),
         r"\documentclass{article}
@@ -1601,38 +1745,7 @@ See Figure~\ref{result}.
             .contains("Measurements")
     );
     let initial = preview.unwrap().unwrap();
-    let sync = || {
-        let file = File::open(f.output.join("main.synctex.gz")).unwrap();
-        let mut bytes = Vec::new();
-        flate2::read::GzDecoder::new(file)
-            .read_to_end(&mut bytes)
-            .unwrap();
-        bytes
-    };
-    let settings = build_settings(&f.projects, &f.project).unwrap();
-    let compare_to_clean = |optimized: &RetainedPdf| {
-        let references = reference_digest(&f.output).unwrap();
-        let positions = sync();
-        clear_build_outputs(&f.output, Start::default()).unwrap();
-        fs::remove_file(f.output.join("chapter.aux")).unwrap();
-        let (clean, _) = execute_build(
-            &f.dir,
-            &f.output,
-            &f.dir.join("main.tex"),
-            &settings,
-            &toolchain,
-            &cancel,
-            Start::default(),
-            run_process,
-        )
-        .unwrap();
-        assert_eq!(clean.exit_code, Some(0), "{}", clean.log);
-        let normal = retain_compiled_pdf(&f.projects, &f.project, &cancel).unwrap();
-        assert!(optimized.same_content(&normal));
-        assert_eq!(reference_digest(&f.output), Some(references));
-        assert_eq!(sync(), positions);
-    };
-    compare_to_clean(&initial);
+    assert_full_output_matches(&f, &toolchain, &initial);
     let mut previous = initial;
     for (chapter, expected) in [
         (
@@ -1660,23 +1773,94 @@ See Figure~\ref{result}.
             &toolchain,
             &cancel,
             false,
-            |command, cancel| {
-                tools.push(if command.get_args().any(|arg| arg == "-draftmode") {
-                    "layout".to_owned()
-                } else {
-                    tool_name(&command)
-                });
-                run_process(command, cancel)
-            },
+            |command, cancel| measured_tex_step(command, cancel, &mut tools),
         )
         .unwrap();
         assert_eq!(result.exit_code, Some(0), "{}", result.log);
         assert_eq!(tools, expected, "{}", result.log);
         let optimized = preview.unwrap().unwrap();
         assert!(!optimized.same_content(&previous));
-        compare_to_clean(&optimized);
+        assert_full_output_matches(&f, &toolchain, &optimized);
         previous = optimized;
     }
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX, graphicx, BibTeX and 1 GiB of temporary space"]
+fn large_illustrated_book_matches_full_output_after_editing() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut root = String::from(
+        r"\documentclass[oneside]{book}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx}
+\begin{document}
+\input{summary}
+\tableofcontents
+See Section~\ref{result:16:64}.
+",
+    );
+    let paragraph = "The observations were collected at the same site each day. \
+        Each chapter includes the measurements and estimates for one site. \
+        The following section compares the observed values and the estimated mean. ";
+    for chapter in 1..=16 {
+        write_large_png(&f.dir.join(format!("site{chapter}.png")), chapter * 15);
+        root.push_str(&format!("\\include{{site{chapter}}}\n"));
+        let mut text = format!("\\chapter{{Site {chapter}}}See~\\cite{{source}}.\n");
+        for section in 1..=64 {
+            text.push_str(&format!(
+                "\\clearpage\\section{{Day {section}}}\\label{{result:{chapter}:{section}}}\n\
+                \\[S = \\sum_{{i=1}}^{{{section}}} x_i\\]\n"
+            ));
+            if section % 4 == 0 {
+                text.push_str(&format!(
+                    "\\includegraphics[width=0.6\\linewidth]{{site{chapter}.png}}\\par\n"
+                ));
+            }
+            text.push_str(&paragraph.repeat(6));
+            text.push('\n');
+        }
+        fs::write(f.dir.join(format!("site{chapter}.tex")), text).unwrap();
+    }
+    root.push_str(r"\bibliographystyle{plain}\bibliography{refs}\end{document}");
+    fs::write(f.dir.join("main.tex"), root).unwrap();
+    fs::write(
+        f.dir.join("refs.bib"),
+        "@misc{source,author={A. Writer},title={Observations},year={2026}}",
+    )
+    .unwrap();
+    let compile = |summary, expected: &[&str]| {
+        fs::write(f.dir.join("summary.tex"), summary).unwrap();
+        let mut steps = Vec::new();
+        let start = std::time::Instant::now();
+        let (result, preview) = compile_with_preview(
+            &f.projects,
+            &f.project,
+            &toolchain,
+            &cancel,
+            false,
+            |command, cancel| measured_tex_step(command, cancel, &mut steps),
+        )
+        .unwrap();
+        eprintln!(
+            "Build through retained preview took {:.3} s",
+            start.elapsed().as_secs_f64()
+        );
+        assert_eq!(result.exit_code, Some(0), "{}", result.log);
+        assert_eq!(steps, expected, "{}", result.log);
+        let log = fs::read_to_string(f.output.join("main.log")).unwrap();
+        assert!(!needs_rerun(&log));
+        preview.unwrap().unwrap()
+    };
+    let first = compile(
+        "First edition.",
+        &["layout", "bibtex", "layout", "pdflatex"],
+    );
+    let edited = compile("Second edition.", &["pdflatex"]);
+    assert!(!edited.same_content(&first));
+    drop(first);
+    assert_full_output_matches(&f, &toolchain, &edited);
 }
 
 #[test]

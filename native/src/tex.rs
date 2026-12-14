@@ -123,7 +123,7 @@ pub fn compile_project(
         cancel,
         force,
         run_process,
-        |_| None,
+        |_, _| None,
     )
 }
 
@@ -153,10 +153,19 @@ fn compile_with_preview(
         cancel,
         force,
         runner,
-        |path| {
+        |path, expected| {
             preview = None;
+            if let Some(held) = expected.and_then(|hash| build_cache::open_preview(path, hash)) {
+                // No new snapshot, so no digest of the current output.
+                // try_reuse must still hash the entire file under the lock.
+                preview = Some(Ok(held));
+                return None;
+            }
             let snapshot = snapshot_with_digest(path, cancel);
-            let digest = snapshot.as_ref().ok().map(|(_, digest)| *digest);
+            let digest = snapshot.as_ref().ok().map(|(pdf, digest)| {
+                build_cache::remember_preview(path, *digest, pdf);
+                *digest
+            });
             preview = Some(snapshot.map(|(pdf, _)| pdf));
             digest
         },
@@ -174,7 +183,7 @@ fn compile_with_output(
     cancel: &AtomicBool,
     force: bool,
     runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
-    capture: impl FnMut(&Path) -> Option<[u8; 32]>,
+    capture: impl FnMut(&Path, Option<[u8; 32]>) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
@@ -238,7 +247,9 @@ impl RetainedPdf {
     #[doc(hidden)]
     pub fn same_content(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Bytes(left), Self::Bytes(right)) => left.as_slice() == right.as_slice(),
+            (Self::Bytes(left), Self::Bytes(right)) => {
+                Arc::ptr_eq(left, right) || left.as_slice() == right.as_slice()
+            }
             (Self::File(left), Self::File(right)) => {
                 left.len == right.len && left.digest == right.digest
             }
@@ -525,7 +536,7 @@ fn build(
     cancel: &AtomicBool,
     force: bool,
     mut runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
-    mut capture: impl FnMut(&Path) -> Option<[u8; 32]>,
+    mut capture: impl FnMut(&Path, Option<[u8; 32]>) -> Option<[u8; 32]>,
 ) -> io::Result<BuildResult> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled_build());
@@ -590,7 +601,7 @@ fn build(
         (result, references) = run(Start::default())?;
     }
     if let Some(path) = result.pdf.as_deref() {
-        let digest = capture(path);
+        let digest = capture(path, None);
         if let Some(key) = key {
             build_cache::record(dir, &output, key, &result, cancel, digest, references);
         }
@@ -1237,10 +1248,22 @@ fn remove_untracked_lists(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> 
 
 fn remove_outputs<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
     for name in names {
-        match fs::remove_file(dir.join(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        let path = dir.join(name);
+        // A Windows reader can briefly deny delete sharing on a freshly
+        // generated PDF. Only retry that file, never the whole TeX pass.
+        let mut delays = [4, 16, 48].into_iter();
+        loop {
+            match fs::remove_file(&path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) => {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())

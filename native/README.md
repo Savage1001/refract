@@ -118,6 +118,12 @@ Put optional flags before the sample count. `--book` uses separate `\include` ch
 
 Compare the same request and image set across revisions. A first build starts with an empty project build directory, though TeX's system caches can already be warm. Report unchanged cache hits separately from edits. The pass count comes from a marker emitted near the end of the document in each retained LaTeX pass. It includes reference-only passes. A forced compile always runs the engine.
 
+For a correctness check with generated images, run the large book test with pdfLaTeX, graphicx, BibTeX and at least 1 GiB of free temporary space. It compares an edit in a 1,024-section book with 256 image placements against a fresh build, including the PDF, references and decompressed SyncTeX data.
+
+```sh
+cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib large_illustrated_book -- --ignored
+```
+
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
 
 ### Generated sources and CI
