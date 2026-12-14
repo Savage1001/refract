@@ -379,17 +379,35 @@ impl Library {
                     .flex_wrap()
                     .flex_none()
                     .items_center()
-                    .gap(px(if pane_width <= 680. { 2. } else { 6. }))
+                    .gap(px(if pane_width <= 560. {
+                        1.
+                    } else if pane_width <= 680. {
+                        2.
+                    } else {
+                        6.
+                    }))
                     .text_size(px(12.))
-                    .px(px(if pane_width <= 680. { 8. } else { 16. }))
+                    .px(px(if pane_width <= 560. {
+                        6.
+                    } else if pane_width <= 680. {
+                        8.
+                    } else {
+                        16.
+                    }))
                     .py(px(12.))
                     .bg(rgb(palette.canvas))
                     .border_b_1()
                     .border_color(rgb(palette.border))
                     .child(
                         preview_button("compile", true, palette, cx, Self::request_build)
-                            .px(px(if pane_width <= 680. { 6. } else { 10. }))
-                            .gap(px(7.))
+                            .px(px(if pane_width <= 560. {
+                                4.
+                            } else if pane_width <= 680. {
+                                6.
+                            } else {
+                                10.
+                            }))
+                            .gap(px(if pane_width <= 560. { 5. } else { 7. }))
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .tooltip(|window, cx| {
@@ -425,7 +443,7 @@ impl Library {
                                 cx,
                                 Self::download_built_pdf,
                             )
-                            .w(px(30.))
+                            .w(px(if pane_width <= 560. { 24. } else { 30. }))
                             .tooltip(|window, cx| Tooltip::new("Download PDF").build(window, cx))
                             .child(
                                 svg()

@@ -362,6 +362,8 @@ impl Library {
                     selection.project_settings.draft_pending(),
                 )
             });
+        let narrow = pane_width <= 680.;
+        let very_narrow = pane_width <= 560.;
         if count == 0 {
             return vec![
                 div()
@@ -369,26 +371,58 @@ impl Library {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(draft_mode_button(draft_mode, draft_pending, palette, cx))
+                    .child(draft_mode_button(
+                        draft_mode,
+                        draft_pending,
+                        very_narrow,
+                        palette,
+                        cx,
+                    ))
                     .child(download),
             ];
         }
         let compact_page_width = page_number_width(count as usize);
-        let page_readout_width = PAGE_EDIT_WIDTH.max(compact_page_width)
-            + compact_page_width
-            + PAGE_SEPARATOR_WIDTH
-            + 2. * PAGE_READOUT_GAP;
-        let narrow = pane_width <= 680.;
-        let group_margin = if narrow { 1. } else { 12. };
+        // Only reserve the wider edit width while the page editor is open
+        // (or outside the very-narrow tier, where keeping the readout
+        // width stable matters more than the saved pixels); otherwise
+        // the readout matches the compact current-page button.
+        let current_page_width = if view.page_edit.is_some() || !very_narrow {
+            PAGE_EDIT_WIDTH.max(compact_page_width)
+        } else {
+            compact_page_width
+        };
+        let page_readout_width =
+            current_page_width + compact_page_width + PAGE_SEPARATOR_WIDTH + 2. * PAGE_READOUT_GAP;
+        let group_margin = if very_narrow {
+            0.
+        } else if narrow {
+            1.
+        } else {
+            12.
+        };
         let zoom = view.zoom.percentage();
         let label = if view.zoom == Zoom::FitWidth {
             "Fit".to_owned()
         } else {
             format!("{zoom}%")
         };
-        let zoom_gap = if narrow { 3. } else { 6. };
-        let zoom_readout_width = if narrow { 30. } else { 34. };
-        let zoom_group_width = 28. * 2. + zoom_gap * 2. + zoom_readout_width;
+        let zoom_gap = if very_narrow {
+            2.
+        } else if narrow {
+            3.
+        } else {
+            6.
+        };
+        let zoom_readout_width = if very_narrow {
+            28.
+        } else if narrow {
+            30.
+        } else {
+            34.
+        };
+        let icon_button_size = if very_narrow { 24. } else { 28. };
+        let zoom_group_width = icon_button_size * 2. + zoom_gap * 2. + zoom_readout_width;
+        let fit_segment_width = if very_narrow { 54. } else { FIT_SEGMENT_WIDTH };
         let fit_mode = match view.zoom {
             Zoom::FitWidth => FitMode::Width,
             Zoom::FitPage(_) => FitMode::Page,
@@ -417,6 +451,7 @@ impl Library {
                         "pdf-prev",
                         "Previous compiled PDF page",
                         view.page > 0,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.change_pdf_page(-1, window, cx),
@@ -450,6 +485,7 @@ impl Library {
                         "pdf-next",
                         "Next compiled PDF page",
                         view.page < count - 1,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.change_pdf_page(1, window, cx),
@@ -468,6 +504,7 @@ impl Library {
                         "pdf-zoom-out",
                         "Zoom out compiled PDF",
                         zoom > 25,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.step_pdf_zoom(-25, window, cx),
@@ -486,6 +523,7 @@ impl Library {
                         "pdf-zoom-in",
                         "Zoom in compiled PDF",
                         zoom < 250,
+                        very_narrow,
                         palette,
                         cx,
                         |library, window, cx| library.step_pdf_zoom(25, window, cx),
@@ -498,7 +536,13 @@ impl Library {
                 .items_center()
                 .ml_auto()
                 .gap(px(6.))
-                .child(draft_mode_button(draft_mode, draft_pending, palette, cx))
+                .child(draft_mode_button(
+                    draft_mode,
+                    draft_pending,
+                    very_narrow,
+                    palette,
+                    cx,
+                ))
                 .child(
                     div()
                         .relative()
@@ -513,9 +557,9 @@ impl Library {
                             group.child(
                                 div()
                                     .absolute()
-                                    .left(px(2. + FIT_SEGMENT_WIDTH * indicator.position))
+                                    .left(px(2. + fit_segment_width * indicator.position))
                                     .top(px(2.))
-                                    .w(px(FIT_SEGMENT_WIDTH))
+                                    .w(px(fit_segment_width))
                                     .h(px(FIT_SEGMENT_HEIGHT))
                                     .rounded(px(5.))
                                     .border_1()
@@ -538,6 +582,7 @@ impl Library {
                             "Width",
                             "refract/fit-width.svg",
                             fit_mode == FitMode::Width,
+                            fit_segment_width,
                             palette,
                         ))
                         .child(fit_button(
@@ -552,6 +597,7 @@ impl Library {
                             "Page",
                             "refract/fit-page.svg",
                             fit_mode == FitMode::Page,
+                            fit_segment_width,
                             palette,
                         )),
                 )
@@ -630,6 +676,7 @@ impl Library {
             "pdf-current-page",
             "Change compiled PDF page",
             true,
+            false,
             palette,
             cx,
             Self::edit_pdf_page,
@@ -653,13 +700,18 @@ fn pdf_button(
     id: &'static str,
     title: &'static str,
     enabled: bool,
+    compact: bool,
     palette: Palette,
     cx: &Context<Library>,
     activate: fn(&mut Library, &mut Window, &mut Context<Library>),
 ) -> gpui::Stateful<gpui::Div> {
-    pdf_button_base(id, title, enabled, palette, cx, activate).when(enabled, |button| {
-        button.hover(move |style| style.bg(rgb(palette.selection)))
-    })
+    pdf_button_base(id, title, enabled, palette, cx, activate)
+        .when(compact, |button| {
+            button.w(px(24.)).h(px(24.)).min_w(px(24.)).min_h(px(24.))
+        })
+        .when(enabled, |button| {
+            button.hover(move |style| style.bg(rgb(palette.selection)))
+        })
 }
 
 fn pdf_button_base(
@@ -722,6 +774,7 @@ fn pdf_button_base(
 fn draft_mode_button(
     draft_mode: bool,
     draft_pending: bool,
+    very_narrow: bool,
     palette: Palette,
     cx: &Context<Library>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -743,11 +796,10 @@ fn draft_mode_button(
         cx,
         Library::toggle_draft_mode,
     )
-    .w(px(28.))
-    .h(px(28.))
+    .w(px(if very_narrow { 24. } else { 28. }))
+    .h(px(if very_narrow { 24. } else { 28. }))
+    .group("pdf-draft-mode")
     .aria_toggled(draft_mode.into())
-    // The icon inherits this color (including hover) instead of setting
-    // its own, which would override the hover brightening below.
     .text_color(rgb(icon_color))
     .border_1()
     .when(!draft_mode, |button| {
@@ -762,14 +814,20 @@ fn draft_mode_button(
         if draft_mode {
             button.hover(move |style| style.bg(rgb(palette.hover)))
         } else {
-            button.hover(move |style| {
-                style
-                    .bg(rgb(palette.selection))
-                    .text_color(rgb(palette.text))
-            })
+            button.hover(move |style| style.bg(rgb(palette.selection)))
         }
     })
-    .child(svg().path("refract/draft-mode.svg").size(px(16.)))
+    .child(
+        svg()
+            .path("refract/draft-mode.svg")
+            .size(px(16.))
+            .text_color(rgb(icon_color))
+            .when(!draft_pending && !draft_mode, |icon| {
+                icon.group_hover("pdf-draft-mode", move |style| {
+                    style.text_color(rgb(palette.text))
+                })
+            }),
+    )
 }
 
 fn pdf_icon(path: &'static str, palette: Palette) -> impl IntoElement {
@@ -784,11 +842,12 @@ fn fit_button(
     label: &'static str,
     icon: &'static str,
     active: bool,
+    width: f32,
     palette: Palette,
 ) -> impl IntoElement {
     let color = rgb(if active { palette.text } else { palette.muted });
     button
-        .w(px(FIT_SEGMENT_WIDTH))
+        .w(px(width))
         .h(px(FIT_SEGMENT_HEIGHT))
         .gap(px(4.))
         .text_size(px(11.))
@@ -1363,30 +1422,6 @@ mod tests {
         });
     }
 
-    /// Drag the editor/PDF divider left until the preview pane is at
-    /// least 545px wide: the width the real app has at a 1220px window
-    /// with a narrower sidebar than this fixture's default, which is
-    /// what live testing measured the two-row wrap against.
-    fn widen_preview_pane(cx: &mut gpui::VisualTestContext, window_width: f32) {
-        let compile = cx.debug_bounds("compile").unwrap();
-        // Narrow toolbar padding is 8px; the pane runs to the window edge.
-        let pane_width: f32 = (px(window_width) - (compile.origin.x - px(8.))).into();
-        let deficit = 545. - pane_width;
-        if deficit <= 1. {
-            return;
-        }
-        let divider = cx.debug_bounds("workspace-resize").unwrap().center();
-        cx.simulate_click(divider, Modifiers::none());
-        // Each keyboard nudge moves the divider 10px (see the workspace
-        // layout divider tests); round up so the pane reaches 545px.
-        for _ in 0..((deficit / 10.).ceil() as usize) {
-            cx.simulate_keystrokes("left");
-        }
-        cx.refresh().unwrap();
-        cx.run_until_parked();
-        cx.refresh().unwrap();
-    }
-
     #[gpui::test]
     fn pdf_toolbar_stays_on_one_row_at_laptop_widths(cx: &mut TestAppContext) {
         #[cfg(windows)]
@@ -1408,7 +1443,6 @@ mod tests {
             cx.refresh().unwrap();
             cx.run_until_parked();
             cx.refresh().unwrap();
-            widen_preview_pane(cx, width);
             let compile = cx.debug_bounds("compile").unwrap();
             let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
             let fit_width = cx.debug_bounds("pdf-fit-width").unwrap();
@@ -1466,7 +1500,6 @@ mod tests {
                 .read(app);
             assert_eq!(preview.layout.pages.len(), 100);
         });
-        widen_preview_pane(cx, 1220.);
         let compile = cx.debug_bounds("compile").unwrap();
         let draft = cx.debug_bounds("pdf-draft-mode").unwrap();
         let fit_width = cx.debug_bounds("pdf-fit-width").unwrap();
