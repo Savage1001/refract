@@ -2,7 +2,7 @@ use super::{
     METADATA_LIMIT, Project, invalid_metadata, is_link, is_project_id, read_local_file,
     read_project_metadata,
 };
-use crate::project_entries::rename_without_replacement;
+use crate::{project_entries::rename_without_replacement, trash_cleanup::remove_file_or_tree};
 use chrono::{DateTime, FixedOffset, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -104,7 +104,9 @@ pub fn list_deleted_projects(projects_dir: &Path) -> io::Result<Vec<DeletedProje
         };
         if let Some((record, _)) = read_entry(&trash, id)? {
             if record.expired(now) {
-                expire_entry(&trash, &record)?;
+                // One unremovable expired project must not hide the rest:
+                // leave it in place for a later pass and keep listing.
+                let _ = expire_entry(&trash, &record);
             } else {
                 records.push(record);
             }
@@ -251,7 +253,7 @@ fn expire_entry(trash: &Path, record: &DeletedProject) -> io::Result<()> {
             "Deleted project changed during cleanup",
         ));
     }
-    fs::remove_dir_all(source)?;
+    remove_file_or_tree(&source)?;
     remove_record(&trash.join(format!("{}.json", record.id)))
 }
 
@@ -353,5 +355,60 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(restore_deleted_project(root.path(), "../main").is_err());
+    }
+
+    fn set_readonly(path: &Path) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn backdate_record(trash: &Path, id: &str) {
+        let record = trash.join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        value["deleted"] = serde_json::json!(
+            (Utc::now() - RETENTION).to_rfc3339_opts(SecondsFormat::Millis, true)
+        );
+        fs::write(&record, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn expires_read_only_deleted_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let record =
+            trash_project(root.path(), &create_project(root.path(), "Paper").unwrap()).unwrap();
+        let trash = root.path().join(TRASH_DIR);
+        let payload = trash.join(&record.id);
+        set_readonly(&payload.join("main.tex"));
+        set_readonly(&payload.join(".refract.json"));
+        set_readonly(&payload);
+        backdate_record(&trash, &record.id);
+        assert!(list_deleted_projects(root.path()).unwrap().is_empty());
+        assert!(!payload.exists());
+        assert!(!trash.join(format!("{}.json", record.id)).exists());
+    }
+
+    #[test]
+    fn listing_keeps_other_projects_when_an_expired_project_cannot_be_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let keep =
+            trash_project(root.path(), &create_project(root.path(), "Keep").unwrap()).unwrap();
+        let stuck =
+            trash_project(root.path(), &create_project(root.path(), "Stuck").unwrap()).unwrap();
+        let trash = root.path().join(TRASH_DIR);
+        backdate_record(&trash, &stuck.id);
+        let blocked = crate::trash_cleanup::block_removal(&trash.join(&stuck.id));
+        // The stuck project is skipped instead of failing the whole list.
+        // Its record stays behind: a partially removed payload is preserved
+        // like any other record that can no longer be verified.
+        assert_eq!(
+            list_deleted_projects(root.path()).unwrap(),
+            vec![keep.clone()]
+        );
+        assert!(trash.join(format!("{}.json", stuck.id)).exists());
+        drop(blocked);
+        // A later listing still serves the healthy project.
+        assert_eq!(list_deleted_projects(root.path()).unwrap(), vec![keep]);
     }
 }
