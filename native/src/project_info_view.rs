@@ -191,6 +191,7 @@ impl Library {
                     selection.project_settings.writing = None;
                     match updated {
                         Ok(project) => {
+                            selection.project_settings.error = None;
                             // Mirror project rename: a tabbed Library does
                             // not own the Home catalog, so publish through
                             // ProjectTabs (which also updates Home's
