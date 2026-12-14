@@ -180,16 +180,18 @@ impl Search<'_> {
             let Some(found) = self.needle.find(&line[start..]) else {
                 continue;
             };
-            let excerpt = truncate_utf16(&line[start..]);
-            let highlight = (found.start() < excerpt.len())
-                .then(|| found.start()..found.end().min(excerpt.len()));
+            let (excerpt, highlight) = windowed_excerpt(
+                &line[start..],
+                found.start()..found.end(),
+                MAX_EXCERPT_UNITS,
+            );
             self.results.push(SearchHit {
                 file: path.clone(),
                 line: index as u32 + 1,
                 column: line[..start + found.start()].encode_utf16().count(),
                 length: found.as_str().encode_utf16().count(),
-                excerpt: excerpt.to_owned(),
-                highlight,
+                excerpt,
+                highlight: Some(highlight),
             });
         }
         Ok(())
@@ -209,15 +211,85 @@ fn is_known_binary_asset(path: &ProjectFilePath) -> bool {
     .any(|binary| extension.eq_ignore_ascii_case(binary))
 }
 
-fn truncate_utf16(text: &str) -> &str {
+/// Longest prefix of `text` that fits within `max_units` UTF-16 code units.
+fn truncate_utf16(text: &str, max_units: usize) -> &str {
+    &text[..floor_units(text, max_units)]
+}
+
+/// Byte index of the last char boundary at most `max_units` UTF-16 code
+/// units into `text`.
+fn floor_units(text: &str, max_units: usize) -> usize {
     let mut units = 0;
     for (byte, ch) in text.char_indices() {
         units += ch.len_utf16();
-        if units > MAX_EXCERPT_UNITS {
-            return &text[..byte];
+        if units > max_units {
+            return byte;
         }
     }
-    text
+    text.len()
+}
+
+/// Byte index reached by walking back from `end` over at most `max_units`
+/// UTF-16 code units.
+fn extend_back_units(text: &str, end: usize, max_units: usize) -> usize {
+    let mut units = 0;
+    let mut start = end;
+    for (byte, ch) in text[..end].char_indices().rev() {
+        units += ch.len_utf16();
+        if units > max_units {
+            break;
+        }
+        start = byte;
+    }
+    start
+}
+
+/// Excerpt of `line` around `match_range` (byte offsets), capped at
+/// `max_units` UTF-16 code units. Returns the excerpt and the byte range of
+/// the match inside it.
+///
+/// A match that fits within the budget keeps the line's start as the
+/// excerpt start. A match past the budget gets a window centered around it,
+/// marked with `…` where the line was trimmed, so a match far down a long
+/// LaTeX line still carries its text and a valid highlight.
+fn windowed_excerpt(
+    line: &str,
+    match_range: Range<usize>,
+    max_units: usize,
+) -> (String, Range<usize>) {
+    let match_end_units = line[..match_range.end].encode_utf16().count();
+    if match_end_units <= max_units {
+        return (truncate_utf16(line, max_units).to_owned(), match_range);
+    }
+
+    let match_start_units = line[..match_range.start].encode_utf16().count();
+    let match_units = match_end_units - match_start_units;
+    // Reserve one unit for each ellipsis, and keep at least one unit of
+    // the match visible when the budget allows it.
+    let shown_units = match_units.min(max_units.saturating_sub(2).max(1));
+    let shown_end =
+        match_range.start + floor_units(&line[match_range.start..match_range.end], shown_units);
+
+    // Spend the remaining budget mostly after the match, but keep a third
+    // of it as leading context so the match does not sit at the very edge.
+    let remaining = max_units.saturating_sub(shown_units + 2);
+    let leading_units = remaining / 3;
+    let trailing_units = remaining - leading_units;
+    let window_start = extend_back_units(line, match_range.start, leading_units);
+    let window_end = shown_end + floor_units(&line[shown_end..], trailing_units);
+
+    let mut excerpt = String::new();
+    if window_start > 0 {
+        excerpt.push('…');
+    }
+    let prefix = excerpt.len();
+    excerpt.push_str(&line[window_start..window_end]);
+    let highlight =
+        (prefix + match_range.start - window_start)..(prefix + shown_end - window_start);
+    if window_end < line.len() {
+        excerpt.push('…');
+    }
+    (excerpt, highlight)
 }
 
 #[cfg(test)]
@@ -240,6 +312,59 @@ mod tests {
                 .expect("Could not run mklink for the test link");
             assert!(status.success(), "Could not create the test junction");
         }
+    }
+
+    fn search_one_file(contents: &str, query: &str) -> Vec<SearchHit> {
+        let projects = tempfile::tempdir().unwrap();
+        let project = create_project(projects.path(), "Paper").unwrap();
+        let folder = projects.path().join(&project.id);
+        fs::write(folder.join("main.tex"), contents).unwrap();
+        let cancelled = AtomicBool::new(false);
+        search_project(projects.path(), &project, query, &cancelled).unwrap()
+    }
+
+    #[test]
+    fn centers_excerpt_on_a_match_past_the_budget() {
+        // 150 "é" (1 unit each) then an emoji (2 units) then 149 "x":
+        // the match starts at UTF-16 unit 301, well past the 240 budget.
+        let prefix = format!("{}🚀{}", "é".repeat(150), "x".repeat(149));
+        let hits = search_one_file(&format!("{prefix}needle 🚀 tail\n"), "needle");
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit.column, 301);
+        assert!(hit.excerpt.encode_utf16().count() <= MAX_EXCERPT_UNITS);
+        assert!(hit.excerpt.starts_with('…'));
+        let highlight = hit
+            .highlight
+            .clone()
+            .expect("a match past the budget must be highlighted");
+        assert!(hit.excerpt.is_char_boundary(highlight.start));
+        assert!(hit.excerpt.is_char_boundary(highlight.end));
+        assert_eq!(&hit.excerpt[highlight], "needle");
+    }
+
+    #[test]
+    fn keeps_short_line_excerpts_starting_at_zero() {
+        let hits = search_one_file("needle at the start\n", "needle");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].excerpt, "needle at the start");
+        assert_eq!(hits[0].highlight, Some(0..6));
+        assert!(!hits[0].excerpt.contains('…'));
+    }
+
+    #[test]
+    fn clamps_a_match_longer_than_the_excerpt_budget() {
+        let line = format!("before {}", "🚀".repeat(MAX_EXCERPT_UNITS));
+        let start = "before ".len();
+        let (excerpt, highlight) = windowed_excerpt(&line, start..line.len(), MAX_EXCERPT_UNITS);
+        assert!(excerpt.encode_utf16().count() <= MAX_EXCERPT_UNITS);
+        assert!(excerpt.is_char_boundary(highlight.start));
+        assert!(excerpt.is_char_boundary(highlight.end));
+        assert!(highlight.end > highlight.start);
+        assert!(excerpt[highlight].chars().all(|ch| ch == '🚀'));
+        // Both ends of the line are cut, so both are marked.
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.ends_with('…'));
     }
 
     #[test]
@@ -298,8 +423,12 @@ mod tests {
         assert_eq!(hits.len(), MAX_RESULTS);
         assert!(hits.iter().all(|hit| hit.file == "main.tex"));
         assert_eq!(hits[0].column, MAX_EXCERPT_UNITS + 2);
-        assert_eq!(hits[0].excerpt.len(), MAX_EXCERPT_UNITS - 1);
-        assert_eq!(hits[0].highlight, None);
+        assert!(hits[0].excerpt.encode_utf16().count() <= MAX_EXCERPT_UNITS);
+        let highlight = hits[0]
+            .highlight
+            .clone()
+            .expect("a match past the budget must be highlighted");
+        assert_eq!(&hits[0].excerpt[highlight], "needle");
         assert!(
             search_project(projects.path(), &project, "oversized needle", &cancelled)
                 .unwrap()
