@@ -62,8 +62,9 @@ pub mod versions;
 pub mod workspace_layout;
 pub use project_entries::{
     DeletedEntry, ProjectEntryKind, ProjectEntryMove, create_project_entry, download_project_file,
-    export_project_zip, list_deleted_entries, list_deleted_entries_with_expiry, move_project_entry,
-    move_project_entry_with_references, restore_deleted_entry, trash_project_entry,
+    export_project_zip, is_supported_project_drop_file, list_deleted_entries,
+    list_deleted_entries_with_expiry, move_project_entry, move_project_entry_with_references,
+    partition_supported_project_drop_files, restore_deleted_entry, trash_project_entry,
     upload_project_files, upload_project_folder,
 };
 pub use project_file_path::{

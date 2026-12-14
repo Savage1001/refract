@@ -1,11 +1,12 @@
 use super::{
-    AttachmentPreviews, ConversationPane, Library, Palette, Provider, RunningTurn, WriteLane,
-    chat_button,
+    AttachmentPreviews, ConversationPane, ExternalDropPreview, Library, Palette, Provider,
+    RunningTurn, WriteLane, chat_button,
 };
 use gpui::{
-    App, BoxShadow, ClipboardEntry, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
-    ImageFormat, KeyBinding, PathPromptOptions, SharedString, Subscription, Task,
-    TestSupportExt as _, Window, canvas, div, point, prelude::*, px, rgb, rgba, svg,
+    AnyElement, App, BoxShadow, ClipboardEntry, Context, DragMoveEvent, Entity, EntityInputHandler,
+    ExternalPaths, FocusHandle, Focusable, ImageFormat, KeyBinding, PathPromptOptions,
+    SharedString, Subscription, Task, TestSupportExt as _, Window, canvas, div, point, prelude::*,
+    px, rgb, rgba, svg,
 };
 use gpui_component::{
     Sizable, Size,
@@ -13,12 +14,15 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use refract_native::conversation::{
-    Attachment, ConversationDraft, MAX_ATTACHMENTS, attach_conversation_files,
-    attach_conversation_image, save_conversation_draft,
+    Attachment, ConversationDraft, ConversationId, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS,
+    attach_conversation_files, attach_conversation_image,
+    partition_supported_conversation_attachments, save_conversation_draft,
+    supported_attachment_extension,
 };
 use std::{
     cell::Cell,
     collections::HashMap,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -212,6 +216,248 @@ impl ConversationPane {
     }
 }
 
+/// Why one rejected dropped file cannot be attached, in a single line
+/// for the bottom-right toast.
+fn agent_drop_rejection_message(path: &Path) -> String {
+    let name = crate::external_drop::dropped_file_name(path);
+    if path.is_dir() {
+        return format!("Cannot attach “{name}”: only individual files can be attached.");
+    }
+    let extension = path.extension().and_then(|value| value.to_str());
+    let supported = supported_attachment_extension(path).is_some();
+    if !supported {
+        return match extension {
+            Some(value) => format!(
+                "Unsupported file type (.{value}). Agent accepts images, PDF, TeX, BibTeX, \
+                 Markdown, text, CSV, and DOCX."
+            ),
+            None => {
+                "Unsupported file type (no extension). Agent accepts images, PDF, TeX, BibTeX, \
+                 Markdown, text, CSV, and DOCX."
+                    .into()
+            }
+        };
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_ATTACHMENT_BYTES => {
+            format!("Cannot attach “{name}”: it is larger than 20 MiB.")
+        }
+        Ok(_) => format!("Cannot attach “{name}”."),
+        Err(_) => format!("Cannot attach “{name}”: the file could not be read."),
+    }
+}
+
+/// One-line summary of the files a mixed drop skipped.
+fn dropped_skipped_message(unsupported: &[PathBuf], limit_skipped: usize) -> String {
+    let mut parts = Vec::new();
+    if !unsupported.is_empty() {
+        parts.push(crate::external_drop::skipped_unsupported_message(
+            unsupported,
+        ));
+    }
+    if limit_skipped > 0 {
+        parts.push(format!(
+            "Skipped {limit_skipped} supported file{}: attachment limit reached.",
+            if limit_skipped == 1 { "" } else { "s" }
+        ));
+    }
+    parts.join(" ")
+}
+
+impl ConversationPane {
+    /// Track an external (OS) file drag moving over the sheet. The
+    /// paths do not change during one drag, so an unchanged set keeps
+    /// its fade-in start instead of restarting the animation.
+    pub(super) fn update_external_drop_preview(
+        &mut self,
+        event: &DragMoveEvent<ExternalPaths>,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.bounds.contains(&event.event.position) {
+            if self.external_drop.borrow_mut().take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let paths = event.drag(cx).paths().to_vec();
+        if self
+            .external_drop
+            .borrow()
+            .as_ref()
+            .is_some_and(|preview| preview.paths == paths)
+        {
+            return;
+        }
+        let preview = self.external_drop_preview_for(paths, cx);
+        *self.external_drop.borrow_mut() = Some(preview);
+        cx.notify();
+    }
+
+    fn external_drop_preview_for(&self, paths: Vec<PathBuf>, cx: &App) -> ExternalDropPreview {
+        let current = self
+            .composer
+            .as_ref()
+            .map_or(0, |composer| composer.attachments.len());
+        let remaining = MAX_ATTACHMENTS.saturating_sub(current);
+        let (valid_paths, _) = partition_supported_conversation_attachments(&paths);
+        let droppable = valid_paths.len().min(remaining);
+        let valid = droppable > 0;
+        let label = if valid {
+            if droppable == 1 {
+                format!(
+                    "Drop {} to attach",
+                    crate::external_drop::dropped_file_name(&valid_paths[0])
+                )
+            } else {
+                format!("Drop {droppable} files to attach")
+            }
+        } else if remaining == 0 {
+            "Maximum attachments reached".into()
+        } else {
+            "Unsupported file type".into()
+        };
+        ExternalDropPreview {
+            paths,
+            valid,
+            label: label.into(),
+            badge: format!("{current}/{MAX_ATTACHMENTS}").into(),
+            started: cx.background_executor().now(),
+        }
+    }
+
+    /// Hand dropped paths to the owning Library (deferred, like the
+    /// paperclip button, so the Library's draft flush cannot re-enter
+    /// this pane while it is borrowed by the drop listener).
+    pub(super) fn drop_external_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.external_drop.borrow_mut().take();
+        if let Some(owner) = self.owner.clone() {
+            window.defer(cx, move |window, app| {
+                let _ = owner.update(app, |library, cx| {
+                    library.attach_dropped_files(paths, window, cx)
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    /// The Option A drag-over overlay: a tinted inset frame in the
+    /// accent (droppable) or error (rejected) rim with a centered
+    /// pill naming the file(s) and the attachment count.
+    pub(super) fn external_drop_overlay(
+        &self,
+        palette: Palette,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview = self.external_drop.borrow().clone()?;
+        let opacity = if cx.reduce_motion() {
+            1.
+        } else if let Some(progress) = crate::workspace_motion::layout_progress(
+            preview.started,
+            cx.background_executor().now(),
+        ) {
+            if window.is_visible() {
+                window.request_animation_frame();
+            }
+            progress
+        } else {
+            1.
+        };
+        let rim = if preview.valid {
+            palette.accent
+        } else {
+            palette.error
+        };
+        let tint = if preview.valid {
+            rgb(palette.sheet_bg).opacity(0.75)
+        } else {
+            rgb(palette.error_surface).opacity(0.88)
+        };
+        let mut pill = div()
+            .id("agent-drop-pill")
+            .debug_selector(|| "agent-drop-pill".into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .max_w(px(420.))
+            .rounded_full()
+            .bg(rgb(palette.capsule_bg))
+            .border_1()
+            .border_color(rgb(rim))
+            .shadow(vec![BoxShadow {
+                inset: false,
+                color: rgba(palette.shadow).into(),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+            }])
+            .px(px(14.))
+            .py(px(7.))
+            .child(
+                svg()
+                    .path(if preview.valid {
+                        "refract/attach.svg"
+                    } else {
+                        "refract/alert.svg"
+                    })
+                    .size(px(16.))
+                    .text_color(rgb(rim)),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(rgb(palette.text))
+                    .child(preview.label.clone()),
+            );
+        if preview.valid {
+            pill = pill.child(
+                div()
+                    .id("agent-drop-badge")
+                    .debug_selector(|| "agent-drop-badge".into())
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(palette.selection))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .font_family(crate::monospace_font())
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.muted))
+                    .child(preview.badge.clone()),
+            );
+        }
+        Some(
+            div()
+                .id("agent-drop-overlay")
+                .debug_selector(|| "agent-drop-overlay".into())
+                .absolute()
+                .inset_0()
+                .p(px(10.))
+                .opacity(opacity)
+                .child(
+                    div()
+                        .w_full()
+                        .h_full()
+                        .rounded(px(10.))
+                        .border(px(1.5))
+                        .border_color(rgb(rim))
+                        .bg(tint)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pill),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Library {
     pub(crate) fn flush_chat_draft(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(selection) = &self.selection else {
@@ -275,6 +521,65 @@ impl Library {
         }
     }
 
+    /// Land an attachment result (paperclip picker, clipboard paste,
+    /// or external drop) on the conversation it started from, unless
+    /// the project or chat changed meanwhile. Picker/paste failures
+    /// keep the pane's inline error; dropped-file failures surface as
+    /// a toast so every drag-and-drop failure lands in the
+    /// bottom-right stack.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_conversation_attach(
+        &mut self,
+        result: Result<Vec<Attachment>, String>,
+        id: &ConversationId,
+        sequence: u64,
+        error_as_toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_write_task = None;
+        if self.project_open_sequence == sequence
+            && let Some(selection) = &self.selection
+            && selection.conversation.read(cx).active == *id
+        {
+            let pane_entity = selection.conversation.clone();
+            let attached = match result {
+                Ok(files) if !files.is_empty() => pane_entity.update(cx, |pane, cx| {
+                    if let Some(composer) = &mut pane.composer {
+                        composer.attachments.extend(files);
+                        composer.sync_attachment_focus(cx);
+                        composer.dirty = true;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                }),
+                Ok(_) => false,
+                Err(error) => {
+                    if error_as_toast {
+                        self.show_toast(
+                            format!("Couldn’t attach files. {error}"),
+                            true,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        pane_entity.update(cx, |pane, cx| {
+                            pane.error = Some(format!("Couldn’t attach files. {error}"));
+                            cx.notify();
+                        });
+                    }
+                    false
+                }
+            };
+            if attached {
+                self.flush_chat_draft(cx);
+            }
+        }
+        self.resume_after_write(window, cx);
+    }
+
     fn attach_to_conversation(
         &mut self,
         screenshot: Option<Vec<u8>>,
@@ -334,38 +639,89 @@ impl Library {
                 }
             };
             let _ = library.update_in(cx, |library, window, cx| {
-                library.entry_write_task = None;
-                if library.project_open_sequence == sequence
-                    && let Some(selection) = &library.selection
-                    && selection.conversation.read(cx).active == id
-                {
-                    let pane_entity = selection.conversation.clone();
-                    let attached = match result {
-                        Ok(files) if !files.is_empty() => pane_entity.update(cx, |pane, cx| {
-                            if let Some(composer) = &mut pane.composer {
-                                composer.attachments.extend(files);
-                                composer.sync_attachment_focus(cx);
-                                composer.dirty = true;
-                                cx.notify();
-                                true
-                            } else {
-                                false
-                            }
-                        }),
-                        Ok(_) => false,
-                        Err(error) => {
-                            pane_entity.update(cx, |pane, cx| {
-                                pane.error = Some(format!("Couldn’t attach files. {error}"));
-                                cx.notify();
-                            });
-                            false
-                        }
-                    };
-                    if attached {
-                        library.flush_chat_draft(cx);
-                    }
-                }
-                library.resume_after_write(window, cx);
+                library.finish_conversation_attach(result, &id, sequence, false, window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Attach files dropped from the OS onto the floating sheet.
+    /// Mirrors the paperclip picker's async background path (same
+    /// write-lane and project/chat sequence guards,
+    /// `sync_attachment_focus`, and draft flush); unsupported files
+    /// never reach `attach_conversation_files` and are reported as
+    /// toasts instead.
+    pub(super) fn attach_dropped_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let pane_entity = selection.conversation.clone();
+        let (remaining, loading, id, project) = {
+            let pane = pane_entity.read(cx);
+            let Some(composer) = &pane.composer else {
+                return;
+            };
+            (
+                MAX_ATTACHMENTS.saturating_sub(composer.attachments.len()),
+                pane.load_task.is_some(),
+                pane.active.clone(),
+                selection.project.clone(),
+            )
+        };
+        if remaining == 0 {
+            self.show_toast(
+                format!("Maximum of {MAX_ATTACHMENTS} attachments reached."),
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
+        if loading || self.busy(WriteLane::PROJECT_READY) || self.has_pending_navigation() {
+            self.show_toast(
+                "Couldn’t attach files. Wait for the current project operation to finish.",
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
+        let (valid_all, unsupported) = partition_supported_conversation_attachments(&paths);
+        let droppable = valid_all.len().min(remaining);
+        let limit_skipped = valid_all.len() - droppable;
+        if droppable == 0 {
+            let first = unsupported.first().unwrap_or(&paths[0]);
+            self.show_toast(agent_drop_rejection_message(first), true, window, cx);
+            return;
+        }
+        if !unsupported.is_empty() || limit_skipped > 0 {
+            self.show_toast(
+                dropped_skipped_message(&unsupported, limit_skipped),
+                true,
+                window,
+                cx,
+            );
+        }
+        let valid = valid_all[..droppable].to_vec();
+        pane_entity.update(cx, |pane, _| pane.error = None);
+        let sequence = self.project_open_sequence;
+        let path = self.projects_dir.clone();
+        let executor = cx.background_executor().clone();
+        self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
+            let result = executor
+                .spawn(async move { attach_conversation_files(&path, &project, &valid, remaining) })
+                .await
+                .map_err(|error| error.to_string());
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.finish_conversation_attach(result, &id, sequence, true, window, cx);
             });
         }));
         cx.notify();
@@ -489,6 +845,13 @@ impl ConversationPane {
             }
             crate::palette::mix_color(resting_border, palette.accent, mix)
         };
+        // An external file drag over the sheet takes the rim over:
+        // accent when the drop would attach, error when it would not.
+        let border = match self.external_drop.borrow().as_ref() {
+            Some(preview) if preview.valid => palette.accent,
+            Some(_) => palette.error,
+            None => border,
+        };
         let tooltip = if remaining {
             "Upload files & photos"
         } else {
@@ -500,6 +863,7 @@ impl ConversationPane {
         let attachments_block = (!composer.attachments.is_empty()).then(|| {
             div()
                 .id("chat-draft-fields")
+                .debug_selector(|| "chat-draft-fields".into())
                 .flex_none()
                 .flex()
                 .flex_wrap()
@@ -1492,5 +1856,268 @@ mod tests {
             cx.run_until_parked();
             assert_composer_single_row(cx, &format!("after resize pass {pass}"));
         }
+    }
+
+    fn write_dropped_png(path: &std::path::Path) {
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(path, bytes.into_inner()).unwrap();
+    }
+
+    fn composer_attachment_names(cx: &TestAppContext, library: &Entity<Library>) -> Vec<String> {
+        cx.update(|app| {
+            library
+                .read(app)
+                .selection
+                .as_ref()
+                .unwrap()
+                .conversation
+                .read(app)
+                .composer
+                .as_ref()
+                .unwrap()
+                .attachments
+                .iter()
+                .map(|attachment| attachment.name.clone())
+                .collect()
+        })
+    }
+
+    /// Drive the same Library handler the sheet's
+    /// `on_drop::<ExternalPaths>` listener calls; the simulated
+    /// OS-drag test below covers the listener wiring itself.
+    #[gpui::test]
+    fn dropped_valid_files_attach_in_docked_and_expanded_modes(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_project(project.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("notes.tex");
+        std::fs::write(&tex, "Draft notes").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.attach_dropped_files(vec![tex.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(composer_attachment_names(&cx.cx, &library), ["notes.tex"]);
+        assert!(cx.debug_bounds("chat-draft-fields").is_some());
+        let id = ConversationId::default();
+        let draft = load_conversation_draft(&projects, &project, &id).unwrap();
+        assert_eq!(draft.attachments.len(), 1);
+        assert_eq!(draft.attachments[0].name, "notes.tex");
+        cx.update(|_, app| assert!(library.read(app).toasts.is_empty()));
+
+        // Expanded (Clean Flush) mode: the editor is hidden and the
+        // same drop path attaches into the same composer.
+        cx.update(|_, app| {
+            library.update(app, |view, cx| {
+                view.workspace_layout.panes.editor = false;
+                cx.notify();
+            });
+        });
+        cx.refresh().unwrap();
+        let png = profile.path().join("figure.png");
+        write_dropped_png(&png);
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.attach_dropped_files(vec![png.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            composer_attachment_names(&cx.cx, &library),
+            ["notes.tex", "figure.png"]
+        );
+        let draft = load_conversation_draft(&projects, &project, &id).unwrap();
+        assert_eq!(draft.attachments.len(), 2);
+        assert_eq!(draft.attachments[1].name, "figure.png");
+    }
+
+    #[gpui::test]
+    fn dropped_unsupported_files_toast_and_mixed_batches_skip_rejects(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let dmg = profile.path().join("installer.dmg");
+        std::fs::write(&dmg, b"disk image").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.attach_dropped_files(vec![dmg.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(composer_attachment_names(&cx.cx, &library).is_empty());
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].error);
+            assert!(
+                toasts[0].message.contains("Unsupported file type (.dmg)"),
+                "unexpected toast: {}",
+                toasts[0].message
+            );
+        });
+
+        // Mixed batch: the valid file attaches, the reject is one toast.
+        cx.update(|_, app| {
+            library.update(app, |view, _| view.toasts.clear());
+        });
+        let tex = profile.path().join("chapter.tex");
+        std::fs::write(&tex, "Chapter").unwrap();
+        let mp4 = profile.path().join("clip.mp4");
+        std::fs::write(&mp4, b"movie").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.attach_dropped_files(vec![tex.clone(), mp4.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(composer_attachment_names(&cx.cx, &library), ["chapter.tex"]);
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].error);
+            assert!(
+                toasts[0]
+                    .message
+                    .contains("Skipped unsupported file: clip.mp4"),
+                "unexpected toast: {}",
+                toasts[0].message
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn simulated_os_drag_shows_preview_exit_clears_and_submit_attaches(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("simulated.tex");
+        std::fs::write(&tex, "Simulated").unwrap();
+        let center = cx.debug_bounds("conversation").unwrap().center();
+        let entered = gpui::FileDropEvent::Entered {
+            position: center,
+            paths: gpui::ExternalPaths(vec![tex.clone()].into()),
+        };
+        cx.simulate_event(entered.clone());
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("agent-drop-overlay").is_some(),
+            "dragging over the sheet must show the drop overlay"
+        );
+        assert!(cx.debug_bounds("agent-drop-pill").is_some());
+
+        cx.simulate_event(gpui::FileDropEvent::Exited);
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("agent-drop-overlay").is_none(),
+            "leaving the window must clear the preview"
+        );
+        assert!(composer_attachment_names(&cx.cx, &library).is_empty());
+
+        cx.simulate_event(entered);
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: center });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            composer_attachment_names(&cx.cx, &library),
+            ["simulated.tex"]
+        );
+        assert!(cx.debug_bounds("agent-drop-overlay").is_none());
+    }
+
+    #[gpui::test]
+    fn dropped_files_respect_the_attachment_limit(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let paths: Vec<_> = (0..MAX_ATTACHMENTS + 1)
+            .map(|index| {
+                let path = profile.path().join(format!("file{index}.tex"));
+                std::fs::write(&path, "x").unwrap();
+                path
+            })
+            .collect();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.attach_dropped_files(paths.clone(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            composer_attachment_names(&cx.cx, &library).len(),
+            MAX_ATTACHMENTS
+        );
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].error);
+            assert!(
+                toasts[0].message.contains("attachment limit"),
+                "unexpected toast: {}",
+                toasts[0].message
+            );
+        });
     }
 }

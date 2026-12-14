@@ -3,10 +3,10 @@ use super::{
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
-    App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit,
-    Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas,
-    div, img, list, point, prelude::*, px, rgb, rgba, svg,
+    App, Bounds, BoxShadow, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable,
+    FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task,
+    WeakEntity, Window, canvas, div, img, list, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -25,6 +25,7 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     io,
+    path::PathBuf,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -108,6 +109,20 @@ fn empty_measure_needs_notify(previous: Option<f32>, measured: f32) -> bool {
     previous.is_none_or(|previous| {
         EmptyVariant::from_height(previous) != EmptyVariant::from_height(measured)
     })
+}
+
+/// External (OS) files currently dragging over the floating sheet:
+/// the paths being dragged, whether at least one of them can be
+/// attached within the remaining slots, and the pill label/badge to
+/// render. `started` drives the overlay fade-in over
+/// `workspace_motion::LAYOUT_DURATION`.
+#[derive(Clone)]
+pub(super) struct ExternalDropPreview {
+    paths: Vec<PathBuf>,
+    valid: bool,
+    label: SharedString,
+    badge: SharedString,
+    started: Instant,
 }
 
 pub(super) struct ConversationPane {
@@ -194,6 +209,10 @@ pub(super) struct ConversationPane {
     /// eases between the resting and active widths over
     /// `workspace_motion::LAYOUT_DURATION`.
     grab_hovered: Cell<bool>,
+    /// External OS file drag hovering the sheet, if any (see
+    /// `ExternalDropPreview`); cleared on drop, drag-leave, and when
+    /// the platform drag ends without a drop.
+    pub(super) external_drop: RefCell<Option<ExternalDropPreview>>,
     grab_active: Cell<bool>,
     grab_width: Cell<f32>,
     grab_from: Cell<f32>,
@@ -257,6 +276,7 @@ impl Default for ConversationPane {
             idle_busy: Default::default(),
             active_file_name: Default::default(),
             grab_hovered: Default::default(),
+            external_drop: Default::default(),
             grab_active: Default::default(),
             grab_width: Cell::new(GRAB_REST_WIDTH),
             grab_from: Cell::new(GRAB_REST_WIDTH),
@@ -1222,6 +1242,8 @@ impl Library {
     }
 
     fn switch_project_sidebar(&mut self, chats: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A sidebar drag preview belongs to the tab it started on.
+        self.project_external_drop = None;
         if let Some(selection) = &mut self.selection {
             let pane_entity = selection.conversation.clone();
             if pane_entity.read(cx).sidebar_open != chats {
@@ -1634,6 +1656,12 @@ impl Render for ConversationPane {
             self.grab_start.set(None);
             self.grab_width.set(GRAB_REST_WIDTH);
             self.grab_from.set(GRAB_REST_WIDTH);
+        }
+        // An external drag that left the window (or ended without a
+        // drop) never reaches the drop handler, so a preview whose
+        // platform drag is gone must not stick on screen.
+        if self.external_drop.borrow().is_some() && !cx.has_active_drag() {
+            self.external_drop.borrow_mut().take();
         }
         let sheet_k = self.sheet_mix.get();
         // The docked height depends on this pane's own messages, so it is
@@ -2218,6 +2246,17 @@ impl Render for ConversationPane {
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_hidden()
+                // External OS files only: GPUI dispatches these by
+                // drag type, so internal drags (chat reorder, dividers,
+                // file-tree moves) never light the sheet up.
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |pane, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        pane.update_external_drop_preview(event, cx);
+                    },
+                ))
+                .on_drop::<ExternalPaths>(cx.listener(|pane, paths: &ExternalPaths, window, cx| {
+                    pane.drop_external_files(paths.paths().to_vec(), window, cx);
+                }))
                 .when(sheet_k > 0.001, |panel| {
                     panel
                         .border(px(sheet_k))
@@ -2255,7 +2294,8 @@ impl Render for ConversationPane {
                         entry_write_busy,
                         idle_busy,
                     )
-                })),
+                }))
+                .children(self.external_drop_overlay(palette, window, cx)),
         )
     }
 }

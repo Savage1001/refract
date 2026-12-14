@@ -6,10 +6,13 @@ use gpui::{
     img, list, px, rgb, svg,
 };
 use refract_native::file_preview::ThumbnailStamp;
+use refract_native::{partition_supported_project_drop_files, upload_project_files};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
+    path::Path,
     sync::Arc,
+    time::Instant,
 };
 
 /// A snapshot of the file-tree list's scroll geometry, taken from the
@@ -30,6 +33,268 @@ impl Library {
             .map_or_else(FileTreeScroll::default, |selection| {
                 selection.file_tree.read(cx).scroll_snapshot()
             })
+    }
+}
+
+/// External (OS) files currently dragging over the Project Files
+/// sidebar: whether the drop would copy at least one file into the
+/// project root, and the label to render. `started` drives the
+/// overlay fade-in over `workspace_motion::LAYOUT_DURATION`.
+#[derive(Clone)]
+pub(super) struct ProjectDropPreview {
+    paths: Vec<PathBuf>,
+    valid: bool,
+    label: SharedString,
+    pub(super) started: Instant,
+}
+
+/// Why one rejected dropped file cannot enter Project Files, in a
+/// single line for the bottom-right toast.
+fn project_drop_rejection_message(path: &Path) -> String {
+    let name = crate::external_drop::dropped_file_name(path);
+    let is_app_bundle = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
+    if path.is_dir() && !is_app_bundle {
+        return format!(
+            "Cannot add “{name}” to Project Files: folders can’t be dropped. \
+             Use Add to project to upload a folder."
+        );
+    }
+    format!("Cannot add “{name}” to Project Files: unsupported file type.")
+}
+
+impl Library {
+    /// Track an external (OS) file drag moving over the sidebar.
+    /// Project-file drops land in the project root; on the Chats tab
+    /// the overlay says to switch to Files instead of accepting.
+    pub(super) fn update_project_external_drop(
+        &mut self,
+        event: &DragMoveEvent<ExternalPaths>,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.bounds.contains(&event.event.position) {
+            if self.project_external_drop.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let paths = event.drag(cx).paths().to_vec();
+        if self
+            .project_external_drop
+            .as_ref()
+            .is_some_and(|preview| preview.paths == paths)
+        {
+            // Same drag paths: keep the original fade-in start. The
+            // Library render requests animation frames until the
+            // fade settles, so no further moves are needed.
+            return;
+        }
+        let Some(selection) = &self.selection else {
+            return;
+        };
+        let preview = if selection.conversation.read(cx).sidebar_open {
+            ProjectDropPreview {
+                paths,
+                valid: false,
+                label: "Switch to Files to drop project files".into(),
+                started: cx.background_executor().now(),
+            }
+        } else {
+            let (valid, _) = partition_supported_project_drop_files(&paths);
+            let label = if valid.is_empty() {
+                "File type not allowed".into()
+            } else if valid.len() > 1 {
+                format!("Drop {} files into Project Files", valid.len())
+            } else {
+                "Drop into Project Files".into()
+            };
+            ProjectDropPreview {
+                valid: !valid.is_empty(),
+                label: label.into(),
+                paths,
+                started: cx.background_executor().now(),
+            }
+        };
+        self.project_external_drop = Some(preview);
+        cx.notify();
+    }
+
+    /// Copy files dropped from the OS onto the sidebar into the
+    /// project root, mirroring the Upload-file dialog's async path
+    /// (`prepare_entry_write` gate, background copy, tree refresh).
+    /// Unsupported files never reach `upload_project_files` and are
+    /// reported as toasts instead.
+    pub(super) fn drop_files_into_project(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_external_drop = None;
+        if paths.is_empty() {
+            return;
+        }
+        let Some((chats_open, project, project_id)) = self.selection.as_ref().map(|selection| {
+            (
+                selection.conversation.read(cx).sidebar_open,
+                selection.project.clone(),
+                selection.project.id.clone(),
+            )
+        }) else {
+            return;
+        };
+        if chats_open {
+            self.show_toast("Switch to Files to drop project files.", true, window, cx);
+            return;
+        }
+        let (valid, rejected) = partition_supported_project_drop_files(&paths);
+        if valid.is_empty() {
+            let first = rejected.first().unwrap_or(&paths[0]);
+            self.show_toast(project_drop_rejection_message(first), true, window, cx);
+            return;
+        }
+        if self.busy(WriteLane::ENTRY_READY) || self.has_pending_navigation() {
+            self.show_toast(
+                "Couldn’t upload files. Wait for the current project operation to finish.",
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
+        if !rejected.is_empty() {
+            self.show_toast(
+                crate::external_drop::skipped_unsupported_message(&rejected),
+                true,
+                window,
+                cx,
+            );
+        }
+        let projects = self.projects_dir.clone();
+        let sequence = self.project_open_sequence;
+        let executor = cx.background_executor().clone();
+        self.entry_write_task = Some(cx.spawn_in(window, async move |library, cx| {
+            let Ok(build_finished) = library.update(cx, |library, _| library.prepare_entry_write())
+            else {
+                return;
+            };
+            build_finished.await;
+            let (error, tree) = executor
+                .spawn(async move {
+                    let error = upload_project_files(&projects, &project, "", &valid)
+                        .err()
+                        .map(|error| error.to_string());
+                    (error, Some(project_tree(&projects, &project)))
+                })
+                .await;
+            let _ = library.update_in(cx, |library, window, cx| {
+                library.entry_write_task = None;
+                if library.project_open_sequence == sequence
+                    && let Some(selection) = &mut library.selection
+                    && selection.project.id == project_id
+                {
+                    if let Some(tree) = tree {
+                        library.tree_task = None;
+                        selection.set_tree(tree, cx);
+                        selection.build.invalidate(cx);
+                    }
+                    if let Some(error) = error {
+                        library.show_toast(
+                            format!("Couldn’t upload files. {error}"),
+                            true,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                library.refresh_file_thumbnails(window, cx);
+                library.resume_after_write(window, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The sidebar drag-over overlay: a tinted inset frame in the
+    /// accent (copyable) or error (rejected) rim with a centered
+    /// icon and label.
+    pub(super) fn project_external_drop_overlay(
+        &self,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview = self.project_external_drop.as_ref()?;
+        // The workspace render only has shared window access here, so
+        // the fade frames are requested by the Library render (which
+        // owns the mutable window) until the fade settles.
+        let opacity = if cx.reduce_motion() {
+            1.
+        } else {
+            crate::workspace_motion::layout_progress(
+                preview.started,
+                cx.background_executor().now(),
+            )
+            .unwrap_or(1.)
+        };
+        let rim = if preview.valid {
+            palette.accent
+        } else {
+            palette.error
+        };
+        let tint = if preview.valid {
+            rgb(palette.sidebar).opacity(0.75)
+        } else {
+            rgb(palette.error_surface).opacity(0.88)
+        };
+        Some(
+            div()
+                .id("project-drop-overlay")
+                .debug_selector(|| "project-drop-overlay".into())
+                .absolute()
+                .inset_0()
+                .p(px(8.))
+                .opacity(opacity)
+                .child(
+                    div()
+                        .w_full()
+                        .h_full()
+                        .rounded(px(8.))
+                        .border(px(1.5))
+                        .border_color(rgb(rim))
+                        .bg(tint)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(12.))
+                                .child(
+                                    svg()
+                                        .path(if preview.valid {
+                                            "refract/attach.svg"
+                                        } else {
+                                            "refract/alert.svg"
+                                        })
+                                        .size(px(20.))
+                                        .text_color(rgb(rim)),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "project-drop-label".into())
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette.text))
+                                        .text_center()
+                                        .child(preview.label.clone()),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -1804,5 +2069,190 @@ mod tests {
         assert!(!expanded, "clicking the folder must collapse it");
         assert_eq!(row_paths, ["sections", "main.tex"]);
         assert!(cx.debug_bounds("tree/sections/abstract.tex").is_none());
+    }
+
+    fn collect_tree_paths(entries: &[ProjectEntry], paths: &mut Vec<String>) {
+        for entry in entries {
+            paths.push(entry.path.to_string());
+            if let Some(children) = &entry.children {
+                collect_tree_paths(children, paths);
+            }
+        }
+    }
+
+    /// Drive the same Library handler the sidebar's
+    /// `on_drop::<ExternalPaths>` listener calls; the simulated
+    /// OS-drag test below covers the listener wiring itself.
+    #[gpui::test]
+    fn dropped_files_copy_into_project_files(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let root = projects.join(&project.id);
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("dropped.tex");
+        fs::write(&tex, "Dropped notes").unwrap();
+        let png = profile.path().join("dropped.png");
+        fs::write(&png, [0, 255]).unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.drop_files_into_project(vec![tex.clone(), png.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("dropped.tex")).unwrap(),
+            "Dropped notes"
+        );
+        assert_eq!(fs::read(root.join("dropped.png")).unwrap(), [0, 255]);
+        let tree_paths = cx.update(|_, app| {
+            let selection = library.read(app).selection.as_ref().unwrap();
+            let mut paths = Vec::new();
+            collect_tree_paths(
+                selection.tree.as_ref().unwrap().as_ref().unwrap(),
+                &mut paths,
+            );
+            paths
+        });
+        assert!(tree_paths.iter().any(|path| path == "dropped.tex"));
+        assert!(tree_paths.iter().any(|path| path == "dropped.png"));
+        cx.update(|_, app| {
+            let library = library.read(app);
+            assert!(library.toasts.is_empty());
+            assert!(library.project_external_drop.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn simulated_os_drag_shows_preview_exit_clears_and_submit_copies(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let root = projects.join(&project.id);
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let tex = profile.path().join("simulated.tex");
+        fs::write(&tex, "Simulated").unwrap();
+        let center = cx.debug_bounds("sidebar-content").unwrap().center();
+        let entered = gpui::FileDropEvent::Entered {
+            position: center,
+            paths: gpui::ExternalPaths(vec![tex.clone()].into()),
+        };
+        cx.simulate_event(entered.clone());
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("project-drop-overlay").is_some(),
+            "dragging over the sidebar must show the drop overlay"
+        );
+        assert!(cx.debug_bounds("project-drop-label").is_some());
+
+        cx.simulate_event(gpui::FileDropEvent::Exited);
+        cx.refresh().unwrap();
+        assert!(
+            cx.debug_bounds("project-drop-overlay").is_none(),
+            "leaving the window must clear the preview"
+        );
+        assert!(!root.join("simulated.tex").exists());
+
+        cx.simulate_event(entered);
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: center });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("simulated.tex")).unwrap(),
+            "Simulated"
+        );
+        assert!(cx.debug_bounds("project-drop-overlay").is_none());
+    }
+
+    #[gpui::test]
+    fn dropped_unsupported_files_do_not_copy_and_toast(cx: &mut TestAppContext) {
+        #[cfg(windows)]
+        let _guard = crate::pdf_view::pdf_worker_test_lock();
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let root = projects.join(&project.id);
+        cx.update(|app| {
+            initialize_app(app);
+            app.set_reduce_motion(true);
+        });
+        let (library, cx) = crate::test_support::mount_library(cx, projects.clone());
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, app| {
+            library.update(app, |view, cx| view.open_project(project, window, cx));
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+
+        let installer = profile.path().join("installer.dmg");
+        fs::write(&installer, b"disk image").unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.drop_files_into_project(vec![installer.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!root.join("installer.dmg").exists());
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            assert_eq!(toasts.len(), 1);
+            assert!(toasts[0].error);
+            assert!(
+                toasts[0].message.contains("installer.dmg")
+                    && toasts[0].message.contains("unsupported file type"),
+                "unexpected toast: {}",
+                toasts[0].message
+            );
+        });
+
+        // A macOS `.app` bundle is a directory, never a project file.
+        let bundle = profile.path().join("Zotero.app");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.drop_files_into_project(vec![bundle.clone()], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        assert!(!root.join("Zotero.app").exists());
+        cx.update(|_, app| {
+            let toasts = &library.read(app).toasts;
+            let last = toasts.last().unwrap();
+            assert!(last.error);
+            assert!(
+                last.message.contains("Zotero.app"),
+                "unexpected toast: {}",
+                last.message
+            );
+        });
     }
 }

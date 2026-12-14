@@ -14,7 +14,46 @@ use std::{
 };
 
 pub const MAX_ATTACHMENTS: usize = 10;
-const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+const SUPPORTED_ATTACHMENT_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "pdf", "txt", "md", "tex", "bib", "csv", "docx",
+];
+
+/// The lowercased extension of `path` when it is a supported attachment
+/// type (case-insensitive), without touching the filesystem.
+pub fn supported_attachment_extension(path: &Path) -> Option<String> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)?;
+    SUPPORTED_ATTACHMENT_EXTENSIONS
+        .contains(&extension.as_str())
+        .then_some(extension)
+}
+
+/// Whether `path` can be attached to a conversation: a supported
+/// extension (case-insensitive) on a regular file of at most
+/// `MAX_ATTACHMENT_BYTES`. Directories (including macOS `.app`
+/// bundles) and missing paths are rejected. This is the single rule
+/// shared by the paperclip picker, clipboard handling, and external
+/// drag-and-drop preview/drop enforcement.
+pub fn is_supported_conversation_attachment(path: &Path) -> bool {
+    supported_attachment_extension(path).is_some()
+        && fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_ATTACHMENT_BYTES)
+}
+
+/// Split `paths` into those `is_supported_conversation_attachment`
+/// accepts and those it rejects, preserving order in each half.
+pub fn partition_supported_conversation_attachments(
+    paths: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (valid, rejected): (Vec<_>, Vec<_>) = paths
+        .iter()
+        .cloned()
+        .partition(|path| is_supported_conversation_attachment(path));
+    (valid, rejected)
+}
 pub(super) const ATTACHMENTS_DIRECTORY: &str = ".refract-attachments";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -37,26 +76,7 @@ pub fn attach_conversation_files(
     let attachments = private_directory(&root, ATTACHMENTS_DIRECTORY, true)?;
     let mut staged = Vec::with_capacity(sources.len());
     for source in sources {
-        let extension = source
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(str::to_ascii_lowercase)
-            .filter(|value| {
-                matches!(
-                    value.as_str(),
-                    "png"
-                        | "jpg"
-                        | "jpeg"
-                        | "webp"
-                        | "pdf"
-                        | "txt"
-                        | "md"
-                        | "tex"
-                        | "bib"
-                        | "csv"
-                        | "docx"
-                )
-            })
+        let extension = supported_attachment_extension(source)
             .ok_or_else(|| invalid("Unsupported file format"))?;
         let name = source
             .file_name()
@@ -162,12 +182,7 @@ pub fn read_conversation_image(
 
 pub(super) fn attachment_extension(token: &str) -> Option<&str> {
     let (id, extension) = token.split_once('.')?;
-    (is_project_id(id)
-        && matches!(
-            extension,
-            "png" | "jpg" | "jpeg" | "webp" | "pdf" | "txt" | "md" | "tex" | "bib" | "csv" | "docx"
-        ))
-    .then_some(extension)
+    (is_project_id(id) && SUPPORTED_ATTACHMENT_EXTENSIONS.contains(&extension)).then_some(extension)
 }
 
 pub(super) fn open_attachment(root: &Path, token: &str) -> io::Result<(PathBuf, File)> {
@@ -239,5 +254,95 @@ mod tests {
         assert!(read_conversation_image(root, &project, "../Figure.PNG").is_err());
         fs::hard_link(dir.join(&pasted.token), root.join("linked.png")).unwrap();
         assert!(read_conversation_image(root, &project, &pasted.token).is_err());
+    }
+
+    #[test]
+    fn attachment_validator_accepts_supported_regular_files_case_insensitively() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        for name in [
+            "figure.PNG",
+            "photo.Jpg",
+            "scan.JPEG",
+            "image.webp",
+            "paper.PDF",
+            "notes.txt",
+            "readme.MD",
+            "main.tex",
+            "refs.bib",
+            "data.CSV",
+            "letter.docx",
+        ] {
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            assert!(
+                is_supported_conversation_attachment(&path),
+                "{name} should be supported"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_validator_rejects_unsupported_types_directories_and_oversize() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        for name in [
+            "installer.dmg",
+            "recording.mp4",
+            "archive.zip",
+            "program.exe",
+            "package.pkg",
+            "no-extension",
+            "deck.pptx",
+        ] {
+            let path = root.join(name);
+            fs::write(&path, b"x").unwrap();
+            assert!(
+                !is_supported_conversation_attachment(&path),
+                "{name} should be rejected"
+            );
+        }
+        let folder = root.join("figures.png");
+        fs::create_dir(&folder).unwrap();
+        assert!(!is_supported_conversation_attachment(&folder));
+        let bundle = root.join("Zotero.app");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        assert!(!is_supported_conversation_attachment(&bundle));
+        assert!(!is_supported_conversation_attachment(
+            &root.join("missing.png")
+        ));
+        let oversize = root.join("huge.png");
+        fs::write(
+            &oversize,
+            vec![0u8; usize::try_from(MAX_ATTACHMENT_BYTES + 1).unwrap()],
+        )
+        .unwrap();
+        assert!(!is_supported_conversation_attachment(&oversize));
+        let at_limit = root.join("limit.png");
+        fs::write(
+            &at_limit,
+            vec![0u8; usize::try_from(MAX_ATTACHMENT_BYTES).unwrap()],
+        )
+        .unwrap();
+        assert!(is_supported_conversation_attachment(&at_limit));
+    }
+
+    #[test]
+    fn attachment_partition_splits_mixed_batches_in_order() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let good = root.join("notes.md");
+        let bad = root.join("clip.mp4");
+        let also_good = root.join("paper.pdf");
+        for path in [&good, &bad, &also_good] {
+            fs::write(path, b"x").unwrap();
+        }
+        let (valid, rejected) = partition_supported_conversation_attachments(&[
+            good.clone(),
+            bad.clone(),
+            also_good.clone(),
+        ]);
+        assert_eq!(valid, [good, also_good]);
+        assert_eq!(rejected, [bad]);
     }
 }

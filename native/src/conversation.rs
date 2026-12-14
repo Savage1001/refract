@@ -20,7 +20,9 @@ mod attachments;
 mod draft;
 mod turn;
 pub use attachments::{
-    MAX_ATTACHMENTS, attach_conversation_files, attach_conversation_image, read_conversation_image,
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, attach_conversation_files, attach_conversation_image,
+    is_supported_conversation_attachment, partition_supported_conversation_attachments,
+    read_conversation_image, supported_attachment_extension,
 };
 pub use draft::{ConversationDraft, load_conversation_draft, save_conversation_draft};
 pub use turn::{ConversationTurn, Provider, StartTurn, TurnContext, begin_conversation_turn};
