@@ -21,6 +21,7 @@ mod provider;
 #[cfg(feature = "desktop")]
 pub use provider::*;
 use std::{
+    collections::VecDeque,
     io::{self, BufReader, Write},
     path::PathBuf,
     process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
@@ -86,11 +87,32 @@ pub struct CodexTurnRequest<'a> {
     pub prompt: &'a str,
     pub images: &'a [PathBuf],
     pub options: CodexThreadOptions<'a>,
+    /// Prepared steers submitted while this turn runs. Drained
+    /// non-blockingly during the turn; anything not delivered in-turn is
+    /// returned in [`CodexTurnReply::undelivered_steers`].
+    pub steer_rx: Option<&'a Receiver<SteerInput>>,
+}
+
+/// A user message submitted while a turn is actively running, already
+/// persisted by the caller and prepared for the provider (attachment
+/// previews folded into `prompt`, image attachments as paths).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SteerInput {
+    pub id: u64,
+    pub prompt: String,
+    pub images: Vec<PathBuf>,
 }
 
 pub enum CodexUpdate<'a> {
     Session(&'a str),
     Progress(&'static str),
+    /// The provider accepted a queued steer (`turn/steer` reply succeeded).
+    SteerAcknowledged(u64),
+    /// Internal tick emitted each poll of a steer-aware turn so the
+    /// worker can persist and forward newly submitted steers. Providers
+    /// without live delivery may ignore it; their queued steers are
+    /// collected after the turn instead.
+    SteerDrain,
     #[cfg(feature = "desktop")]
     Permission(antigravity::PermissionRequest),
 }
@@ -99,6 +121,10 @@ pub enum CodexUpdate<'a> {
 pub struct CodexTurnReply {
     pub session_id: String,
     pub text: String,
+    /// Steers that were not delivered into this turn (unsupported or
+    /// stale `turn/steer`, or racing turn completion). The caller runs
+    /// them as a follow-up instead of dropping them.
+    pub undelivered_steers: Vec<SteerInput>,
 }
 
 /// Run one turn with a configured Codex app-server command. Call on a worker
@@ -115,6 +141,7 @@ pub fn run_codex(
     }
     let handle = CodexServerHandle::spawn(command)?;
     let cwd = handle.cwd.clone();
+    let mut undelivered_steers = Vec::new();
     let result = run_connection(
         handle.connection(),
         &cwd,
@@ -123,16 +150,18 @@ pub fn run_codex(
         &mut session_id,
         &mut update,
         true,
+        &mut undelivered_steers,
     );
     let (status, stderr) = handle.shutdown();
     match result {
         Ok(text) => Ok(CodexTurnReply {
             session_id: session_id.expect("completed Codex turns have a session"),
             text,
+            undelivered_steers,
         }),
-        Err(error) => {
-            Err(attach_diagnostics(error, status.as_ref(), &stderr).with_session(session_id))
-        }
+        Err(error) => Err(attach_diagnostics(error, status.as_ref(), &stderr)
+            .with_session(session_id)
+            .with_undelivered_steers(undelivered_steers)),
     }
 }
 
@@ -231,7 +260,9 @@ impl CodexServerHandle {
                 .take()
                 .ok_or_else(|| ProviderError::other("Codex error pipe is unavailable"))?;
             let (events, incoming) = mpsc::sync_channel(2);
-            let (outgoing, requests) = mpsc::sync_channel(2);
+            // Headroom so interleaved turn/steer, denial, and interrupt
+            // writes cannot spuriously fail a non-blocking send.
+            let (outgoing, requests) = mpsc::sync_channel(16);
             let reader_events = events.clone();
             handle.io_threads.push(
                 thread::Builder::new()
@@ -359,6 +390,7 @@ impl CodexWarmSession {
         };
         let cwd = handle.cwd.clone();
         let initialize = !handle.initialized;
+        let mut undelivered_steers = Vec::new();
         let result = run_connection(
             handle.connection(),
             &cwd,
@@ -367,6 +399,7 @@ impl CodexWarmSession {
             &mut session_id,
             &mut update,
             initialize,
+            &mut undelivered_steers,
         );
         match result {
             Ok(text) => {
@@ -387,11 +420,14 @@ impl CodexWarmSession {
                 Ok(CodexTurnReply {
                     session_id: thread_id,
                     text,
+                    undelivered_steers,
                 })
             }
             Err(error) => {
                 let error = self.discard_with_diagnostics(error);
-                Err(error.with_session(session_id))
+                Err(error
+                    .with_session(session_id)
+                    .with_undelivered_steers(undelivered_steers))
             }
         }
     }
@@ -603,6 +639,7 @@ impl Connection {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_connection(
     connection: &Connection,
     cwd: &str,
@@ -611,6 +648,7 @@ fn run_connection(
     session_id: &mut Option<String>,
     update: &mut impl FnMut(CodexUpdate<'_>),
     initialize: bool,
+    undelivered_steers: &mut Vec<SteerInput>,
 ) -> Result<String, ProviderError> {
     run_connection_with_deadline(
         connection,
@@ -621,6 +659,8 @@ fn run_connection(
         update,
         TurnDeadline::default(),
         initialize,
+        undelivered_steers,
+        RPC_TIMEOUT,
     )
 }
 
@@ -634,6 +674,8 @@ fn run_connection_with_deadline(
     update: &mut impl FnMut(CodexUpdate<'_>),
     deadline: TurnDeadline,
     initialize: bool,
+    undelivered_steers: &mut Vec<SteerInput>,
+    steer_timeout: Duration,
 ) -> Result<String, ProviderError> {
     let images = request
         .images
@@ -691,6 +733,9 @@ fn run_connection_with_deadline(
         update,
         deadline,
         turn_request_id,
+        request.steer_rx,
+        undelivered_steers,
+        steer_timeout,
     )
 }
 
@@ -739,6 +784,7 @@ impl TurnState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_turn_with_deadline(
     connection: &Connection,
     thread_id: &str,
@@ -747,65 +793,206 @@ fn run_turn_with_deadline(
     update: &mut impl FnMut(CodexUpdate<'_>),
     mut deadline: TurnDeadline,
     turn_request_id: u64,
+    steer_rx: Option<&Receiver<SteerInput>>,
+    undelivered_steers: &mut Vec<SteerInput>,
+    steer_timeout: Duration,
 ) -> Result<String, ProviderError> {
     let startup_deadline = Instant::now() + RPC_TIMEOUT;
     let mut stop_deadline = None;
     let mut started = false;
     let mut interrupt_id: Option<u64> = None;
+    let mut pending_steers: VecDeque<SteerInput> = VecDeque::new();
+    let mut in_flight_steer: Option<(u64, SteerInput, Instant)> = None;
+    // Once a `turn/steer` is rejected (stale turn or an older CLI without
+    // the method), stop dispatching: queued steers are returned to the
+    // caller, which chains them as a follow-up turn instead of dropping.
+    let mut steer_dispatch_failed = false;
+    macro_rules! collect_undelivered {
+        () => {
+            // Steers never drained from the channel (dispatch failed,
+            // gated off, or cancelled first) belong at the tail.
+            if let Some(rx) = steer_rx {
+                while let Ok(steer) = rx.try_recv() {
+                    pending_steers.push_back(steer);
+                }
+            }
+            if let Some((_, steer, _)) = in_flight_steer.take() {
+                undelivered_steers.push(steer);
+            }
+            undelivered_steers.extend(pending_steers.drain(..));
+        };
+    }
     loop {
         let stopping = stop_deadline.is_some() || cancelled(cancel);
         if stopping {
             let deadline = stop_deadline.get_or_insert_with(|| Instant::now() + STOP_TIMEOUT);
             if turn.outcome.is_some() || Instant::now() >= *deadline {
+                collect_undelivered!();
                 return Err(ProviderError::cancelled());
             }
             if interrupt_id.is_none()
                 && let Some(turn_id) = &turn.id
             {
                 let id = connection.next_id();
-                connection
+                if connection
                     .request(CodexRequest::interrupt(id, thread_id, turn_id))
-                    .map_err(|_| ProviderError::cancelled())?;
+                    .is_err()
+                {
+                    collect_undelivered!();
+                    return Err(ProviderError::cancelled());
+                }
                 interrupt_id = Some(id);
             }
         } else if started && let Some(result) = &turn.outcome {
-            result.as_ref().map_err(Clone::clone)?;
+            let outcome_result = result.as_ref().map_err(Clone::clone);
+            collect_undelivered!();
+            outcome_result?;
             return if turn.text.is_empty() {
                 Err(ProviderError::protocol("Codex returned no response"))
             } else {
                 Ok(std::mem::take(&mut turn.text))
             };
         } else if !started && Instant::now() >= startup_deadline {
+            collect_undelivered!();
             return Err(ProviderError::timeout("Codex turn/start timed out"));
         } else if deadline.expired(Instant::now()) {
+            collect_undelivered!();
             return Err(ProviderError::timeout("Codex turn timed out"));
         }
-        let poll_deadline = stop_deadline.or((!started).then_some(startup_deadline));
-        let (active, message) = connection.poll(poll_deadline).map_err(|error| {
-            if stopping || cancelled(cancel) {
-                ProviderError::cancelled()
-            } else {
-                error
+        // An unanswered `turn/steer` must not wedge later steers: past
+        // its deadline it is treated like a rejection and handed back
+        // for a chained follow-up while this turn runs on.
+        if !stopping
+            && in_flight_steer
+                .as_ref()
+                .is_some_and(|(_, _, steer_deadline)| Instant::now() >= *steer_deadline)
+        {
+            if let Some((_, steer, _)) = in_flight_steer.take() {
+                undelivered_steers.push(steer);
             }
-        })?;
+            undelivered_steers.extend(pending_steers.drain(..));
+            steer_dispatch_failed = true;
+        }
+        // Only drain/forward steers while live in-turn delivery is
+        // actually eligible; otherwise they stay in the channel (or
+        // the pending queue) for the caller to chain after the
+        // intermediate reply is recorded.
+        if !stopping && !steer_dispatch_failed && started && turn.outcome.is_none() {
+            // Let the worker prepare and forward freshly submitted
+            // steers, then dispatch at most one `turn/steer` at a time.
+            // Incoming notifications and server requests keep flowing
+            // through `poll` below while a steer reply is outstanding.
+            if let Some(rx) = steer_rx {
+                update(CodexUpdate::SteerDrain);
+                while let Ok(steer) = rx.try_recv() {
+                    pending_steers.push_back(steer);
+                }
+            }
+            if started
+                && turn.outcome.is_none()
+                && in_flight_steer.is_none()
+                && !steer_dispatch_failed
+                && let Some(steer) = pending_steers.front().cloned()
+                && let Some(turn_id) = turn.id.as_deref()
+            {
+                let images = steer
+                    .images
+                    .iter()
+                    .map(|path| protocol_path(path).map(str::to_owned))
+                    .collect::<Option<Vec<_>>>();
+                match images {
+                    Some(images) => {
+                        let id = connection.next_id();
+                        match connection.request(CodexRequest::steer_turn(
+                            id,
+                            thread_id,
+                            turn_id,
+                            &steer.prompt,
+                            &images,
+                        )) {
+                            Ok(()) => {
+                                pending_steers.pop_front();
+                                in_flight_steer = Some((id, steer, Instant::now() + steer_timeout));
+                            }
+                            Err(_) => {
+                                pending_steers.pop_front();
+                                undelivered_steers.push(steer);
+                                steer_dispatch_failed = true;
+                            }
+                        }
+                    }
+                    // A non-UTF-8 image path cannot be delivered in-turn;
+                    // hand the steer back rather than dropping it.
+                    None => {
+                        pending_steers.pop_front();
+                        undelivered_steers.push(steer);
+                    }
+                }
+            }
+        }
+        let mut poll_deadline = stop_deadline;
+        if !started {
+            poll_deadline = Some(
+                poll_deadline.map_or(startup_deadline, |deadline| deadline.min(startup_deadline)),
+            );
+        }
+        if let Some((_, _, steer_deadline)) = &in_flight_steer {
+            poll_deadline = Some(
+                poll_deadline.map_or(*steer_deadline, |deadline| deadline.min(*steer_deadline)),
+            );
+        }
+        let (active, message) = match connection.poll(poll_deadline) {
+            Ok(polled) => polled,
+            Err(error) => {
+                collect_undelivered!();
+                return Err(if stopping || cancelled(cancel) {
+                    ProviderError::cancelled()
+                } else {
+                    error
+                });
+            }
+        };
         if active {
             deadline.observe();
         }
         match message {
-            Some(CodexMessage::Reply { id, result }) if id == turn_request_id => {
-                let result = result.map_err(|error| {
-                    if stopping {
-                        ProviderError::cancelled()
-                    } else {
-                        ProviderError::protocol(error.message)
+            Some(CodexMessage::Reply { id, result })
+                if in_flight_steer
+                    .as_ref()
+                    .is_some_and(|(steer_id, _, _)| *steer_id == id) =>
+            {
+                let (_, steer, _) = in_flight_steer.take().expect("matched in flight");
+                match result {
+                    Ok(_) => {
+                        update(CodexUpdate::SteerAcknowledged(steer.id));
+                        deadline.observe();
                     }
-                })?;
-                if let Some(started) = result.turn {
-                    turn.id = Some(started.id);
+                    Err(_) => {
+                        undelivered_steers.push(steer);
+                        undelivered_steers.extend(pending_steers.drain(..));
+                        steer_dispatch_failed = true;
+                    }
+                }
+            }
+            Some(CodexMessage::Reply { id, result }) if id == turn_request_id => {
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        collect_undelivered!();
+                        return Err(if stopping {
+                            ProviderError::cancelled()
+                        } else {
+                            ProviderError::protocol(error.message)
+                        });
+                    }
+                };
+                if let Some(started_turn) = result.turn {
+                    turn.id = Some(started_turn.id);
                 }
                 started = true;
             }
             Some(CodexMessage::Reply { id, result: Err(_) }) if Some(id) == interrupt_id => {
+                collect_undelivered!();
                 return Err(ProviderError::cancelled());
             }
             Some(CodexMessage::Notification(event))
@@ -925,6 +1112,34 @@ mod tests {
             prompt: "Improve the introduction",
             images: &[],
             options: CodexThreadOptions::default(),
+            steer_rx: None,
+        }
+    }
+
+    fn describe(update: &CodexUpdate<'_>) -> String {
+        match update {
+            CodexUpdate::Session(id) => id.to_string(),
+            CodexUpdate::Progress(status) => (*status).to_owned(),
+            CodexUpdate::SteerAcknowledged(id) => format!("steer-ack-{id}"),
+            CodexUpdate::SteerDrain => "drain".to_owned(),
+            #[cfg(feature = "desktop")]
+            CodexUpdate::Permission(_) => {
+                unreachable!("Codex does not request permissions")
+            }
+        }
+    }
+
+    fn steered_request<'a>(
+        prompt: &'a str,
+        steer_rx: &'a Receiver<SteerInput>,
+    ) -> CodexTurnRequest<'a> {
+        CodexTurnRequest {
+            account_connection: false,
+            session_id: None,
+            prompt,
+            images: &[],
+            options: CodexThreadOptions::default(),
+            steer_rx: Some(steer_rx),
         }
     }
 
@@ -959,25 +1174,19 @@ mod tests {
         ));
         let mut session = None;
         let mut updates = Vec::new();
+        let mut undelivered = Vec::new();
         let text = run_connection(
             &connection,
             "test-project",
             request(),
             &AtomicBool::new(false),
             &mut session,
-            &mut |update| {
-                updates.push(match update {
-                    CodexUpdate::Session(id) => id.to_owned(),
-                    CodexUpdate::Progress(status) => status.to_owned(),
-                    #[cfg(feature = "desktop")]
-                    CodexUpdate::Permission(_) => {
-                        unreachable!("Codex does not request permissions")
-                    }
-                })
-            },
+            &mut |update| updates.push(describe(&update)),
             true,
+            &mut undelivered,
         )
         .unwrap();
+        assert!(undelivered.is_empty());
         assert_eq!(session.as_deref(), Some("thread-1"));
         assert_eq!(text, "The introduction is ready.");
         assert_eq!(updates, ["thread-1", "Thinking…"]);
@@ -1012,6 +1221,7 @@ mod tests {
         ));
         let cancel = AtomicBool::new(false);
         let mut session = None;
+        let mut undelivered = Vec::new();
         let first = run_connection(
             &connection,
             "test-project",
@@ -1020,6 +1230,7 @@ mod tests {
             &mut session,
             &mut |_| {},
             true,
+            &mut undelivered,
         )
         .unwrap();
         assert_eq!(first, "First.");
@@ -1036,6 +1247,7 @@ mod tests {
             &mut session,
             &mut |_| {},
             false,
+            &mut undelivered,
         )
         .unwrap();
         assert_eq!(second, "Second.");
@@ -1094,6 +1306,7 @@ mod tests {
                         }),
                         ..Default::default()
                     },
+                    steer_rx: None,
                 },
                 &cancel,
                 |_| {},
@@ -1137,6 +1350,7 @@ mod tests {
         ));
         let cancel = AtomicBool::new(false);
         let mut session = None;
+        let mut undelivered = Vec::new();
         let error = run_connection(
             &connection,
             "test-project",
@@ -1149,12 +1363,445 @@ mod tests {
                 }
             },
             true,
+            &mut undelivered,
         )
         .unwrap_err();
         assert_eq!(session.as_deref(), Some("thread-1"));
         assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
         assert_eq!(error.message(), "Assistant operation cancelled.");
         assert!(methods(requests).contains(&"turn/interrupt".to_owned()));
+    }
+
+    fn request_values(requests: Receiver<Outgoing>) -> Vec<Value> {
+        requests
+            .try_iter()
+            .map(|request| {
+                let mut bytes = Vec::new();
+                match request {
+                    Outgoing::Request(request) => request.write_to(&mut bytes).unwrap(),
+                    Outgoing::Denial(request) => request.deny(&mut bytes).unwrap(),
+                }
+                serde_json::from_slice(&bytes).unwrap()
+            })
+            .collect()
+    }
+
+    fn steer(id: u64, prompt: &str) -> SteerInput {
+        SteerInput {
+            id,
+            prompt: prompt.to_owned(),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn steer_queued_before_the_turn_starts_is_sent_once_the_turn_id_arrives() {
+        let (connection, requests) = fixture(concat!(
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"id\":4,\"result\":{}}\n",
+            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Done.\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+        ));
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "Focus on the abstract")).unwrap();
+        let mut session = None;
+        let mut updates = Vec::new();
+        let mut undelivered = Vec::new();
+        let text = run_connection(
+            &connection,
+            "test-project",
+            steered_request("Improve the introduction", &steer_rx),
+            &AtomicBool::new(false),
+            &mut session,
+            &mut |update| updates.push(describe(&update)),
+            true,
+            &mut undelivered,
+        )
+        .unwrap();
+        assert_eq!(text, "Done.");
+        assert!(undelivered.is_empty());
+        let updates: Vec<_> = updates.into_iter().filter(|u| u != "drain").collect();
+        assert_eq!(updates, ["thread-1", "Thinking…", "steer-ack-7"]);
+        let sent = request_values(requests);
+        let steer_request = sent
+            .iter()
+            .find(|request| request["method"] == "turn/steer")
+            .expect("turn/steer sent");
+        assert_eq!(steer_request["params"]["threadId"], "thread-1");
+        assert_eq!(steer_request["params"]["expectedTurnId"], "turn-1");
+        assert_eq!(
+            steer_request["params"]["input"][0]["text"],
+            "Focus on the abstract"
+        );
+    }
+
+    #[test]
+    fn multiple_steers_are_serialized_while_notifications_continue() {
+        let (connection, requests) = fixture(concat!(
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"id\":4,\"result\":{}}\n",
+            "{\"method\":\"item/started\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"id\":\"item-1\",\"type\":\"commandExecution\"}}}\n",
+            "{\"id\":5,\"result\":{}}\n",
+            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Both applied.\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+        ));
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "First steer")).unwrap();
+        steer_tx.send(steer(8, "Second steer")).unwrap();
+        let mut session = None;
+        let mut updates = Vec::new();
+        let mut undelivered = Vec::new();
+        let text = run_connection(
+            &connection,
+            "test-project",
+            steered_request("Improve the introduction", &steer_rx),
+            &AtomicBool::new(false),
+            &mut session,
+            &mut |update| updates.push(describe(&update)),
+            true,
+            &mut undelivered,
+        )
+        .unwrap();
+        assert_eq!(text, "Both applied.");
+        assert!(undelivered.is_empty());
+        let updates: Vec<_> = updates.into_iter().filter(|u| u != "drain").collect();
+        assert_eq!(
+            updates,
+            [
+                "thread-1",
+                "Thinking…",
+                "steer-ack-7",
+                "Running a command…",
+                "steer-ack-8"
+            ]
+        );
+        let sent = request_values(requests);
+        let prompts: Vec<_> = sent
+            .iter()
+            .filter(|request| request["method"] == "turn/steer")
+            .map(|request| request["params"]["input"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(prompts, ["First steer", "Second steer"]);
+    }
+
+    #[test]
+    fn stale_steer_is_returned_undelivered_without_failing_the_turn() {
+        let (connection, requests) = fixture(concat!(
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"id\":4,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n",
+            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Still done.\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+        ));
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "Too late steer")).unwrap();
+        steer_tx.send(steer(8, "Queued behind it")).unwrap();
+        let mut session = None;
+        let mut updates = Vec::new();
+        let mut undelivered = Vec::new();
+        let text = run_connection(
+            &connection,
+            "test-project",
+            steered_request("Improve the introduction", &steer_rx),
+            &AtomicBool::new(false),
+            &mut session,
+            &mut |update| updates.push(describe(&update)),
+            true,
+            &mut undelivered,
+        )
+        .unwrap();
+        assert_eq!(text, "Still done.");
+        assert_eq!(
+            undelivered.iter().map(|steer| steer.id).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        assert!(!updates.iter().any(|u| u.starts_with("steer-ack")));
+        // Only one turn/steer attempt: the unsupported method is not retried.
+        assert_eq!(
+            methods(requests)
+                .into_iter()
+                .filter(|method| method == "turn/steer")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn steer_racing_turn_completion_is_returned_undelivered() {
+        let (connection, _requests) = fixture(concat!(
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Done.\"}}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+            "{\"id\":4,\"result\":{}}\n",
+        ));
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "Racing steer")).unwrap();
+        let mut session = None;
+        let mut updates = Vec::new();
+        let mut undelivered = Vec::new();
+        let text = run_connection(
+            &connection,
+            "test-project",
+            steered_request("Improve the introduction", &steer_rx),
+            &AtomicBool::new(false),
+            &mut session,
+            &mut |update| updates.push(describe(&update)),
+            true,
+            &mut undelivered,
+        )
+        .unwrap();
+        assert_eq!(text, "Done.");
+        assert_eq!(
+            undelivered.iter().map(|steer| steer.id).collect::<Vec<_>>(),
+            [7]
+        );
+        assert!(!updates.iter().any(|u| u.starts_with("steer-ack")));
+    }
+
+    #[test]
+    fn cancellation_while_a_steer_is_pending_returns_it_undelivered() {
+        let (connection, requests) = fixture(concat!(
+            "{\"id\":1,\"result\":{}}\n",
+            "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n",
+            "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n",
+            "{\"id\":4,\"result\":{}}\n",
+            "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"interrupted\"}}}\n",
+        ));
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "Pending steer")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut session = None;
+        let mut undelivered = Vec::new();
+        let error = run_connection(
+            &connection,
+            "test-project",
+            steered_request("Improve the introduction", &steer_rx),
+            &cancel,
+            &mut session,
+            &mut |update| {
+                if matches!(update, CodexUpdate::Progress("Thinking…")) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            true,
+            &mut undelivered,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+        assert_eq!(
+            undelivered.iter().map(|steer| steer.id).collect::<Vec<_>>(),
+            [7]
+        );
+        let sent = methods(requests);
+        assert!(sent.contains(&"turn/interrupt".to_owned()));
+        assert!(!sent.contains(&"turn/steer".to_owned()));
+    }
+
+    #[test]
+    fn cancelled_cold_turn_carries_undelivered_steers_on_the_error() {
+        // A stand-in app-server speaking just enough protocol: it
+        // answers initialize/thread/turn-start (started notification
+        // first, so cancellation lands before any steer dispatch) and
+        // replies to the interrupt with an interrupted completion.
+        #[cfg(windows)]
+        let script = r#"
+            while (($line = [Console]::In.ReadLine()) -ne $null) {
+              if ($line -notmatch '"id":(\d+)') { continue }
+              $id = $Matches[1]
+              if ($line -match 'turn/interrupt') {
+                [Console]::Out.WriteLine('{"id":' + $id + ',"result":{}}')
+                [Console]::Out.WriteLine('{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"interrupted"}}}')
+              } elseif ($line -match 'turn/steer') {
+                [Console]::Out.WriteLine('{"id":' + $id + ',"result":{}}')
+              } elseif ($line -match 'turn/start') {
+                [Console]::Out.WriteLine('{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1"}}}')
+                [Console]::Out.WriteLine('{"id":' + $id + ',"result":{"turn":{"id":"turn-1"}}}')
+              } elseif ($line -match 'thread/start') {
+                [Console]::Out.WriteLine('{"id":' + $id + ',"result":{"thread":{"id":"thread-1"}}}')
+              } elseif ($line -match 'initialize') {
+                [Console]::Out.WriteLine('{"id":' + $id + ',"result":{}}')
+              }
+              [Console]::Out.Flush()
+            }
+        "#;
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell");
+            command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                r#"
+                while IFS= read -r line; do
+                  id=$(printf %s "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+                  [ -n "$id" ] || continue
+                  case "$line" in
+                    *turn/interrupt*) printf '{"id":%s,"result":{}}\n' "$id"; printf '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"interrupted"}}}\n' ;;
+                    *turn/steer*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+                    *turn/start*) printf '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1"}}}\n'; printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id" ;;
+                    *thread/start*) printf '{"id":%s,"result":{"thread":{"id":"thread-1"}}}\n' "$id" ;;
+                    *initialize*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+                  esac
+                done
+                "#,
+            ]);
+            command
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        command.current_dir(workspace.path());
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "Pending steer")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = run_codex(
+            command,
+            steered_request("Improve the introduction", &steer_rx),
+            &cancel,
+            |update| {
+                if matches!(update, CodexUpdate::Progress("Thinking…")) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+        assert_eq!(error.session_id(), Some("thread-1"));
+        assert_eq!(
+            error
+                .undelivered_steers()
+                .iter()
+                .map(|steer| steer.id)
+                .collect::<Vec<_>>(),
+            [7],
+            "a steer the runtime consumed but never delivered must survive the error"
+        );
+    }
+
+    #[test]
+    fn unanswered_steer_times_out_and_is_returned_without_stalling_the_turn() {
+        // The server stays silent on `turn/steer` past the 50 ms steer
+        // deadline and only acknowledges it late (after the deadline,
+        // before completion): the in-flight steer must time out on its
+        // deadline, come back as undelivered, the late ack must be
+        // ignored, and the turn itself must still complete.
+        let (events, incoming) = mpsc::sync_channel(16);
+        let (outgoing, requests) = mpsc::sync_channel(16);
+        let connection = Connection {
+            incoming,
+            outgoing,
+            next_id: AtomicU64::new(1),
+        };
+        let seen_methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let feeder_seen = seen_methods.clone();
+        let feeder = thread::spawn(move || {
+            let send = |wire: &str| {
+                let mut messages = CodexMessages::new(wire.as_bytes());
+                while let Ok(Some(message)) = messages.read_next() {
+                    // The receiver may already be gone if the run ended.
+                    if events.send(Incoming::Message(message)).is_err() {
+                        return;
+                    }
+                }
+            };
+            send("{\"id\":1,\"result\":{}}\n");
+            send("{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\n");
+            send("{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-1\"}}}\n");
+            send(
+                "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\"}}}\n",
+            );
+            // Synchronize on the actual `turn/steer` request, then hold
+            // the late ack and completion well past the 50 ms steer
+            // deadline so only the timeout path can return the steer.
+            let record =
+                |outgoing: &Outgoing, seen: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+                    let mut bytes = Vec::new();
+                    let method = match outgoing {
+                        Outgoing::Request(request) => {
+                            request.write_to(&mut bytes).ok();
+                            serde_json::from_slice::<Value>(&bytes)
+                                .map(|value| value["method"].as_str().unwrap_or("?").to_owned())
+                                .unwrap_or_default()
+                        }
+                        Outgoing::Denial(request) => {
+                            request.deny(&mut bytes).ok();
+                            "deny".to_owned()
+                        }
+                    };
+                    seen.lock().unwrap().push(method.clone());
+                    method
+                };
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < wait_deadline {
+                if let Ok(outgoing) = requests.recv_timeout(Duration::from_millis(10))
+                    && record(&outgoing, &feeder_seen) == "turn/steer"
+                {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+            send("{\"id\":4,\"result\":{}}\n");
+            send(
+                "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"text\":\"Done anyway.\"}}}\n",
+            );
+            send(
+                "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-1\",\"status\":\"completed\"}}}\n",
+            );
+            while let Ok(outgoing) = requests.try_recv() {
+                record(&outgoing, &feeder_seen);
+            }
+        });
+        let (steer_tx, steer_rx) = mpsc::channel();
+        steer_tx.send(steer(7, "Ignored steer")).unwrap();
+        let mut session = None;
+        let mut updates = Vec::new();
+        let mut undelivered = Vec::new();
+        let text = run_connection_with_deadline(
+            &connection,
+            "test-project",
+            steered_request("Improve the introduction", &steer_rx),
+            &AtomicBool::new(false),
+            &mut session,
+            &mut |update| updates.push(describe(&update)),
+            TurnDeadline::default(),
+            true,
+            &mut undelivered,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        feeder.join().unwrap();
+        assert_eq!(text, "Done anyway.");
+        assert_eq!(
+            undelivered.iter().map(|steer| steer.id).collect::<Vec<_>>(),
+            [7],
+            "the expired steer comes back undelivered despite the late ack"
+        );
+        assert!(
+            !updates.iter().any(|u| u.starts_with("steer-ack")),
+            "no acknowledgement is recorded for a timed-out steer: {updates:?}"
+        );
+        assert!(
+            seen_methods
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "turn/steer"),
+            "the steer was dispatched before timing out"
+        );
     }
 
     #[test]
@@ -1207,6 +1854,7 @@ mod tests {
             }
         }
         let mut session = None;
+        let mut undelivered = Vec::new();
         let start = Instant::now();
         let error = run_connection_with_deadline(
             &connection,
@@ -1217,6 +1865,8 @@ mod tests {
             &mut |_| {},
             TurnDeadline::new(Duration::from_secs(30), Duration::from_millis(150)),
             true,
+            &mut undelivered,
+            RPC_TIMEOUT,
         )
         .unwrap_err();
         assert_eq!(error.kind(), ProviderErrorKind::Timeout);

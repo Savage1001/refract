@@ -93,6 +93,10 @@ pub enum Message {
     User {
         text: String,
         attachments: Option<Vec<Attachment>>,
+        /// True for a message submitted while the previous turn was still
+        /// running (live steering). Absent in older history files.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steered: bool,
     },
     Assistant {
         text: String,
@@ -889,6 +893,22 @@ mod tests {
                 .as_deref(),
             Some("Original")
         );
+    }
+
+    #[test]
+    fn legacy_history_without_steered_reads_as_not_steered() {
+        let legacy: Conversation = serde_json::from_str(
+            r#"{"messages":[{"role":"user","text":"Earlier"},{"role":"user","text":"Live steer","steered":true}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &legacy.messages[0],
+            Message::User { steered: false, .. }
+        ));
+        assert!(matches!(
+            &legacy.messages[1],
+            Message::User { steered: true, .. }
+        ));
     }
 
     #[test]

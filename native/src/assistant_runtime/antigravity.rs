@@ -224,6 +224,9 @@ fn run_turn(
         .map(|text| TurnReply {
             session_id: Some(id.clone()),
             text,
+            // ACP session/prompt is process-per-turn here: queued steers
+            // stay in the caller's channel for chaining after this turn.
+            undelivered_steers: Vec::new(),
         })
         .map_err(|error| error.with_session(Some(id)))
 }
@@ -936,11 +939,13 @@ mod tests {
                     token: "fixture",
                 }),
                 title_only: false,
+                steer_rx: None,
             },
             &AtomicBool::new(false),
             &mut |event| match event {
                 CodexUpdate::Session(id) => session = Some(id.to_owned()),
                 CodexUpdate::Progress(_) => {}
+                CodexUpdate::SteerAcknowledged(_) | CodexUpdate::SteerDrain => {}
                 CodexUpdate::Permission(request) => {
                     assert!(request.description.contains("/project/notes.tex"));
                     assert!(request.description.contains("Original text"));
@@ -1047,6 +1052,7 @@ mod tests {
                 developer_instructions: None,
                 tools: None,
                 title_only: false,
+                steer_rx: None,
             })
         };
         for (name, mime) in [

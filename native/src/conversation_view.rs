@@ -37,7 +37,7 @@ pub(crate) mod models;
 mod sidebar;
 mod thumbnails;
 pub(super) mod titles;
-use assistant::{InstalledProvider, RunningTurn, installed_providers};
+use assistant::{InstalledProvider, PendingPrompt, RunningTurn, installed_providers};
 use composer::Composer;
 pub(super) use composer::init;
 use thumbnails::{AttachmentPreviews, ConversationThumbnails};
@@ -827,6 +827,15 @@ impl ConversationPane {
                     .as_ref()
                     .is_some_and(|turn| turn.pending.is_some()),
             )
+            // Steers the worker has not persisted yet render
+            // optimistically after the pending prompt; once saved they
+            // join `history.messages` above and drop out of this count.
+            + self.running.as_ref().map_or(0, |turn| {
+                turn.steers
+                    .iter()
+                    .filter(|steer| !steer.persisted && !steer.failed)
+                    .count()
+            })
             + usize::from(self.running.is_some())
     }
 
@@ -1623,6 +1632,11 @@ impl Library {
     ) -> f32 {
         let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let has_messages = pending.is_some()
+            || pane.running.as_ref().is_some_and(|turn| {
+                turn.steers
+                    .iter()
+                    .any(|steer| !steer.persisted && !steer.failed)
+            })
             || pane.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(
@@ -1680,6 +1694,11 @@ impl Render for ConversationPane {
             .as_ref()
             .and_then(RunningTurn::pending_message)
             .is_some()
+            || self.running.as_ref().is_some_and(|turn| {
+                turn.steers
+                    .iter()
+                    .any(|steer| !steer.persisted && !steer.failed)
+            })
             || self.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(
@@ -2129,10 +2148,18 @@ impl Render for ConversationPane {
                                         .as_ref()
                                         .is_some_and(|turn| turn.pending.is_some()),
                                 );
+                                let unpersisted_count = pane.running.as_ref().map_or(0, |turn| {
+                                    turn.steers
+                                        .iter()
+                                        .filter(|steer| !steer.persisted && !steer.failed)
+                                        .count()
+                                });
                                 // Trailing assistant-status item: inside the
                                 // scrollable list so it sits right below the
                                 // latest message instead of at the pane bottom.
-                                if pane.running.is_some() && index == history_len + pending_count {
+                                if pane.running.is_some()
+                                    && index == history_len + pending_count + unpersisted_count
+                                {
                                     // Top margin separates the status from the
                                     // preceding message block's bottom margin.
                                     // In expanded mode the pill sits in the
@@ -2155,18 +2182,64 @@ impl Render for ConversationPane {
                                         pane.running.as_ref().and_then(RunningTurn::pending_message)
                                     })
                                     .flatten();
+                                let steer_message = (index >= history_len + pending_count
+                                    && index < history_len + pending_count + unpersisted_count)
+                                    .then(|| {
+                                        pane.running.as_ref().and_then(|turn| {
+                                            let nth = index - history_len - pending_count;
+                                            turn.steers
+                                                .iter()
+                                                .filter(|steer| !steer.persisted && !steer.failed)
+                                                .nth(nth)
+                                                .map(|steer| {
+                                                    (
+                                                        steer.prompt.clone().into_steered_message(),
+                                                        !steer.acknowledged,
+                                                    )
+                                                })
+                                        })
+                                    })
+                                    .flatten();
                                 let unsupported = Message::Unsupported;
                                 let message = if index < history_len {
                                     pane.history
                                         .as_ref()
                                         .and_then(|history| history.messages.get(index))
+                                } else if let Some((message, _)) = &steer_message {
+                                    Some(message)
                                 } else {
                                     pending_message.as_ref()
                                 }
                                 .unwrap_or(&unsupported);
+                                // Steer marker state: unpersisted steers are
+                                // always waiting; a persisted steer waits
+                                // until its acknowledgement lands. History
+                                // loaded without a running turn is read.
+                                let steer_waiting = if let Some((_, waiting)) = &steer_message {
+                                    Some(*waiting)
+                                } else if matches!(message, Message::User { steered: true, .. }) {
+                                    Some(
+                                        pane.running
+                                            .as_ref()
+                                            .and_then(|turn| {
+                                                turn.steers.iter().find(|steer| {
+                                                    steer.message_index == Some(index)
+                                                })
+                                            })
+                                            .is_some_and(|steer| !steer.acknowledged),
+                                    )
+                                } else {
+                                    None
+                                };
                                 let is_user = matches!(message, Message::User { .. });
                                 let element = message_content(
-                                    index, message, &previews, pane, palette, &view,
+                                    index,
+                                    message,
+                                    &previews,
+                                    pane,
+                                    palette,
+                                    &view,
+                                    steer_waiting,
                                 )
                                 .when_some(
                                     arrival.filter(|(target, _)| *target == index),
@@ -2486,6 +2559,7 @@ fn message_content(
     pane: &ConversationPane,
     palette: Palette,
     view: &WeakEntity<ConversationPane>,
+    steer_waiting: Option<bool>,
 ) -> gpui::Stateful<gpui::Div> {
     let block = div()
         .id(index)
@@ -2498,12 +2572,10 @@ fn message_content(
         .text_size(px(13.))
         .line_height(px(21.45));
     match message {
-        Message::User { text, attachments } => block
-            .role(gpui::Role::Group)
-            .aria_label("You")
-            .flex()
-            .justify_end()
-            .child(
+        Message::User {
+            text, attachments, ..
+        } => {
+            let bubble =
                 div()
                     .debug_selector(|| "chat-user-bubble".into())
                     .min_w(px(0.))
@@ -2530,8 +2602,54 @@ fn message_content(
                                     .map(|file| previews.render(file, palette, view)),
                             )
                         },
-                    )),
-            ),
+                    ));
+            let block = block.role(gpui::Role::Group).aria_label("You");
+            match steer_waiting {
+                // T3-style steer marker directly above the bubble:
+                // curved-arrow glyph plus muted status text. No dot, no
+                // highlight border on the bubble itself.
+                Some(waiting) => {
+                    let (label, tooltip) = if waiting {
+                        (
+                            "Steer · waiting to be read",
+                            "Waiting for the agent to read this. It reads steers between steps, after a running command finishes.",
+                        )
+                    } else {
+                        ("Steer", "Steered the active turn")
+                    };
+                    block
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("steer-marker-{index}")))
+                                .debug_selector(|| "steer-marker".into())
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(4.))
+                                .mr(px(4.))
+                                .mb(px(4.))
+                                .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                                .child(
+                                    svg()
+                                        .path("refract/steer.svg")
+                                        .size(px(12.))
+                                        .text_color(rgb(palette.muted)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.muted))
+                                        .child(label),
+                                ),
+                        )
+                        .child(bubble)
+                }
+                None => block.flex().justify_end().child(bubble),
+            }
+        }
         Message::Assistant { text } => block.child(markdown::assistant_reply(
             index,
             pane.active.as_str().into(),
@@ -2639,6 +2757,7 @@ mod reply_source_tests {
             messages: vec![Message::User {
                 text: "Review please.".into(),
                 attachments: None,
+                steered: false,
             }],
             ..Default::default()
         });

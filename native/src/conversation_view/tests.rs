@@ -962,6 +962,7 @@ fn virtualized_list_renders_only_visible_messages(cx: &mut TestAppContext) {
                     messages.push(Message::User {
                         text: format!("Unique prompt {pair}"),
                         attachments: None,
+                        steered: false,
                     });
                     messages.push(Message::Assistant {
                         text: if pair == 59 {
@@ -1161,6 +1162,7 @@ fn virtualized_list_renders_only_visible_messages(cx: &mut TestAppContext) {
                         Message::User {
                             text: "Short prompt\nSecond line\nThird line".into(),
                             attachments: None,
+                            steered: false,
                         },
                         Message::Assistant {
                             text: "Short reply".into(),
@@ -1216,6 +1218,7 @@ fn virtualized_list_renders_only_visible_messages(cx: &mut TestAppContext) {
                     messages.push(Message::User {
                         text: format!("Unique prompt {pair}"),
                         attachments: None,
+                        steered: false,
                     });
                     messages.push(Message::Assistant {
                         text: format!("Unique reply {pair}"),
@@ -1273,6 +1276,7 @@ fn prompt_anchor_survives_first_paint_and_reapplies_after_parses_land(cx: &mut T
                     messages.push(Message::User {
                         text: format!("Unique prompt {pair}"),
                         attachments: None,
+                        steered: false,
                     });
                     messages.push(Message::Assistant {
                         text: if pair == 59 {
@@ -1439,6 +1443,7 @@ fn history_image_attachments_load_thumbnails_in_the_virtualized_list(cx: &mut Te
                         Message::User {
                             text: "Look at this".into(),
                             attachments: Some(vec![attachment.clone()]),
+                            steered: false,
                         },
                         Message::Assistant {
                             text: "Seen.".into(),
@@ -1874,6 +1879,7 @@ fn empty_state_after_conversation_switch_uses_current_pane_height(cx: &mut TestA
                 Message::User {
                     text: "Review please.".into(),
                     attachments: None,
+                    steered: false,
                 },
                 Message::Assistant {
                     text: "Done.".into(),
@@ -1940,6 +1946,7 @@ fn expanded_mode_uses_centered_reading_column_and_right_aligned_bubbles(cx: &mut
                         Message::User {
                             text: "Review the introduction please.".into(),
                             attachments: None,
+                            steered: false,
                         },
                         Message::Assistant {
                             text: "The introduction is clear and well scoped.".into(),

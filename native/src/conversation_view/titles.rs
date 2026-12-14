@@ -357,6 +357,7 @@ fn generate(
                         developer_instructions: Some(instructions),
                         tools: None,
                         title_only: true,
+                        steer_rx: None,
                     },
                     cancel,
                     &mut |_| {},
@@ -429,7 +430,9 @@ fn limit_title_message(text: &str, limit: usize) -> String {
 fn title_context(messages: &[Message], automatic: bool) -> String {
     let mut sections = messages.iter().filter_map(|message| {
         let (role, contents) = match message {
-            Message::User { text, attachments } => {
+            Message::User {
+                text, attachments, ..
+            } => {
                 let names = attachments
                     .iter()
                     .flatten()
@@ -565,6 +568,7 @@ mod tests {
         let user = |text: String| super::Message::User {
             text,
             attachments: Default::default(),
+            steered: false,
         };
         let mut messages = vec![user("Original request".into()), user("Old tangent".into())];
         messages.extend((0..8).map(|i| user(format!("Follow-up {i} {}", "??".repeat(2_000)))));

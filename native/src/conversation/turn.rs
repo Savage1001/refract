@@ -82,7 +82,7 @@ pub fn begin_conversation_turn(
     let workspace_text = workspace
         .to_str()
         .ok_or_else(|| invalid("Project path is not valid UTF-8"))?;
-    let (with_files, images) = prepare_attachments(&root, &options)?;
+    let (with_files, images) = prepare_attachments(&root, options.prompt, options.attachments)?;
     let path = conversation_file(&root, id, true)?;
     let last_saved = read_conversation(&root, &path)?;
     let mut record: Map<String, Value> = match &last_saved {
@@ -212,6 +212,96 @@ impl ConversationTurn {
         self.record.insert("sessionId".into(), Value::Null);
     }
 
+    /// Validate and prepare a steer submitted while this turn is still
+    /// running, without recording it yet. A steer only enters the
+    /// conversation record when the provider acknowledges it (live
+    /// `turn/steer`) or when it is chained as a follow-up after the
+    /// intermediate reply — persisting earlier would invert causal
+    /// history for process-per-turn providers and leave phantom
+    /// bubbles for steers that are never delivered. The caller must
+    /// invoke this on the worker thread that owns the turn.
+    pub fn prepare_steer(
+        &self,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> io::Result<(String, Vec<PathBuf>)> {
+        if text.trim().is_empty() {
+            return Err(invalid("Message is empty"));
+        }
+        if attachments.len() > MAX_ATTACHMENTS {
+            return Err(invalid("Too many chat attachments"));
+        }
+        prepare_attachments(&self.root, text, attachments)
+    }
+
+    /// Persist a steered message that is being delivered now (live
+    /// acknowledgement or chaining) and return the prepared provider
+    /// prompt and image paths. Recording happens at delivery time so
+    /// the record stays in causal order.
+    pub fn append_steer(
+        &mut self,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> io::Result<(String, Vec<PathBuf>)> {
+        let (prompt, images) = self.prepare_steer(text, attachments)?;
+        let attachments: Vec<_> = attachments
+            .iter()
+            .map(|item| json!({"token": item.token, "name": truncate_utf16(&item.name, 255)}))
+            .collect();
+        messages(&mut self.record)?.push(json!({
+            "role": "user", "text": text, "attachments": attachments, "steered": true
+        }));
+        let previous_activity = self.record.get("lastActivity").cloned();
+        self.record
+            .insert("lastActivity".into(), json!(std::time::SystemTime::now()));
+        // Roll the record mutation back when the write fails: leaving
+        // the steer in memory would let a later successful save persist
+        // a message the UI already recovered into the draft.
+        match self.persist() {
+            Ok(_) => Ok((prompt, images)),
+            Err(error) => {
+                if let Ok(messages) = messages(&mut self.record) {
+                    messages.pop();
+                }
+                restore_record_value(&mut self.record, "lastActivity", previous_activity);
+                Err(error)
+            }
+        }
+    }
+
+    /// Persist an assistant reply produced before a chained steer
+    /// follow-up runs on the same session, so the history stays ordered
+    /// (steer, reply, follow-up reply) instead of collapsing replies.
+    pub fn append_assistant_reply(&mut self, text: &str, session: Option<&str>) -> io::Result<()> {
+        let previous_session = self.record.get("sessionId").cloned();
+        if let Some(session) = session.filter(|session| !session.is_empty()) {
+            self.record.insert("sessionId".into(), json!(session));
+        }
+        messages(&mut self.record)?.push(json!({"role": "assistant", "text": text}));
+        // As in `append_steer`: a failed write must not leave the reply
+        // (or its session metadata) in memory for `finish()` to save.
+        match self.persist() {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if let Ok(messages) = messages(&mut self.record) {
+                    messages.pop();
+                }
+                restore_record_value(&mut self.record, "sessionId", previous_session);
+                Err(error)
+            }
+        }
+    }
+
+    /// Drop the most recently appended message from the in-memory
+    /// record without writing. Used when a chained follow-up is
+    /// abandoned after its intermediate reply was recorded, so
+    /// `finish()` records that reply exactly once.
+    pub fn pop_last_message(&mut self) {
+        if let Ok(messages) = messages(&mut self.record) {
+            messages.pop();
+        }
+    }
+
     pub fn finish(
         mut self,
         result: Result<&str, &str>,
@@ -246,6 +336,19 @@ impl ConversationTurn {
             &content,
         )?;
         Ok(self.last_saved.insert(content))
+    }
+}
+
+/// Restore a record key mutated for a write that then failed, so a
+/// later successful save cannot persist the failed attempt's metadata.
+fn restore_record_value(record: &mut Map<String, Value>, key: &str, previous: Option<Value>) {
+    match previous {
+        Some(value) => {
+            record.insert(key.into(), value);
+        }
+        None => {
+            record.remove(key);
+        }
     }
 }
 
@@ -309,13 +412,17 @@ fn portable_history(messages: &[Value], excerpt: bool) -> String {
     history
 }
 
-fn prepare_attachments(root: &Path, options: &StartTurn<'_>) -> io::Result<(String, Vec<PathBuf>)> {
-    let mut prompt = options.prompt.to_owned();
+fn prepare_attachments(
+    root: &Path,
+    prompt_text: &str,
+    attachments: &[Attachment],
+) -> io::Result<(String, Vec<PathBuf>)> {
+    let mut prompt = prompt_text.to_owned();
     let mut documents = Vec::new();
     let mut images = Vec::new();
     let mut previews = Vec::new();
     let mut remaining = TEXT_PREVIEW_TOTAL;
-    for item in options.attachments {
+    for item in attachments {
         let extension =
             attachment_extension(&item.token).ok_or_else(|| invalid("Invalid attachment"))?;
         let (path, file) = open_attachment(root, &item.token)?;
@@ -576,6 +683,129 @@ mod tests {
         turn.finish(Ok("Done"), None).unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["sessionId"], "replacement-thread");
+    }
+
+    #[test]
+    fn append_steer_persists_a_steered_message_with_its_attachments() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let (mut turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Check the abstract",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+        let notes = projects.join("steer-notes.txt");
+        fs::write(&notes, "Steer attachment contents.").unwrap();
+        let attachments = attach_conversation_files(projects, &project, &[notes], 1).unwrap();
+        let (prompt, images) = turn
+            .append_steer("Also check the references", &attachments)
+            .unwrap();
+        assert!(prompt.contains("Also check the references"));
+        assert!(prompt.contains("Steer attachment contents."));
+        assert!(images.is_empty());
+        assert!(turn.append_steer("  ", &[]).is_err());
+        turn.append_assistant_reply("Working on both.", Some("thread-1"))
+            .unwrap();
+        let history = turn.finish(Ok("Done"), Some("thread-1")).unwrap();
+        assert!(matches!(
+            &history.messages[1],
+            Message::User { text, steered: true, .. } if text == "Also check the references"
+        ));
+        assert!(matches!(
+            &history.messages[1],
+            Message::User { attachments: Some(files), .. } if files.len() == 1 && files[0].name == "steer-notes.txt"
+        ));
+        // The opening prompt is not a steer, and the intermediate reply
+        // stays ahead of the final one.
+        assert!(matches!(
+            &history.messages[0],
+            Message::User { steered: false, .. }
+        ));
+        assert!(matches!(
+            &history.messages[2],
+            Message::Assistant { text } if text == "Working on both."
+        ));
+        let path = projects.join(&project.id).join(".refract-chat.json");
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["messages"][1]["steered"], true);
+        assert!(saved["messages"][0].get("steered").is_none());
+    }
+
+    #[test]
+    fn a_failed_steer_or_reply_write_rolls_back_the_record() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path();
+        let project = create_project(projects, "Notes").unwrap();
+        let id = ConversationId::default();
+        let path = projects.join(&project.id).join(".refract-chat.json");
+        let (mut turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Check the abstract",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+        let original = fs::read(&path).unwrap();
+        let original_record: Value = serde_json::from_slice(&original).unwrap();
+        // External write makes the next persist fail its CAS check.
+        fs::write(&path, "{}\n").unwrap();
+        assert!(turn.append_steer("Steer once", &[]).is_err());
+        assert!(
+            turn.append_assistant_reply("Reply once", Some("thread-9"))
+                .is_err()
+        );
+        // Restoring the file lets later writes succeed. The failed
+        // attempts must leave nothing behind: no messages, and no
+        // mutated lastActivity/sessionId metadata for the next save.
+        fs::write(&path, &original).unwrap();
+        let history = turn.finish(Ok("Done"), None).unwrap();
+        assert_eq!(history.messages.len(), 2);
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["sessionId"], original_record["sessionId"]);
+        assert_eq!(saved["lastActivity"], original_record["lastActivity"]);
+
+        // A fresh turn on the same record appends the steer for real,
+        // exactly once.
+        let (mut turn, _) = begin_conversation_turn(
+            projects,
+            &project,
+            &id,
+            StartTurn {
+                provider: Provider::Codex,
+                prompt: "Again",
+                attachments: &[],
+                codex_account: None,
+                build_instructions: None,
+            },
+        )
+        .unwrap();
+        turn.append_steer("Steer once", &[]).unwrap();
+        let history = turn.finish(Ok("Reply once"), None).unwrap();
+        assert_eq!(history.messages.len(), 5);
+        assert!(matches!(
+            &history.messages[3],
+            Message::User { text, steered: true, .. } if text == "Steer once"
+        ));
+        assert!(matches!(
+            &history.messages[4],
+            Message::Assistant { text } if text == "Reply once"
+        ));
     }
 
     #[test]

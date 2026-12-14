@@ -178,6 +178,16 @@ impl CodexRequest {
         )
     }
 
+    fn turn_input(prompt: &str, images: &[String]) -> Vec<Value> {
+        let mut input = vec![json!({"type": "text", "text": prompt, "text_elements": []})];
+        input.extend(
+            images
+                .iter()
+                .map(|image| json!({"type": "localImage", "path": image})),
+        );
+        input
+    }
+
     pub fn start_turn(
         id: u64,
         cwd: &str,
@@ -186,17 +196,34 @@ impl CodexRequest {
         images: &[String],
         effort: Option<&str>,
     ) -> Self {
-        let mut input = vec![json!({"type": "text", "text": prompt, "text_elements": []})];
-        input.extend(
-            images
-                .iter()
-                .map(|image| json!({"type": "localImage", "path": image})),
-        );
-        let mut params = json!({"threadId": thread_id, "cwd": cwd, "input": input});
+        let mut params =
+            json!({"threadId": thread_id, "cwd": cwd, "input": Self::turn_input(prompt, images)});
         if let Some(effort) = effort {
             params["effort"] = json!(effort);
         }
         Self::new(id, "turn/start", params)
+    }
+
+    /// Steer the currently running turn with an additional user input. The
+    /// server rejects this when `expected_turn_id` no longer names the
+    /// active turn (or on older CLIs without the method); the caller keeps
+    /// the steer queued as a follow-up instead of dropping it.
+    pub fn steer_turn(
+        id: u64,
+        thread_id: &str,
+        expected_turn_id: &str,
+        prompt: &str,
+        images: &[String],
+    ) -> Self {
+        Self::new(
+            id,
+            "turn/steer",
+            json!({
+                "threadId": thread_id,
+                "expectedTurnId": expected_turn_id,
+                "input": Self::turn_input(prompt, images),
+            }),
+        )
     }
 
     pub fn unsubscribe(id: u64, thread_id: &str) -> Self {
@@ -717,6 +744,31 @@ mod tests {
         assert_eq!(turn["params"]["input"][0]["text"], "Revise the abstract");
         assert_eq!(turn["params"]["input"][1]["type"], "localImage");
         assert_eq!(turn["params"]["effort"], "high");
+    }
+
+    #[test]
+    fn codex_steer_turn_carries_expected_turn_and_same_input_shape() {
+        let steer = CodexRequest::steer_turn(
+            9,
+            "thread-7",
+            "turn-3",
+            "Focus on the abstract",
+            &[r"C:\Project files\figure 1.png".into()],
+        );
+        let steer = serde_json::to_value(steer).unwrap();
+        assert_eq!(steer["id"], 9);
+        assert_eq!(steer["method"], "turn/steer");
+        assert_eq!(steer["params"]["threadId"], "thread-7");
+        assert_eq!(steer["params"]["expectedTurnId"], "turn-3");
+        assert_eq!(steer["params"]["input"][0]["type"], "text");
+        assert_eq!(steer["params"]["input"][0]["text"], "Focus on the abstract");
+        assert_eq!(steer["params"]["input"][0]["text_elements"], json!([]));
+        assert_eq!(steer["params"]["input"][1]["type"], "localImage");
+        assert_eq!(
+            steer["params"]["input"][1]["path"],
+            r"C:\Project files\figure 1.png"
+        );
+        assert!(steer["params"]["input"].as_array().unwrap().len() == 2);
     }
 
     #[test]
