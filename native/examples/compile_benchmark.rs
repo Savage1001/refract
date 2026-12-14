@@ -21,10 +21,24 @@ fn image_extension(path: &Path) -> Option<&str> {
     })
 }
 
-fn paper(dir: &Path, case: &str, parts: usize, figures: &[PathBuf]) -> io::Result<()> {
+struct Workload {
+    book: bool,
+    prose: bool,
+    edit: &'static str,
+}
+
+fn paper(
+    dir: &Path,
+    case: &str,
+    parts: usize,
+    figures: &[PathBuf],
+    workload: &Workload,
+) -> io::Result<()> {
     fs::create_dir(dir.join("sections"))?;
+    let class = if workload.book { "book" } else { "article" };
+    let bibliography = matches!(case, "bibtex" | "biber");
     let mut source =
-        String::from("\\documentclass{article}\n\\usepackage{amsmath,amssymb,graphicx}\n");
+        format!("\\documentclass{{{class}}}\n\\usepackage{{amsmath,amssymb,graphicx}}\n");
     if case == "biber" {
         source.push_str("\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n");
     }
@@ -37,8 +51,13 @@ fn paper(dir: &Path, case: &str, parts: usize, figures: &[PathBuf]) -> io::Resul
             "See Section~\\ref{{part:{parts}}}.\n\\tableofcontents\n"
         ));
         for part in 1..=parts {
+            let heading = if workload.book {
+                r"\chapter"
+            } else {
+                r"\clearpage\section"
+            };
             let mut text = format!(
-                "\\clearpage\\section{{Results {part}}}\\label{{part:{part}}}\n\
+                "{heading}{{Results {part}}}\\label{{part:{part}}}\n\
                  \\[ S_{{{part}}} = \\sum_{{i=1}}^{{{part}}} i^2 \\]\n"
             );
             if let Some(image) = figures.get(part - 1) {
@@ -48,16 +67,37 @@ fn paper(dir: &Path, case: &str, parts: usize, figures: &[PathBuf]) -> io::Resul
                     "\\includegraphics[width=\\linewidth,height=0.5\\textheight,keepaspectratio]{{{name}}}\n"
                 ));
             }
-            fs::write(dir.join(format!("sections/part{part}.tex")), text)?;
-            source.push_str(&format!("\\input{{sections/part{part}}}\n"));
+            if workload.prose {
+                let paragraph = "The measurements for a single observation were recorded on paper. \
+                    Measurements and standard errors were computed after completing all observations \
+                    at this site. The report below includes the range and average over all observations. ";
+                text.push_str(&paragraph.repeat(if part <= figures.len() { 2 } else { 8 }));
+                text.push('\n');
+            }
+            if workload.book {
+                if part == 1 && bibliography {
+                    text.push_str("See~\\cite{sample}.\n");
+                }
+                fs::write(dir.join(format!("part{part}.tex")), text)?;
+                source.push_str(&format!("\\include{{part{part}}}\n"));
+            } else {
+                fs::write(dir.join(format!("sections/part{part}.tex")), text)?;
+                source.push_str(&format!("\\input{{sections/part{part}}}\n"));
+            }
         }
     }
-    if matches!(case, "bibtex" | "biber") {
-        fs::write(
-            dir.join("refs.bib"),
+    if bibliography {
+        let mut database = String::from(
             "@book{sample,author={A. Writer},title={Sample},year={2025},publisher={Press}}\n",
-        )?;
-        source.push_str("See~\\cite{sample}.\n");
+        );
+        if workload.edit == "citation" {
+            database.push_str("@book{second,author={B. Writer},title={Second},year={2026},publisher={Press}}\n\
+                               @book{third,author={C. Writer},title={Three},year={2024},publisher={Press}}\n");
+        }
+        fs::write(dir.join("refs.bib"), database)?;
+        if !workload.book {
+            source.push_str("See~\\cite{sample}.\n");
+        }
         source.push_str(if case == "bibtex" {
             "\\bibliographystyle{plain}\\bibliography{refs}\n"
         } else {
@@ -70,7 +110,21 @@ fn paper(dir: &Path, case: &str, parts: usize, figures: &[PathBuf]) -> io::Resul
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    let mut workload = Workload {
+        book: false,
+        prose: false,
+        edit: "text",
+    };
+    while let Some(flag) = args.next_if(|arg| arg.starts_with("--")) {
+        match flag.as_str() {
+            "--book" => workload.book = true,
+            "--prose" => workload.prose = true,
+            "--edit=heading" => workload.edit = "heading",
+            "--edit=citation" => workload.edit = "citation",
+            _ => return Err(format!("unknown benchmark option {flag}").into()),
+        }
+    }
     let samples = args.next().unwrap_or_else(|| "3".into()).parse::<usize>()?;
     let engine = match args.next().as_deref().unwrap_or("pdflatex") {
         "pdflatex" => LatexEngine::PdfLatex,
@@ -80,6 +134,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cases = ["article", "references", "bibtex", "biber"];
     let case_filter = args.next();
+    let multi_section = workload.book || workload.prose || workload.edit != "text";
+    if multi_section && case_filter.as_deref() == Some("article") {
+        return Err("use a multi-section case for this workload".into());
+    }
+    if workload.edit == "citation" && !matches!(case_filter.as_deref(), Some("bibtex" | "biber")) {
+        return Err("citation edits require the bibtex or biber case".into());
+    }
     let parts = args
         .next()
         .unwrap_or_else(|| "12".into())
@@ -111,10 +172,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let toolchain = TexToolchain::discover()?;
     let cancel = AtomicBool::new(false);
-    println!("engine,case,sections,figures,sample,request,ms,cached,passes,pdf_bytes");
+    println!(
+        "engine,case,book,prose,edit,sections,figures,sample,request,ms,cached,passes,pdf_bytes"
+    );
     for sample in 1..=samples {
         for case in cases {
-            if case_filter.as_ref().is_some_and(|filter| filter != case) {
+            if case_filter.as_ref().is_some_and(|filter| filter != case)
+                || (case == "article" && multi_section)
+            {
                 continue;
             }
             let temp = tempfile::tempdir()?;
@@ -123,7 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let project =
                 update_project_setting(projects, &project, ProjectSetting::Engine(engine))?;
             let dir = projects.join(&project.id);
-            paper(&dir, case, parts, &figures)?;
+            paper(&dir, case, parts, &figures, &workload)?;
             let mut previous = None;
             for (request, revision, force) in [
                 ("first", "One", false),
@@ -133,9 +198,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ] {
                 let marker = format!("Revision {revision}");
                 if request != "unchanged" {
+                    let addition = match (workload.edit, revision) {
+                        ("heading", _) => format!("\\section{{{marker}}}\\label{{updated}}"),
+                        ("citation", "Two") => r"\cite{second}".into(),
+                        ("citation", "Three") => r"\cite{second,third}".into(),
+                        _ => String::new(),
+                    };
                     fs::write(
                         dir.join("sections/intro.tex"),
-                        format!("\\def\\revision{{{marker}}}\n\\revision.\n"),
+                        format!("\\def\\revision{{{marker}}}\n\\revision.\n{addition}"),
                     )?;
                 }
                 let start = Instant::now();
@@ -160,8 +231,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let bytes = fs::metadata(result.pdf.ok_or("missing PDF")?)?.len();
                 let sections = if case == "article" { 0 } else { parts };
                 println!(
-                    "{},{case},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes}",
+                    "{},{case},{},{},{},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes}",
                     engine.name(),
+                    workload.book,
+                    workload.prose,
+                    workload.edit,
                     figures.len(),
                     result.cached
                 );

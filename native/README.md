@@ -112,7 +112,9 @@ With a local TeX toolchain installed, run the windowless benchmark from the repo
 cargo run --release --locked --manifest-path native/Cargo.toml --no-default-features --example compile_benchmark -- 3 pdflatex
 ```
 
-The first two arguments select the sample count and engine (`pdflatex`, `xelatex` or `lualatex`). To limit the run to one case, append `article`, `references`, `bibtex` or `biber`. For multi-section cases you can then specify a section count and a directory of test images. For example, `3 pdflatex bibtex 512 figures` uses 512 section files and copies the directory's `.jpg`, `.jpeg` and `.png` files in filename order, one per section. Keep the images within the project and preview size limits.
+The first two positional arguments select the sample count and engine (`pdflatex`, `xelatex` or `lualatex`). To limit the run to one case, append `article`, `references`, `bibtex` or `biber`. For multi-section cases you can then specify a section count and a directory of test images. For example, `3 pdflatex bibtex 512 figures` uses 512 section files and copies the directory's `.jpg`, `.jpeg` and `.png` files in filename order, one per section. Keep the images within the project and preview size limits.
+
+Put optional flags before the sample count. `--book` uses separate `\include` chapters, and `--prose` fills each section with text. `--edit=heading` changes the outline. `--edit=citation` adds citations to the `bibtex` or `biber` case. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
 
 Compare the same request and image set across revisions. A first build starts with an empty project build directory, though TeX's system caches can already be warm. Report unchanged cache hits separately from edits. The pass count comes from a marker emitted near the end of the document in each retained LaTeX pass. It includes reference-only passes. A forced compile always runs the engine.
 
