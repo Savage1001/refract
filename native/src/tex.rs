@@ -588,16 +588,16 @@ fn build(
             );
         })
     };
-    let (mut result, mut bibliography) = run(start)?;
+    let (mut result, mut references) = run(start)?;
     if !matches!(start, Start::Clean) && result.pdf.is_none() && !cancel.load(Ordering::Relaxed) {
         // A speculative pass may fail on old aux commands, an unsupported
         // engine flag or a document that branches on the output mode.
-        (result, bibliography) = run(Start::Clean)?;
+        (result, references) = run(Start::Clean)?;
     }
     if let Some(path) = result.pdf.as_deref() {
         let digest = capture(path);
         if let Some(key) = key {
-            build_cache::record(dir, &output, key, &result, cancel, digest, bibliography);
+            build_cache::record(dir, &output, key, &result, cancel, digest, references);
         }
     } else {
         remove_outputs(
@@ -612,6 +612,13 @@ fn build(
 struct WarmStart {
     references: ReferenceFiles,
     bibliography: Option<Bibliography>,
+}
+
+// A successful one-pass edit already verified the recorder, the sources
+// and every reference file. Only a further pass can change that evidence.
+enum ReferenceState {
+    Verified(WarmStart),
+    Inspect(Option<Bibliography>),
 }
 
 #[derive(Clone, Copy)]
@@ -654,7 +661,7 @@ fn execute_build(
     cancel: &AtomicBool,
     start: Start,
     runner: impl FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
-) -> io::Result<(BuildResult, Option<Bibliography>)> {
+) -> io::Result<(BuildResult, Option<ReferenceState>)> {
     // The draft wrapper reads the root path back through \input, where
     // TeX-special characters in a file name (%{}#) would be tokenized
     // instead of naming the file. Fall back to a plain build for such
@@ -859,7 +866,12 @@ fn execute_build(
             .log
             .insert_str(0, "Compilation finished without producing a PDF.\n");
     }
-    Ok((build.result, bibliography))
+    let references = if second_pass {
+        Some(ReferenceState::Inspect(bibliography))
+    } else {
+        previous.map(ReferenceState::Verified)
+    };
+    Ok((build.result, references))
 }
 
 struct BuildExecution<'a, R> {
@@ -1370,8 +1382,8 @@ impl ReferenceFiles {
             hasher.update(name.as_bytes());
             hasher.update(blake3::hash(&bytes).as_bytes());
             if name == "main.aux" {
-                let main = std::str::from_utf8(&bytes).ok()?;
-                for (chapter, contents) in chapters::read(output, main, &mut remaining).ok()? {
+                let main = String::from_utf8_lossy(&bytes);
+                for (chapter, contents) in chapters::read(output, &main, &mut remaining).ok()? {
                     hasher.update(chapter.as_bytes());
                     hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
                 }
@@ -1460,8 +1472,14 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
     let mut chapter_outputs = BTreeSet::new();
     let mut lists = [false; CONTENT_LISTS.len()];
     let mut sources = BTreeSet::new();
+    let mut last_input = None;
     for line in text.lines() {
         if let Some(input) = line.strip_prefix("INPUT ") {
+            // TeX records repeated probes of a single input. Keep reads
+            // separated by writes distinct for the ordering checks below.
+            if last_input.replace(input) == Some(input) {
+                continue;
+            }
             let path = recorder_path(dir, input);
             if path == outline {
                 read_outline = true;
@@ -1498,7 +1516,9 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
             {
                 sources.insert(path);
             }
+            continue;
         }
+        last_input = None;
         if let Some(file) = line.strip_prefix("OUTPUT ") {
             let path = recorder_path(dir, file);
             if path == aux {

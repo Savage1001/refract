@@ -225,6 +225,36 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
 }
 
 #[test]
+fn source_changes_during_compilation_prevent_recording_even_for_unread_files() {
+    for changed in ["main.tex", "unused.tex"] {
+        let f = Fixture::new();
+        fs::create_dir_all(f.toolchain.bin()).unwrap();
+        fs::write(f.toolchain.executable("pdflatex"), "engine").unwrap();
+        fs::write(f.dir.join("unused.tex"), "unused").unwrap();
+        let result = f
+            .build(&AtomicBool::new(false), |_, _| {
+                fs::write(f.dir.join(changed), "Changed after the initial scan")?;
+                for (name, contents) in [
+                    ("main.pdf", "%PDF-content"),
+                    ("main.log", "Build log"),
+                    ("main.synctex.gz", "Sync data"),
+                    ("main.aux", "\\relax\n\\gdef \\@abspage@last{1}\n"),
+                    (
+                        "main.fls",
+                        "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+                    ),
+                ] {
+                    fs::write(f.output.join(name), contents)?;
+                }
+                Ok(success("rendered"))
+            })
+            .unwrap();
+        assert!(result.pdf.is_some());
+        assert!(!f.output.join("preview-v1.json").exists(), "{changed}");
+    }
+}
+
+#[test]
 fn candidate_digest_mismatch_never_publishes_stale_preview_on_failed_rebuild() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.toolchain.bin()).unwrap();
@@ -320,6 +350,20 @@ fn chapter_references_require_a_complete_recorder_and_matching_bytes() {
     assert!(references().is_none());
     fs::write(&aux, "\\@input{chapter.aux}\n\\@input{other.aux}\n").unwrap();
     assert!(pass(&both).is_none());
+}
+
+#[test]
+fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.output).unwrap();
+    let aux = fixture.output.join("main.aux");
+    let read = || ReferenceFiles::read(&fixture.output, [false; CONTENT_LISTS.len()]);
+    fs::write(&aux, b"\\relax\n\\newlabel{x}{{\xe9}{1}}\n").unwrap();
+    let saved = read().unwrap();
+    fs::write(&aux, b"\\relax\n\\newlabel{x}{{\xe8}{1}}\n").unwrap();
+    assert!(read().is_some_and(|changed| changed != saved));
+    fs::write(&aux, b"\\relax\n\\@input{ch\xe9.aux}\n").unwrap();
+    assert!(read().is_none());
 }
 
 #[test]

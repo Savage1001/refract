@@ -1,6 +1,6 @@
 use super::{
-    AUX_SCAN_LIMIT, Bibliography, BuildResult, BuildSettings, CONTENT_LISTS,
-    MAX_SNAPSHOT_PDF_BYTES, ReferenceFiles, TexToolchain, WarmStart, build_file, chapters,
+    AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, MAX_SNAPSHOT_PDF_BYTES,
+    ReferenceFiles, ReferenceState, TexToolchain, WarmStart, build_file, chapters,
     check_preview_cancel, invalid, recorded_pass, recorder_path, uses_previous_page_count,
     write_transfer,
 };
@@ -33,9 +33,10 @@ const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
 static CACHE: Mutex<VecDeque<(PathBuf, CachedBuild)>> = Mutex::new(VecDeque::new());
 
-// A cyclic scan larger than the memo would evict every hit before use.
+// Leave room for the compiler and bibliography tool for each build. A
+// cyclic scan larger than the memo would evict every hit before use.
 static HASH_MEMO: LazyLock<Mutex<HashMemo>> =
-    LazyLock::new(|| Mutex::new(HashMemo::with_capacity(MAX_FILES)));
+    LazyLock::new(|| Mutex::new(HashMemo::with_capacity(MAX_FILES + 2 * MAX_ENTRIES)));
 
 fn memoized_hash(path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
     HASH_MEMO.lock().ok()?.get(path, stamp)
@@ -243,7 +244,7 @@ pub(super) fn record(
     build: &BuildResult,
     cancel: &AtomicBool,
     captured_hash: Option<[u8; 32]>,
-    bibliography: Option<Bibliography>,
+    references: Option<ReferenceState>,
 ) {
     // The cache stores a path and stamps. The PDF itself stays on disk.
     if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
@@ -255,7 +256,7 @@ pub(super) fn record(
     // Verify inputs by stamp instead of rehashing the whole project: the
     // reuse check recomputes content hashes before trusting this record,
     // so a stamp-preserving edit during the build still misses there.
-    if !sources_unchanged(dir, &key, cancel) {
+    if !sources_unchanged(dir, &key, &dependencies, cancel) {
         return;
     }
     if let Some(project) = project_fingerprint(&key)
@@ -275,14 +276,24 @@ pub(super) fn record(
             writer.flush()
         });
     }
-    let aux = recorded_pass(dir, output, key.settings.engine)
-        .filter(|pass| {
-            pass.read_aux
-                && pass.backend == bibliography.map(|bib| bib.backend)
-                && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
-        })
-        .and_then(|pass| ReferenceFiles::read(output, pass.lists));
-    if let Some(aux) = aux
+    let start = match references {
+        Some(ReferenceState::Verified(start)) => Some(start),
+        Some(ReferenceState::Inspect(bibliography)) => {
+            recorded_pass(dir, output, key.settings.engine)
+                .filter(|pass| {
+                    pass.read_aux
+                        && pass.backend == bibliography.map(|bib| bib.backend)
+                        && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
+                })
+                .and_then(|pass| ReferenceFiles::read(output, pass.lists))
+                .map(|references| WarmStart {
+                    references,
+                    bibliography,
+                })
+        }
+        None => None,
+    };
+    if let Some(start) = start
         && let Some(compiler) = dependencies.remove(&key.executable)
     {
         remember(
@@ -292,10 +303,7 @@ pub(super) fn record(
                 compiler,
                 settings: key.settings,
                 environment: key.environment,
-                start: WarmStart {
-                    references: aux,
-                    bibliography,
-                },
+                start,
             },
         );
     }
@@ -356,15 +364,30 @@ fn tracked_environment(
     environment
 }
 
-fn sources_unchanged(dir: &Path, key: &BuildKey, cancel: &AtomicBool) -> bool {
+fn sources_unchanged(
+    dir: &Path,
+    key: &BuildKey,
+    dependencies: &Dependencies,
+    cancel: &AtomicBool,
+) -> bool {
     if check_preview_cancel(cancel).is_err() {
         return false;
     }
     let files: Vec<_> = key.files.iter().collect();
     verify_files(&files, |&(path, (stamp, _))| {
         check_preview_cancel(cancel)?;
-        let source = source_path(dir, path)?;
-        if &file_stamp(&build_file(&source)?)? != stamp {
+        // The recorder scan just opened and stamped the sources used by
+        // TeX. Reuse that check only for the exact canonical project path.
+        // Probe unrecorded files (including newly unused inputs) normally.
+        let source = dir.join(path);
+        let unchanged = match dependencies.get(super::tool_path(&source)) {
+            Some(Dependency::File {
+                resolved,
+                stamp: current,
+            }) if resolved == &source => current == stamp,
+            _ => &file_stamp(&build_file(&source_path(dir, path)?)?)? == stamp,
+        };
+        if !unchanged {
             return Err(invalid("A project input changed during compilation"));
         }
         Ok(())
@@ -602,6 +625,9 @@ fn pdf_hash(path: &Path, captured: Option<[u8; 32]>, cancel: &AtomicBool) -> Opt
 }
 
 fn content_hash(file: &mut File, mut remaining: u64, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
+    if file.metadata()?.len() > remaining {
+        return Err(invalid("The build output is too large to cache"));
+    }
     let mut hash = blake3::Hasher::new();
     let mut chunk = [0; 64 * 1024];
     loop {
