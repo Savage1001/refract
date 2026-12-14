@@ -38,8 +38,7 @@ fn clear_readonly(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let mut permissions = info.permissions();
-    if permissions.readonly() {
-        make_writable(&mut permissions, info.is_dir());
+    if make_writable(&mut permissions, info.is_dir()) {
         fs::set_permissions(path, permissions)?;
     }
     if info.is_dir() {
@@ -50,23 +49,34 @@ fn clear_readonly(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Make a permissions value writable by its owner. On Windows this
-/// clears the read-only attribute; on Unix it adds owner-write (and
-/// owner-search for directories) without widening access for anyone else.
-fn make_writable(permissions: &mut fs::Permissions, directory: bool) {
+/// Give the owner the access needed to delete an entry, returning
+/// whether anything changed. On Windows this clears the read-only
+/// attribute. On Unix it requires owner-write for files and owner rwx for
+/// directories, preserving every other bit: `readonly()` alone misses
+/// modes like `0o570` or `0o600` where some write bit is set but the owner
+/// still cannot remove the contents.
+fn make_writable(permissions: &mut fs::Permissions, directory: bool) -> bool {
     #[cfg(windows)]
     {
         let _ = directory;
-        permissions.set_readonly(false);
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            return true;
+        }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let added = if directory { 0o300 } else { 0o200 };
-        permissions.set_mode(permissions.mode() | added);
+        let required = if directory { 0o700 } else { 0o200 };
+        let mode = permissions.mode();
+        if mode & required != required {
+            permissions.set_mode(mode | required);
+            return true;
+        }
     }
     #[cfg(not(any(windows, unix)))]
     let _ = (permissions, directory);
+    false
 }
 
 /// Test-only guard that keeps `target` undeletable until it drops, so
@@ -129,5 +139,34 @@ pub(crate) struct RemovalBlock {
 impl Drop for RemovalBlock {
     fn drop(&mut self) {
         fs::set_permissions(&self.directory, self.permissions.clone()).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn removes_trees_with_owner_locked_directories() {
+        // `readonly()` is false for 0o600 and 0o570, and 0o000 lacks the
+        // search bit needed to empty the directory.
+        for mode in [0o600, 0o000, 0o570] {
+            let root = tempfile::tempdir().unwrap();
+            let tree = root.path().join("tree");
+            let nested = tree.join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("notes.tex"), "notes").unwrap();
+            // Deepest first: the outer mode can make paths unreachable.
+            set_mode(&nested.join("notes.tex"), 0o400);
+            set_mode(&nested, mode);
+            set_mode(&tree, mode);
+            remove_file_or_tree(&tree).unwrap();
+            assert!(!tree.exists(), "tree with mode {mode:o} survived");
+        }
     }
 }
