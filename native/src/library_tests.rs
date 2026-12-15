@@ -860,6 +860,47 @@ fn closing_waits_for_project_writes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn close_clean_tab_during_assistant_turn(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let projects = profile.path().join("projects");
+    let project = refract_native::create_project(&projects, "Paper").unwrap();
+    let file = projects.join(&project.id).join("main.tex");
+    let original = fs::read(&file).unwrap();
+    cx.update(initialize_app);
+    let (library, cx) = crate::test_support::mount_library(cx, projects);
+    cx.update(|window, app| library.update(app, |view, cx| view.open_project(project, window, cx)));
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        library.update(app, |view, cx| {
+            view.entry_write_task = Some(Task::ready(()));
+            let selection = view.selection.as_ref().unwrap();
+            selection
+                .conversation
+                .update(cx, |pane, cx| pane.set_running_turn_for_test(true, cx));
+            cx.notify();
+        });
+    });
+    cx.refresh().unwrap();
+    let tab = cx.debug_bounds("tab/main.tex").unwrap();
+    cx.simulate_click(
+        point(tab.right() - px(16.), tab.center().y),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let view = library.read(app);
+        let selection = view.selection.as_ref().unwrap();
+        assert!(selection.tabs.is_empty());
+        assert!(selection.conversation.read(app).has_active_turn());
+        assert!(view.entry_write_task.is_some());
+        assert!(!view.has_pending_navigation());
+    });
+    assert_eq!(fs::read(file).unwrap(), original);
+}
+
+#[gpui::test]
 fn source_can_be_selected_and_copied_during_a_project_write(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
