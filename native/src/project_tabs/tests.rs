@@ -617,6 +617,44 @@ fn home_cannot_open_another_project_until_a_background_tab_finishes_closing(
 }
 
 #[gpui::test]
+fn auto_hide_top_bar_follows_the_pointer(cx: &mut TestAppContext) {
+    let (_profile, projects_dir) = projects_fixture();
+    let (_tabs, cx) = mount(cx, projects_dir.clone());
+    assert!(cx.debug_bounds("project-tab-strip").is_some());
+    click(cx, "settings");
+    click(cx, "settings-auto-hide-top-bar");
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-strip").is_none());
+    for (y, visible) in [(4., true), (25., true), (80., false), (25., false)] {
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: point(px(300.), px(y)),
+            ..Default::default()
+        });
+        cx.refresh().unwrap();
+        assert_eq!(cx.debug_bounds("project-tab-strip").is_some(), visible);
+    }
+    cx.simulate_event(gpui::MouseMoveEvent {
+        position: point(px(300.), px(4.)),
+        ..Default::default()
+    });
+    cx.refresh().unwrap();
+    let below = point(px(300.), px(95.));
+    cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-strip").is_some());
+    cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::none());
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-strip").is_none());
+    assert!(read_startup_tabs(&projects_dir).auto_hide_top_bar);
+    click(cx, "settings");
+    click(cx, "settings-auto-hide-top-bar");
+    cx.simulate_keystrokes("escape");
+    cx.refresh().unwrap();
+    assert!(cx.debug_bounds("project-tab-strip").is_some());
+}
+
+#[gpui::test]
 fn settings_dims_the_tab_strip_and_window_close_preserves_project_dialogs(cx: &mut TestAppContext) {
     #[cfg(windows)]
     let _guard = crate::pdf_view::pdf_worker_test_lock();
@@ -1903,6 +1941,7 @@ fn startup_reopens_remembered_tabs_in_order_with_the_saved_selection(cx: &mut Te
     write_startup_tabs(
         &projects_dir,
         StartupTabs {
+            auto_hide_top_bar: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![SECOND.to_owned(), FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -1938,6 +1977,7 @@ fn startup_restore_skips_missing_projects_and_falls_back_to_home(cx: &mut TestAp
     write_startup_tabs(
         &projects_dir,
         StartupTabs {
+            auto_hide_top_bar: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![FIRST.to_owned(), MISSING.to_owned(), SECOND.to_owned()],
             active_tab_id: Some(MISSING.to_owned()),

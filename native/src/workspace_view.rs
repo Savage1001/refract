@@ -1,8 +1,8 @@
 use super::*;
 
 impl Library {
-    pub(super) fn workspace_viewport_height(&self, window: &Window) -> Pixels {
-        let tab_strip_height = if self.tab.is_some() {
+    pub(super) fn workspace_viewport_height(&self, window: &Window, cx: &App) -> Pixels {
+        let tab_strip_height = if self.tab.is_some() && !self.auto_hide_top_bar(cx) {
             px(crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT)
         } else {
             px(0.)
@@ -65,7 +65,7 @@ impl Library {
         let left = visible.editor || visible.agent;
         let split = left && (visible.preview || selection.tool.is_some());
         let content_width = (width - sidebar_edge).max(0.);
-        let content_height = f32::from(self.workspace_viewport_height(window)).max(0.);
+        let content_height = f32::from(self.workspace_viewport_height(window, cx)).max(0.);
         // Standalone test windows host the actions bar inside the workspace.
         #[cfg(test)]
         let content_height = if self.tab.is_none() {

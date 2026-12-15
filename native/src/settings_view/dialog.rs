@@ -273,6 +273,10 @@ impl SettingsDialog {
                         palette,
                         app,
                         reveal_scroll(reveal, ScrollEdge::Appearance, scroll),
+                    ))
+                    .child(reveal_control(
+                        self.top_bar_row(library.clone(), palette),
+                        reveal_scroll(reveal, ScrollEdge::TopBar, scroll),
                     )),
                 palette,
             ))
@@ -292,6 +296,7 @@ impl SettingsDialog {
                         palette,
                         app,
                         reveal_scroll(reveal, ScrollEdge::Storage, scroll),
+                        reveal_scroll(reveal, ScrollEdge::StorageConfirmation, scroll),
                     )),
                 palette,
             ))
@@ -655,6 +660,7 @@ impl SettingsDialog {
         palette: Palette,
         app: &gpui::App,
         scroll: Option<ScrollHandle>,
+        confirmation_scroll: Option<ScrollHandle>,
     ) -> impl IntoElement {
         let busy =
             self.storage_move_active || self.storage_pick_active || self.storage_validate_active;
@@ -864,11 +870,14 @@ impl SettingsDialog {
                     ),
                 )
                 .when_some(self.storage_confirmation.clone(), |body, confirmation| {
-                    body.child(self.storage_confirmation_panel(
-                        library.clone(),
-                        palette,
-                        app,
-                        confirmation,
+                    body.child(reveal_control(
+                        self.storage_confirmation_panel(
+                            library.clone(),
+                            palette,
+                            app,
+                            confirmation,
+                        ),
+                        confirmation_scroll,
                     ))
                 })
                 .when_some(self.storage_progress.clone(), |body, progress| {
@@ -1392,6 +1401,38 @@ impl SettingsDialog {
                         scroll,
                     )
                     .ml_auto(),
+                ),
+        )
+    }
+
+    fn top_bar_row(&self, library: WeakEntity<Library>, palette: Palette) -> impl IntoElement {
+        let enabled = self.auto_hide_top_bar;
+        settings_row().child(
+            settings_line()
+                .child(settings_details(
+                    "Auto-hide top bar",
+                    "Move the pointer to the top of the window to show tabs and window controls.",
+                    None,
+                    None,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .ml_auto()
+                        .track_focus(&self.top_bar_focus)
+                        .debug_selector(|| "settings-auto-hide-top-bar".into())
+                        .child(
+                            gpui_component::switch::Switch::new("auto-hide-top-bar")
+                                .checked(enabled)
+                                .accessibility_label("Auto-hide top bar")
+                                .on_change(move |&checked, window, app| {
+                                    let _ = library.update(app, |library, cx| {
+                                        library.settings.auto_hide_top_bar = checked;
+                                        library.set_auto_hide_top_bar(checked, window, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 ),
         )
     }
