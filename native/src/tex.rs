@@ -1177,7 +1177,18 @@ fn validate_build_directory(dir: &Path) -> io::Result<()> {
     verify(&files)
 }
 
-fn lock_build_directory(dir: &Path) -> io::Result<File> {
+#[derive(Debug)]
+struct BuildLock(File);
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the file description until exec.
+        // Release the lock when this build ends, even if another handle survives.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_build_directory(dir: &Path) -> io::Result<BuildLock> {
     let directory = dir.symlink_metadata()?;
     if !directory.is_dir() || is_link(&directory) {
         return Err(invalid("Invalid compilation directory"));
@@ -1207,7 +1218,7 @@ fn lock_build_directory(dir: &Path) -> io::Result<File> {
             error
         }
     })?;
-    Ok(file)
+    Ok(BuildLock(file))
 }
 
 fn build_file(path: &Path) -> io::Result<File> {

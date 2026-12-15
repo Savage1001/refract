@@ -1159,6 +1159,17 @@ fn retained_snapshots_compare_by_content_across_variants() {
     assert!(!memory.same_content(&other));
 }
 
+#[cfg(unix)]
+#[test]
+fn finished_build_unlocks_even_when_a_duplicate_handle_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = lock_build_directory(dir.path()).unwrap();
+    let _inherited = lock.0.try_clone().unwrap();
+    assert!(lock_build_directory(dir.path()).is_err());
+    drop(lock);
+    let _next = lock_build_directory(dir.path()).unwrap();
+}
+
 #[test]
 fn live_pdf_readers_take_the_build_lock() {
     let fixture = Fixture::new();
