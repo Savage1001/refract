@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
@@ -139,8 +139,98 @@ fn run(
 type StandaloneCacheKey = (OsString, SystemTime, u64);
 
 fn standalone_cache_key(program: OsString) -> Option<StandaloneCacheKey> {
+    let program = resolve_program(program)?;
     let metadata = std::fs::metadata(&program).ok()?;
-    Some((program, metadata.modified().ok()?, metadata.len()))
+    Some((
+        program.into_os_string(),
+        metadata.modified().ok()?,
+        metadata.len(),
+    ))
+}
+
+/// Resolve a bare command name the way `Command` does: search `PATH`, and on
+/// Windows try each `PATHEXT` extension. A program that already has a parent
+/// directory is returned unchanged.
+fn resolve_program(program: OsString) -> Option<PathBuf> {
+    resolve_program_in(
+        program,
+        env::var_os("PATH").as_deref(),
+        env::var_os("PATHEXT").as_deref(),
+    )
+}
+
+fn resolve_program_in(
+    program: OsString,
+    path: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let program = PathBuf::from(program);
+    if program
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        return Some(program);
+    }
+    #[cfg(windows)]
+    let names = program_names(&program, pathext);
+    #[cfg(not(windows))]
+    let names = {
+        let _ = pathext;
+        vec![program.as_os_str().to_os_string()]
+    };
+    for directory in env::split_paths(path?) {
+        for name in &names {
+            let candidate = directory.join(name);
+            if is_program(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+#[cfg(windows)]
+fn program_names(program: &Path, pathext: Option<&OsStr>) -> Vec<OsString> {
+    let bare = program.as_os_str().to_os_string();
+    if program.extension().is_some() {
+        return vec![bare];
+    }
+    let extensions: Vec<_> = pathext
+        .into_iter()
+        .flat_map(|pathext| env::split_paths(pathext))
+        .filter(|extension| !extension.as_os_str().is_empty())
+        .map(|extension| extension.into_os_string())
+        .collect();
+    let extensions = if extensions.is_empty() {
+        vec![OsString::from(".exe")]
+    } else {
+        extensions
+    };
+    let mut names: Vec<OsString> = extensions
+        .into_iter()
+        .map(|extension| {
+            let mut name = bare.clone();
+            name.push(extension);
+            name
+        })
+        .collect();
+    // The bare name is a last resort: npm installs an extensionless POSIX shim
+    // next to the real .cmd/.exe launcher, and the shim cannot run on Windows.
+    names.push(bare);
+    names
 }
 
 fn supports_standalone(cli: &OpenCodeCli, cancel: &AtomicBool) -> Result<bool, ProviderError> {
@@ -574,6 +664,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn standalone_cache_key_resolves_a_command_from_path() {
+        #[cfg(windows)]
+        let program = OsString::from("cmd");
+        #[cfg(unix)]
+        let program = OsString::from("sh");
+        let (resolved, modified, length) =
+            standalone_cache_key(program).expect("a command on PATH has a cache key");
+        assert!(Path::new(&resolved).is_absolute(), "{resolved:?}");
+        assert!(modified != SystemTime::UNIX_EPOCH);
+        assert!(length > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_program_skips_a_non_executable_file() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let shim_dir = tempfile::tempdir().unwrap();
+        let install_dir = tempfile::tempdir().unwrap();
+        let shim = shim_dir.path().join("opencode");
+        fs::write(&shim, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o644)).unwrap();
+        let binary = install_dir.path().join("opencode");
+        fs::write(&binary, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = env::join_paths([shim_dir.path(), install_dir.path()]).unwrap();
+
+        let resolved = resolve_program_in(OsString::from("opencode"), Some(path.as_os_str()), None);
+        assert_eq!(resolved.as_deref(), Some(binary.as_path()));
+
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved = resolve_program_in(OsString::from("opencode"), Some(path.as_os_str()), None);
+        assert_eq!(resolved.as_deref(), Some(shim.as_path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_program_prefers_pathext_launchers_over_a_bare_shim() {
+        use std::fs;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = env::join_paths([directory.path()]).unwrap();
+        let pathext = OsStr::new(".COM;.EXE;.BAT;.CMD");
+        let shim = directory.path().join("opencode");
+        fs::write(&shim, "shim").unwrap();
+        let launcher = directory.path().join("opencode.cmd");
+        fs::write(&launcher, "@echo off").unwrap();
+
+        let resolve = || {
+            resolve_program_in(
+                OsString::from("opencode"),
+                Some(path.as_os_str()),
+                Some(pathext),
+            )
+        };
+        assert_eq!(
+            fs::canonicalize(resolve().unwrap()).unwrap(),
+            fs::canonicalize(&launcher).unwrap()
+        );
+
+        fs::remove_file(&launcher).unwrap();
+        assert_eq!(resolve().as_deref(), Some(shim.as_path()));
+    }
+
+    #[test]
     fn rejects_partial_text_after_an_oversized_event() {
         #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
@@ -638,6 +793,9 @@ mod tests {
                 updates.push(match update {
                     OpenCodeUpdate::Session(id) => id.to_owned(),
                     OpenCodeUpdate::Progress(progress) => progress.to_owned(),
+                    OpenCodeUpdate::SteerAcknowledged(_) | OpenCodeUpdate::SteerDrain => {
+                        unreachable!("OpenCode is process-per-turn and never steers live")
+                    }
                     #[cfg(feature = "desktop")]
                     OpenCodeUpdate::Permission(_) => {
                         unreachable!("OpenCode does not request ACP permissions")

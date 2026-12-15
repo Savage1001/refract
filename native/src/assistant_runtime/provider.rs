@@ -1,5 +1,5 @@
 use super::{
-    CodexTurnRequest, CodexUpdate, ProviderError, WarmAssistantPool, WarmKey,
+    CodexTurnRequest, CodexUpdate, ProviderError, SteerInput, WarmAssistantPool, WarmKey,
     codex_catalog::discover_codex_models,
     opencode::{OpenCodeTurnRequest, catalog::discover_opencode_models, run_opencode},
     run_codex,
@@ -12,7 +12,7 @@ use crate::{
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, mpsc::Receiver},
 };
 
 pub struct TurnRequest<'a> {
@@ -26,11 +26,19 @@ pub struct TurnRequest<'a> {
     pub developer_instructions: Option<&'a str>,
     pub tools: Option<ToolConnection<'a>>,
     pub title_only: bool,
+    /// Prepared steers submitted while this turn runs. Codex delivers
+    /// them live via `turn/steer` when supported; process-per-turn
+    /// providers leave them queued and the caller chains any leftovers
+    /// (see [`TurnReply::undelivered_steers`]) as a follow-up turn.
+    pub steer_rx: Option<&'a Receiver<SteerInput>>,
 }
 
 pub struct TurnReply {
     pub session_id: Option<String>,
     pub text: String,
+    /// Steers not delivered into this turn. They remain persisted in
+    /// history; the caller runs them next on the same session.
+    pub undelivered_steers: Vec<SteerInput>,
 }
 
 pub struct CatalogModel {
@@ -117,6 +125,7 @@ fn codex_turn_request<'a>(
             }),
             title_only: request.title_only,
         },
+        steer_rx: request.steer_rx,
     }
 }
 
@@ -136,6 +145,7 @@ fn codex_turn(
     .map(|reply| TurnReply {
         session_id: Some(reply.session_id),
         text: reply.text,
+        undelivered_steers: reply.undelivered_steers,
     })
 }
 
@@ -165,6 +175,7 @@ fn warm_codex_turn(
     .map(|reply| TurnReply {
         session_id: Some(reply.session_id),
         text: reply.text,
+        undelivered_steers: reply.undelivered_steers,
     })
 }
 
@@ -319,6 +330,9 @@ impl AssistantProvider for OpenCodeCli {
         .map(|reply| TurnReply {
             session_id: reply.session_id,
             text: reply.text,
+            // OpenCode is process-per-turn: queued steers stay in the
+            // caller's channel for chaining after this turn.
+            undelivered_steers: Vec::new(),
         })
     }
 

@@ -1,12 +1,13 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable as _, FontWeight, KeyBinding,
-    Pixels, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, TestSupportExt as _,
-    Window, WindowBounds, WindowOptions, actions, canvas, div, img, prelude::*, px, rgb, size, svg,
+    AnyElement, App, Bounds, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    Focusable as _, FontWeight, KeyBinding, Pixels, ScrollHandle, SharedString, StyleRefinement,
+    Subscription, Task, TestSupportExt as _, Window, WindowBounds, WindowOptions, actions, canvas,
+    div, img, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::{
-    Root, Sizable, Theme, ThemeMode,
+    Root, Sizable, Theme, ThemeMode, WindowExt,
     button::{Button, ButtonVariants},
     input::{EditorState, Input, InputEvent, InputState},
     scroll::ScrollbarAxis,
@@ -53,6 +54,7 @@ mod desktop_motion;
 mod editor_find_view;
 mod editor_indent;
 mod editor_views;
+mod external_drop;
 mod file_creation_view;
 mod file_move_view;
 mod file_search_view;
@@ -122,12 +124,12 @@ use file_move_view::{EntryMenu, EntryMoveDraft};
 use file_search_view::{FileSearch, RefractAssets};
 use file_thumbnails::FileThumbnails;
 use file_trash_view::DeletedFilesDialog;
-use file_tree_view::FileTreePane;
 pub(crate) use file_tree_view::{
     FileDropZone, FileTreeDrag, FileTreeScroll, collect_expanded_folders,
     expanded_folders_fingerprint, file_tree_row_height, folder_children, folder_contains_focused,
     preferred_source, visible_folder_extent,
 };
+use file_tree_view::{FileTreePane, ProjectDropPreview};
 pub(crate) use library_list_view::{PROJECT_ACTIONS_GAP, PROJECT_DATE_WIDTH};
 use outline_view::OutlinePane;
 pub(crate) use palette::{
@@ -247,6 +249,10 @@ struct Library {
     /// state, so the UI never diverges from disk.
     last_persisted_project_folders: ProjectFolders,
     toasts: Vec<Toast>,
+    /// External (OS) files currently dragging over the Project Files
+    /// sidebar (see `ProjectDropPreview`); cleared on drop, drag-leave,
+    /// tab switch, and project switch.
+    project_external_drop: Option<ProjectDropPreview>,
     save_queue: VecDeque<SourceSave>,
     build_task: Option<RunningBuild>,
     sync_task: Option<RunningSync>,
@@ -759,6 +765,7 @@ impl Library {
             persistence,
             last_persisted_project_folders,
             toasts: Vec::new(),
+            project_external_drop: None,
             save_queue: VecDeque::new(),
             build_task: None,
             sync_task: None,
@@ -809,6 +816,7 @@ impl Library {
         self.project_menu = None;
         self.entry_menu = None;
         self.project_open_sequence = self.project_open_sequence.wrapping_add(1);
+        self.project_external_drop = None;
         if let Some(tab) = self.tab.as_ref().filter(|tab| tab.is_home()) {
             tab.defer(window, cx, move |tabs, window, cx| {
                 tabs.open_project(project, window, cx);
@@ -1943,7 +1951,7 @@ impl Library {
             self.settings.prepare_exit();
         }
         if matches!(navigation, Navigation::CloseProjectTab) {
-            self.cancel_project_turn(cx);
+            self.cancel_project_turn(window, cx);
         }
         if (self.build_task.is_some() || self.sync_task.is_some())
             && !matches!(navigation, Navigation::CloseFile(_))
@@ -2264,6 +2272,30 @@ impl Render for Library {
         // them here on the visible Library, where toasts can be shown.
         if self.is_active_tab() {
             self.drain_persistence_errors(window, cx);
+        }
+        // An external drag that left the window (or ended without a
+        // drop) never reaches the drop handler, so a sidebar preview
+        // whose platform drag is gone must not stick on screen. A
+        // modal dialog opening mid-drag likewise suppresses it.
+        if self.project_external_drop.is_some()
+            && (!cx.has_active_drag() || window.has_active_dialog(cx))
+        {
+            self.project_external_drop = None;
+        }
+        // The sidebar overlay fades in over LAYOUT_DURATION; keep
+        // frames coming until it settles even if the pointer pauses
+        // right after entering (the drag-move handler alone would
+        // stall the fade when no further moves arrive).
+        if let Some(preview) = &self.project_external_drop
+            && !cx.reduce_motion()
+            && window.is_visible()
+            && crate::workspace_motion::layout_progress(
+                preview.started,
+                cx.background_executor().now(),
+            )
+            .is_some()
+        {
+            window.request_animation_frame();
         }
         // Drive any in-flight theme cross-fade before sampling the
         // palette; settling restores the exact theme and re-applies the

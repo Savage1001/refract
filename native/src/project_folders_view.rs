@@ -592,7 +592,7 @@ impl Library {
         self.catalog.folders = folders.clone();
         let path = ProjectFolders::path_for_profile(&self.profile);
         let attempted = Arc::new(folders.clone());
-        self.persistence.enqueue(
+        self.persistence.enqueue_critical(
             cx,
             path.clone(),
             "Could not save project folders.",

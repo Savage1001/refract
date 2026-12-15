@@ -47,14 +47,34 @@ pub(super) type HighlightCache = BTreeMap<HighlightKey, CachedHighlights>;
 #[derive(Clone, Copy)]
 pub(super) struct PendingDrag {
     pub(super) index: u32,
+    /// The page the pointer is currently over. The selection end
+    /// resolves here once this page's text lands.
+    pub(super) current_page: u32,
     origin: Point<f32>,
     current: Point<f32>,
     shift_anchor: Option<Caret>,
+    /// The pointer was released before the text landed. A Shift+Click
+    /// keeps its pending drag so the extension still resolves once the
+    /// text arrives, as a completed selection instead of a dragging
+    /// one.
+    released: bool,
 }
 
 impl TextSelection {
     fn ends(self) -> (Caret, Caret) {
         (self.anchor.min(self.end), self.anchor.max(self.end))
+    }
+
+    /// Whether the pointer is still extending this selection.
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn dragging(self) -> bool {
+        self.dragging
+    }
+
+    /// Whether this selection is a single caret.
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn collapsed(self) -> bool {
+        self.anchor == self.end
     }
 
     pub(super) fn contains_page(self, index: u32) -> bool {
@@ -125,33 +145,55 @@ impl PdfViewport {
         }
     }
 
-    /// Attach a pending first drag now that its page's text has landed.
-    /// No-op when no drag is pending for this page (or the pointer was
-    /// already released, which clears the pending drag).
+    /// Attach a pending first drag now that a page's text has landed.
+    /// The anchor resolves on the drag's first page; the end resolves on
+    /// the page the pointer is over, and is extended later if that page
+    /// is still waiting for its text while the pointer is down.
     pub(super) fn attach_pending_drag(&mut self, index: u32) {
-        let pending = self
-            .pending_drag
-            .as_ref()
-            .is_some_and(|pending| pending.index == index)
-            .then(|| self.pending_drag.take())
-            .flatten();
-        let Some(pending) = pending else {
+        let Some(pending) = self.pending_drag else {
             return;
         };
-        let anchor = pending.shift_anchor.or_else(|| {
-            caret_at_normalized(self, index, pending.origin.x, pending.origin.y, false)
-        });
-        let Some(anchor) = anchor else {
-            return;
-        };
-        let end = caret_at_normalized(self, index, pending.current.x, pending.current.y, true)
+        if pending.index == index {
+            let anchor = pending.shift_anchor.or_else(|| {
+                caret_at_normalized(self, index, pending.origin.x, pending.origin.y, false)
+            });
+            let Some(anchor) = anchor else {
+                return;
+            };
+            let end = caret_at_normalized(
+                self,
+                pending.current_page,
+                pending.current.x,
+                pending.current.y,
+                true,
+            )
             .unwrap_or(anchor);
-        self.text_selection = Some(TextSelection {
-            anchor,
-            end,
-            dragging: true,
-        });
-        self.invalidate_highlight_cache();
+            self.text_selection = Some(TextSelection {
+                anchor,
+                end,
+                dragging: !pending.released,
+            });
+            self.invalidate_highlight_cache();
+            // Keep waiting for the drag's end page while the pointer is
+            // still down, so its text can extend the end when it lands.
+            if !pending.released
+                && pending.current_page != index
+                && !self.text_pages.contains_key(&pending.current_page)
+            {
+                return;
+            }
+            self.pending_drag = None;
+        } else if pending.current_page == index && self.text_pages.contains_key(&pending.index) {
+            // The end page's text landed after the anchor attached.
+            if let Some(selected) = self.text_selection.filter(|selected| selected.dragging)
+                && let Some(end) =
+                    caret_at_normalized(self, index, pending.current.x, pending.current.y, true)
+            {
+                self.text_selection = Some(TextSelection { end, ..selected });
+                self.invalidate_highlight_cache();
+            }
+            self.pending_drag = None;
+        }
     }
 
     pub(super) fn begin_selection(
@@ -177,9 +219,11 @@ impl PdfViewport {
                 .map(|existing| existing.anchor);
             self.pending_drag = normalized(bounds, event.position).map(|origin| PendingDrag {
                 index,
+                current_page: index,
                 origin,
                 current: origin,
                 shift_anchor,
+                released: false,
             });
         } else {
             self.pending_drag = None;
@@ -212,14 +256,33 @@ impl PdfViewport {
         cx: &mut Context<Self>,
     ) {
         let mut needs_text = false;
+        let mut resolved_end = None;
+        let mut clear_pending = false;
         if let Some(pending) = &mut self.pending_drag {
             // Still waiting for the first page's text: track where
             // the drag currently points so the selection attaches
-            // at the right place when the text lands.
-            if pending.index == index
+            // at the right place when the text lands. Dragging onto
+            // another page requests its text too, so the end can
+            // extend there.
+            if !pending.released
                 && let Some(position) = normalized(bounds, event.position)
             {
+                pending.current_page = index;
                 pending.current = position;
+                if self.text_pages.contains_key(&index) {
+                    // Both ends can resolve here: hand the drag back
+                    // to the normal selection path.
+                    if self.text_pages.contains_key(&pending.index)
+                        && self
+                            .text_selection
+                            .is_some_and(|selected| selected.dragging)
+                    {
+                        resolved_end = Some(position);
+                        clear_pending = true;
+                    }
+                } else {
+                    needs_text = true;
+                }
             }
         } else if let Some(mut selected) = self.text_selection.filter(|selected| selected.dragging)
         {
@@ -231,10 +294,45 @@ impl PdfViewport {
                     cx.notify();
                 }
                 // Dragging onto a page with no text yet: extract it
-                // lazily so the selection can extend onto it.
-                _ if !self.text_pages.contains_key(&index) => needs_text = true,
+                // lazily, and track the endpoint so its text can extend
+                // the selection even if the pointer stops moving.
+                _ if !self.text_pages.contains_key(&index) => {
+                    needs_text = true;
+                    if let Some(position) = normalized(bounds, event.position) {
+                        // The end page is unresolved until its text
+                        // lands: fall back to the anchor instead of
+                        // keeping a stale end from another page.
+                        selected.end = selected.anchor;
+                        self.text_selection = Some(selected);
+                        self.invalidate_highlight_cache();
+                        cx.notify();
+                        self.pending_drag = Some(PendingDrag {
+                            // The anchor page already has text: keep it
+                            // as `index` so the end page resolves
+                            // through `current_page` without re-anchoring.
+                            index: selected.anchor.page,
+                            current_page: index,
+                            origin: position,
+                            current: position,
+                            shift_anchor: None,
+                            released: false,
+                        });
+                    }
+                }
                 _ => {}
             }
+        }
+        if let Some(position) = resolved_end
+            && let Some(mut selected) = self.text_selection.filter(|selected| selected.dragging)
+            && let Some(end) = caret_at_normalized(self, index, position.x, position.y, true)
+        {
+            selected.end = end;
+            self.text_selection = Some(selected);
+            self.invalidate_highlight_cache();
+            cx.notify();
+        }
+        if clear_pending {
+            self.pending_drag = None;
         }
         if needs_text {
             self.request_text(index);
@@ -246,9 +344,20 @@ impl PdfViewport {
     }
 
     pub(super) fn finish_selection(&mut self, cx: &mut Context<Self>) {
-        // Releasing the pointer abandons a drag that is still
-        // waiting for its first page's text.
-        self.pending_drag = None;
+        // Releasing the pointer abandons a drag that is still waiting
+        // for its first page's text, except a Shift+Click: its extension
+        // should still resolve once the text arrives, as a completed
+        // selection rather than a dragging one.
+        if self
+            .pending_drag
+            .is_some_and(|pending| pending.shift_anchor.is_some())
+        {
+            if let Some(pending) = &mut self.pending_drag {
+                pending.released = true;
+            }
+        } else {
+            self.pending_drag = None;
+        }
         if let Some(text) = &mut self.text_selection
             && text.dragging
         {
@@ -452,9 +561,11 @@ mod tests {
             });
             view.pending_drag = Some(PendingDrag {
                 index: 1,
+                current_page: 1,
                 origin: Point { x: 0., y: 0. },
                 current: Point { x: 0., y: 0. },
                 shift_anchor: None,
+                released: false,
             });
             view.text_selection = Some(completed);
             let (page, zoom) = (view.page, view.zoom.percentage());

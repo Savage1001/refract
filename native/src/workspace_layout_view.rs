@@ -109,7 +109,7 @@ impl Library {
             let path = self
                 .profile
                 .project_workspace_layout_file(&selection.project.id);
-            self.persistence.enqueue(
+            self.persistence.enqueue_critical(
                 cx,
                 path.clone(),
                 "Couldn’t save the visible workspace panes.",

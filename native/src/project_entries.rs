@@ -17,7 +17,10 @@ pub use trash::{
     DeletedEntry, list_deleted_entries, list_deleted_entries_with_expiry, restore_deleted_entry,
     trash_project_entry,
 };
-pub use upload::{upload_project_files, upload_project_folder};
+pub use upload::{
+    is_supported_project_drop_file, partition_supported_project_drop_files,
+    supported_project_drop_extension, upload_project_files, upload_project_folder,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]

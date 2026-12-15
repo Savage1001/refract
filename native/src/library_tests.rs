@@ -1,6 +1,5 @@
 use super::*;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
-use gpui_component::WindowExt as _;
 
 #[test]
 fn restores_the_window_state_saved_at_exit() {
@@ -272,7 +271,7 @@ fn failed_persistence_write_in_another_tab_keeps_the_window_open_at_exit(cx: &mu
         other.update(app, |library, cx| {
             let path = blocked.clone();
             let work_path = blocked.clone();
-            library.persistence.enqueue(
+            library.persistence.enqueue_critical(
                 cx,
                 path,
                 "Couldn’t save the visible workspace panes.",
@@ -396,7 +395,7 @@ fn failed_persistence_write_while_home_is_hidden_keeps_window_open_with_visible_
         first_tab.update(app, |library, cx| {
             let path = blocked.clone();
             let work_path = blocked.clone();
-            library.persistence.enqueue(
+            library.persistence.enqueue_critical(
                 cx,
                 path,
                 "Couldn’t save the visible workspace panes.",

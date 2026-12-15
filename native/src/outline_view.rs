@@ -429,7 +429,7 @@ impl OutlinePane {
             // the serialized writer (latest-write-wins per path), and
             // surface failures on the owning Library as a toast.
             let path = self.preferences.clone();
-            self.persistence.enqueue(
+            self.persistence.enqueue_critical(
                 cx,
                 path.clone(),
                 "Couldn’t save the outline height.",

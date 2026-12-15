@@ -20,7 +20,9 @@ mod attachments;
 mod draft;
 mod turn;
 pub use attachments::{
-    MAX_ATTACHMENTS, attach_conversation_files, attach_conversation_image, read_conversation_image,
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, attach_conversation_files, attach_conversation_image,
+    is_supported_conversation_attachment, partition_supported_conversation_attachments,
+    read_conversation_image, supported_attachment_extension,
 };
 pub use draft::{ConversationDraft, load_conversation_draft, save_conversation_draft};
 pub use turn::{ConversationTurn, Provider, StartTurn, TurnContext, begin_conversation_turn};
@@ -91,6 +93,10 @@ pub enum Message {
     User {
         text: String,
         attachments: Option<Vec<Attachment>>,
+        /// True for a message submitted while the previous turn was still
+        /// running (live steering). Absent in older history files.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steered: bool,
     },
     Assistant {
         text: String,
@@ -887,6 +893,22 @@ mod tests {
                 .as_deref(),
             Some("Original")
         );
+    }
+
+    #[test]
+    fn legacy_history_without_steered_reads_as_not_steered() {
+        let legacy: Conversation = serde_json::from_str(
+            r#"{"messages":[{"role":"user","text":"Earlier"},{"role":"user","text":"Live steer","steered":true}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &legacy.messages[0],
+            Message::User { steered: false, .. }
+        ));
+        assert!(matches!(
+            &legacy.messages[1],
+            Message::User { steered: true, .. }
+        ));
     }
 
     #[test]

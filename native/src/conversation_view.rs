@@ -3,10 +3,10 @@ use super::{
     vertically_lifted_card::{CardPosition, SlidingCard, VerticallyLiftedCard},
 };
 use gpui::{
-    App, Bounds, BoxShadow, Context, Entity, FocusHandle, Focusable, FollowMode, FontWeight,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit,
-    Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task, WeakEntity, Window, canvas,
-    div, img, list, point, prelude::*, px, rgb, rgba, svg,
+    App, Bounds, BoxShadow, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, Focusable,
+    FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText, Subscription, Task,
+    WeakEntity, Window, canvas, div, img, list, point, prelude::*, px, rgb, rgba, svg,
 };
 use gpui_component::{
     Icon, WindowExt,
@@ -25,6 +25,7 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     io,
+    path::PathBuf,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -36,7 +37,7 @@ pub(crate) mod models;
 mod sidebar;
 mod thumbnails;
 pub(super) mod titles;
-use assistant::{InstalledProvider, RunningTurn, installed_providers};
+use assistant::{InstalledProvider, PendingPrompt, RunningTurn, installed_providers};
 use composer::Composer;
 pub(super) use composer::init;
 use thumbnails::{AttachmentPreviews, ConversationThumbnails};
@@ -108,6 +109,24 @@ fn empty_measure_needs_notify(previous: Option<f32>, measured: f32) -> bool {
     previous.is_none_or(|previous| {
         EmptyVariant::from_height(previous) != EmptyVariant::from_height(measured)
     })
+}
+
+/// External (OS) files currently dragging over the floating sheet:
+/// the paths being dragged, whether the composer can accept them
+/// (`ready`) and at least one fits the remaining slots (`valid`),
+/// the attachment count they were computed against (`current`, so
+/// the preview recomputes if it changes mid-drag), and the pill
+/// label/badge to render. `started` drives the overlay fade-in over
+/// `workspace_motion::LAYOUT_DURATION`.
+#[derive(Clone)]
+pub(super) struct ExternalDropPreview {
+    paths: Vec<PathBuf>,
+    ready: bool,
+    current: usize,
+    valid: bool,
+    label: SharedString,
+    show_badge: bool,
+    started: Instant,
 }
 
 pub(super) struct ConversationPane {
@@ -194,6 +213,10 @@ pub(super) struct ConversationPane {
     /// eases between the resting and active widths over
     /// `workspace_motion::LAYOUT_DURATION`.
     grab_hovered: Cell<bool>,
+    /// External OS file drag hovering the sheet, if any (see
+    /// `ExternalDropPreview`); cleared on drop, drag-leave, and when
+    /// the platform drag ends without a drop.
+    pub(super) external_drop: RefCell<Option<ExternalDropPreview>>,
     grab_active: Cell<bool>,
     grab_width: Cell<f32>,
     grab_from: Cell<f32>,
@@ -257,6 +280,7 @@ impl Default for ConversationPane {
             idle_busy: Default::default(),
             active_file_name: Default::default(),
             grab_hovered: Default::default(),
+            external_drop: Default::default(),
             grab_active: Default::default(),
             grab_width: Cell::new(GRAB_REST_WIDTH),
             grab_from: Cell::new(GRAB_REST_WIDTH),
@@ -803,6 +827,15 @@ impl ConversationPane {
                     .as_ref()
                     .is_some_and(|turn| turn.pending.is_some()),
             )
+            // Steers the worker has not persisted yet render
+            // optimistically after the pending prompt; once saved they
+            // join `history.messages` above and drop out of this count.
+            + self.running.as_ref().map_or(0, |turn| {
+                turn.steers
+                    .iter()
+                    .filter(|steer| !steer.persisted && !steer.failed)
+                    .count()
+            })
             + usize::from(self.running.is_some())
     }
 
@@ -1222,6 +1255,8 @@ impl Library {
     }
 
     fn switch_project_sidebar(&mut self, chats: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // A sidebar drag preview belongs to the tab it started on.
+        self.project_external_drop = None;
         if let Some(selection) = &mut self.selection {
             let pane_entity = selection.conversation.clone();
             if pane_entity.read(cx).sidebar_open != chats {
@@ -1597,6 +1632,11 @@ impl Library {
     ) -> f32 {
         let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let has_messages = pending.is_some()
+            || pane.running.as_ref().is_some_and(|turn| {
+                turn.steers
+                    .iter()
+                    .any(|steer| !steer.persisted && !steer.failed)
+            })
             || pane.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(
@@ -1635,6 +1675,16 @@ impl Render for ConversationPane {
             self.grab_width.set(GRAB_REST_WIDTH);
             self.grab_from.set(GRAB_REST_WIDTH);
         }
+        // An external drag that left the window (or ended without a
+        // drop) never reaches the drop handler, so a preview whose
+        // platform drag is gone must not stick on screen. A modal
+        // dialog opening mid-drag likewise suppresses the preview
+        // until the drag ends (drop handlers re-check too).
+        if self.external_drop.borrow().is_some()
+            && (!cx.has_active_drag() || window.has_active_dialog(cx))
+        {
+            self.external_drop.borrow_mut().take();
+        }
         let sheet_k = self.sheet_mix.get();
         // The docked height depends on this pane's own messages, so it is
         // computed from `self` here rather than read back through the
@@ -1644,6 +1694,11 @@ impl Render for ConversationPane {
             .as_ref()
             .and_then(RunningTurn::pending_message)
             .is_some()
+            || self.running.as_ref().is_some_and(|turn| {
+                turn.steers
+                    .iter()
+                    .any(|steer| !steer.persisted && !steer.failed)
+            })
             || self.history.as_ref().is_some_and(|chat| {
                 chat.messages.iter().any(|message| {
                     matches!(
@@ -2093,10 +2148,18 @@ impl Render for ConversationPane {
                                         .as_ref()
                                         .is_some_and(|turn| turn.pending.is_some()),
                                 );
+                                let unpersisted_count = pane.running.as_ref().map_or(0, |turn| {
+                                    turn.steers
+                                        .iter()
+                                        .filter(|steer| !steer.persisted && !steer.failed)
+                                        .count()
+                                });
                                 // Trailing assistant-status item: inside the
                                 // scrollable list so it sits right below the
                                 // latest message instead of at the pane bottom.
-                                if pane.running.is_some() && index == history_len + pending_count {
+                                if pane.running.is_some()
+                                    && index == history_len + pending_count + unpersisted_count
+                                {
                                     // Top margin separates the status from the
                                     // preceding message block's bottom margin.
                                     // In expanded mode the pill sits in the
@@ -2119,18 +2182,64 @@ impl Render for ConversationPane {
                                         pane.running.as_ref().and_then(RunningTurn::pending_message)
                                     })
                                     .flatten();
+                                let steer_message = (index >= history_len + pending_count
+                                    && index < history_len + pending_count + unpersisted_count)
+                                    .then(|| {
+                                        pane.running.as_ref().and_then(|turn| {
+                                            let nth = index - history_len - pending_count;
+                                            turn.steers
+                                                .iter()
+                                                .filter(|steer| !steer.persisted && !steer.failed)
+                                                .nth(nth)
+                                                .map(|steer| {
+                                                    (
+                                                        steer.prompt.clone().into_steered_message(),
+                                                        !steer.acknowledged,
+                                                    )
+                                                })
+                                        })
+                                    })
+                                    .flatten();
                                 let unsupported = Message::Unsupported;
                                 let message = if index < history_len {
                                     pane.history
                                         .as_ref()
                                         .and_then(|history| history.messages.get(index))
+                                } else if let Some((message, _)) = &steer_message {
+                                    Some(message)
                                 } else {
                                     pending_message.as_ref()
                                 }
                                 .unwrap_or(&unsupported);
+                                // Steer marker state: unpersisted steers are
+                                // always waiting; a persisted steer waits
+                                // until its acknowledgement lands. History
+                                // loaded without a running turn is read.
+                                let steer_waiting = if let Some((_, waiting)) = &steer_message {
+                                    Some(*waiting)
+                                } else if matches!(message, Message::User { steered: true, .. }) {
+                                    Some(
+                                        pane.running
+                                            .as_ref()
+                                            .and_then(|turn| {
+                                                turn.steers.iter().find(|steer| {
+                                                    steer.message_index == Some(index)
+                                                })
+                                            })
+                                            .is_some_and(|steer| !steer.acknowledged),
+                                    )
+                                } else {
+                                    None
+                                };
                                 let is_user = matches!(message, Message::User { .. });
                                 let element = message_content(
-                                    index, message, &previews, pane, palette, &view,
+                                    index,
+                                    message,
+                                    &previews,
+                                    pane,
+                                    palette,
+                                    &view,
+                                    steer_waiting,
                                 )
                                 .when_some(
                                     arrival.filter(|(target, _)| *target == index),
@@ -2218,6 +2327,17 @@ impl Render for ConversationPane {
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_hidden()
+                // External OS files only: GPUI dispatches these by
+                // drag type, so internal drags (chat reorder, dividers,
+                // file-tree moves) never light the sheet up.
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |pane, event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                        pane.update_external_drop_preview(event, window, cx);
+                    },
+                ))
+                .on_drop::<ExternalPaths>(cx.listener(|pane, paths: &ExternalPaths, window, cx| {
+                    pane.drop_external_files(paths.paths().to_vec(), window, cx);
+                }))
                 .when(sheet_k > 0.001, |panel| {
                     panel
                         .border(px(sheet_k))
@@ -2255,7 +2375,8 @@ impl Render for ConversationPane {
                         entry_write_busy,
                         idle_busy,
                     )
-                })),
+                }))
+                .children(self.external_drop_overlay(palette, window, cx)),
         )
     }
 }
@@ -2438,6 +2559,7 @@ fn message_content(
     pane: &ConversationPane,
     palette: Palette,
     view: &WeakEntity<ConversationPane>,
+    steer_waiting: Option<bool>,
 ) -> gpui::Stateful<gpui::Div> {
     let block = div()
         .id(index)
@@ -2450,12 +2572,10 @@ fn message_content(
         .text_size(px(13.))
         .line_height(px(21.45));
     match message {
-        Message::User { text, attachments } => block
-            .role(gpui::Role::Group)
-            .aria_label("You")
-            .flex()
-            .justify_end()
-            .child(
+        Message::User {
+            text, attachments, ..
+        } => {
+            let bubble =
                 div()
                     .debug_selector(|| "chat-user-bubble".into())
                     .min_w(px(0.))
@@ -2482,8 +2602,54 @@ fn message_content(
                                     .map(|file| previews.render(file, palette, view)),
                             )
                         },
-                    )),
-            ),
+                    ));
+            let block = block.role(gpui::Role::Group).aria_label("You");
+            match steer_waiting {
+                // T3-style steer marker directly above the bubble:
+                // curved-arrow glyph plus muted status text. No dot, no
+                // highlight border on the bubble itself.
+                Some(waiting) => {
+                    let (label, tooltip) = if waiting {
+                        (
+                            "Steer · waiting to be read",
+                            "Waiting for the agent to read this. It reads steers between steps, after a running command finishes.",
+                        )
+                    } else {
+                        ("Steer", "Steered the active turn")
+                    };
+                    block
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("steer-marker-{index}")))
+                                .debug_selector(|| "steer-marker".into())
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(4.))
+                                .mr(px(4.))
+                                .mb(px(4.))
+                                .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                                .child(
+                                    svg()
+                                        .path("refract/steer.svg")
+                                        .size(px(12.))
+                                        .text_color(rgb(palette.muted)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.muted))
+                                        .child(label),
+                                ),
+                        )
+                        .child(bubble)
+                }
+                None => block.flex().justify_end().child(bubble),
+            }
+        }
         Message::Assistant { text } => block.child(markdown::assistant_reply(
             index,
             pane.active.as_str().into(),
@@ -2591,6 +2757,7 @@ mod reply_source_tests {
             messages: vec![Message::User {
                 text: "Review please.".into(),
                 attachments: None,
+                steered: false,
             }],
             ..Default::default()
         });
