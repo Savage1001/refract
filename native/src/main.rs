@@ -1959,6 +1959,18 @@ impl Library {
             self.stop_build();
             return DispatchOutcome::Deferred(navigation);
         }
+        // A turn holds the entry write lane, but closing a saved tab only
+        // changes the view. Leave unsaved tabs on the normal save path.
+        if let Navigation::CloseFile(file) = &navigation
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.conversation.read(cx).has_active_turn())
+            && !self.has_unsaved_changes(&navigation, cx)
+        {
+            self.close_file(file, window, cx);
+            return DispatchOutcome::Done;
+        }
         if self.busy(WriteLane::NAVIGATION_QUEUE)
             || navigation.exits() && !self.ready_to_exit()
             || matches!(navigation, Navigation::CloseProjectTab)
