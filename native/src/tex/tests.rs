@@ -42,8 +42,23 @@ impl Fixture {
             cancel,
             false,
             runner,
-            |_| None,
+            |_, _| None,
         )
+    }
+
+    fn illustrated() -> Self {
+        let fixture = Self::new();
+        fs::write(
+            fixture.dir.join("main.tex"),
+            r"\tableofcontents\input{chapter}",
+        )
+        .unwrap();
+        fs::write(fixture.dir.join("chapter.tex"), r"\section{First}").unwrap();
+        File::create(fixture.dir.join("figure.PNG"))
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+        fixture
     }
 }
 
@@ -120,7 +135,8 @@ fn captures_the_pdf_while_the_build_lock_is_held() {
             fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
             Ok(success("rendered"))
         },
-        |pdf| {
+        |pdf, expected| {
+            assert!(expected.is_none());
             let error = lock_build_directory(&fixture.output).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
             let (retained, digest) = snapshot_with_digest(pdf, &cancel).unwrap();
@@ -172,7 +188,7 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
                 )?;
                 Ok(success("rendered"))
             },
-            |path| {
+            |path, _| {
                 assert!(lock_build_directory(path.parent().unwrap()).is_err());
                 None
             },
@@ -207,6 +223,98 @@ fn reuses_only_verified_outputs_and_honors_forced_builds() {
     fs::create_dir(&cache).unwrap();
     assert!(!compile(false, true));
     assert!(!compile(true, true));
+}
+
+#[test]
+fn source_changes_during_compilation_prevent_recording_even_for_unread_files() {
+    for changed in ["main.tex", "unused.tex"] {
+        let f = Fixture::new();
+        fs::create_dir_all(f.toolchain.bin()).unwrap();
+        fs::write(f.toolchain.executable("pdflatex"), "engine").unwrap();
+        fs::write(f.dir.join("unused.tex"), "unused").unwrap();
+        let result = f
+            .build(&AtomicBool::new(false), |_, _| {
+                fs::write(f.dir.join(changed), "Changed after the initial scan")?;
+                for (name, contents) in [
+                    ("main.pdf", "%PDF-content"),
+                    ("main.log", "Build log"),
+                    ("main.synctex.gz", "Sync data"),
+                    ("main.aux", "\\relax\n\\gdef \\@abspage@last{1}\n"),
+                    (
+                        "main.fls",
+                        "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+                    ),
+                ] {
+                    fs::write(f.output.join(name), contents)?;
+                }
+                Ok(success("rendered"))
+            })
+            .unwrap();
+        assert!(result.pdf.is_some());
+        assert!(!f.output.join("preview-v1.json").exists(), "{changed}");
+    }
+}
+
+#[test]
+fn shares_live_previews_only_after_checking_the_current_pdf() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.toolchain.bin()).unwrap();
+    fs::write(f.toolchain.executable("pdflatex"), "engine").unwrap();
+    let cancel = AtomicBool::new(false);
+    let output = f.output.join("main.pdf");
+    let compile = |bytes: &[u8]| {
+        let (build, preview) = compile_with_preview(
+            &f.projects,
+            &f.project,
+            &f.toolchain,
+            &cancel,
+            false,
+            |_, _| {
+                fs::write(&output, bytes)?;
+                fs::write(f.output.join("main.log"), "Build log")?;
+                fs::write(f.output.join("main.synctex.gz"), "Sync data")?;
+                fs::write(f.output.join("main.fls"), "INPUT ./main.tex\n")?;
+                Ok(success("rendered"))
+            },
+        )
+        .unwrap();
+        (build.cached, preview.unwrap().unwrap())
+    };
+    let (false, RetainedPdf::Bytes(original)) = compile(b"%PDF-v1") else {
+        panic!()
+    };
+    let (true, RetainedPdf::Bytes(hit)) = compile(b"unused") else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&hit, &original));
+
+    // Force the disk representation without allocating a large fixture.
+    let (disk, hash) = snapshot_pdf(build_file(&output).unwrap(), 0, &cancel).unwrap();
+    build_cache::remember_preview(&output, hash, &disk);
+    let RetainedPdf::File(first) = disk else {
+        panic!()
+    };
+    let (true, RetainedPdf::File(hit)) = compile(b"unused") else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&hit, &first));
+    let weak = Arc::downgrade(&hit);
+    drop(hit);
+    drop(first);
+    assert!(weak.upgrade().is_none());
+
+    let (true, RetainedPdf::Bytes(reopened)) = compile(b"unused") else {
+        panic!()
+    };
+    assert_eq!(reopened.as_slice(), original.as_slice());
+    // Even with the verified snapshot still open, new bytes of the same
+    // length at the compiler's output path must force a real rebuild.
+    fs::write(&output, b"%PDF-v2").unwrap();
+    let (false, RetainedPdf::Bytes(fresh)) = compile(b"%PDF-v3") else {
+        panic!()
+    };
+    assert_eq!(fresh.as_slice(), b"%PDF-v3");
+    assert_eq!(reopened.as_slice(), b"%PDF-v1");
 }
 
 #[test]
@@ -271,6 +379,130 @@ fn candidate_digest_mismatch_never_publishes_stale_preview_on_failed_rebuild() {
 }
 
 #[test]
+fn chapter_references_require_a_complete_recorder_and_matching_bytes() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    let chapter = f.output.join("chapter.aux");
+    let aux = f.output.join("main.aux");
+    let recorder = f.output.join("main.fls");
+    fs::write(&aux, "\\relax\n\\@input{chapter.aux}\n").unwrap();
+    fs::write(&chapter, r"\newlabel{a}{{1}{2}}").unwrap();
+    let pass = |records: &str| {
+        fs::write(
+            &recorder,
+            format!(
+                "INPUT main.tex\nINPUT .refract-build/main.aux\n\
+                     OUTPUT .refract-build/main.aux\n{records}"
+            ),
+        )
+        .unwrap();
+        recorded_pass(&f.dir, &f.output, LatexEngine::PdfLatex)
+    };
+    let input = "INPUT .refract-build/chapter.aux\n";
+    let output = "OUTPUT .refract-build/chapter.aux\n";
+    let both = format!("{input}{output}");
+    let record = pass(&both).unwrap();
+    let references = || ReferenceFiles::read(&f.output, record.lists);
+    let saved = references().unwrap();
+    assert!(pass(input).is_none());
+    assert!(pass(&format!("{output}{input}")).is_none());
+    assert!(pass(&format!("{both}OUTPUT .refract-build/other.aux\n")).is_none());
+    fs::write(&chapter, r"\newlabel{a}{{1}{3}}").unwrap();
+    assert!(references().is_some_and(|changed| changed != saved));
+    fs::remove_file(&chapter).unwrap();
+    assert!(references().is_none());
+    fs::write(&aux, "\\@input{chapter.aux}\n\\@input{other.aux}\n").unwrap();
+    assert!(pass(&both).is_none());
+}
+
+#[test]
+fn slide_navigation_and_listing_indexes_participate_in_reference_checks() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    fs::write(f.output.join("main.aux"), r"\relax").unwrap();
+    let recorder = f.output.join("main.fls");
+    for name in ["main.nav", "main.snm", "main.lol"] {
+        let path = f.output.join(name);
+        fs::write(&path, "first").unwrap();
+        fs::write(
+            &recorder,
+            format!(
+                "INPUT main.tex\nINPUT .refract-build/main.aux\nOUTPUT .refract-build/main.aux\n\
+                 INPUT .refract-build/{name}\nOUTPUT .refract-build/{name}\n"
+            ),
+        )
+        .unwrap();
+        let pass = recorded_pass(&f.dir, &f.output, LatexEngine::PdfLatex).unwrap();
+        let read = || ReferenceFiles::read(&f.output, pass.lists);
+        let original = read().unwrap();
+        fs::write(&path, "other").unwrap();
+        assert!(read().is_some_and(|changed| changed != original));
+        fs::remove_file(path).unwrap();
+        assert!(read().is_none());
+    }
+}
+
+#[test]
+fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.output).unwrap();
+    let aux = fixture.output.join("main.aux");
+    let read = || ReferenceFiles::read(&fixture.output, [false; CONTENT_LISTS.len()]);
+    fs::write(&aux, b"\\relax\n\\newlabel{x}{{\xe9}{1}}\n").unwrap();
+    let saved = read().unwrap();
+    fs::write(&aux, b"\\relax\n\\newlabel{x}{{\xe8}{1}}\n").unwrap();
+    assert!(read().is_some_and(|changed| changed != saved));
+    fs::write(&aux, b"\\relax\n\\@input{ch\xe9.aux}\n").unwrap();
+    assert!(read().is_none());
+}
+
+#[test]
+fn source_scans_share_one_budget_and_check_every_chapter() {
+    let fixture = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let sources: BTreeSet<_> = (0..64)
+        .map(|n| {
+            let path = fixture.dir.join(format!("chapter-{n:02}.tex"));
+            fs::write(&path, "A chapter").unwrap();
+            tool_path(&path).to_owned()
+        })
+        .collect();
+    let last = sources.last().unwrap();
+    assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
+    fs::write(last, r"\ifnum\pdfdraftmode=1").unwrap();
+    assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
+    let needs_full =
+        |engine| requires_full_passes(&sources, Some((&fixture.dir, engine)), &cancel).unwrap();
+    assert!(needs_full(LatexEngine::PdfLatex));
+    fs::write(last, r"\ifnum\synctex=0").unwrap();
+    assert!(needs_full(LatexEngine::PdfLatex));
+    assert!(!needs_full(LatexEngine::LuaLatex));
+    assert!(!needs_full(LatexEngine::XeLatex));
+    fs::write(last, r"\PreviousTotalPages").unwrap();
+    assert!(uses_previous_page_count(&sources, &cancel).unwrap());
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        uses_previous_page_count(&sources, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    cancel.store(false, Ordering::Relaxed);
+    for path in sources.iter().rev().take(2) {
+        File::create(path)
+            .unwrap()
+            .set_len(4 * 1024 * 1024)
+            .unwrap();
+    }
+    assert_eq!(
+        uses_previous_page_count(&sources, &cancel)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn uses_one_pass_only_when_warm_references_stay_stable() {
     let fixture = Fixture::new();
     let root = fixture.dir.join("main.tex");
@@ -326,6 +558,24 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
     };
     let label = "\\newlabel{section}{{1}{1}}\n";
     compile(0, label, "Introduction", false, false, 2);
+    // An edit may supersede an unchanged preview request while we are
+    // checking the PDF. No build output has been replaced at that point.
+    let cancel = AtomicBool::new(false);
+    let interrupted = build(
+        &fixture.dir,
+        &build_settings(&fixture.projects, &fixture.project).unwrap(),
+        &fixture.toolchain,
+        &cancel,
+        false,
+        |_, _| panic!("a cancelled lookup started the engine"),
+        |_, expected| {
+            assert!(expected.is_some());
+            cancel.store(true, Ordering::Relaxed);
+            None
+        },
+    )
+    .unwrap();
+    assert!(interrupted.cancelled);
     compile(1, label, "Introduction", true, false, 1);
     compile(2, label, "Renamed", true, false, 2);
     compile(3, "", "Renamed", true, false, 2);
@@ -619,7 +869,7 @@ fn draft_roots_with_literal_backslashes_are_unsafe_off_windows() {
 }
 
 #[test]
-fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
+fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
     for bibliography in ["bibtex", "biber"] {
         let fixture = Fixture::new();
         fs::create_dir_all(fixture.toolchain.bin()).unwrap();
@@ -628,6 +878,12 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
         }
         fs::write(fixture.dir.join("references.bib"), "bib v1").unwrap();
         fs::write(fixture.dir.join("local.bst"), "bst v1").unwrap();
+        let source = fixture.dir.join("main.tex");
+        let bbl = fixture.output.join("main.bbl");
+        let aux = fixture.output.join("main.aux");
+        fs::create_dir_all(&fixture.output).unwrap();
+        // BibTeX searches the output directory before distribution styles.
+        fs::write(fixture.output.join("local.bst"), "bst v1").unwrap();
         let compile = |may_run: bool, runs: &mut Vec<String>| {
             fixture
                 .build(&AtomicBool::new(false), |command, _| {
@@ -636,40 +892,62 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
                         "the bibliography build ran despite a current cache"
                     );
                     let tool = tool_name(&command);
+                    let mut log = "rendered";
                     if tool == "pdflatex" {
-                        let aux = if bibliography == "bibtex" {
-                            "\\relax\n\\bibdata{references}\n\\bibstyle{local}\n\
-                             \\gdef \\@abspage@last{1}\n"
-                        } else {
-                            "\\relax\n\\gdef \\@abspage@last{1}\n"
-                        };
-                        fs::write(fixture.output.join("main.aux"), aux)?;
-                        if bibliography == "bibtex" {
-                            // BibTeX runs in the output directory, which is
-                            // where its `.` BSTINPUTS entry finds the style.
-                            fs::write(fixture.output.join("local.bst"), "bst v1")?;
+                        let mut recorder = String::from("INPUT main.tex\n");
+                        if aux.exists() {
+                            recorder.push_str("INPUT .refract-build/main.aux\n");
                         }
-                        if bibliography == "biber" {
+                        let text = fs::read_to_string(&source)?;
+                        let contents = fixture.output.join("main.toc");
+                        let late_citation = text == "late citation"
+                            && (contents.exists() || !bbl.exists());
+                        if matches!(text.as_str(), "new heading" | "late citation") {
+                            recorder.push_str("OUTPUT .refract-build/main.toc\n");
+                            fs::write(contents, "New section")?;
+                        }
+                        if text == "rerun" && runs.is_empty() {
+                            log = if bibliography == "biber" {
+                                "Package biblatex Warning: Please (re)run Biber on the file"
+                            } else {
+                                "Please re-run BibTeX"
+                            };
+                        }
+                        if bbl.exists() && text != "not read" {
+                            recorder.push_str("INPUT .refract-build/main.bbl\n");
+                        }
+                        recorder.push_str("OUTPUT .refract-build/main.aux\n");
+                        let key = if text == "new citation" || late_citation { "second" } else { "first" };
+                        if bibliography == "bibtex" {
+                            fs::write(&aux, format!(
+                                "\\relax\n\\citation{{{key}}}\n\\bibdata{{references}}\n\\bibstyle{{local}}\n"
+                            ))?;
+                        } else {
+                            // The Biber request can change with an identical aux.
+                            fs::write(&aux, "\\relax\n\\gdef \\@abspage@last{1}\n")?;
+                            recorder.push_str("OUTPUT .refract-build/main.bcf\nOUTPUT .refract-build/main.run.xml\n");
+                            fs::write(fixture.output.join("main.run.xml"), "requests")?;
                             fs::write(
                                 fixture.output.join("main.bcf"),
-                                "<bcf:controlfile><bcf:section>\
+                                format!("<bcf:controlfile><bcf:section>\
                                  <bcf:datasource type=\"bibdata\">references.bib\
-                                 </bcf:datasource></bcf:section></bcf:controlfile>",
+                                 </bcf:datasource><bcf:citekey>{key}</bcf:citekey>\
+                                 </bcf:section></bcf:controlfile>"),
                             )?;
                         }
-                        fs::write(
-                            fixture.output.join("main.fls"),
-                            "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
-                        )?;
+                        fs::write(fixture.output.join("main.fls"), recorder)?;
                         fs::write(fixture.output.join("main.synctex.gz"), "Sync data")?;
                         fs::write(fixture.output.join("main.log"), "Build log")?;
                         fs::write(fixture.output.join("main.pdf"), b"%PDF-fixture")?;
                     } else {
                         assert_eq!(tool, bibliography);
-                        fs::write(fixture.output.join("main.bbl"), "bibliography")?;
+                        assert!(!bbl.exists(), "stale bibliography survived a clean retry");
+                        assert!(aux.is_file());
+                        assert_eq!(fixture.output.join("main.bcf").is_file(), bibliography == "biber");
+                        fs::write(&bbl, "bibliography")?;
                     }
                     runs.push(tool);
-                    Ok(success("rendered"))
+                    Ok(success(log))
                 })
                 .unwrap()
         };
@@ -679,13 +957,89 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
         assert!(!first.cached);
         assert!(first.pdf.is_some());
         runs.clear();
+        for tool in ["pdflatex", bibliography] {
+            File::options()
+                .write(true)
+                .open(fixture.toolchain.executable(tool))
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
         let second = compile(false, &mut runs);
         assert!(second.cached, "{bibliography} build was not reused");
         assert!(runs.is_empty());
+        // Same-size database edit, followed by a simultaneous data and
+        // source edit. Only the first can use the old control file.
+        let data = fixture.dir.join("references.bib");
+        fs::write(&data, "bib v2").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, [bibliography, "pdflatex"]);
+        runs.clear();
+        fs::write(&data, "bib v3").unwrap();
+        fs::write(&source, "combined edit").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        runs.clear();
+        let control = if bibliography == "biber" {
+            fixture.output.join("main.bcf")
+        } else {
+            aux.clone()
+        };
+        fs::write(&control, "untrusted request").unwrap();
+        fs::write(&data, "bib v4").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        runs.clear();
+        fs::write(&source, "prose edit").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex"]);
+        runs.clear();
+        fs::write(&source, "new heading").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", "pdflatex"]);
+        runs.clear();
+        for edit in ["rerun", "new citation"] {
+            fs::write(&source, edit).unwrap();
+            assert!(!compile(true, &mut runs).cached);
+            // The first LaTeX pass has already produced the new request.
+            assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+            runs.clear();
+        }
+        fs::write(&bbl, "bibliographX").unwrap();
+        fs::write(&source, "another edit").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        runs.clear();
+        fs::write(&source, "not read").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(
+            runs,
+            ["pdflatex", "pdflatex", bibliography, "pdflatex", "pdflatex"]
+        );
+        runs.clear();
+        fs::write(&source, "restore").unwrap();
+        compile(true, &mut runs);
+        runs.clear();
+        fs::write(&source, "late citation").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        // A citation only visible after the new TOC is read must still
+        // invalidate the retained bibliography on the second pass.
+        assert_eq!(
+            runs,
+            [
+                "pdflatex",
+                "pdflatex",
+                "pdflatex",
+                bibliography,
+                "pdflatex",
+                "pdflatex"
+            ]
+        );
+        runs.clear();
         fs::write(fixture.dir.join("references.bib"), "bib v2 changed").unwrap();
         let third = compile(true, &mut runs);
         assert!(!third.cached, "{bibliography} build ignored a .bib change");
-        assert!(!runs.is_empty());
+        assert_eq!(runs, [bibliography, "pdflatex"]);
         if bibliography == "bibtex" {
             // The style BibTeX reads lives in the output directory; changing
             // only that copy must invalidate (a project-first resolution
@@ -698,13 +1052,39 @@ fn caches_bibliography_builds_and_invalidates_on_bib_changes() {
             .unwrap();
             let fourth = compile(true, &mut runs);
             assert!(!fourth.cached, "build ignored an output .bst change");
-            assert!(!runs.is_empty());
+            assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
         }
+        for tool in ["pdflatex", bibliography] {
+            runs.clear();
+            fs::write(fixture.toolchain.executable(tool), "enginX").unwrap();
+            assert!(
+                !compile(true, &mut runs).cached,
+                "build ignored a changed {tool}"
+            );
+            assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+        }
+
+        // Cancelling during the early tool step must not run LaTeX or
+        // let a partial bibliography survive into the next request.
+        fs::write(&data, "another database edit").unwrap();
+        let interrupted = fixture
+            .build(&AtomicBool::new(false), |command, cancel| {
+                assert_eq!(tool_name(&command), bibliography);
+                assert!(!bbl.exists());
+                fs::write(&bbl, "partial")?;
+                cancel.store(true, Ordering::Relaxed);
+                Ok(success("cancel"))
+            })
+            .unwrap();
+        assert!(interrupted.cancelled && interrupted.pdf.is_none());
+        runs.clear();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
     }
 }
 
 #[test]
-fn toc_tampering_and_same_size_pdf_replacement_invalidate_reuse() {
+fn toc_tampering_and_same_size_output_replacement_invalidate_reuse() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.toolchain.bin()).unwrap();
     fs::write(fixture.toolchain.executable("pdflatex"), "engine").unwrap();
@@ -734,14 +1114,24 @@ fn toc_tampering_and_same_size_pdf_replacement_invalidate_reuse() {
     fs::write(fixture.output.join("main.toc"), "Tampered contents").unwrap();
     assert!(!compile(true).cached);
     assert!(compile(false).cached);
-    // Same length, different bytes: the replacement must miss. (Rewriting
-    // also moves the stamp times, so this does not isolate the content
-    // hash; it proves same-size replacements are never reused.)
-    let pdf = fixture.output.join("main.pdf");
-    let mut replaced = fs::read(&pdf).unwrap();
-    replaced[10] = b'X';
-    fs::write(&pdf, &replaced).unwrap();
-    assert!(!compile(true).cached);
+    // Metadata alone cannot invalidate an otherwise identical snapshot.
+    // A change to even one byte of either output still must invalidate it.
+    for name in ["main.pdf", "main.synctex.gz"] {
+        let output = fixture.output.join(name);
+        let mut replaced = fs::read(&output).unwrap();
+        File::options()
+            .write(true)
+            .open(&output)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(compile(false).cached);
+        replaced[6] = b'X';
+        fs::write(&output, &replaced).unwrap();
+        assert!(!compile(true).cached);
+        fs::remove_file(&output).unwrap();
+        assert!(!compile(true).cached);
+    }
 }
 
 #[test]
@@ -767,6 +1157,17 @@ fn retained_snapshots_compare_by_content_across_variants() {
     assert!(disk.same_content(&memory));
     let other = disk_pdf_fixture(b"%PDF-1.4\ndifferent!!").unwrap();
     assert!(!memory.same_content(&other));
+}
+
+#[cfg(unix)]
+#[test]
+fn finished_build_unlocks_even_when_a_duplicate_handle_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = lock_build_directory(dir.path()).unwrap();
+    let _inherited = lock.0.try_clone().unwrap();
+    assert!(lock_build_directory(dir.path()).is_err());
+    drop(lock);
+    let _next = lock_build_directory(dir.path()).unwrap();
 }
 
 #[test]
@@ -934,6 +1335,242 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
 }
 
 #[test]
+fn defers_graphics_only_until_the_final_pass_and_preserves_the_engine() {
+    for (engine, flag) in [
+        (LatexEngine::PdfLatex, "-draftmode"),
+        (LatexEngine::LuaLatex, "-draftmode"),
+        (LatexEngine::XeLatex, "-no-pdf"),
+    ] {
+        let f = Fixture::illustrated();
+        let mut settings = build_settings(&f.projects, &f.project).unwrap();
+        settings.engine = engine;
+        let mut passes = Vec::new();
+        let result = build(
+            &f.dir,
+            &settings,
+            &f.toolchain,
+            &AtomicBool::new(false),
+            false,
+            |command, _| {
+                assert_eq!(tool_name(&command), engine.name());
+                let deferred = command.get_args().any(|arg| arg == flag);
+                let skip_sync = deferred && engine == LatexEngine::PdfLatex;
+                assert_eq!(command.get_args().any(|arg| arg == "-synctex=0"), skip_sync);
+                assert_eq!(command.get_args().any(|arg| arg == "-synctex=1"), !skip_sync);
+                passes.push(deferred);
+                for file in ["main.pdf", "main.xdv", "main.synctex.gz", "main.fls"] {
+                    assert!(!f.output.join(file).exists());
+                }
+                let previous = if f.output.join("main.aux").exists() {
+                    "INPUT .refract-build/main.aux\nINPUT .refract-build/main.out\n"
+                } else {
+                    ""
+                };
+                fs::write(f.output.join("main.aux"), "labels")?;
+                fs::write(f.output.join("main.out"), "bookmarks")?;
+                fs::write(f.output.join("main.toc"), vec![b'a'; 4096])?;
+                fs::write(f.output.join("main.fls"),
+                    format!("INPUT main.tex\nINPUT chapter.tex\n{previous}OUTPUT .refract-build/main.aux\nOUTPUT .refract-build/main.toc\nOUTPUT .refract-build/main.out\n"))?;
+                if deferred {
+                    fs::write(f.output.join("main.xdv"), b"temporary")?;
+                    fs::write(f.output.join("main.synctex.gz"), b"temporary")?;
+                    return Ok(success(r"pdfTeX warning: \pdfdraftmode enabled, not changing output pdf"));
+                }
+                fs::write(f.output.join("main.pdf"), b"%PDF-final")?;
+                fs::write(f.output.join("main.synctex.gz"), b"final")?;
+                Ok(success("final"))
+            },
+            |_, _| None,
+        ).unwrap();
+        assert_eq!(passes, [true, true, false]);
+        assert!(!result.arguments.iter().any(|arg| arg == flag));
+        assert!(result.arguments.iter().any(|arg| arg == "-synctex=1"));
+        assert!(!result.log.contains("draftmode"));
+        assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-final");
+        assert_eq!(
+            fs::read(f.output.join("main.synctex.gz")).unwrap(),
+            b"final"
+        );
+    }
+}
+
+#[test]
+fn discards_unusable_reference_passes_and_does_not_retry_cancellation() {
+    for scenario in [
+        "unsupported flag",
+        "draft branch",
+        "sync branch",
+        "missing recorder",
+        "cancel",
+        "cancel after exit",
+    ] {
+        let f = Fixture::illustrated();
+        if scenario.ends_with("branch") {
+            let condition = if scenario == "sync branch" {
+                r"\ifnum\synctex=0 Different\fi"
+            } else {
+                r"\ifnum\pdfdraftmode=1 Different\fi"
+            };
+            fs::write(f.dir.join("chapter.tex"), condition).unwrap();
+        }
+        let mut passes = Vec::new();
+        let result = f
+            .build(&AtomicBool::new(false), |command, cancel| {
+                let deferred = command.get_args().any(|arg| arg == "-draftmode");
+                passes.push(deferred);
+                let aux = f.output.join("main.aux");
+                if deferred {
+                    fs::write(aux, "stale")?;
+                    fs::write(f.output.join("main.xdv"), b"partial")?;
+                    fs::write(f.output.join("main.pdf"), b"%PDF-partial")?;
+                    if scenario != "missing recorder" {
+                        fs::write(
+                            f.output.join("main.fls"),
+                            "INPUT main.tex\nINPUT chapter.tex\nOUTPUT .refract-build/main.aux\n",
+                        )?;
+                    }
+                    if scenario.starts_with("cancel") {
+                        cancel.store(true, Ordering::Relaxed);
+                        return Ok(ProcessOutput {
+                            code: (scenario == "cancel after exit").then_some(0),
+                            log: "cancelled".into(),
+                        });
+                    }
+                    return Ok(ProcessOutput {
+                        code: Some(i32::from(scenario == "unsupported flag")),
+                        log: "speculative".into(),
+                    });
+                }
+                assert!(!aux.exists());
+                assert!(!f.output.join("main.xdv").exists());
+                assert!(!f.output.join("main.pdf").exists());
+                fs::write(aux, "\\relax\n\\gdef \\@abspage@last{1}\n")?;
+                fs::write(
+                    f.output.join("main.fls"),
+                    "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+                )?;
+                fs::write(f.output.join("main.pdf"), b"%PDF-recovered")?;
+                Ok(success("recovered"))
+            })
+            .unwrap();
+        if scenario.starts_with("cancel") {
+            assert_eq!(passes, [true]);
+            assert!(result.cancelled && result.pdf.is_none());
+            assert_eq!(result.exit_code, None);
+            assert!(!f.output.join("main.pdf").exists());
+            assert!(!f.output.join("main.xdv").exists());
+        } else {
+            assert_eq!(passes, [true, false], "{scenario}");
+            assert!(!result.log.contains("speculative"));
+            assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-recovered");
+        }
+    }
+}
+
+#[test]
+fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
+    let f = Fixture::illustrated();
+    fs::write(f.dir.join("main.tex"), r"\input{chapter}").unwrap();
+    let settings = build_settings(&f.projects, &f.project).unwrap();
+    let cancel = AtomicBool::new(false);
+    let hint = |source| {
+        fs::write(f.dir.join("chapter.tex"), source).unwrap();
+        build_cache::build_key(&f.dir, &settings, &f.toolchain, &cancel)
+            .unwrap()
+            .layout_hint(&f.dir, &cancel)
+            .unwrap()
+    };
+    let first = hint(r"\section{Methods}\label{intro}Text. \parencite{one}.");
+    assert!(first.multiple_passes);
+    assert_eq!(
+        first.outline,
+        hint(r"\section{Methods}\label{intro}Other text. \parencite{one}.").outline
+    );
+    for edit in [
+        r"\section{Results}\label{intro}Text. \parencite{one}.",
+        r"\section{Methods}\label{intro}Text. \parencite{two}.",
+        r"\section{Methods}\label{intro}Text.",
+        r"\section{Methods}\label{intro}\newpage Text. \parencite{one}.",
+    ] {
+        assert_ne!(first.outline, hint(edit).outline);
+    }
+    fs::write(f.dir.join("main.tex"), "A standalone letter.").unwrap();
+    let letter = hint(r"\tableofcontents\section{Afterword}");
+    assert!(!letter.multiple_passes);
+    assert_eq!(letter.outline, hint(r"\chapter{Elsewhere}").outline);
+}
+
+#[test]
+fn long_prose_uses_layout_passes_only_for_multipass_pdflatex_documents() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let mut settings = build_settings(&f.projects, &f.project).unwrap();
+    let hint = |root: &str, settings: &BuildSettings| {
+        fs::write(f.dir.join("main.tex"), root).unwrap();
+        let key = build_cache::build_key(&f.dir, settings, &f.toolchain, &cancel).unwrap();
+        key.layout_hint(&f.dir, &cancel)
+            .is_some_and(|hint| hint.multiple_passes)
+    };
+    let text = "Long paragraph. ".repeat(20_000);
+    fs::write(f.dir.join("chapter.tex"), &text).unwrap();
+    assert!(!hint(r"\tableofcontents Short article.", &settings));
+    assert!(!hint(r"\input{chapter}", &settings));
+    let book = r"\tableofcontents\input{chapter}";
+    assert!(hint(book, &settings));
+    assert!(hint(&format!("\\label{{x}}{text}"), &settings));
+    settings.draft_mode = true;
+    assert!(!hint(book, &settings));
+    settings.draft_mode = false;
+    for engine in [LatexEngine::XeLatex, LatexEngine::LuaLatex] {
+        settings.engine = engine;
+        assert!(!hint(book, &settings));
+    }
+}
+
+#[test]
+fn leaves_single_pass_and_user_draft_documents_alone() {
+    for draft_mode in [true, false] {
+        let f = Fixture::illustrated();
+        if !draft_mode {
+            fs::write(f.dir.join("main.tex"), r"\includegraphics{figure.PNG}").unwrap();
+        }
+        let mut settings = build_settings(&f.projects, &f.project).unwrap();
+        settings.draft_mode = draft_mode;
+        let mut passes = 0;
+        let result = build(
+            &f.dir,
+            &settings,
+            &f.toolchain,
+            &AtomicBool::new(false),
+            false,
+            |command, _| {
+                passes += 1;
+                assert!(!command.get_args().any(|arg| arg == "-draftmode"));
+                assert_eq!(
+                    command.get_args().last().unwrap()
+                        == "./.refract-build/refract-internal/draft.tex",
+                    draft_mode
+                );
+                fs::write(
+                    f.output.join("main.fls"),
+                    "INPUT main.tex\nOUTPUT .refract-build/main.aux\n",
+                )?;
+                fs::write(
+                    f.output.join("main.aux"),
+                    "\\relax\n\\gdef \\@abspage@last{1}\n",
+                )?;
+                fs::write(f.output.join("main.pdf"), b"%PDF-final")?;
+                Ok(success("final"))
+            },
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(result.pdf.is_some());
+        assert_eq!(passes, 1);
+    }
+}
+
+#[test]
 fn runs_bibliography_tools_and_the_additional_latex_passes() {
     for bibliography in ["bibtex", "biber"] {
         let project = Fixture::new();
@@ -1057,11 +1694,50 @@ fn a_cleanup_failure_does_not_mask_the_step_error() {
     assert_eq!(error.to_string(), "TeX step timed out");
 }
 
+#[cfg(windows)]
+#[test]
+fn output_cleanup_tolerates_brief_windows_readers_and_reports_persistent_locks() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("main.pdf");
+    fs::write(&pdf, b"%PDF-locked").unwrap();
+    let lock = File::options().read(true).share_mode(1).open(&pdf).unwrap();
+    let error = remove_outputs(dir.path(), ["main.pdf"]).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(32));
+    assert!(pdf.exists());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            drop(lock);
+        });
+        remove_outputs(dir.path(), ["main.pdf"]).unwrap();
+    });
+    assert!(!pdf.exists());
+}
+
 #[test]
 fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
     let project = Fixture::new();
     fs::create_dir(&project.output).unwrap();
     let original = project.dir.join("main.tex");
+    // Exercise the parallel verifier, including a link in a nested folder.
+    let chapters = project.output.join("chapters");
+    fs::create_dir(&chapters).unwrap();
+    for index in 0..40 {
+        fs::write(chapters.join(format!("{index}.aux")), "chapter").unwrap();
+    }
+    let linked = chapters.join("alias.aux");
+    fs::hard_link(&original, &linked).unwrap();
+    assert_eq!(
+        validate_build_directory(&project.output)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(linked).unwrap();
+    validate_build_directory(&project.output).unwrap();
+
     let pdf = project.output.join("main.pdf");
     fs::hard_link(&original, &pdf).unwrap();
     let before = fs::read(&original).unwrap();
@@ -1080,6 +1756,476 @@ fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
     });
     assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
     drop(lock);
+}
+
+fn write_large_png(path: &Path, shade: u8) {
+    // A real, uncompressed 2048 x 1536 RGB PNG, large enough to trigger
+    // the fast path without checking a binary fixture into the repository.
+    let mut image = File::create(path).unwrap();
+    image.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        image.write_all(&(data.len() as u32).to_be_bytes()).unwrap();
+        image.write_all(kind).unwrap();
+        image.write_all(data).unwrap();
+        image.write_all(&crc.sum().to_be_bytes()).unwrap();
+    };
+    chunk(b"IHDR", &[0, 0, 8, 0, 0, 0, 6, 0, 8, 2, 0, 0, 0]);
+    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    let mut row = [shade; 1 + 2048 * 3];
+    row[0] = 0;
+    for _ in 0..1536 {
+        pixels.write_all(&row).unwrap();
+    }
+    chunk(b"IDAT", &pixels.finish().unwrap());
+    chunk(b"IEND", &[]);
+}
+
+fn measured_tex_step(
+    command: Command,
+    cancel: &AtomicBool,
+    steps: &mut Vec<String>,
+) -> io::Result<ProcessOutput> {
+    let step = if command.get_args().any(|arg| arg == "-draftmode") {
+        "layout".to_owned()
+    } else {
+        tool_name(&command)
+    };
+    let start = std::time::Instant::now();
+    let result = run_process(command, cancel);
+    eprintln!("{step} took {:.3} s", start.elapsed().as_secs_f64());
+    steps.push(step);
+    result
+}
+
+fn measured_preview(
+    f: &Fixture,
+    toolchain: &TexToolchain,
+    force: bool,
+) -> (Vec<String>, RetainedPdf) {
+    let mut steps = Vec::new();
+    let start = std::time::Instant::now();
+    let (result, preview) = compile_with_preview(
+        &f.projects,
+        &f.project,
+        toolchain,
+        &AtomicBool::new(false),
+        force,
+        |command, cancel| measured_tex_step(command, cancel, &mut steps),
+    )
+    .unwrap();
+    eprintln!(
+        "Build through retained preview took {:.3} s",
+        start.elapsed().as_secs_f64()
+    );
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert!(!result.cached);
+    assert!(f.output.join("main.synctex.gz").is_file());
+    let log = fs::read_to_string(f.output.join("main.log")).unwrap();
+    assert!(
+        !log.contains("undefined on input line") && !requests_bibliography(&log),
+        "{log}"
+    );
+    (steps, preview.unwrap().unwrap())
+}
+
+fn assert_full_output_matches(f: &Fixture, toolchain: &TexToolchain, optimized: &RetainedPdf) {
+    let sync = || {
+        let file = File::open(f.output.join("main.synctex.gz")).unwrap();
+        let mut hash = blake3::Hasher::new();
+        let len = io::copy(&mut flate2::read::GzDecoder::new(file), &mut hash).unwrap();
+        assert!(len > 0);
+        hash.finalize()
+    };
+    let cancel = AtomicBool::new(false);
+    let settings = build_settings(&f.projects, &f.project).unwrap();
+    let references = reference_digest(&f.output).unwrap();
+    let positions = sync();
+    let aux = fs::read_to_string(f.output.join("main.aux")).unwrap();
+    for chapter in chapters::names(&aux).unwrap() {
+        fs::remove_file(f.output.join(chapter)).unwrap();
+    }
+    clear_build_outputs(&f.output, Start::default()).unwrap();
+    let mut steps = Vec::new();
+    let (clean, _) = execute_build(
+        &f.dir,
+        &f.output,
+        &f.dir.join("main.tex"),
+        &settings,
+        toolchain,
+        &cancel,
+        Start::default(),
+        |command, cancel| measured_tex_step(command, cancel, &mut steps),
+    )
+    .unwrap();
+    assert_eq!(clean.exit_code, Some(0), "{}", clean.log);
+    assert!(!steps.iter().any(|step| step == "layout"));
+    let normal = retain_compiled_pdf(&f.projects, &f.project, &cancel).unwrap();
+    assert!(optimized.same_content(&normal));
+    assert_eq!(reference_digest(&f.output), Some(references));
+    assert_eq!(sync(), positions);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx, hyperref and BibTeX"]
+fn compiles_with_the_configured_toolchain_with_illustrations() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    write_large_png(&f.dir.join("figure.png"), 0);
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,hyperref}
+\begin{document}
+\tableofcontents
+See Figure~\ref{result}.
+\include{chapter}
+\bibliographystyle{plain}\bibliography{refs}
+\end{document}",
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("chapter.tex"),
+        r"\section{Results}See~\cite{source}.\input{measurement}",
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("measurement.tex"),
+        r"\begin{figure}[ht]\includegraphics[width=\linewidth]{figure.png}
+\caption{Measurements}\label{result}\end{figure}",
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("refs.bib"),
+        "@misc{source,title={Measurements},year={2026}}\n\
+         @misc{extra,title={Another study},year={2025}}",
+    )
+    .unwrap();
+    let (steps, initial) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["layout", "bibtex", "layout", "pdflatex"]);
+    assert!(f.output.join("chapter.aux").is_file());
+    assert!(
+        fs::read_to_string(f.output.join("main.bbl"))
+            .unwrap()
+            .contains("Measurements")
+    );
+    assert_full_output_matches(&f, &toolchain, &initial);
+    let mut previous = initial;
+    for (chapter, expected) in [
+        (
+            r"\section{Results}Revised text. See~\cite{source}.",
+            &["pdflatex"][..],
+        ),
+        (
+            r"\section{Findings}Revised text. See~\cite{source}.",
+            &["layout", "pdflatex"],
+        ),
+        (
+            r"\section{Findings}Revised text. See~\cite{source,extra}.",
+            &["layout", "bibtex", "layout", "pdflatex"],
+        ),
+    ] {
+        fs::write(
+            f.dir.join("chapter.tex"),
+            format!(r"{chapter}\input{{measurement}}"),
+        )
+        .unwrap();
+        let (tools, optimized) = measured_preview(&f, &toolchain, false);
+        assert_eq!(tools, expected);
+        assert!(!optimized.same_content(&previous));
+        assert_full_output_matches(&f, &toolchain, &optimized);
+        previous = optimized;
+    }
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, Beamer, listings and graphicx"]
+fn illustrated_slides_and_listings_match_full_passes() {
+    let toolchain = TexToolchain::discover().unwrap();
+    for (class, source, extra, lists) in [
+        (
+            "slides",
+            r"\documentclass[aspectratio=169]{beamer}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usetheme{Madrid}
+\setbeamertemplate{footline}[frame number]
+\begin{document}
+\begin{frame}{Contents}\tableofcontents\end{frame}
+\section{Approach}
+\begin{frame}[label=observed]{Observations}
+\includegraphics[width=3cm]{plot.png}
+\pause Results from revision REVISION on slide \ref{observed}.
+\end{frame}
+EXTRA
+\begin{frame}{Results}
+Slide \insertframenumber{} of \inserttotalframenumber.
+\end{frame}
+\end{document}",
+            r"\section{New results}\begin{frame}{Analysis}Extra slide.\end{frame}",
+            &["main.nav", "main.snm"][..],
+        ),
+        (
+            "listings",
+            r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,listings,hyperref}
+\begin{document}
+\lstlistoflistings
+\includegraphics[width=3cm]{plot.png}
+Revision REVISION.
+EXTRA
+\begin{lstlisting}[caption={Count},label={code:count}]
+count = 1
+\end{lstlisting}
+See Listing~\ref{code:count}.
+\end{document}",
+            r"\begin{lstlisting}[caption={Example}]
+name = 'Book'
+\end{lstlisting}",
+            &["main.lol"][..],
+        ),
+    ] {
+        let f = Fixture::new();
+        write_large_png(&f.dir.join("plot.png"), 120);
+        let mut previous = None;
+        for (revision, addition) in [("one", ""), ("two", ""), ("three", extra)] {
+            eprintln!("Testing {class} revision {revision}");
+            fs::write(
+                f.dir.join("main.tex"),
+                source
+                    .replace("REVISION", revision)
+                    .replace("EXTRA", addition),
+            )
+            .unwrap();
+            let (steps, preview) = measured_preview(&f, &toolchain, false);
+            assert!(lists.iter().all(|name| f.output.join(name).is_file()));
+            assert!(
+                previous
+                    .as_ref()
+                    .is_none_or(|old| !preview.same_content(old))
+            );
+            if revision == "two" {
+                assert_eq!(steps, ["pdflatex"]);
+            }
+            assert_full_output_matches(&f, &toolchain, &preview);
+            previous = Some(preview);
+        }
+    }
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX, graphicx, BibTeX and 1 GiB of temporary space"]
+fn large_illustrated_book_matches_full_output_after_editing() {
+    check_large_book(true);
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX and graphicx"]
+fn large_prose_book_matches_full_output_after_editing() {
+    check_large_book(false);
+}
+
+fn check_large_book(illustrated: bool) {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let mut root = String::from(
+        r"\documentclass[oneside]{book}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx}
+\begin{document}
+\input{summary}
+\tableofcontents
+See Section~\ref{result:16:64}.
+",
+    );
+    let paragraph = "The observations were collected at the same site each day. \
+        Each chapter includes the measurements and estimates for one site. \
+        The following section compares the observed values and the estimated mean. ";
+    for chapter in 1..=16 {
+        if illustrated {
+            write_large_png(&f.dir.join(format!("site{chapter}.png")), chapter * 15);
+        }
+        root.push_str(&format!("\\include{{site{chapter}}}\n"));
+        let mut text = format!("\\chapter{{Site {chapter}}}");
+        if illustrated {
+            text.push_str("See~\\cite{source}.\n");
+        }
+        for section in 1..=64 {
+            text.push_str(&format!(
+                "\\clearpage\\section{{Day {section}}}\\label{{result:{chapter}:{section}}}\n\
+                \\[S = \\sum_{{i=1}}^{{{section}}} x_i\\]\n"
+            ));
+            if illustrated && section % 4 == 0 {
+                text.push_str(&format!(
+                    "\\includegraphics[width=0.6\\linewidth]{{site{chapter}.png}}\\par\n"
+                ));
+            }
+            text.push_str(&paragraph.repeat(6));
+            text.push('\n');
+        }
+        fs::write(f.dir.join(format!("site{chapter}.tex")), text).unwrap();
+    }
+    if illustrated {
+        root.push_str(r"\bibliographystyle{plain}\bibliography{refs}");
+        fs::write(
+            f.dir.join("refs.bib"),
+            "@misc{source,author={A. Writer},title={Observations},year={2026}}",
+        )
+        .unwrap();
+    }
+    root.push_str(r"\end{document}");
+    fs::write(f.dir.join("main.tex"), root).unwrap();
+    let compile = |summary, expected: &[&str]| {
+        fs::write(f.dir.join("summary.tex"), summary).unwrap();
+        let (steps, preview) = measured_preview(&f, &toolchain, false);
+        assert_eq!(steps, expected);
+        let log = fs::read_to_string(f.output.join("main.log")).unwrap();
+        assert!(!needs_rerun(&log));
+        preview
+    };
+    let initial: &[&str] = if illustrated {
+        &["layout", "bibtex", "layout", "pdflatex"]
+    } else {
+        &["layout", "layout", "pdflatex"]
+    };
+    let first = compile("First edition.", initial);
+    assert_full_output_matches(&f, &toolchain, &first);
+    let edited = compile("Second edition.", &["pdflatex"]);
+    assert!(!edited.same_content(&first));
+    drop(first);
+    assert_full_output_matches(&f, &toolchain, &edited);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx, BibTeX, Biber and biblatex"]
+fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
+    let toolchain = TexToolchain::discover().unwrap();
+    for (backend, preamble, references) in [
+        (
+            "bibtex",
+            "",
+            r"\bibliographystyle{plain}\bibliography{refs}",
+        ),
+        (
+            "biber",
+            r"\usepackage[backend=biber]{biblatex}\addbibresource{refs.bib}",
+            r"\printbibliography",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.dir.join("main.tex"),
+            format!(
+                r"\documentclass{{article}}
+\pdfinfoomitdate=1\pdftrailerid{{}}
+{preamble}
+\usepackage{{graphicx,hyperref}}
+\begin{{document}}
+\tableofcontents
+\section{{Results}}\label{{results}}
+\input{{body}}
+{references}
+\end{{document}}"
+            ),
+        )
+        .unwrap();
+        let bib = fixture.dir.join("refs.bib");
+        let book = "@book{a,author={A. Writer},title={First},year={2025},publisher={Press}}\n\
+                    @book{b,author={B. Writer},title={Second},year={2026},publisher={Press}}";
+        fs::write(&bib, book).unwrap();
+        let compile = |text: &str| {
+            fs::write(
+                fixture.dir.join("body.tex"),
+                format!(r"{text} See~\ref{{results}} and~\cite{{a}}."),
+            )
+            .unwrap();
+            let (steps, preview) = measured_preview(&fixture, &toolchain, true);
+            let passes = steps.iter().filter(|step| *step != backend).count();
+            (passes, preview)
+        };
+        assert!(compile("Initial.").0 >= 3);
+        let (passes, edited) = compile("Revised.");
+        assert_eq!(passes, 1, "{backend}");
+        build_cache::take(&fixture.dir);
+        let (passes, clean) = compile("Revised.");
+        assert!(passes >= 3);
+        assert!(edited.same_content(&clean), "{backend}");
+
+        let heading = r"\subsection{Summary}\label{summary}Revised.";
+        let (passes, renamed) = compile(heading);
+        assert_eq!(passes, 2, "{backend}");
+        build_cache::take(&fixture.dir);
+        let (passes, rebuilt) = compile(heading);
+        assert!(passes >= 3);
+        assert!(renamed.same_content(&rebuilt), "{backend}");
+
+        let citation = r"\subsection{Summary}\label{summary}See also~\cite{b}.";
+        let (passes, cited) = compile(citation);
+        assert_eq!(passes, 3, "{backend}");
+        assert!(!cited.same_content(&rebuilt));
+        let references = reference_digest(&fixture.output);
+        let bbl = fs::read(fixture.output.join("main.bbl")).unwrap();
+        build_cache::take(&fixture.dir);
+        let (_, clean) = compile(citation);
+        assert!(cited.same_content(&clean), "{backend}");
+        assert_eq!(references, reference_digest(&fixture.output));
+        assert_eq!(bbl, fs::read(fixture.output.join("main.bbl")).unwrap());
+
+        fs::write(&bib, book.replace("First", "Updated")).unwrap();
+        let (steps, changed) = measured_preview(&fixture, &toolchain, true);
+        // biblatex versions that write a .bbl checksum into the aux file
+        // take another pass to confirm the new reference state.
+        assert!(
+            steps == [backend, "pdflatex"]
+                || (backend == "biber" && steps == [backend, "pdflatex", "pdflatex"]),
+            "{steps:?}"
+        );
+        assert!(!changed.same_content(&clean));
+        let updated = fs::read_to_string(fixture.output.join("main.bbl")).unwrap();
+        assert!(updated.contains("Updated"));
+        assert_full_output_matches(&fixture, &toolchain, &changed);
+        assert_eq!(
+            updated,
+            fs::read_to_string(fixture.output.join("main.bbl")).unwrap()
+        );
+
+        // Changing the sort order can also renumber citations in the text.
+        fs::write(&bib, book.replace("A. Writer", "Z. Writer")).unwrap();
+        let (steps, reordered) = measured_preview(&fixture, &toolchain, false);
+        assert_eq!(steps[0], backend);
+        assert!((2..=3).contains(&steps.len()), "{steps:?}");
+        assert!(!reordered.same_content(&changed));
+        assert_full_output_matches(&fixture, &toolchain, &reordered);
+
+        // The same edit on a document with a large image may use a
+        // preliminary layout pass before producing the final PDF.
+        write_large_png(&fixture.dir.join("plot.png"), 64);
+        let (_, illustrated) = compile(&format!(
+            r"{citation}\includegraphics[width=4cm]{{plot.png}}"
+        ));
+        fs::write(
+            &bib,
+            book.replace("A. Writer", "Z. Writer")
+                .replace("Press", "PressTwo"),
+        )
+        .unwrap();
+        let (steps, updated) = measured_preview(&fixture, &toolchain, false);
+        if backend == "biber" {
+            assert_eq!(steps, ["biber", "layout", "pdflatex"]);
+        } else {
+            assert_eq!(steps, ["bibtex", "pdflatex"]);
+        }
+        assert!(!updated.same_content(&illustrated));
+        assert!(
+            fs::read_to_string(fixture.output.join("main.bbl"))
+                .unwrap()
+                .contains("PressTwo")
+        );
+        assert_full_output_matches(&fixture, &toolchain, &updated);
+    }
 }
 
 #[test]

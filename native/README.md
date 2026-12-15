@@ -104,6 +104,32 @@ On macOS and Linux, add `--features portable-pdf` to exercise PDF rasterization 
 
 The Windows job runs the native dependency helper on a fresh CI profile and verifies that the compiler finds the checksum-verified TinyTeX and SyncTeX install automatically. It runs the helper again to check reuse of the existing installation. The macOS job builds the helper and runs its fixture tests.
 
+### Measuring document builds
+
+With a local TeX toolchain installed, run the windowless benchmark from the repository root. It creates fresh temporary projects and prints CSV timings through the retained PDF snapshot. The four requests measure a first build, a saved text edit, another edit with **Compile** forced, and an unchanged preview. Project creation, source writes and page rendering are outside the timer.
+
+```sh
+cargo run --release --locked --manifest-path native/Cargo.toml --no-default-features --example compile_benchmark -- 3 pdflatex
+```
+
+The first two positional arguments select the sample count and engine (`pdflatex`, `xelatex` or `lualatex`). To limit the run to one case, append `article`, `references`, `bibtex` or `biber`. For multi-section cases you can then specify a section count and a directory of test images. For example, `3 pdflatex bibtex 512 figures` uses 512 section files and copies the directory's `.jpg`, `.jpeg` and `.png` files in filename order, one per section. Keep the images within the project and preview size limits.
+
+Put optional flags before the sample count. `--book` uses separate `\include` chapters, and `--prose` fills each section with text. `--edit=heading` changes the outline. For the `bibtex` and `biber` cases, `--edit=citation` adds citations and `--edit=database` changes only the publisher in the `.bib` file. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
+
+Compare the same request and image set across revisions. A first build starts with an empty project build directory, though TeX's system caches can already be warm. Report unchanged cache hits separately from edits. The pass count comes from a marker emitted near the end of the document in each retained LaTeX pass. It includes reference-only passes. A forced compile always runs the engine.
+
+For a correctness check with generated images, run the large book test with pdfLaTeX, graphicx, BibTeX and at least 1 GiB of free temporary space. It compares an edit in a 1,024-section book with 256 image placements against a fresh build, including the PDF, references and decompressed SyncTeX data.
+
+```sh
+cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib large_illustrated_book -- --ignored --nocapture
+```
+
+Use `large_prose_book` in the same command for the book without images or a bibliography. The test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
+
+With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare a slide deck and a paper with a code index. The test checks both a text edit and adding a slide or listing that changes the index.
+
+On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
+
 ### Generated sources and CI
 
 To regenerate the lexer, run `tree-sitter generate --abi 14 --output generated grammar.json` from `native/latex-syntax` with Tree-sitter 0.25.10. Keep `generated/parser.c` and `generated/tree_sitter/parser.h` in sync with `grammar.json`; the supply-chain CI job regenerates the parser with that pinned version and fails on any diff.

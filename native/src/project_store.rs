@@ -125,49 +125,25 @@ pub(crate) fn read_project_entries(
     root: &Path,
     parent: &ProjectFilePath,
 ) -> io::Result<Vec<ProjectEntry>> {
-    if parent.depth() > MAX_PROJECT_FILE_DEPTH {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Project folder is nested too deeply",
-        ));
-    }
     let mut entries = Vec::new();
-    for entry in fs::read_dir(root.join(parent))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| valid_project_component(name)) else {
-            continue;
-        };
-        let path = parent.join_component(name)?;
-        // Inspect the entry itself, not its target: `symlink_metadata` never
-        // follows the link, so a linked folder or Windows junction is
-        // skipped instead of being traversed into.
-        let info = match fs::symlink_metadata(entry.path()) {
-            Ok(info) => info,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if info.file_type().is_symlink() || crate::project_management::is_link(&info) {
-            continue;
-        }
-        let children = if info.is_dir() {
-            Some(read_project_entries(root, &path)?)
-        } else if info.is_file() {
+    visit_project_directory(root, parent, |entry, path, directory| {
+        let name = path.name().to_owned();
+        let children = directory
+            .then(|| read_project_entries(root, &path))
+            .transpose()?;
+        let thumbnail_stamp = if directory {
             None
         } else {
-            continue;
+            crate::file_preview::thumbnail_stamp(&entry, &name)
         };
         entries.push(ProjectEntry {
-            name: name.to_owned(),
+            name,
             path,
-            thumbnail_stamp: if children.is_none() {
-                crate::file_preview::thumbnail_stamp(&entry, name)
-            } else {
-                None
-            },
+            thumbnail_stamp,
             children,
         });
-    }
+        Ok(())
+    })?;
     entries.sort_by(|left, right| {
         right
             .children
@@ -177,6 +153,51 @@ pub(crate) fn read_project_entries(
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(entries)
+}
+
+// Compilation needs the same visible paths as the editor, without building
+// a sorted tree or fetching thumbnail stamps for every figure.
+pub(crate) fn visit_project_directory(
+    root: &Path,
+    parent: &ProjectFilePath,
+    mut visit: impl FnMut(fs::DirEntry, ProjectFilePath, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    if parent.depth() > MAX_PROJECT_FILE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Project folder is nested too deeply",
+        ));
+    }
+    for entry in fs::read_dir(root.join(parent))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| valid_project_component(name)) else {
+            continue;
+        };
+        let path = parent.join_component(name)?;
+        // DirEntry metadata never follows a link. Windows already has it
+        // from enumeration. Recheck directories by path immediately before
+        // descending, so a replacement junction cannot use stale attributes.
+        let metadata = entry.metadata().and_then(|info| {
+            if info.is_dir() {
+                fs::symlink_metadata(entry.path())
+            } else {
+                Ok(info)
+            }
+        });
+        let info = match metadata {
+            Ok(info) => info,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if info.file_type().is_symlink() || crate::project_management::is_link(&info) {
+            continue;
+        }
+        if info.is_dir() || info.is_file() {
+            visit(entry, path, info.is_dir())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn read_source(projects_dir: &Path, project: &Project, file: &str) -> io::Result<String> {
