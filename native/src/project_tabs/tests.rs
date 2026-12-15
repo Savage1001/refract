@@ -626,13 +626,20 @@ fn auto_hide_top_bar_follows_the_pointer(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.refresh().unwrap();
     assert!(cx.debug_bounds("project-tab-strip").is_none());
+    let hidden_top = cx.debug_bounds(FIRST_ROW).unwrap().top();
     for (y, visible) in [(4., true), (25., true), (80., false), (25., false)] {
         cx.simulate_event(gpui::MouseMoveEvent {
             position: point(px(300.), px(y)),
             ..Default::default()
         });
         cx.refresh().unwrap();
-        assert_eq!(cx.debug_bounds("project-tab-strip").is_some(), visible);
+        let strip = cx.debug_bounds("project-tab-strip");
+        assert_eq!(strip.is_some(), visible);
+        let offset = strip.map_or(px(0.), |bounds| bounds.size.height);
+        assert_eq!(
+            cx.debug_bounds(FIRST_ROW).unwrap().top(),
+            hidden_top + offset
+        );
     }
     cx.simulate_event(gpui::MouseMoveEvent {
         position: point(px(300.), px(4.)),

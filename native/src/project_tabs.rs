@@ -196,7 +196,7 @@ impl TopBar {
         cx.notify();
     }
 
-    fn slide(&mut self, window: &mut Window, cx: &App) -> f32 {
+    fn slide(&mut self, window: &mut Window, cx: &App) {
         let target = if self.revealed { 1. } else { 0. };
         if cx.reduce_motion() {
             self.progress = target;
@@ -211,6 +211,9 @@ impl TopBar {
                 window.request_animation_frame();
             }
         }
+    }
+
+    fn eased_progress(&self) -> f32 {
         self.progress * self.progress * (3. - 2. * self.progress)
     }
 }
@@ -256,6 +259,16 @@ pub(super) struct ProjectTabs {
 }
 
 impl ProjectTabs {
+    // Layout and pane measurements must use the same animated height.
+    fn strip_height(&self) -> gpui::Pixels {
+        let height = gpui::px(crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT);
+        if self.startup_tabs.auto_hide_top_bar && self.tab_search.is_none() {
+            height * self.top_bar.eased_progress()
+        } else {
+            height
+        }
+    }
+
     /// Default-layout constructor for tests and captures whose projects
     /// directory lives directly inside the profile.
     #[cfg(all(
@@ -1382,12 +1395,11 @@ impl Render for ProjectTabs {
             crate::source_theme::set_editor_focus(editor_focused, cx);
         }
         let auto_hide = self.startup_tabs.auto_hide_top_bar;
-        let progress = if auto_hide && self.tab_search.is_none() {
-            self.top_bar.slide(window, cx)
-        } else {
-            1.
-        };
-        let visible = progress > 0.;
+        if auto_hide {
+            self.top_bar.slide(window, cx);
+        }
+        let strip_height = self.strip_height();
+        let visible = strip_height > gpui::px(0.);
         let strip = visible.then(|| project_tab_strip(self, window, Palette::for_theme(cx), cx));
         let body = div()
             .relative()
@@ -1490,11 +1502,12 @@ impl Render for ProjectTabs {
                 .on_mouse_exit(cx.listener(|tabs, _, _, cx| tabs.top_bar.reveal(false, cx)))
             });
         let root = if auto_hide {
-            root.child(body).children(strip.map(|strip| {
+            root.children(strip.map(|strip| {
                 let height = gpui::px(crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT);
                 let bar = div()
-                    .absolute()
-                    .top(height * (progress - 1.))
+                    .relative()
+                    .flex_none()
+                    .mt(strip_height - height)
                     .w_full()
                     .h(height)
                     .occlude()
@@ -1503,6 +1516,7 @@ impl Render for ProjectTabs {
                 let bar = bar.children(crate::window_chrome::overlay(window, cx, false));
                 bar
             }))
+            .child(body)
         } else {
             root.children(strip).child(body)
         }
@@ -1525,6 +1539,13 @@ impl Render for ProjectTabs {
 }
 
 impl Library {
+    pub(super) fn tab_strip_height(&self, cx: &App) -> gpui::Pixels {
+        self.tab
+            .as_ref()
+            .and_then(|tab| tab.tabs.upgrade())
+            .map_or(gpui::px(0.), |tabs| tabs.read(cx).strip_height())
+    }
+
     pub(super) fn auto_hide_top_bar(&self, cx: &App) -> bool {
         self.tab
             .as_ref()

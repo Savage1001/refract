@@ -2,12 +2,7 @@ use super::*;
 
 impl Library {
     pub(super) fn workspace_viewport_height(&self, window: &Window, cx: &App) -> Pixels {
-        let tab_strip_height = if self.tab.is_some() && !self.auto_hide_top_bar(cx) {
-            px(crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT)
-        } else {
-            px(0.)
-        };
-        (window.viewport_size().height - tab_strip_height).max(px(0.))
+        (window.viewport_size().height - self.tab_strip_height(cx)).max(px(0.))
     }
 
     pub(super) fn workspace(
