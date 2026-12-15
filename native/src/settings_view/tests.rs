@@ -1316,10 +1316,26 @@ fn settings_theme_tab_reaches_selected_segment_and_skips_unselected(cx: &mut Tes
         }
     }
     assert_eq!(visited, vec![ThemePreference::System]);
-    // The next Tab leaves the segmented control again.
+    // The next Tab should reveal the switch even in a short dialog.
+    cx.simulate_resize(gpui::size(px(900.), px(200.)));
+    cx.refresh().unwrap();
+    cx.refresh().unwrap();
     cx.simulate_keystrokes("tab");
     cx.refresh().unwrap();
     assert_eq!(focused_segment(cx), None);
+    cx.refresh().unwrap();
+    cx.update(|window, app| {
+        assert!(
+            library
+                .read(app)
+                .settings
+                .top_bar_focus
+                .contains_focused(window, app)
+        );
+    });
+    let switch = cx.debug_bounds("settings-auto-hide-top-bar").unwrap();
+    let viewport = cx.debug_bounds("settings-scroll").unwrap();
+    assert!(switch.top() >= viewport.top() && switch.bottom() <= viewport.bottom());
 }
 
 #[gpui::test]

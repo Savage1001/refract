@@ -23,6 +23,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 #[cfg(all(test, feature = "ui-tests"))]
@@ -163,6 +164,60 @@ struct WindowExit {
     remaining: VecDeque<String>,
 }
 
+#[derive(Default)]
+struct TopBar {
+    revealed: bool,
+    progress: f32,
+    next_tick: Option<Instant>,
+}
+
+impl TopBar {
+    fn update_pointer(&mut self, y: gpui::Pixels, cx: &mut Context<ProjectTabs>) {
+        let threshold = if self.progress > 0. || self.revealed {
+            crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT + 8.
+        } else {
+            8.
+        };
+        self.reveal(y < gpui::px(threshold), cx);
+    }
+
+    fn reveal(&mut self, reveal: bool, cx: &mut Context<ProjectTabs>) {
+        if self.revealed == reveal {
+            return;
+        }
+        self.revealed = reveal;
+        // Allow brief excursions below the controls without snapping shut.
+        let delay = if reveal {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(150)
+        };
+        self.next_tick = Some(cx.background_executor().now() + delay);
+        cx.notify();
+    }
+
+    fn slide(&mut self, window: &mut Window, cx: &App) {
+        let target = if self.revealed { 1. } else { 0. };
+        if cx.reduce_motion() {
+            self.progress = target;
+            self.next_tick = None;
+        } else if let Some(tick) = self.next_tick {
+            let now = cx.background_executor().now();
+            let step = now.saturating_duration_since(tick).as_secs_f32() / 0.2;
+            self.progress =
+                (self.progress + (target - self.progress).clamp(-step, step)).clamp(0., 1.);
+            self.next_tick = (self.progress != target).then_some(now.max(tick));
+            if self.next_tick.is_some() {
+                window.request_animation_frame();
+            }
+        }
+    }
+
+    fn eased_progress(&self) -> f32 {
+        self.progress * self.progress * (3. - 2. * self.progress)
+    }
+}
+
 pub(super) struct ProjectTabs {
     profile: Profile,
     projects_dir: PathBuf,
@@ -192,6 +247,7 @@ pub(super) struct ProjectTabs {
     draft_finalization: Option<Task<()>>,
     closing: Option<String>,
     exit: Option<WindowExit>,
+    top_bar: TopBar,
     /// Last startup-tabs record known to be persisted; its
     /// `restore_tabs_on_startup` flag decides whether the next launch
     /// reopens the tabs recorded here.
@@ -203,6 +259,16 @@ pub(super) struct ProjectTabs {
 }
 
 impl ProjectTabs {
+    // Layout and pane measurements must use the same animated height.
+    fn strip_height(&self) -> gpui::Pixels {
+        let height = gpui::px(crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT);
+        if self.startup_tabs.auto_hide_top_bar && self.tab_search.is_none() {
+            height * self.top_bar.eased_progress()
+        } else {
+            height
+        }
+    }
+
     /// Default-layout constructor for tests and captures whose projects
     /// directory lives directly inside the profile.
     #[cfg(all(
@@ -314,6 +380,7 @@ impl ProjectTabs {
             draft_finalization: None,
             closing: None,
             exit: None,
+            top_bar: TopBar::default(),
             startup_tabs,
             startup_tabs_path,
             restoring_tabs: false,
@@ -384,7 +451,7 @@ impl ProjectTabs {
     /// Queue the current non-draft tabs, in order, and the current
     /// selection to the startup-tabs record. Draft tabs are excluded:
     /// startup recovery already settles them into (or out of) the
-    /// library. While remembering is off, only the off switch itself is
+    /// library. While remembering is off, only the preferences are
     /// recorded; enabling it captures the tabs open at that moment.
     /// Writes are suppressed while restoring at launch and while the
     /// window is exiting, so teardown closing every tab cannot erase
@@ -1327,7 +1394,13 @@ impl Render for ProjectTabs {
                 .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
             crate::source_theme::set_editor_focus(editor_focused, cx);
         }
-        let strip = project_tab_strip(self, window, Palette::for_theme(cx), cx);
+        let auto_hide = self.startup_tabs.auto_hide_top_bar;
+        if auto_hide {
+            self.top_bar.slide(window, cx);
+        }
+        let strip_height = self.strip_height();
+        let visible = strip_height > gpui::px(0.);
+        let strip = visible.then(|| project_tab_strip(self, window, Palette::for_theme(cx), cx));
         let body = div()
             .relative()
             .flex_1()
@@ -1414,25 +1487,88 @@ impl Render for ProjectTabs {
             .on_action(cx.listener(|tabs, _: &SearchOpenProjectTabs, window, cx| {
                 tabs.toggle_project_search(window, cx);
             }))
-            .child(strip)
+            .when(auto_hide, |root| {
+                root.on_mouse_move(cx.listener(|tabs, event: &gpui::MouseMoveEvent, _, cx| {
+                    if event.pressed_button.is_some() {
+                        return;
+                    }
+                    tabs.top_bar.update_pointer(event.position.y, cx);
+                }))
+                .capture_any_mouse_up(cx.listener(|tabs, event: &gpui::MouseUpEvent, _, cx| {
+                    if tabs.top_bar.revealed {
+                        tabs.top_bar.update_pointer(event.position.y, cx);
+                    }
+                }))
+                .on_mouse_exit(cx.listener(|tabs, _, _, cx| tabs.top_bar.reveal(false, cx)))
+            });
+        let root = if auto_hide {
+            root.children(strip.map(|strip| {
+                let height = gpui::px(crate::project_tab_strip::PROJECT_TAB_STRIP_HEIGHT);
+                let bar = div()
+                    .relative()
+                    .flex_none()
+                    .mt(strip_height - height)
+                    .w_full()
+                    .h(height)
+                    .occlude()
+                    .child(strip);
+                #[cfg(windows)]
+                let bar = bar.children(crate::window_chrome::overlay(window, cx, false));
+                bar
+            }))
             .child(body)
-            .when(self.home.read(cx).settings.dialog_open(), |root| {
-                root.child(
-                    div()
-                        .debug_selector(|| "project-tabs-settings-backdrop".into())
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x00000066)),
-                )
-            })
-            .when_some(search_overlay, |root, overlay| root.child(overlay));
+        } else {
+            root.children(strip).child(body)
+        }
+        .when(self.home.read(cx).settings.dialog_open(), |root| {
+            root.child(
+                div()
+                    .debug_selector(|| "project-tabs-settings-backdrop".into())
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000066)),
+            )
+        })
+        .when_some(search_overlay, |root, overlay| root.child(overlay));
         #[cfg(windows)]
-        let root = root.children(crate::window_chrome::overlay(window, cx, false));
+        let root = root.when(!auto_hide, |root| {
+            root.children(crate::window_chrome::overlay(window, cx, false))
+        });
         root
     }
 }
 
 impl Library {
+    pub(super) fn tab_strip_height(&self, cx: &App) -> gpui::Pixels {
+        self.tab
+            .as_ref()
+            .and_then(|tab| tab.tabs.upgrade())
+            .map_or(gpui::px(0.), |tabs| tabs.read(cx).strip_height())
+    }
+
+    pub(super) fn auto_hide_top_bar(&self, cx: &App) -> bool {
+        self.tab
+            .as_ref()
+            .and_then(|tab| tab.tabs.upgrade())
+            .is_some_and(|tabs| tabs.read(cx).startup_tabs.auto_hide_top_bar)
+    }
+
+    pub(super) fn set_auto_hide_top_bar(
+        &self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = &self.tab {
+            tab.defer(window, cx, move |tabs, _, cx| {
+                tabs.startup_tabs.auto_hide_top_bar = enabled;
+                tabs.top_bar = TopBar::default();
+                tabs.persist_startup_tabs(cx);
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn is_active_tab(&self) -> bool {
         self.tab.as_ref().is_none_or(|tab| tab.active)
     }

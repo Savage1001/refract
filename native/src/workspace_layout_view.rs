@@ -537,7 +537,7 @@ impl Library {
             let (delta, extent) = if horizontal {
                 (
                     drag.origin - position,
-                    self.workspace_viewport_height(window),
+                    self.workspace_viewport_height(window, cx),
                 )
             } else {
                 (position - drag.origin, viewport.width)
@@ -569,7 +569,7 @@ impl Library {
         let horizontal = divider == Divider::Chat;
         let viewport = window.viewport_size();
         let extent = if horizontal {
-            self.workspace_viewport_height(window)
+            self.workspace_viewport_height(window, cx)
         } else {
             viewport.width
         };

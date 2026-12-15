@@ -10,12 +10,13 @@ use std::{collections::HashSet, io, path::Path};
 /// `open_tab_ids` in their saved order and selects `active_tab_id`
 /// (`None` selects the home tab). While the switch is on, the app keeps
 /// this record current as tabs open, close, reorder, and change
-/// selection; while it is off, the record holds only the switch, so no
+/// selection; while it is off, the record holds only the preferences, so no
 /// tab history is kept.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct StartupTabs {
     pub restore_tabs_on_startup: bool,
+    pub auto_hide_top_bar: bool,
     pub open_tab_ids: Vec<String>,
     pub active_tab_id: Option<String>,
 }
@@ -43,7 +44,7 @@ impl StartupTabs {
     /// Atomically replace the record at `path`. Like the other UI
     /// preferences this skips `fsync`: losing the last tab change to a
     /// crash only means reopening with slightly older tabs. While
-    /// remembering is off only the switch is stored, so a stale tab
+    /// remembering is off only the preferences are stored, so a stale tab
     /// list left in the record (by an older build, or by a caller that
     /// rewrote just the flag) is dropped instead of resurrecting when
     /// remembering is turned back on.
@@ -51,7 +52,10 @@ impl StartupTabs {
         let snapshot = if self.restore_tabs_on_startup {
             self
         } else {
-            &Self::default()
+            &Self {
+                auto_hide_top_bar: self.auto_hide_top_bar,
+                ..Self::default()
+            }
         };
         save_json(path, snapshot, Durability::Atomic, TrailingNewline::Yes)
     }
@@ -115,6 +119,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("nested").join("startup-tabs.json");
         let tabs = StartupTabs {
+            auto_hide_top_bar: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![SECOND.to_owned(), FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -126,6 +131,7 @@ mod tests {
     #[test]
     fn plan_keeps_the_saved_order_and_selection() {
         let tabs = StartupTabs {
+            auto_hide_top_bar: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![SECOND.to_owned(), FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -142,6 +148,7 @@ mod tests {
     #[test]
     fn plan_drops_missing_duplicate_and_malformed_tabs_and_falls_back_home() {
         let tabs = StartupTabs {
+            auto_hide_top_bar: false,
             restore_tabs_on_startup: true,
             open_tab_ids: vec![
                 FIRST.to_owned(),
@@ -174,6 +181,7 @@ mod tests {
         // only the flag changed) must not reopen tabs once the user has
         // turned remembering off.
         let tabs = StartupTabs {
+            auto_hide_top_bar: false,
             restore_tabs_on_startup: false,
             open_tab_ids: vec![FIRST.to_owned(), SECOND.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),
@@ -186,6 +194,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("startup-tabs.json");
         StartupTabs {
+            auto_hide_top_bar: false,
             restore_tabs_on_startup: false,
             open_tab_ids: vec![FIRST.to_owned()],
             active_tab_id: Some(FIRST.to_owned()),

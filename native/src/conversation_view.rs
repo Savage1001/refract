@@ -1628,7 +1628,7 @@ impl Library {
         &self,
         pane: &ConversationPane,
         window: &Window,
-        _cx: &App,
+        cx: &App,
     ) -> f32 {
         let pending = pane.running.as_ref().and_then(RunningTurn::pending_message);
         let has_messages = pending.is_some()
@@ -1648,7 +1648,7 @@ impl Library {
         let viewport = window.viewport_size();
         self.workspace_layout.chat_height(
             f32::from(viewport.width),
-            f32::from(self.workspace_viewport_height(window)),
+            f32::from(self.workspace_viewport_height(window, cx)),
             has_messages,
         )
     }
@@ -1712,10 +1712,10 @@ impl Render for ConversationPane {
             .as_ref()
             .and_then(|owner| {
                 owner
-                    .read_with(cx, |library, _| {
+                    .read_with(cx, |library, cx| {
                         let selection = library.selection.as_ref();
                         let viewport = window.viewport_size();
-                        let pane_height = f32::from(library.workspace_viewport_height(window));
+                        let pane_height = f32::from(library.workspace_viewport_height(window, cx));
                         let height = selection
                             .map(|_| {
                                 library.workspace_layout.chat_height(
