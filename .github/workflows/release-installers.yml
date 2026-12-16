@@ -133,6 +133,9 @@ jobs:
     if: inputs.platform == 'all'
     needs: source
     uses: ./.github/workflows/native-windows-package.yml
+    secrets:
+      REFRACT_GOOGLE_CLIENT_ID: ${{ secrets.REFRACT_GOOGLE_CLIENT_ID }}
+      REFRACT_GOOGLE_CLIENT_SECRET: ${{ secrets.REFRACT_GOOGLE_CLIENT_SECRET }}
     with:
       release-ref: ${{ needs.source.outputs.sha }}
       full-lifecycle: ${{ needs.source.outputs.windows-lifecycle == 'true' }}
@@ -141,6 +144,9 @@ jobs:
     if: inputs.platform == 'all' || inputs.platform == 'macos-linux'
     needs: source
     uses: ./.github/workflows/native-macos-package.yml
+    secrets:
+      REFRACT_GOOGLE_CLIENT_ID: ${{ secrets.REFRACT_GOOGLE_CLIENT_ID }}
+      REFRACT_GOOGLE_CLIENT_SECRET: ${{ secrets.REFRACT_GOOGLE_CLIENT_SECRET }}
     with:
       release-ref: ${{ needs.source.outputs.sha }}
       full-lifecycle: ${{ needs.source.outputs.macos-lifecycle == 'true' }}
@@ -148,6 +154,9 @@ jobs:
   linux:
     needs: source
     uses: ./.github/workflows/native-linux-packages.yml
+    secrets:
+      REFRACT_GOOGLE_CLIENT_ID: ${{ secrets.REFRACT_GOOGLE_CLIENT_ID }}
+      REFRACT_GOOGLE_CLIENT_SECRET: ${{ secrets.REFRACT_GOOGLE_CLIENT_SECRET }}
     with:
       release-ref: ${{ needs.source.outputs.sha }}
       full-lifecycle: ${{ needs.source.outputs.linux-lifecycle == 'true' }}

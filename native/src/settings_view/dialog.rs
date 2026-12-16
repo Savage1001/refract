@@ -5,10 +5,12 @@ impl SettingsDialog {
         let container_bg = palette.card;
         let key_library = library.clone();
         let action_library = library.clone();
-        let general_focus = self.general_focus.clone();
-        let keybinds_focus = self.keybinds_focus.clone();
-        let action_general_focus = self.general_focus.clone();
-        let action_keybinds_focus = self.keybinds_focus.clone();
+        let tabs = [
+            (SettingsTab::General, self.general_focus.clone()),
+            (SettingsTab::Keybinds, self.keybinds_focus.clone()),
+            (SettingsTab::Drive, self.drive_focus.clone()),
+        ];
+        let actions = tabs.clone();
         div()
             .id("settings-tabs")
             .debug_selector(|| "settings-tabs".into())
@@ -28,14 +30,8 @@ impl SettingsDialog {
             // of the dialog layer's Confirm action. Arrows have no
             // competing binding and are handled in capture here.
             .on_action(move |_: &ActivateSettingsTab, window, cx| {
-                let focused_tab = if action_general_focus.is_focused(window) {
-                    Some(SettingsTab::General)
-                } else if action_keybinds_focus.is_focused(window) {
-                    Some(SettingsTab::Keybinds)
-                } else {
-                    None
-                };
-                if let Some(tab) = focused_tab {
+                if let Some(&(tab, _)) = actions.iter().find(|(_, focus)| focus.is_focused(window))
+                {
                     cx.stop_propagation();
                     let _ = action_library.update(cx, |library, cx| {
                         library.switch_settings_tab(tab, window, cx);
@@ -47,35 +43,22 @@ impl SettingsDialog {
                 if modifiers.control || modifiers.platform || modifiers.alt || modifiers.shift {
                     return;
                 }
-                let focused_tab = if general_focus.is_focused(window) {
-                    Some(SettingsTab::General)
-                } else if keybinds_focus.is_focused(window) {
-                    Some(SettingsTab::Keybinds)
-                } else {
-                    None
-                };
-                let Some(focused_tab) = focused_tab else {
+                let Some(index) = tabs.iter().position(|(_, focus)| focus.is_focused(window))
+                else {
                     return;
                 };
-                let (target, target_focus) = match event.keystroke.key.as_str() {
-                    "left" | "right" => match focused_tab {
-                        SettingsTab::General => {
-                            (SettingsTab::Keybinds, Some(keybinds_focus.clone()))
-                        }
-                        SettingsTab::Keybinds => {
-                            (SettingsTab::General, Some(general_focus.clone()))
-                        }
-                    },
+                let next = match event.keystroke.key.as_str() {
+                    "left" => (index + tabs.len() - 1) % tabs.len(),
+                    "right" => (index + 1) % tabs.len(),
                     _ => return,
                 };
+                let (target, target_focus) = &tabs[next];
                 cx.stop_propagation();
                 window.prevent_default();
                 let _ = key_library.update(cx, |library, cx| {
-                    library.switch_settings_tab(target, window, cx);
+                    library.switch_settings_tab(*target, window, cx);
                 });
-                if let Some(focus) = &target_focus {
-                    window.focus(focus, cx);
-                }
+                window.focus(target_focus, cx);
             })
             .child(self.tab_button(
                 SettingsTab::General,
@@ -90,6 +73,14 @@ impl SettingsDialog {
                 "Keybinds",
                 "settings-tab-keybinds",
                 &self.keybinds_focus,
+                library.clone(),
+                palette,
+            ))
+            .child(self.tab_button(
+                SettingsTab::Drive,
+                "Sync & backup",
+                "settings-tab-drive",
+                &self.drive_focus,
                 library,
                 palette,
             ))
@@ -228,11 +219,13 @@ impl SettingsDialog {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn contents(
         &self,
         library: WeakEntity<Library>,
         palette: Palette,
         app: &gpui::App,
+        window: &Window,
         width: Pixels,
         reveal: Option<ScrollEdge>,
         scroll: &ScrollHandle,
@@ -250,6 +243,25 @@ impl SettingsDialog {
             Some(ScrollEdge::AccountAction(focus)) => Some((focus, scroll)),
             _ => None,
         };
+        if self.active_tab == SettingsTab::Drive {
+            return div()
+                .w_full()
+                .child(settings_section(
+                    "GOOGLE DRIVE",
+                    card()
+                        .debug_selector(|| "settings-drive-card".into())
+                        .child(crate::drive_view::contents(
+                            &self.drive,
+                            library.clone(),
+                            palette,
+                            window,
+                            app,
+                            reveal_scroll(reveal, ScrollEdge::Drive, scroll),
+                        )),
+                    palette,
+                ))
+                .into_any_element();
+        }
         if self.active_tab == SettingsTab::Keybinds {
             return self
                 .keybinds_contents(

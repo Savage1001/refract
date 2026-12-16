@@ -85,7 +85,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let home = cx.update(|app| tabs.read(app).home.clone());
     cx.simulate_window_scale_factor_change(handle, 2.);
 
-    let scenes: [(&str, SettingsFixture, &[&str]); 6] = [
+    let scenes: [(&str, SettingsFixture, &[&str]); 8] = [
         (
             "default",
             SettingsFixture::StorageDefault,
@@ -116,6 +116,16 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             SettingsFixture::StorageError,
             &["settings-projects-dir-error"],
         ),
+        (
+            "drive-connected",
+            SettingsFixture::DriveConnected,
+            &["settings-drive-refresh"],
+        ),
+        (
+            "drive-disconnected",
+            SettingsFixture::DriveDisconnected,
+            &["settings-drive-refresh"],
+        ),
     ];
     for theme in [ThemeMode::Light, ThemeMode::Dark] {
         for (scene, fixture, ids) in scenes {
@@ -123,7 +133,11 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
                 gpui_component::Theme::change(theme, Some(window), app);
                 home.update(app, |view, cx| {
                     view.open_settings_fixture(fixture, window, cx);
-                    view.focus_settings_storage(window, cx);
+                    if scene.starts_with("drive-") {
+                        view.focus_settings_drive(window, cx);
+                    } else {
+                        view.focus_settings_storage(window, cx);
+                    }
                 });
             })?;
             cx.run_until_parked();
@@ -170,6 +184,8 @@ pub(super) fn show() -> Result<(), Box<dyn Error>> {
         Some("progress") => SettingsFixture::StorageProgress,
         Some("completed") => SettingsFixture::StorageCompleted,
         Some("error") => SettingsFixture::StorageError,
+        Some("drive-connected") => SettingsFixture::DriveConnected,
+        Some("drive-disconnected") => SettingsFixture::DriveDisconnected,
         _ => return Err(io::Error::other("Unknown storage fixture state").into()),
     };
     let dark = theme.to_str() == Some("dark");
@@ -205,7 +221,15 @@ pub(super) fn show() -> Result<(), Box<dyn Error>> {
                         }
                         home.update(app, |view, cx| {
                             view.open_settings_fixture(fixture, window, cx);
-                            view.focus_settings_storage(window, cx);
+                            if matches!(
+                                fixture,
+                                SettingsFixture::DriveConnected
+                                    | SettingsFixture::DriveDisconnected
+                            ) {
+                                view.focus_settings_drive(window, cx);
+                            } else {
+                                view.focus_settings_storage(window, cx);
+                            }
                         });
                     });
                     window.activate_window();

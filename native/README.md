@@ -8,6 +8,25 @@ Use **Search** to filter project names in either library view. **Sort** offers n
 
 The library shows a first-page thumbnail after a project compiles. It reuses cached images when the PDF is unchanged. Documents over 64 MiB keep their existing thumbnail or use the TeX icon.
 
+### Google Drive sync and backup
+
+Open **Settings ? Sync & backup**, choose the features you want, then **Connect**. Sign in with the same Google account on each computer. Refract requests only the [private app data folder](https://developers.google.com/workspace/drive/api/guides/appdata). These files use your Drive space and are hidden from the Drive file browser. Google stores the project contents without an additional Refract encryption layer. Disconnect removes this profile?s saved credentials. It leaves local projects, cloud snapshots and other computers alone.
+
+- Sync and backup start enabled when you connect. Both cover **all** saved projects, including visible files, comments, project settings, and version archives. Hidden local state such as deleted files, chat sessions and build caches stays on this computer. Optional preferences include the theme, library view and sort order. Restart after receiving preferences.
+- Refract checks approximately 15 seconds after the previous sync finishes while the app is running. Transfers and offline retries can take longer. Leave the app open until **Last sync** advances before switching computers. **Sync now** runs one pass even with automatic sync off.
+- An open project can upload saved changes. Close its tab to apply incoming changes. Refract keeps divergent edits as separate projects. It cannot merge simultaneous typing. Deleting a file changes the synced project. Deleting a whole project is local, so a new or reconnected device can download it again.
+- Automatic backups keep the last seven snapshots per project by default. Refract saves a changed project after the interval elapses, initially 24 hours. With sync disabled it checks approximately every five minutes. **Back up now** also snapshots unchanged projects. A new backup trims older snapshots, including manual ones, using the current device?s retention setting. Settings apply to the same shared backup collection on every device.
+- **Refresh** lists the available backups. Restoring a project creates a new local project that can sync on the next pass. Restoring preferences replaces those settings. Sync and backups share the same Google account, so keep a separate export for protection against account loss.
+- Each project snapshot is limited to 20,000 entries, 512 MiB expanded and 128 MiB compressed. Changes upload a full project archive. Large histories or attachments can make transfers expensive. Sync reports individual failures and retries while Refract is open.
+
+#### Configuring a build
+
+Use one Google Cloud project with the Drive API enabled and a Desktop app OAuth client. Supply `REFRACT_GOOGLE_CLIENT_ID` and `REFRACT_GOOGLE_CLIENT_SECRET` at runtime or when compiling. Release packaging reads these two GitHub Actions secrets. A desktop client is public and its embedded configuration is extractable. Never use a web application secret here. Keep downloaded credentials out of the checkout. Without configuration Refract remains usable locally. Google testing-mode clients require authorized test accounts.
+
+For a live smoke test, supply credentials to an isolated test process and run `cargo test --locked --manifest-path native/Cargo.toml --lib drive::tests_live::live_google_drive -- --ignored --exact`. This opens the system browser and uses two disposable profiles. The test filters and deletes only the Drive IDs it creates. The ordinary test suite uses an in-memory Drive.
+
+### Working with project files
+
 Use **+** in Files to open **Add to project**. Choose a destination, select **File** or **Folder**, and enter a name. A folder's **Add items** menu preselects that destination.
 
 Right-click a file or folder or focus its row and press `Shift+F10` to open its actions. Open tabs, the root document, and comment references follow a renamed or moved path. Use **Deleted files** in the sidebar to restore files and folders to their original paths. Deleted files and folders are removed permanently after 30 days, like deleted projects; the view shows how many expired and how long each item remains.

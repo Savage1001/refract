@@ -970,6 +970,17 @@ impl ProjectTabs {
             }
             return;
         }
+        if !self.home.read(cx).drive.open.try_open(&id) {
+            self.home.update(cx, |home, cx| {
+                home.show_toast(
+                    "Drive is updating this project. Try opening it again shortly.",
+                    false,
+                    window,
+                    cx,
+                )
+            });
+            return;
+        }
         self.home.update(cx, |home, cx| {
             home.open_projects.insert(id.clone(), project.clone());
             cx.notify();
@@ -1156,6 +1167,7 @@ impl ProjectTabs {
             self.update_project(project, cx);
         }
         self.home.update(cx, |home, cx| {
+            home.drive.open.close(&tab.id);
             home.open_projects.remove(&tab.id);
             if home.is_active_tab() {
                 home.refresh_project_edits(cx);

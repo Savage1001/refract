@@ -11,6 +11,8 @@ pub mod codex_account;
 pub mod codex_connection;
 pub mod comments;
 pub mod conversation;
+#[cfg(feature = "desktop")]
+pub mod drive;
 pub mod editor_find;
 mod file_hash;
 pub mod file_preview;

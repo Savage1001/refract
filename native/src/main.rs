@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod drive_controller;
+mod drive_view;
 use gpui::{
     AnyElement, App, Bounds, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
     Focusable as _, FontWeight, KeyBinding, Pixels, ScrollHandle, SharedString, StyleRefinement,
@@ -189,6 +191,7 @@ struct SourceSave {
 }
 
 struct Library {
+    drive: drive_controller::DriveState,
     projects_dir: PathBuf,
     profile: Profile,
     tab: Option<TabBinding>,
@@ -505,6 +508,7 @@ impl Library {
             let draft_warnings = recover_tab_projects(&path).unwrap_or_else(|error| {
                 vec![format!("Couldn’t recover new project tabs. {error}")]
             });
+            refract_native::drive::recover(&path).map_err(io::Error::other)?;
             let projects = list_projects(&path)?;
             let mut recovery = recover_startup_projects(&path, projects);
             recovery.warnings.extend(draft_warnings);
@@ -714,6 +718,11 @@ impl Library {
             projects_dir,
             profile,
             tab,
+            drive: if library_view {
+                Self::start_drive(window, cx)
+            } else {
+                Default::default()
+            },
             open_projects: HashMap::new(),
             catalog_promotions: HashMap::new(),
             projects: None,

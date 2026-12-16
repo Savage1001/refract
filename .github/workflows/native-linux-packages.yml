@@ -36,6 +36,11 @@ on:
       - test/fixtures/parity-document.tex
   workflow_dispatch:
   workflow_call:
+    secrets:
+      REFRACT_GOOGLE_CLIENT_ID:
+        required: false
+      REFRACT_GOOGLE_CLIENT_SECRET:
+        required: false
     inputs:
       release-ref:
         type: string
@@ -91,6 +96,9 @@ jobs:
             libfontconfig1-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev lld
       - name: Build on the Debian 12 library baseline
         if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
+        env:
+          REFRACT_GOOGLE_CLIENT_ID: ${{ inputs.release-ref && secrets.REFRACT_GOOGLE_CLIENT_ID || '' }}
+          REFRACT_GOOGLE_CLIENT_SECRET: ${{ inputs.release-ref && secrets.REFRACT_GOOGLE_CLIENT_SECRET || '' }}
         run: cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
       - name: Package the native executable for apt and pacman
         if: ${{ github.event_name != 'push' || inputs.release-ref != '' }}

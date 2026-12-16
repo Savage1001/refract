@@ -2738,3 +2738,41 @@ fn settings_storage_active_assistant_turn_refuses_move_upfront(cx: &mut TestAppC
         assert_eq!(tab_view.read(app).projects_dir, dest);
     });
 }
+
+#[gpui::test]
+fn drive_fixtures_show_connection_state_and_default_retention(cx: &mut TestAppContext) {
+    #[cfg(windows)]
+    let _guard = crate::pdf_view::pdf_worker_test_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let (library, cx) = mount_settings(cx, &profile);
+    cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    for (fixture, connected) in [
+        (SettingsFixture::DriveDisconnected, false),
+        (SettingsFixture::DriveConnected, true),
+    ] {
+        cx.update(|window, app| {
+            library.update(app, |view, cx| {
+                view.open_settings_fixture(fixture, window, cx);
+                view.focus_settings_drive(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.update(|window, _| {
+            assert!(window.find("settings-drive-refresh").visible());
+            assert_eq!(
+                window
+                    .find("settings-drive-refresh")
+                    .disabled()
+                    .unwrap_or(false),
+                !connected
+            );
+        });
+        cx.read(|app| {
+            assert_eq!(library.read(app).drive.connected, connected);
+            assert_eq!(library.read(app).drive.settings.keep, 7);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+}

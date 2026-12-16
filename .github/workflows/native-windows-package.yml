@@ -37,6 +37,11 @@ on:
       - native/src/instance.rs
   workflow_dispatch:
   workflow_call:
+    secrets:
+      REFRACT_GOOGLE_CLIENT_ID:
+        required: false
+      REFRACT_GOOGLE_CLIENT_SECRET:
+        required: false
     inputs:
       release-ref:
         type: string
@@ -90,6 +95,9 @@ jobs:
       # links GPUI/hayro/resvg/...) into the small standalone helper.
       - name: Build native application and dependency installer
         if: ${{ github.event_name != 'push' || inputs.release-ref != '' || steps.rust-cache.outputs.cache-hit != 'true' }}
+        env:
+          REFRACT_GOOGLE_CLIENT_ID: ${{ inputs.release-ref && secrets.REFRACT_GOOGLE_CLIENT_ID || '' }}
+          REFRACT_GOOGLE_CLIENT_SECRET: ${{ inputs.release-ref && secrets.REFRACT_GOOGLE_CLIENT_SECRET || '' }}
         run: |
           cargo build --locked --release --manifest-path native/Cargo.toml --bin refract-native
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

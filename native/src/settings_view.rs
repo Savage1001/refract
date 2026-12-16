@@ -166,6 +166,7 @@ struct StorageCompleted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
     General,
+    Drive,
     Keybinds,
 }
 
@@ -235,6 +236,7 @@ pub(super) struct SettingsView {
     active_tab: SettingsTab,
     keybinds_query: Entity<InputState>,
     _keybinds_subscription: Subscription,
+    drive_focus: FocusHandle,
     general_focus: FocusHandle,
     keybinds_focus: FocusHandle,
     keybinds_clear_focus: FocusHandle,
@@ -282,6 +284,9 @@ pub(super) struct SettingsView {
     storage_error_dismiss_focus: FocusHandle,
     storage_completed_open_focus: FocusHandle,
     storage_completed_done_focus: FocusHandle,
+    /// Google Drive card widget state: focus handles and restore-picker
+    /// state. The connection itself lives in `Library::drive`.
+    pub(super) drive: crate::drive_view::Controls,
 }
 
 /// Transient render projection of [`SettingsView`], built fresh from live
@@ -289,6 +294,7 @@ pub(super) struct SettingsView {
 struct SettingsDialog {
     active_tab: SettingsTab,
     keybinds_query: Entity<InputState>,
+    drive_focus: FocusHandle,
     general_focus: FocusHandle,
     keybinds_focus: FocusHandle,
     keybinds_clear_focus: FocusHandle,
@@ -345,6 +351,7 @@ struct SettingsDialog {
     storage_error_dismiss_focus: FocusHandle,
     storage_completed_open_focus: FocusHandle,
     storage_completed_done_focus: FocusHandle,
+    drive: crate::drive_view::Controls,
 }
 
 /// A sliding-thumb movement between two theme segments, sampled during
@@ -430,6 +437,7 @@ enum ScrollEdge {
     Startup,
     Storage,
     StorageConfirmation,
+    Drive,
     Track,
     Updates,
     KeybindsEmptyClear,
@@ -497,6 +505,8 @@ impl SettingsScroll {
         .any(|focus| focus.is_focused(window))
         {
             Some(ScrollEdge::Storage)
+        } else if settings.drive.focused(window) {
+            Some(ScrollEdge::Drive)
         } else if settings
             .startup_select
             .read(app)
@@ -591,6 +601,7 @@ impl SettingsScroll {
                                         library,
                                         palette,
                                         app,
+                                        window,
                                         width,
                                         reveal,
                                         &self.handle,
@@ -752,6 +763,7 @@ impl SettingsView {
             active_tab: SettingsTab::General,
             keybinds_query,
             _keybinds_subscription: keybinds_subscription,
+            drive_focus: cx.focus_handle().tab_stop(true),
             general_focus: cx.focus_handle().tab_stop(true),
             keybinds_focus: cx.focus_handle().tab_stop(true),
             keybinds_clear_focus: cx.focus_handle().tab_stop(true),
@@ -796,6 +808,7 @@ impl SettingsView {
             storage_error_dismiss_focus: cx.focus_handle().tab_stop(true),
             storage_completed_open_focus: cx.focus_handle().tab_stop(true),
             storage_completed_done_focus: cx.focus_handle().tab_stop(true),
+            drive: crate::drive_view::Controls::new(cx),
         };
         settings.sync_theme_tab_stop();
         settings
@@ -817,6 +830,7 @@ impl SettingsView {
         SettingsDialog {
             active_tab: self.active_tab,
             keybinds_query: self.keybinds_query.clone(),
+            drive_focus: self.drive_focus.clone(),
             general_focus: self.general_focus.clone(),
             keybinds_focus: self.keybinds_focus.clone(),
             keybinds_clear_focus: self.keybinds_clear_focus.clone(),
@@ -876,6 +890,7 @@ impl SettingsView {
             storage_error_dismiss_focus: self.storage_error_dismiss_focus.clone(),
             storage_completed_open_focus: self.storage_completed_open_focus.clone(),
             storage_completed_done_focus: self.storage_completed_done_focus.clone(),
+            drive: self.drive.clone(),
         }
     }
 
@@ -931,7 +946,7 @@ fn settings_section(label: &'static str, card: Div, palette: Palette) -> Div {
         .child(card)
 }
 
-fn settings_divider(palette: Palette) -> Div {
+pub(super) fn settings_divider(palette: Palette) -> Div {
     div().h(px(1.)).bg(rgb(palette.border))
 }
 
@@ -1097,7 +1112,7 @@ fn keybind_row(
         )
 }
 
-fn settings_pill(label: &'static str, text: u32, surface: gpui::Rgba) -> Div {
+pub(super) fn settings_pill(label: &'static str, text: u32, surface: gpui::Rgba) -> Div {
     div()
         .flex_none()
         .px(px(6.))
@@ -1186,8 +1201,14 @@ pub(super) fn accent_button(
 }
 
 pub(super) fn settings_button(id: &'static str, palette: Palette) -> Button {
-    Button::new(id)
-        .debug_selector(move || id.into())
+    settings_button_styled(Button::new(id).debug_selector(move || id.into()), palette)
+}
+
+/// The outline styling Settings cards use for their secondary buttons,
+/// applied to a button whose id is only known at runtime (per-backup
+/// Restore buttons in the Google Drive card).
+pub(super) fn settings_button_styled(button: Button, palette: Palette) -> Button {
+    button
         .outline()
         .small()
         .h(px(30.))
@@ -1668,7 +1689,7 @@ impl Library {
         }));
     }
 
-    fn storage_move_active(&self) -> bool {
+    pub(super) fn storage_move_active(&self) -> bool {
         self.settings.storage_move_task.is_some()
     }
 
@@ -1734,7 +1755,8 @@ impl Library {
     }
 
     pub(super) fn projects_dir_idle(&self, cx: &gpui::App) -> bool {
-        self.save_task.is_none()
+        !self.drive.busy
+            && self.save_task.is_none()
             && self.save_queue.is_empty()
             && self.save_debounce_timer.is_none()
             && self.entry_write_task.is_none()
@@ -2649,6 +2671,8 @@ pub(super) enum SettingsFixture {
     StorageProgress,
     StorageCompleted,
     StorageError,
+    DriveConnected,
+    DriveDisconnected,
 }
 
 #[cfg(all(
@@ -2662,6 +2686,18 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            fixture,
+            SettingsFixture::DriveConnected | SettingsFixture::DriveDisconnected
+        ) {
+            self.drive = Default::default();
+            self.drive.connected = matches!(fixture, SettingsFixture::DriveConnected);
+            if self.drive.connected {
+                self.drive.status = "Up to date".into();
+                self.drive.last_success = Some(1_700_000_000);
+                self.drive.quota = Some((1_048_576_000, Some(15_000_000_000)));
+            }
+        }
         let connected = !matches!(fixture, SettingsFixture::Unavailable);
         let titles = title_model::Fields::fixture(connected, cx);
         self.show_settings_dialog(window, cx, move |dialog| {
@@ -2752,7 +2788,9 @@ impl Library {
                 | SettingsFixture::StorageConfirmation
                 | SettingsFixture::StorageProgress
                 | SettingsFixture::StorageCompleted
-                | SettingsFixture::StorageError => {
+                | SettingsFixture::StorageError
+                | SettingsFixture::DriveConnected
+                | SettingsFixture::DriveDisconnected => {
                     "Up to date · Checked automatically every 10 min"
                 }
             }
@@ -2766,6 +2804,11 @@ impl Library {
     #[allow(dead_code)] // Used by the macOS capture harness.
     pub(super) fn focus_settings_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.settings.check_focus, cx);
+    }
+
+    pub(super) fn focus_settings_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_settings_tab(SettingsTab::Drive, window, cx);
+        self.settings.drive.focus_status(window, cx);
     }
 
     /// Focus the storage move button so captures scroll STORAGE into view.
