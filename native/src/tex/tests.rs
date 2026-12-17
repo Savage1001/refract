@@ -577,11 +577,41 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
     .unwrap();
     assert!(interrupted.cancelled);
     compile(1, label, "Introduction", true, false, 1);
-    compile(2, label, "Renamed", true, false, 2);
-    compile(3, "", "Renamed", true, false, 2);
-    compile(4, "", "Renamed", true, true, 3);
+    let before = reference_digest(&fixture.output).unwrap();
+    fs::write(&root, "Interrupted while typesetting").unwrap();
+    let cancelled = fixture
+        .build(&AtomicBool::new(false), |_, flag| {
+            fs::write(&aux, "half a label")?;
+            fs::remove_file(&toc)?;
+            fs::write(fixture.output.join("main.pdf"), "%PDF-incomplete")?;
+            flag.store(true, Ordering::Relaxed);
+            Ok(success("interrupted"))
+        })
+        .unwrap();
+    assert!(cancelled.cancelled && cancelled.pdf.is_none());
+    assert!(!fixture.output.join("main.pdf").exists());
+    assert!(!fixture.output.join("preview-v1.json").exists());
+    assert_eq!(reference_digest(&fixture.output), Some(before));
+    compile(2, label, "Introduction", true, false, 1);
+    compile(3, label, "Renamed", true, false, 2);
+    compile(4, "", "Renamed", true, false, 2);
+    compile(5, "", "Renamed", true, true, 3);
     fs::write(&aux, "Unverified auxiliary data").unwrap();
-    compile(5, "", "Renamed", false, false, 2);
+    compile(6, "", "Renamed", false, false, 2);
+}
+
+#[test]
+fn interrupted_build_does_not_restore_over_a_link() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    let source = f.dir.join("other.tex");
+    let aux = f.output.join("main.aux");
+    fs::write(&source, "keep").unwrap();
+    fs::hard_link(&source, &aux).unwrap();
+    let backup = ReferenceBackup(vec![("main.aux", b"verified".to_vec())]);
+    assert!(backup.restore(&f.output).is_err());
+    assert_eq!(fs::read(&source).unwrap(), b"keep");
+    assert_eq!(fs::read(&aux).unwrap(), b"keep");
 }
 
 #[test]
@@ -968,6 +998,26 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         let second = compile(false, &mut runs);
         assert!(second.cached, "{bibliography} build was not reused");
         assert!(runs.is_empty());
+        // The Biber control file is removed before LaTeX starts. An
+        // interrupted pass must leave the verified request available.
+        fs::write(&source, "typing").unwrap();
+        let interrupted = fixture
+            .build(&AtomicBool::new(false), |command, flag| {
+                assert_eq!(tool_name(&command), "pdflatex");
+                fs::write(&aux, "unfinished")?;
+                if bibliography == "biber" {
+                    fs::write(fixture.output.join("main.bcf"), "truncated")?;
+                    fs::write(fixture.output.join("main.run.xml"), "")?;
+                }
+                flag.store(true, Ordering::Relaxed);
+                Ok(success("cancelled"))
+            })
+            .unwrap();
+        assert!(interrupted.cancelled);
+        fs::write(&source, "finished typing").unwrap();
+        assert!(!compile(true, &mut runs).cached);
+        assert_eq!(runs, ["pdflatex"]);
+        runs.clear();
         // Same-size database edit, followed by a simultaneous data and
         // source edit. Only the first can use the old control file.
         let data = fixture.dir.join("references.bib");
@@ -2246,8 +2296,35 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
             (passes, preview)
         };
         assert!(compile("Initial.").0 >= 3);
+        // Stop after the engine has actually replaced the labels, contents
+        // and citation request but before the bibliography tool runs.
+        let prior = reference_digest(&fixture.output).unwrap();
+        fs::write(
+            fixture.dir.join("body.tex"),
+            r"\section{Abandoned}\label{abandoned}\cite{b}",
+        )
+        .unwrap();
+        let (cancelled, preview) = compile_with_preview(
+            &fixture.projects,
+            &fixture.project,
+            &toolchain,
+            &AtomicBool::new(false),
+            false,
+            |command, cancel| {
+                assert_eq!(tool_name(&command), "pdflatex");
+                let result = run_process(command, cancel)?;
+                assert_eq!(result.code, Some(0));
+                assert_ne!(reference_digest(&fixture.output), Some(prior));
+                cancel.store(true, Ordering::Relaxed);
+                Ok(result)
+            },
+        )
+        .unwrap();
+        assert!(cancelled.cancelled && preview.is_none());
+        assert_eq!(reference_digest(&fixture.output), Some(prior));
         let (passes, edited) = compile("Revised.");
         assert_eq!(passes, 1, "{backend}");
+        assert_full_output_matches(&fixture, &toolchain, &edited);
         build_cache::take(&fixture.dir);
         let (passes, clean) = compile("Revised.");
         assert!(passes >= 3);

@@ -2,15 +2,19 @@
 //! Each sample starts with a new temporary project. File edits and project
 //! creation are outside the timer. See native/README.md for the command.
 use refract_native::{
-    ProjectSetting, create_project,
+    Project, ProjectSetting, create_project,
     tex::{LatexEngine, TexToolchain, compile_project_with_preview},
     update_project_setting,
 };
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::Instant,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 fn image_extension(path: &Path) -> Option<&str> {
@@ -113,6 +117,46 @@ fn paper(
     fs::write(dir.join("main.tex"), source)
 }
 
+// Model typing again while the preceding autosave is being typeset. Wait
+// for actual page output so this exercises a partially written build on
+// both fast and slow machines. Exclude the abandoned edit from the timer.
+fn interrupt_edit(projects: &Path, project: &Project, toolchain: &TexToolchain) -> io::Result<()> {
+    let dir = projects.join(&project.id);
+    fs::write(
+        dir.join("sections/intro.tex"),
+        "\\def\\revision{Typing more}\n\\revision.",
+    )?;
+    let maps = ["main.synctex(busy)", "main.synctex.gz(busy)"]
+        .map(|name| dir.join(".refract-build").join(name));
+    let cancel = AtomicBool::new(false);
+    let (result, _) = thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
+        let flag = &cancel;
+        scope.spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) =
+                finished.recv_timeout(Duration::from_millis(2))
+            {
+                if maps
+                    .iter()
+                    .any(|path| path.metadata().is_ok_and(|m| m.len() > 0))
+                {
+                    flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        let build = compile_project_with_preview(projects, project, toolchain, &cancel, false);
+        drop(done);
+        build
+    })?;
+    if !result.cancelled || result.pdf.is_some() {
+        return Err(io::Error::other(
+            "Build finished without an interruption. Try more sections or --prose.",
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1).peekable();
     let mut workload = Workload {
@@ -127,6 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--edit=heading" => workload.edit = "heading",
             "--edit=citation" => workload.edit = "citation",
             "--edit=database" => workload.edit = "database",
+            "--edit=interrupted" => workload.edit = "interrupted",
             _ => return Err(format!("unknown benchmark option {flag}").into()),
         }
     }
@@ -203,6 +248,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ("compile", "Three", true),
                 ("unchanged", "Three", false),
             ] {
+                if workload.edit == "interrupted" && matches!(request, "edit" | "compile") {
+                    interrupt_edit(projects, &project, &toolchain)?;
+                }
                 let database_edit = workload.edit == "database" && request != "first";
                 let marker = if database_edit {
                     "Revision One".to_owned()

@@ -1,7 +1,7 @@
 use super::{
     AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, LatexEngine, MAX_SNAPSHOT_PDF_BYTES,
-    PreviewFile, ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain, WarmStart, build_file,
-    chapters, check_preview_cancel, invalid, recorded_pass, recorder_path,
+    PreviewFile, ReferenceBackup, ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain,
+    WarmStart, build_file, chapters, check_preview_cancel, invalid, recorded_pass, recorder_path,
     uses_previous_page_count, write_transfer,
 };
 use crate::file_hash::{FileStamp, HashMemo, file_stamp};
@@ -313,7 +313,7 @@ impl CachedBuild {
         output: &Path,
         key: &BuildKey,
         cancel: &AtomicBool,
-    ) -> Option<super::Start> {
+    ) -> Option<(super::Start, ReferenceBackup)> {
         if self.settings != key.settings
             || self.environment != key.environment
             || self.executable != key.executable
@@ -324,7 +324,8 @@ impl CachedBuild {
             return None;
         }
         let aux = self.start.references;
-        if ReferenceFiles::read(output, aux.lists)? != aux {
+        let mut backup = ReferenceBackup::default();
+        if ReferenceFiles::read_with_backup(output, aux.lists, Some(&mut backup))? != aux {
             return None;
         }
         let mut start = super::Start {
@@ -332,16 +333,19 @@ impl CachedBuild {
             ..Default::default()
         };
         if let Some(bib) = self.start.bibliography {
-            let inputs =
+            let (inputs, request) =
                 bib.validated_inputs(dir, output, &key.toolchain, key.settings.engine, cancel)?;
             if inputs != bib.inputs {
                 if self.other_sources != Some(key.other_sources()) {
                     return None;
                 }
                 start.refresh = Some(inputs);
+            } else if bib.backend == super::Backend::Biber {
+                // The engine recreates the Biber request on every pass.
+                backup.0.push(("main.bcf", request.into_bytes()));
             }
         }
-        Some(start)
+        Some((start, backup))
     }
 }
 

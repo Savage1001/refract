@@ -47,7 +47,7 @@ impl Backend {
         toolchain: &TexToolchain,
         engine: LatexEngine,
         cancel: &AtomicBool,
-    ) -> Option<InputHashes> {
+    ) -> Option<(InputHashes, String)> {
         let inputs = bibliography_inputs(
             dir,
             output,
@@ -82,10 +82,13 @@ impl Backend {
                 hash.update(value.as_bytes());
             }
         }
-        Some(InputHashes {
-            control: hash.finalize(),
-            data: data.finalize(),
-        })
+        Some((
+            InputHashes {
+                control: hash.finalize(),
+                data: data.finalize(),
+            },
+            inputs.request,
+        ))
     }
 }
 
@@ -110,8 +113,8 @@ impl Bibliography {
         toolchain: &TexToolchain,
         engine: LatexEngine,
         cancel: &AtomicBool,
-    ) -> Option<InputHashes> {
-        let inputs = self
+    ) -> Option<(InputHashes, String)> {
+        let (inputs, request) = self
             .backend
             .inputs(dir, output, toolchain, engine, cancel)?;
         if inputs.control != self.inputs.control
@@ -119,7 +122,7 @@ impl Bibliography {
         {
             return None;
         }
-        Some(inputs)
+        Some((inputs, request))
     }
 
     pub(super) fn matches(
@@ -130,7 +133,8 @@ impl Bibliography {
         engine: LatexEngine,
         cancel: &AtomicBool,
     ) -> bool {
-        self.validated_inputs(dir, output, toolchain, engine, cancel) == Some(self.inputs)
+        self.validated_inputs(dir, output, toolchain, engine, cancel)
+            .is_some_and(|(inputs, _)| inputs == self.inputs)
     }
 }
 

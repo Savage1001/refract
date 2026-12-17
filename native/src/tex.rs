@@ -566,7 +566,7 @@ fn build(
         return Ok(result);
     }
     let previous = build_cache::take(dir);
-    let mut start = previous
+    let (mut start, backup) = previous
         .as_ref()
         .zip(key.as_ref())
         .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, cancel))
@@ -602,12 +602,14 @@ fn build(
         })
     };
     let (mut result, mut references) = run(start)?;
+    let mut can_restore = start.previous.is_some() && start.refresh.is_none();
     if (start.previous.is_some() || start.preliminary())
         && result.pdf.is_none()
         && !cancel.load(Ordering::Relaxed)
     {
         // A speculative pass may fail on old aux commands, an unsupported
         // engine flag or a document that branches on the output mode.
+        can_restore = false;
         (result, references) = run(Start::default())?;
     }
     if let Some(path) = result.pdf.as_deref() {
@@ -620,6 +622,19 @@ fn build(
             &output,
             SYNC_FILES.into_iter().chain(["main.pdf", "main.xdv"]),
         )?;
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            result.exit_code = None;
+            // Typing can stop the engine just after it truncates main.aux.
+            // Restore only the verified inputs to this attempt. The next
+            // build must still validate the tools, references and bibliography.
+            if can_restore
+                && let Some(previous) = previous
+                && backup.restore(&output).is_ok()
+            {
+                build_cache::remember(dir, previous);
+            }
+        }
     }
     Ok(result)
 }
@@ -809,7 +824,9 @@ fn execute_build(
     });
     let run_tool = backend.filter(|_| bibliography.is_none());
     if let Some(backend) = run_tool {
-        let inputs = backend.inputs(dir, output, toolchain, settings.engine, cancel);
+        let inputs = backend
+            .inputs(dir, output, toolchain, settings.engine, cancel)
+            .map(|(inputs, _)| inputs);
         if (preliminary || retained_bibliography.is_some()) && inputs.is_none() {
             return Ok((build.result, None));
         }
@@ -1487,8 +1504,47 @@ struct ReferenceFiles {
     digest: blake3::Hash,
 }
 
+// Keep the bytes already read for a warm start only while the compiler
+// runs. Restrict recovery to fixed output names. A changed chapter aux
+// or .bbl will fail the usual digest check and force a fresh build.
+#[derive(Default)]
+struct ReferenceBackup(Vec<(&'static str, Vec<u8>)>);
+
+impl ReferenceBackup {
+    fn restore(self, output: &Path) -> io::Result<()> {
+        if output.canonicalize()? != output || is_link(&output.symlink_metadata()?) {
+            return Err(invalid("Invalid compilation directory"));
+        }
+        for (name, bytes) in self.0 {
+            let path = output.join(name);
+            match build_file(&path) {
+                Ok(file) => {
+                    let mut current = Vec::new();
+                    file.take(bytes.len() as u64 + 1)
+                        .read_to_end(&mut current)?;
+                    if current == bytes {
+                        continue;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            write_transfer(&path, true, |file| file.write_all(&bytes))?;
+        }
+        Ok(())
+    }
+}
+
 impl ReferenceFiles {
     fn read(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> Option<Self> {
+        Self::read_with_backup(output, lists, None)
+    }
+
+    fn read_with_backup(
+        output: &Path,
+        lists: [bool; CONTENT_LISTS.len()],
+        mut backup: Option<&mut ReferenceBackup>,
+    ) -> Option<Self> {
         let mut remaining = 4 * 1024 * 1024;
         let mut hasher = blake3::Hasher::new();
         let mut bytes = Vec::new();
@@ -1514,6 +1570,9 @@ impl ReferenceFiles {
                     hasher.update(chapter.as_bytes());
                     hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
                 }
+            }
+            if let Some(backup) = backup.as_deref_mut() {
+                backup.0.push((name, std::mem::take(&mut bytes)));
             }
         }
         Some(Self {

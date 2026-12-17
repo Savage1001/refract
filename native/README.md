@@ -116,6 +116,10 @@ The first two positional arguments select the sample count and engine (`pdflatex
 
 Put optional flags before the sample count. `--book` uses separate `\include` chapters, and `--prose` fills each section with text. `--edit=heading` changes the outline. For the `bibtex` and `biber` cases, `--edit=citation` adds citations and `--edit=database` changes only the publisher in the `.bib` file. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
 
+Use `--prose --edit=interrupted 3 pdflatex bibtex 96` to measure typing during a build. Before each timed edit, the benchmark saves an intermediate revision, waits for TeX to write page positions, then cancels it. The reported edit times exclude that abandoned build. Use enough sections for the interruption to happen before TeX finishes.
+
+During an edit, Refract keeps a temporary copy of the verified main references, contents lists and Biber request. If the edit interrupts a build, Refract can restore those files under the build lock. The next request checks the references again, including chapter files, bibliography inputs and generated bibliography. Changed or incomplete data still requires a fresh build.
+
 Compare the same request and image set across revisions. A first build starts with an empty project build directory, though TeX's system caches can already be warm. Report unchanged cache hits separately from edits. The pass count comes from a marker emitted near the end of the document in each retained LaTeX pass. It includes reference-only passes. A forced compile always runs the engine.
 
 For a correctness check with generated images, run the large book test with pdfLaTeX, graphicx, BibTeX and at least 1 GiB of free temporary space. It compares an edit in a 1,024-section book with 256 image placements against a fresh build, including the PDF, references and decompressed SyncTeX data.
