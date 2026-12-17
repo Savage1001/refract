@@ -128,7 +128,9 @@ Use `large_prose_book` in the same command for the book without images or a bibl
 
 With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare a slide deck and a paper with a code index. The test checks both a text edit and adding a slide or listing that changes the index.
 
-On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
+On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
+
+On long pdfLaTeX builds with reference passes or verified references from an earlier build, the engine can write an uncompressed SyncTeX map alongside the PDF. Refract compresses it on a CPU worker while checking the recorded sources. If a source or package reads the SyncTeX setting, the map exceeds 64 MiB, or either check fails, Refract retries with the engine's normal compression. The preview and source navigation still use the final PDF and its matching gzip map.
 
 ### Generated sources and CI
 

@@ -241,6 +241,7 @@ impl BuildKey {
         }
         Some(super::LayoutHint {
             multiple_passes,
+            long_text: root_size + chapter_bytes >= LONG_TEXT,
             outline: outline.finalize(),
         })
     }

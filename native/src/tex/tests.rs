@@ -1528,6 +1528,105 @@ fn long_prose_uses_layout_passes_only_for_multipass_pdflatex_documents() {
 }
 
 #[test]
+fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
+    let map = "SyncTeX Version:1\nInput:1:./main.tex\n".repeat(4000);
+    for scenario in ["normal", "package reads setting", "missing map", "cancel"] {
+        let f = Fixture::new();
+        fs::write(
+            f.dir.join("main.tex"),
+            format!("\\label{{start}}\n{}", "Some text. ".repeat(25_000)),
+        )
+        .unwrap();
+        fs::write(f.dir.join("extra.sty"), r"\ifnum\synctex<0 Different\fi").unwrap();
+        let mut passes = Vec::new();
+        let result = f
+            .build(&AtomicBool::new(false), |command, cancel| {
+                let sync = command
+                    .get_args()
+                    .find_map(|arg| arg.to_str()?.strip_prefix("-synctex=")?.parse::<i8>().ok())
+                    .unwrap();
+                passes.push(sync);
+                assert_eq!(command.get_args().any(|arg| arg == "-draftmode"), sync == 0);
+                assert!(!f.output.join("main.synctex").exists());
+                assert!(!f.output.join("main.synctex.gz").exists());
+                let mut recorder = String::from("INPUT main.tex\n");
+                if sync == -1 && scenario == "package reads setting" {
+                    recorder.push_str("INPUT extra.sty\n");
+                }
+                if f.output.join("main.aux").is_file() {
+                    recorder.push_str("INPUT .refract-build/main.aux\n");
+                }
+                recorder.push_str("OUTPUT .refract-build/main.aux\n");
+                fs::write(f.output.join("main.fls"), recorder)?;
+                fs::write(
+                    f.output.join("main.aux"),
+                    "\\relax\n\\gdef \\@abspage@last{1}\n",
+                )?;
+                if sync == -1 {
+                    if scenario != "missing map" {
+                        fs::write(f.output.join("main.synctex"), &map)?;
+                    }
+                    fs::write(f.output.join("main.pdf"), b"%PDF-plain")?;
+                    if scenario == "cancel" {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                } else if sync == 1 {
+                    fs::write(f.output.join("main.synctex.gz"), b"normal gzip")?;
+                    fs::write(f.output.join("main.pdf"), b"%PDF-recovered")?;
+                }
+                Ok(success("pass"))
+            })
+            .unwrap();
+        assert!(!f.output.join("main.synctex").exists());
+        let compressed = f.output.join("main.synctex.gz");
+        match scenario {
+            "normal" => {
+                assert_eq!(passes, [0, -1]);
+                assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-plain");
+                let mut decoder = flate2::read::GzDecoder::new(File::open(compressed).unwrap());
+                let mut recovered = String::new();
+                decoder.read_to_string(&mut recovered).unwrap();
+                assert_eq!(recovered, map);
+            }
+            "cancel" => {
+                assert_eq!(passes, [0, -1]);
+                assert!(result.cancelled && result.pdf.is_none() && !compressed.exists());
+            }
+            _ => {
+                assert_eq!(passes, [0, -1, 1], "{scenario}");
+                assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-recovered");
+                assert_eq!(fs::read(compressed).unwrap(), b"normal gzip");
+            }
+        }
+    }
+}
+
+#[test]
+fn sync_compression_is_bounded_and_preserves_existing_files() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    let raw = f.output.join("main.synctex");
+    let compressed = f.output.join("main.synctex.gz");
+    let compress = || synctex::compress_output(&f.output, &AtomicBool::new(false));
+    File::create(&raw)
+        .unwrap()
+        .set_len(synctex::MAX_SYNC_BYTES + 1)
+        .unwrap();
+    assert!(compress().is_err());
+    assert!(!compressed.exists());
+    fs::write(&raw, b"original").unwrap();
+    let other = f.dir.join("other");
+    fs::hard_link(&raw, &other).unwrap();
+    assert!(compress().is_err());
+    assert!(!compressed.exists());
+    fs::remove_file(&other).unwrap();
+    fs::write(&compressed, b"existing").unwrap();
+    assert!(compress().is_err());
+    assert_eq!(fs::read(raw).unwrap(), b"original");
+    assert_eq!(fs::read(compressed).unwrap(), b"existing");
+}
+
+#[test]
 fn leaves_single_pass_and_user_draft_documents_alone() {
     for draft_mode in [true, false] {
         let f = Fixture::illustrated();

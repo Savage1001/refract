@@ -1,6 +1,7 @@
 use super::{
-    TexToolchain, build_file, invalid, lock_build_directory, process::query_process, recorder_path,
-    tool_path, validate_input,
+    TexToolchain, build_file, check_preview_cancel, invalid, lock_build_directory,
+    process::query_process, recorder_path, remove_outputs, tool_path, validate_input,
+    write_transfer,
 };
 use crate::{Project, project_entries::checked_project_directory, valid_project_component};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
@@ -44,6 +45,37 @@ impl QueryError {
 }
 pub(super) const MAX_SYNC_BYTES: u64 = 64 * 1024 * 1024;
 const UNICODE_ALIAS: &str = "refract-sync-source.tex";
+
+/// Turn pdfTeX's uncompressed output into the same single gzip stream
+/// consumed by the index and the external SyncTeX tool. Never replace
+/// another output or expose a partially written map.
+pub(super) fn compress_output(output: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    check_preview_cancel(cancel)?;
+    let mut source = build_file(&output.join("main.synctex"))?;
+    let size = source.metadata()?.len();
+    if size == 0 || size > MAX_SYNC_BYTES {
+        return Err(invalid("Unexpected SyncTeX output size"));
+    }
+    write_transfer(&output.join("main.synctex.gz"), false, |file| {
+        let mut encoder = GzEncoder::new(file, Compression::fast());
+        let mut remaining = size;
+        let mut block = [0u8; 64 * 1024];
+        while remaining > 0 {
+            check_preview_cancel(cancel)?;
+            let count = remaining.min(block.len() as u64) as usize;
+            source.read_exact(&mut block[..count])?;
+            encoder.write_all(&block[..count])?;
+            remaining -= count as u64;
+        }
+        if source.metadata()?.len() != size {
+            return Err(invalid("SyncTeX output changed during compression"));
+        }
+        encoder.finish()?;
+        check_preview_cancel(cancel)
+    })?;
+    drop(source);
+    remove_outputs(output, ["main.synctex"])
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PdfPosition {

@@ -644,6 +644,7 @@ enum ReferenceState {
 #[derive(Clone, Copy)]
 struct LayoutHint {
     multiple_passes: bool,
+    long_text: bool,
     outline: blake3::Hash,
 }
 
@@ -700,13 +701,23 @@ fn execute_build(
     } else {
         format!("./{}", settings.root_file)
     };
+    // For a long document, pdfTeX's serial gzip step can cost more
+    // than checking all the sources. Only change its SyncTeX setting
+    // on speculative builds that have a clean full-output fallback.
+    let plain_sync = settings.engine == LatexEngine::PdfLatex
+        && start.layout.is_some_and(|hint| hint.long_text)
+        && (start.previous.is_some() || start.preliminary());
     let mut arguments: Vec<OsString> = [
         "-interaction=nonstopmode",
         "-halt-on-error",
         "-file-line-error",
         "-no-shell-escape",
         "-recorder",
-        "-synctex=1",
+        if plain_sync {
+            "-synctex=-1"
+        } else {
+            "-synctex=1"
+        },
         "-jobname=main",
     ]
     .into_iter()
@@ -721,6 +732,8 @@ fn execute_build(
         environment,
         toolchain,
         cancel,
+        plain_sync,
+        checked_pass: None,
         runner,
         result: BuildResult {
             arguments,
@@ -773,10 +786,10 @@ fn execute_build(
     };
     let retained_bibliography = previous.and_then(|start| start.bibliography);
     let warm = previous.and_then(|previous| {
-        let pass = recorded_pass(dir, output, settings.engine)?;
-        if uses_previous_page_count(&pass.sources, cancel).unwrap_or(true) {
-            return None;
-        }
+        let pass = build.checked_pass.take().or_else(|| {
+            recorded_pass(dir, output, settings.engine)
+                .filter(|pass| !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true))
+        })?;
         if let Some(bib) = retained_bibliography
             && (backend != Some(bib.backend) || pass.backend != backend || !pass.read_aux)
         {
@@ -925,6 +938,8 @@ struct BuildExecution<'a, R> {
     environment: BuildEnvironment,
     toolchain: &'a TexToolchain,
     cancel: &'a AtomicBool,
+    plain_sync: bool,
+    checked_pass: Option<RecordedPass>,
     runner: R,
     result: BuildResult,
     last_step_log: String,
@@ -943,7 +958,14 @@ where
     ) -> io::Result<bool> {
         let mut arguments = self.result.arguments.clone();
         if pass == Pass::Full {
-            return self.step(engine.name(), dir, arguments);
+            if !self.step(engine.name(), dir, arguments)? {
+                return Ok(false);
+            }
+            if self.plain_sync {
+                self.checked_pass = finish_plain_sync(dir, output, engine, self.cancel);
+                return Ok(self.checked_pass.is_some());
+            }
+            return Ok(true);
         }
         // These engine switches still typeset every page and measure each
         // graphic without changing the document's graphicx options.
@@ -955,7 +977,9 @@ where
         // pdfTeX still generates a full SyncTeX map in draft mode. It is
         // discarded before the next pass, just like the intermediate PDF.
         if engine == LatexEngine::PdfLatex
-            && let Some(sync) = arguments.iter_mut().find(|arg| *arg == "-synctex=1")
+            && let Some(sync) = arguments
+                .iter_mut()
+                .find(|arg| *arg == "-synctex=1" || *arg == "-synctex=-1")
         {
             *sync = "-synctex=0".into();
         }
@@ -1027,6 +1051,28 @@ where
         self.result.log.drain(..trim);
         Ok(self.result.exit_code == Some(0))
     }
+}
+
+// A negative SyncTeX setting is visible to TeX code. Check every recorded
+// source, including packages, just as for a pass with SyncTeX disabled.
+// The worker only touches the map. Join it under the build lock before
+// publishing the PDF, retrying with normal settings or starting another pass.
+fn finish_plain_sync(
+    dir: &Path,
+    output: &Path,
+    engine: LatexEngine,
+    cancel: &AtomicBool,
+) -> Option<RecordedPass> {
+    std::thread::scope(|scope| {
+        let compression = std::thread::Builder::new()
+            .spawn_scoped(scope, || synctex::compress_output(output, cancel))
+            .ok()?;
+        let pass = recorded_pass(dir, output, engine).filter(|pass| {
+            !requires_full_passes(&pass.sources, Some((dir, engine)), cancel).unwrap_or(true)
+        });
+        compression.join().ok()?.ok()?;
+        pass
+    })
 }
 
 struct BuildEnvironment {
