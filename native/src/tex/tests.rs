@@ -598,6 +598,26 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
     compile(5, "", "Renamed", true, true, 3);
     fs::write(&aux, "Unverified auxiliary data").unwrap();
     compile(6, "", "Renamed", false, false, 2);
+    // A long paper already needs a speculative pass on a cold build.
+    // A short one should pay for the retry on the first typo only.
+    for (padding, expected) in [(256 * 1024, 2), (0, 2), (1, 1)] {
+        fs::write(&root, format!("\\ref{{s}}\\typo{}", " ".repeat(padding))).unwrap();
+        let mut attempts = 0;
+        let failed = fixture
+            .build(&AtomicBool::new(false), |_, _| {
+                attempts += 1;
+                assert_eq!(aux.exists(), attempts == 1 && expected == 2);
+                fs::write(&aux, "incomplete")?;
+                Ok(ProcessOutput {
+                    code: Some(1),
+                    log: format!("failure {attempts}"),
+                })
+            })
+            .unwrap();
+        assert_eq!(attempts, expected);
+        assert_eq!(failed.log.trim(), format!("failure {expected}"));
+        assert!(failed.pdf.is_none());
+    }
 }
 
 #[test]
@@ -1018,6 +1038,41 @@ fn reuses_a_bibliography_only_when_its_requests_inputs_and_output_match() {
         assert!(!compile(true, &mut runs).cached);
         assert_eq!(runs, ["pdflatex"]);
         runs.clear();
+        for tamper in [false, true] {
+            fs::write(&source, "invalid syntax").unwrap();
+            let mut attempts = 0;
+            let failed = fixture
+                .build(&AtomicBool::new(false), |command, _| {
+                    assert_eq!(tool_name(&command), "pdflatex");
+                    attempts += 1;
+                    assert_eq!(bbl.exists(), attempts == 1);
+                    if tamper && attempts == 1 {
+                        fs::write(&bbl, "unverified output")?;
+                    }
+                    fs::write(&aux, "unfinished")?;
+                    fs::write(fixture.output.join("main.pdf"), "%PDF-incomplete")?;
+                    Ok(ProcessOutput {
+                        code: Some(1),
+                        log: format!("error on attempt {attempts}"),
+                    })
+                })
+                .unwrap();
+            assert_eq!(attempts, 2);
+            assert_eq!(failed.exit_code, Some(1));
+            assert_eq!(failed.log.trim(), "error on attempt 2");
+            assert!(!failed.cancelled && failed.pdf.is_none());
+            assert!(!fixture.output.join("main.pdf").exists());
+            assert!(!fixture.output.join("preview-v1.json").exists());
+            assert_eq!(bbl.exists(), !tamper);
+            fs::write(&source, "corrected").unwrap();
+            assert!(!compile(true, &mut runs).cached);
+            if tamper {
+                assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
+            } else {
+                assert_eq!(runs, ["pdflatex"]);
+            }
+            runs.clear();
+        }
         // Same-size database edit, followed by a simultaneous data and
         // source edit. Only the first can use the old control file.
         let data = fixture.dir.join("references.bib");
@@ -2565,6 +2620,26 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
         let (passes, clean) = compile("Revised.");
         assert!(passes >= 3);
         assert!(edited.same_content(&clean), "{backend}");
+
+        let verified = fs::read(fixture.output.join("main.bbl")).unwrap();
+        for typo in [r"\unfinishedTyp", r"\unfinishedTypo"] {
+            fs::write(fixture.dir.join("body.tex"), typo).unwrap();
+            let (failed, preview) = compile_project_with_preview(
+                &fixture.projects,
+                &fixture.project,
+                &toolchain,
+                &AtomicBool::new(false),
+                false,
+            )
+            .unwrap();
+            assert!(failed.exit_code.is_some_and(|code| code != 0));
+            assert!(failed.log.contains("Undefined control sequence"));
+            assert!(failed.pdf.is_none() && preview.is_none());
+            assert_eq!(fs::read(fixture.output.join("main.bbl")).unwrap(), verified);
+        }
+        let (passes, corrected) = compile("Corrected.");
+        assert_eq!(passes, 1, "{backend}");
+        assert_full_output_matches(&fixture, &toolchain, &corrected);
 
         let heading = r"\subsection{Summary}\label{summary}Revised.";
         let (passes, renamed) = compile(heading);

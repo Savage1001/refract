@@ -125,6 +125,18 @@ impl Bibliography {
         Some((inputs, request))
     }
 
+    // Read only on a failed speculative build, before the clean retry
+    // discards the bibliography. The failed pass could have replaced it.
+    pub(super) fn verified_output(self, output: &Path) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        build_file(&output.join("main.bbl"))
+            .ok()?
+            .take(AUX_SCAN_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= AUX_SCAN_LIMIT && blake3::hash(&bytes) == self.bbl).then_some(bytes)
+    }
+
     pub(super) fn matches(
         self,
         dir: &Path,

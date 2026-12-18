@@ -122,6 +122,8 @@ Use `--prose --edit=interrupted 3 pdflatex bibtex 96` to measure typing during a
 
 During an edit, Refract keeps a temporary copy of the verified main references, contents lists and Biber request. If the edit interrupts a build, Refract can restore those files under the build lock. The next request checks the references again, including chapter files, bibliography inputs and generated bibliography. Changed or incomplete data still requires a fresh build.
 
+Use `--prose --edit=corrected 3 pdflatex biber 96` to time fixes after two consecutive undefined commands. The benchmark reports each failed attempt on stderr and the successful correction in the CSV. For documents with a verified bibliography or a preliminary layout pass, Refract can restore references after a failed clean retry. This can add a retry on a subsequent typo in a short bibliography project. Include the time for both errors when comparing the whole sequence.
+
 Compare the same request and image set across revisions. A first build starts with an empty project build directory, though TeX's system caches can already be warm. Report unchanged cache hits separately from edits. The pass count comes from a marker emitted near the end of the document in each retained LaTeX pass. It includes reference-only passes. A forced compile always runs the engine.
 
 For a correctness check with generated images, run the large book test with pdfLaTeX, graphicx, BibTeX and at least 1 GiB of free temporary space. It compares an edit in a 1,024-section book with 256 image placements against a fresh build, including the PDF, references and decompressed SyncTeX data.

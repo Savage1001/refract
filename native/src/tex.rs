@@ -572,7 +572,7 @@ fn build(
         return Ok(result);
     }
     let previous = build_cache::take(dir);
-    let (mut start, backup) = previous
+    let (mut start, mut backup) = previous
         .as_ref()
         .zip(key.as_ref())
         .and_then(|(previous, key)| previous.reusable_aux(dir, &output, key, cancel))
@@ -615,7 +615,9 @@ fn build(
     {
         // A speculative pass may fail on old aux commands, an unsupported
         // engine flag or a document that branches on the output mode.
-        can_restore = false;
+        can_restore = can_restore
+            && result.exit_code.is_some_and(|code| code != 0)
+            && backup.prepare_for_retry(&output, start);
         (result, references) = run(Start::default())?;
     }
     if let Some(path) = result.pdf.as_deref() {
@@ -631,15 +633,17 @@ fn build(
         if cancel.load(Ordering::Relaxed) {
             result.cancelled = true;
             result.exit_code = None;
-            // Typing can stop the engine just after it truncates main.aux.
-            // Restore only the verified inputs to this attempt. The next
-            // build must still validate the tools, references and bibliography.
-            if can_restore
-                && let Some(previous) = previous
-                && backup.restore(&output).is_ok()
-            {
-                build_cache::remember(dir, previous);
-            }
+        }
+        // Typing can stop the engine just after it truncates main.aux.
+        // A syntax error can also fail both the warm and clean attempts.
+        // Keep the clean diagnostic, and require the next edit to validate
+        // the tools, references and bibliography again under the build lock.
+        if can_restore
+            && (result.cancelled || result.exit_code.is_some_and(|code| code != 0))
+            && let Some(previous) = previous
+            && backup.restore(&output).is_ok()
+        {
+            build_cache::remember(dir, previous);
         }
     }
     Ok(result)
@@ -1562,12 +1566,28 @@ struct ReferenceFiles {
 }
 
 // Keep the bytes already read for a warm start only while the compiler
-// runs. Restrict recovery to fixed output names. A changed chapter aux
-// or .bbl will fail the usual digest check and force a fresh build.
+// runs. Restrict recovery to fixed output names. The next edit still
+// verifies all the files, including chapters and bibliography data.
 #[derive(Default)]
 struct ReferenceBackup(Vec<(&'static str, Vec<u8>)>);
 
 impl ReferenceBackup {
+    fn prepare_for_retry(&mut self, output: &Path, start: Start) -> bool {
+        // A clean retry discards the bibliography. Only keep a copy if
+        // the failed pass left the previously verified bytes intact.
+        if let Some(bib) = start.previous.and_then(|last| last.bibliography) {
+            let Some(bytes) = bib.verified_output(output) else {
+                return false;
+            };
+            self.0.push(("main.bbl", bytes));
+            return true;
+        }
+        // Small papers without a bibliography can spend as long retrying
+        // another typo as they save on the correction. Limit recovery to
+        // documents that already use a speculative layout pass when cold.
+        start.layout.is_some_and(|layout| layout.multiple_passes)
+    }
+
     fn restore(self, output: &Path) -> io::Result<()> {
         if output.canonicalize()? != output || is_link(&output.symlink_metadata()?) {
             return Err(invalid("Invalid compilation directory"));

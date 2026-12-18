@@ -167,6 +167,33 @@ fn interrupt_edit(projects: &Path, project: &Project, toolchain: &TexToolchain) 
     Ok(())
 }
 
+// Include two consecutive typos to expose any extra work on repeated errors.
+// Report those waits separately from the successful correction in the CSV.
+fn invalid_edits(projects: &Path, project: &Project, toolchain: &TexToolchain) -> io::Result<()> {
+    let intro = projects.join(&project.id).join("sections/intro.tex");
+    for (attempt, typo) in [r"\refractTyp", r"\refractTypo"].into_iter().enumerate() {
+        fs::write(&intro, typo)?;
+        let start = Instant::now();
+        let (result, preview) = compile_project_with_preview(
+            projects,
+            project,
+            toolchain,
+            &AtomicBool::new(false),
+            false,
+        )?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        if result.exit_code.is_none_or(|code| code == 0)
+            || !result.log.contains("Undefined control sequence")
+            || result.pdf.is_some()
+            || preview.is_some()
+        {
+            return Err(io::Error::other("Expected a failed edit without a preview"));
+        }
+        eprintln!("Invalid edit {} took {elapsed:.2} ms", attempt + 1);
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1).peekable();
     let mut workload = Workload {
@@ -182,6 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--edit=citation" => workload.edit = "citation",
             "--edit=database" => workload.edit = "database",
             "--edit=interrupted" => workload.edit = "interrupted",
+            "--edit=corrected" => workload.edit = "corrected",
             _ => return Err(format!("unknown benchmark option {flag}").into()),
         }
     }
@@ -258,8 +286,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ("compile", "Three", true),
                 ("unchanged", "Three", false),
             ] {
-                if workload.edit == "interrupted" && matches!(request, "edit" | "compile") {
-                    interrupt_edit(projects, &project, &toolchain)?;
+                if matches!(request, "edit" | "compile") {
+                    match workload.edit {
+                        "interrupted" => interrupt_edit(projects, &project, &toolchain)?,
+                        "corrected" => invalid_edits(projects, &project, &toolchain)?,
+                        _ => {}
+                    }
                 }
                 let database_edit = workload.edit == "database" && request != "first";
                 let marker = if database_edit {
