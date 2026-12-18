@@ -691,6 +691,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.1",
+ "rayon-core",
 ]
 
 [[package]]
@@ -6533,6 +6534,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-security",
  "raw-window-handle",
+ "rayon",
  "refract-latex-syntax",
  "regex",
  "resvg 0.45.1",

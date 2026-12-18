@@ -2,15 +2,19 @@
 //! Each sample starts with a new temporary project. File edits and project
 //! creation are outside the timer. See native/README.md for the command.
 use refract_native::{
-    ProjectSetting, create_project,
+    Project, ProjectSetting, create_project,
     tex::{LatexEngine, TexToolchain, compile_project_with_preview},
     update_project_setting,
 };
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::Instant,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 fn image_extension(path: &Path) -> Option<&str> {
@@ -25,7 +29,12 @@ struct Workload {
     book: bool,
     prose: bool,
     edit: &'static str,
+    databases: usize,
 }
+
+const PARAGRAPH: &str = "The measurements for a single observation were recorded on paper. \
+    Measurements and standard errors were computed after completing all observations \
+    at this site. The report below includes the range and average over all observations. ";
 
 fn sample_entry(publisher: &str) -> String {
     format!(
@@ -48,11 +57,39 @@ fn paper(
     if case == "biber" {
         source.push_str("\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n");
     }
+    let mut databases = String::from("refs");
+    for volume in 2..=workload.databases {
+        // Bare database names exercise the same recursive search as
+        // references stored alongside each chapter in a large project.
+        let name = format!("volume{volume}");
+        let folder = dir.join(&name);
+        fs::create_dir(&folder)?;
+        fs::write(
+            folder.join(format!("{name}.bib")),
+            format!(
+                "@book{{{name},author={{A. Writer}},title={{Volume{volume}}},year={{2026}},publisher={{Press}}}}\n"
+            ),
+        )?;
+        if case == "biber" {
+            source.push_str(&format!("\\addbibresource{{{name}.bib}}\n"));
+        } else {
+            databases.push_str(&format!(",{name}"));
+        }
+    }
     if case != "article" {
         source.push_str("\\usepackage{hyperref}\n");
     }
     source.push_str("\\begin{document}\n\\input{sections/intro}\n");
-    if case != "article" {
+    if case == "article" && workload.prose {
+        // Keep these paragraphs in the root, with no references or contents list.
+        let group = format!(
+            "\\par\\[ \\sum_{{i=1}}^n i^2 \\]\n{}\n",
+            PARAGRAPH.repeat(8)
+        );
+        for _ in 0..parts {
+            source.push_str(&group);
+        }
+    } else if case != "article" {
         source.push_str(&format!(
             "See Section~\\ref{{part:{parts}}}.\n\\tableofcontents\n"
         ));
@@ -74,10 +111,7 @@ fn paper(
                 ));
             }
             if workload.prose {
-                let paragraph = "The measurements for a single observation were recorded on paper. \
-                    Measurements and standard errors were computed after completing all observations \
-                    at this site. The report below includes the range and average over all observations. ";
-                text.push_str(&paragraph.repeat(if part <= figures.len() { 2 } else { 8 }));
+                text.push_str(&PARAGRAPH.repeat(if part <= figures.len() { 2 } else { 8 }));
                 text.push('\n');
             }
             if workload.book {
@@ -102,15 +136,107 @@ fn paper(
         if !workload.book {
             source.push_str("See~\\cite{sample}.\n");
         }
-        source.push_str(if case == "bibtex" {
-            "\\bibliographystyle{plain}\\bibliography{refs}\n"
+        for volume in 2..=workload.databases {
+            source.push_str(&format!("\\nocite{{volume{volume}}}\n"));
+        }
+        if case == "bibtex" {
+            source.push_str(&format!(
+                "\\bibliographystyle{{plain}}\\bibliography{{{databases}}}\n"
+            ));
         } else {
-            "\\printbibliography\n"
-        });
+            source.push_str("\\printbibliography\n");
+        }
     }
     // Keep the marker near the end of each pass, inside the bounded log.
     source.push_str("\\typeout{\\revision}\n\\end{document}\n");
     fs::write(dir.join("main.tex"), source)
+}
+
+// Model typing again while the preceding autosave is being typeset. Wait
+// for actual page or chapter output so this exercises a partially written
+// build on both fast and slow machines. Exclude it from the edit timer.
+fn interrupt_edit(
+    projects: &Path,
+    project: &Project,
+    toolchain: &TexToolchain,
+    book: bool,
+) -> io::Result<()> {
+    let dir = projects.join(&project.id);
+    let mut intro = String::from("\\def\\revision{Typing more}\n\\revision.");
+    if book {
+        // Wait until TeX has replaced a real chapter's labels, even if the
+        // contents list alone fills the first few pages of the book.
+        intro.push_str(r"\renewcommand{\thechapter}{Draft\arabic{chapter}}");
+    }
+    fs::write(dir.join("sections/intro.tex"), intro)?;
+    let chapter = dir.join(".refract-build/part1.aux");
+    let maps = ["main.synctex(busy)", "main.synctex.gz(busy)"]
+        .map(|name| dir.join(".refract-build").join(name));
+    let cancel = AtomicBool::new(false);
+    let (result, _) = thread::scope(|scope| {
+        let (done, finished) = mpsc::channel::<()>();
+        let flag = &cancel;
+        let interrupt = scope.spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) =
+                finished.recv_timeout(Duration::from_millis(2))
+            {
+                let started = if book {
+                    fs::read_to_string(&chapter).is_ok_and(|text| text.contains("Draft1"))
+                } else {
+                    maps.iter()
+                        .any(|path| path.metadata().is_ok_and(|m| m.len() > 0))
+                };
+                if started {
+                    let requested = Instant::now();
+                    flag.store(true, Ordering::Relaxed);
+                    return Some(requested);
+                }
+            }
+            None
+        });
+        let build = compile_project_with_preview(projects, project, toolchain, &cancel, false);
+        drop(done);
+        if let Some(requested) = interrupt.join().unwrap() {
+            eprintln!(
+                "Cancellation took {:.2} ms",
+                requested.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        build
+    })?;
+    if !result.cancelled || result.pdf.is_some() {
+        return Err(io::Error::other(
+            "Build finished without an interruption. Try more sections or --prose.",
+        ));
+    }
+    Ok(())
+}
+
+// Include two consecutive typos to expose any extra work on repeated errors.
+// Report those waits separately from the successful correction in the CSV.
+fn invalid_edits(projects: &Path, project: &Project, toolchain: &TexToolchain) -> io::Result<()> {
+    let intro = projects.join(&project.id).join("sections/intro.tex");
+    for (attempt, typo) in [r"\refractTyp", r"\refractTypo"].into_iter().enumerate() {
+        fs::write(&intro, typo)?;
+        let start = Instant::now();
+        let (result, preview) = compile_project_with_preview(
+            projects,
+            project,
+            toolchain,
+            &AtomicBool::new(false),
+            false,
+        )?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        if result.exit_code.is_none_or(|code| code == 0)
+            || !result.log.contains("Undefined control sequence")
+            || result.pdf.is_some()
+            || preview.is_some()
+        {
+            return Err(io::Error::other("Expected a failed edit without a preview"));
+        }
+        eprintln!("Invalid edit {} took {elapsed:.2} ms", attempt + 1);
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -119,6 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         book: false,
         prose: false,
         edit: "text",
+        databases: 1,
     };
     while let Some(flag) = args.next_if(|arg| arg.starts_with("--")) {
         match flag.as_str() {
@@ -127,6 +254,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--edit=heading" => workload.edit = "heading",
             "--edit=citation" => workload.edit = "citation",
             "--edit=database" => workload.edit = "database",
+            "--edit=interrupted" => workload.edit = "interrupted",
+            "--edit=corrected" => workload.edit = "corrected",
+            _ if flag.starts_with("--databases=") => {
+                workload.databases = flag["--databases=".len()..].parse()?;
+                if workload.databases == 0 {
+                    return Err("expected a positive database count".into());
+                }
+            }
             _ => return Err(format!("unknown benchmark option {flag}").into()),
         }
     }
@@ -139,14 +274,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cases = ["article", "references", "bibtex", "biber"];
     let case_filter = args.next();
-    let multi_section = workload.book || workload.prose || workload.edit != "text";
+    let multi_section = workload.book || workload.edit != "text";
     if multi_section && case_filter.as_deref() == Some("article") {
         return Err("use a multi-section case for this workload".into());
     }
-    if matches!(workload.edit, "citation" | "database")
+    if (workload.databases > 1 || matches!(workload.edit, "citation" | "database"))
         && !matches!(case_filter.as_deref(), Some("bibtex" | "biber"))
     {
-        return Err("citation or database edits require the bibtex or biber case".into());
+        return Err("bibliography options require the bibtex or biber case".into());
     }
     let parts = args
         .next()
@@ -180,12 +315,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let toolchain = TexToolchain::discover()?;
     let cancel = AtomicBool::new(false);
     println!(
-        "engine,case,book,prose,edit,sections,figures,sample,request,ms,cached,passes,pdf_bytes"
+        "engine,case,book,prose,edit,sections,figures,sample,request,ms,cached,passes,pdf_bytes,databases"
     );
     for sample in 1..=samples {
         for case in cases {
             if case_filter.as_ref().is_some_and(|filter| filter != case)
-                || (case == "article" && multi_section)
+                || (case == "article" && (multi_section || !figures.is_empty()))
             {
                 continue;
             }
@@ -203,6 +338,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ("compile", "Three", true),
                 ("unchanged", "Three", false),
             ] {
+                if matches!(request, "edit" | "compile") {
+                    match workload.edit {
+                        "interrupted" => {
+                            interrupt_edit(projects, &project, &toolchain, workload.book)?
+                        }
+                        "corrected" => invalid_edits(projects, &project, &toolchain)?,
+                        _ => {}
+                    }
+                }
                 let database_edit = workload.edit == "database" && request != "first";
                 let marker = if database_edit {
                     "Revision One".to_owned()
@@ -234,6 +378,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let output = dir.join(".refract-build/main.bbl");
                     assert!(fs::read_to_string(output)?.contains(&publisher));
                 }
+                if workload.databases > 1 {
+                    let bbl = fs::read_to_string(dir.join(".refract-build/main.bbl"))?;
+                    for volume in 2..=workload.databases {
+                        assert!(bbl.contains(&format!("{{volume{volume}}}")));
+                    }
+                }
                 assert!(!result.cached || request == "unchanged");
                 let preview = preview.ok_or("missing preview")??;
                 if let Some(old) = &previous
@@ -248,15 +398,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     result.log.matches(&marker).count()
                 };
                 let bytes = fs::metadata(result.pdf.ok_or("missing PDF")?)?.len();
-                let sections = if case == "article" { 0 } else { parts };
+                let sections = if case == "article" && !workload.prose {
+                    0
+                } else {
+                    parts
+                };
                 println!(
-                    "{},{case},{},{},{},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes}",
+                    "{},{case},{},{},{},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes},{}",
                     engine.name(),
                     workload.book,
                     workload.prose,
                     workload.edit,
                     figures.len(),
-                    result.cached
+                    result.cached,
+                    if matches!(case, "bibtex" | "biber") {
+                        workload.databases
+                    } else {
+                        0
+                    }
                 );
             }
         }

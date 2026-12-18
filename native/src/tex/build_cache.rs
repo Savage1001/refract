@@ -1,8 +1,8 @@
 use super::{
     AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, LatexEngine, MAX_SNAPSHOT_PDF_BYTES,
-    PreviewFile, ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain, WarmStart, build_file,
-    chapters, check_preview_cancel, invalid, recorded_pass, recorder_path,
-    uses_previous_page_count, write_transfer,
+    PreviewFile, ReferenceBackup, ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain,
+    WarmStart, build_file, chapters, check_preview_cancel, invalid, recorded_pass, recorder_path,
+    uses_previous_page_count, workers::verify_files, write_transfer,
 };
 use crate::file_hash::{FileStamp, HashMemo, file_stamp};
 use crate::{ProjectFilePath, project_store::visit_project_directory, source_path};
@@ -15,14 +15,16 @@ use std::{
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
     time::SystemTime,
 };
 
-const MAX_ENTRIES: usize = 3;
+// Each tab leaves only reference digests, tool identity, settings and
+// weak PDF pointers here. Keep a bounded history across project switches
+// without keeping any PDF, file handle or project file list alive.
+const MAX_ENTRIES: usize = 16;
 const MAX_FILES: usize = 10_000;
 // A project can contain up to 1,000 MiB of imported figures. Hashes are
 // streamed, so covering that full range costs no document-sized allocation.
@@ -109,6 +111,7 @@ pub(super) struct BuildKey {
 struct Outline {
     multiple: bool,
     nested: bool,
+    needs_full_output: bool,
     digest: blake3::Hash,
 }
 
@@ -148,12 +151,12 @@ impl BuildKey {
         if self.settings.draft_mode {
             return None;
         }
-        // On long pdfLaTeX documents, writing the position map for every
-        // line can cost more than the disposable PDF. Avoid reading even
-        // the root when the entire project falls below the threshold.
+        // XeLaTeX starts a separate PDF converter even for short documents.
+        // Other engines benefit most when there are large images to embed
+        // or a long pdfLaTeX position map to write.
         const LONG_TEXT: u64 = 256 * 1024;
-        let illustrated = self.has_large_figures();
-        if !illustrated
+        let defer_pdf = self.settings.engine == LatexEngine::XeLatex || self.has_large_figures();
+        if !defer_pdf
             && (self.settings.engine != LatexEngine::PdfLatex
                 || self
                     .files
@@ -201,6 +204,11 @@ impl BuildKey {
             let outline = Outline {
                 multiple: MULTIPLE.is_match(&bytes),
                 nested: INPUT.is_match(&bytes),
+                // Avoid a predictable retry. The recorder still checks the
+                // actual inputs, including packages and generated sources.
+                needs_full_output: super::PAGE_COUNT.is_match(&bytes)
+                    || super::OUTPUT_DEPENDENT.is_match(&bytes)
+                    || super::SYNCTEX.is_match(&bytes),
                 digest: hash.finalize(),
             };
             if let Ok(mut outlines) = OUTLINES.lock() {
@@ -216,6 +224,9 @@ impl BuildKey {
         let root_size = file.0.size;
         let budget = (AUX_SCAN_LIMIT as u64).checked_sub(root_size)?;
         let root_outline = scan(root, file).ok()?;
+        if root_outline.needs_full_output {
+            return None;
+        }
         let files: Vec<_> = self
             .files
             .iter()
@@ -228,7 +239,7 @@ impl BuildKey {
             })
             .collect();
         let chapter_bytes = files.iter().map(|(_, (stamp, _))| stamp.size).sum::<u64>();
-        if chapter_bytes > budget || (!illustrated && root_size + chapter_bytes < LONG_TEXT) {
+        if chapter_bytes > budget || (!defer_pdf && root_size + chapter_bytes < LONG_TEXT) {
             return None;
         }
         let hints = verify_files(&files, |&(name, file)| scan(name, file)).ok()?;
@@ -236,11 +247,15 @@ impl BuildKey {
         let mut outline = blake3::Hasher::new();
         outline.update(root_outline.digest.as_bytes());
         for hint in hints {
+            if hint.needs_full_output {
+                return None;
+            }
             multiple_passes |= hint.multiple;
             outline.update(hint.digest.as_bytes());
         }
         Some(super::LayoutHint {
             multiple_passes,
+            long_text: root_size + chapter_bytes >= LONG_TEXT,
             outline: outline.finalize(),
         })
     }
@@ -312,7 +327,7 @@ impl CachedBuild {
         output: &Path,
         key: &BuildKey,
         cancel: &AtomicBool,
-    ) -> Option<super::Start> {
+    ) -> Option<(super::Start, ReferenceBackup)> {
         if self.settings != key.settings
             || self.environment != key.environment
             || self.executable != key.executable
@@ -323,7 +338,8 @@ impl CachedBuild {
             return None;
         }
         let aux = self.start.references;
-        if ReferenceFiles::read(output, aux.lists)? != aux {
+        let mut backup = ReferenceBackup::default();
+        if ReferenceFiles::read_with_backup(output, aux.lists, Some(&mut backup))? != aux {
             return None;
         }
         let mut start = super::Start {
@@ -331,16 +347,19 @@ impl CachedBuild {
             ..Default::default()
         };
         if let Some(bib) = self.start.bibliography {
-            let inputs =
+            let (inputs, request) =
                 bib.validated_inputs(dir, output, &key.toolchain, key.settings.engine, cancel)?;
             if inputs != bib.inputs {
                 if self.other_sources != Some(key.other_sources()) {
                     return None;
                 }
                 start.refresh = Some(inputs);
+            } else if bib.backend == super::Backend::Biber {
+                // The engine recreates the Biber request on every pass.
+                backup.keep("main.bcf", request.into_bytes());
             }
         }
-        Some(start)
+        Some((start, backup))
     }
 }
 
@@ -398,18 +417,31 @@ pub(super) fn try_reuse(
     if project != saved.project || check_preview_cancel(cancel).is_err() {
         return None;
     }
-    let current = dependencies(dir, output, key, cancel).ok()?;
-    if saved.fingerprint != fingerprint(&(project, current))?
-        || check_preview_cancel(cancel).is_err()
-    {
-        return None;
-    }
-    // Check stamps and source hashes first. An ordinary edit should not
-    // copy or hash the old PDF just to discover a cache miss.
     let pdf = output.join("main.pdf");
-    if pdf_hash(&pdf, capture(&pdf, Some(saved.pdf_hash)), cancel)? != saved.pdf_hash
-        || check_preview_cancel(cancel).is_err()
+    let verify_inputs = || {
+        let current = dependencies(dir, output, key, cancel).ok()?;
+        (saved.fingerprint == fingerprint(&(project, current))?).then_some(())
+    };
+    let mut read_pdf = || pdf_hash(&pdf, capture(&pdf, Some(saved.pdf_hash)), cancel);
+    // For large PDFs, check the recorder and fonts while reading the PDF.
+    // Capture stays on the calling thread. Both checks finish under the
+    // build lock before a candidate can be returned or replaced.
+    let digest = if pdf.symlink_metadata().ok()?.len() >= 4 * 1024 * 1024
+        && let Some(pool) = super::workers::pool()
     {
+        let mut verified = None;
+        let digest = pool.in_place_scope(|scope| {
+            scope.spawn(|_| verified = verify_inputs());
+            read_pdf()
+        });
+        verified?;
+        digest?
+    } else {
+        verify_inputs()?;
+        check_preview_cancel(cancel).ok()?;
+        read_pdf()?
+    };
+    if digest != saved.pdf_hash || check_preview_cancel(cancel).is_err() {
         return None;
     }
     Some(BuildResult {
@@ -435,19 +467,17 @@ pub(super) fn record(
     cancel: &AtomicBool,
     captured_hash: Option<[u8; 32]>,
     references: Option<ReferenceState>,
-) {
+) -> Option<CachedBuild> {
     // The cache stores a path and stamps. The PDF itself stays on disk.
     if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
-        return;
+        return None;
     }
-    let Ok(mut dependencies) = dependencies(dir, output, &key, cancel) else {
-        return;
-    };
+    let mut dependencies = dependencies(dir, output, &key, cancel).ok()?;
     // Verify inputs by stamp instead of rehashing the whole project: the
     // reuse check recomputes content hashes before trusting this record,
     // so a stamp-preserving edit during the build still misses there.
     if !sources_unchanged(dir, &key, &dependencies, cancel) {
-        return;
+        return None;
     }
     if let Some(project) = project_fingerprint(&key)
         && let Some(fingerprint) = fingerprint(&(&project, &dependencies))
@@ -472,34 +502,18 @@ pub(super) fn record(
             bibliography,
             outline,
         }) => recorded_pass(dir, output, key.settings.engine)
-            .filter(|pass| {
-                pass.read_aux
-                    && pass.backend == bibliography.map(|bib| bib.backend)
-                    && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
-            })
-            .and_then(|pass| ReferenceFiles::read(output, pass.lists))
-            .map(|references| WarmStart {
-                references,
-                bibliography,
-                outline,
-            }),
+            .filter(|pass| !uses_previous_page_count(dir, &pass.sources, cancel).unwrap_or(true))
+            .and_then(|pass| pass.warm_start(output, bibliography, outline)),
         None => None,
-    };
-    if let Some(start) = start
-        && let Some(compiler) = dependencies.remove(&key.executable)
-    {
-        remember(
-            dir,
-            CachedBuild {
-                other_sources: start.bibliography.map(|_| key.other_sources()),
-                executable: key.executable,
-                compiler,
-                settings: key.settings,
-                environment: key.environment,
-                start,
-            },
-        );
-    }
+    }?;
+    Some(CachedBuild {
+        other_sources: start.bibliography.map(|_| key.other_sources()),
+        compiler: dependencies.remove(&key.executable)?,
+        executable: key.executable,
+        settings: key.settings,
+        environment: key.environment,
+        start,
+    })
 }
 
 pub(super) fn build_key(
@@ -586,50 +600,6 @@ fn sources_unchanged(
         Ok(())
     })
     .is_ok()
-}
-
-// Large documents have many independent figure reads and TeX dependency
-// probes. Bound worker threads and keep small projects serial.
-pub(super) fn verify_files<T: Sync, U: Send>(
-    paths: &[T],
-    verify: impl Fn(&T) -> io::Result<U> + Sync,
-) -> io::Result<Vec<U>> {
-    if paths.len() < 32 {
-        return paths.iter().map(verify).collect();
-    }
-    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    if workers == 1 {
-        return paths.iter().map(verify).collect();
-    }
-    // A whole directory of photos often precedes a much larger number of
-    // tiny .tex files. Fixed slices can leave one worker hashing all the
-    // photos. Claim one file at a time, writing to its original position.
-    let mut results: Vec<_> = std::iter::repeat_with(|| None).take(paths.len()).collect();
-    let queue = Mutex::new(paths.iter().zip(&mut results));
-    let work = || loop {
-        let job = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
-        let Some((path, slot)) = job else {
-            return Ok::<_, io::Error>(());
-        };
-        *slot = Some(verify(path)?);
-    };
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 1..workers {
-            handles.push(thread::Builder::new().spawn_scoped(scope, work)?);
-        }
-        work()?;
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| io::Error::other("File verification failed"))??;
-        }
-        Ok::<_, io::Error>(())
-    })?;
-    results
-        .into_iter()
-        .collect::<Option<_>>()
-        .ok_or_else(|| io::Error::other("Incomplete file verification"))
 }
 
 fn project_files(dir: &Path, cancel: &AtomicBool) -> io::Result<Vec<String>> {
@@ -845,24 +815,12 @@ fn pdf_hash(path: &Path, captured: Option<[u8; 32]>, cancel: &AtomicBool) -> Opt
         .or_else(|| content_hash(&mut build_file(path).ok()?, MAX_SNAPSHOT_PDF_BYTES, cancel).ok())
 }
 
-fn content_hash(file: &mut File, mut remaining: u64, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
-    if file.metadata()?.len() > remaining {
+fn content_hash(file: &mut File, limit: u64, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
+    let length = file.metadata()?.len();
+    if length > limit {
         return Err(invalid("The build output is too large to cache"));
     }
-    let mut hash = blake3::Hasher::new();
-    let mut chunk = [0; 64 * 1024];
-    loop {
-        check_preview_cancel(cancel)?;
-        let bytes = file.read(&mut chunk)?;
-        if bytes == 0 {
-            break;
-        }
-        remaining = remaining
-            .checked_sub(bytes as u64)
-            .ok_or_else(|| invalid("The build output is too large to cache"))?;
-        hash.update(&chunk[..bytes]);
-    }
-    Ok(*hash.finalize().as_bytes())
+    super::copy_and_hash_output(file, length, &[], &mut io::sink(), cancel)
 }
 
 pub(super) struct BibliographyInputs {
@@ -879,23 +837,36 @@ pub(super) fn bibliography_inputs(
     cancel: &AtomicBool,
 ) -> io::Result<BibliographyInputs> {
     let unverifiable = || invalid("Bibliography dependencies cannot be verified");
-    let mut files = BTreeSet::new();
+    // A bare database name may require a recursive BIBINPUTS search.
+    // Share one listing within this verification only. A later request
+    // must notice a new file that makes a formerly unique name ambiguous.
+    let leaves = OnceLock::new();
+    let resolve = |name: &str, style| {
+        check_preview_cancel(cancel)?;
+        resolve_bibliography_input(dir, output, executable, name, style, || {
+            leaves
+                .get_or_init(|| project_files(dir, cancel).ok())
+                .as_deref()
+        })
+        .ok_or_else(unverifiable)
+    };
+    let databases = |mut names: Vec<String>| -> io::Result<BTreeSet<PathBuf>> {
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() || names.len() > MAX_FILES {
+            return Err(unverifiable());
+        }
+        Ok(verify_files(&names, |name| resolve(name, false))?
+            .into_iter()
+            .collect())
+    };
     if has_bcf {
         // Biber: the .bcf names its datasources. The .bcf itself is
         // already stamped as a build output above.
         let bcf = read_bounded_text(&output.join("main.bcf"), AUX_SCAN_LIMIT as u64)?;
-        let names = bcf_datasources(&bcf);
-        if names.is_empty() {
-            return Err(unverifiable());
-        }
-        for name in &names {
-            let resolved = resolve_bibliography_input(dir, output, executable, name, false, cancel)
-                .ok_or_else(unverifiable)?;
-            files.insert(resolved);
-        }
         return Ok(BibliographyInputs {
+            files: databases(bcf_datasources(&bcf))?,
             request: bcf,
-            files,
             chapters: Vec::new(),
         });
     }
@@ -913,25 +884,12 @@ pub(super) fn bibliography_inputs(
                 .map(ToOwned::to_owned),
         );
     }
-    if names.is_empty() {
-        return Err(unverifiable());
-    }
-    names.sort_unstable();
-    names.dedup();
-    for name in &names {
-        let resolved = resolve_bibliography_input(dir, output, executable, name, false, cancel)
-            .ok_or_else(unverifiable)?;
-        files.insert(resolved);
-    }
     let styles = braced_values(&aux, "bibstyle");
     if styles.len() != 1 || env::var_os("BSTINPUTS").is_some_and(|value| !value.is_empty()) {
         return Err(unverifiable());
     }
-    for style in styles {
-        let resolved = resolve_bibliography_input(dir, output, executable, &style, true, cancel)
-            .ok_or_else(unverifiable)?;
-        files.insert(resolved);
-    }
+    let mut files = databases(names)?;
+    files.insert(resolve(&styles[0], true)?);
     Ok(BibliographyInputs {
         request: aux,
         files,
@@ -992,13 +950,13 @@ fn bcf_datasources(bcf: &str) -> Vec<String> {
     names
 }
 
-fn resolve_bibliography_input(
+fn resolve_bibliography_input<'a>(
     dir: &Path,
     output: &Path,
     executable: &Path,
     name: &str,
     style: bool,
-    cancel: &AtomicBool,
+    project: impl FnOnce() -> Option<&'a [String]>,
 ) -> Option<PathBuf> {
     let name = name.trim().trim_matches('"').replace('\\', "/");
     if name.is_empty() {
@@ -1032,9 +990,8 @@ fn resolve_bibliography_input(
     // bare name may live in a nested folder. Accept only a unique match.
     // Styles skip this search: the project directory is not in BSTINPUTS.
     if !style && !Path::new(&name).is_absolute() {
-        let leaves = project_files(dir, cancel).ok()?;
         let mut matches = Vec::new();
-        for leaf in &leaves {
+        for leaf in project()? {
             for variant in &variants {
                 if leaf
                     .strip_suffix(variant)
@@ -1191,13 +1148,29 @@ mod tests {
         let found = dir.join("papers/refs.bib");
         fs::write(&found, "paper").unwrap();
         fs::write(dir.join("books/morerefs.bib"), "unrelated").unwrap();
+        let mut expected = BTreeSet::from([found]);
+        let mut request = String::new();
+        for index in 0..16 {
+            let name = format!("source{index}.bib");
+            let nested = dir.join("papers").join(&name);
+            fs::write(&nested, "another database").unwrap();
+            expected.insert(nested);
+            request.push_str(&format!("<bcf:datasource>{name}</bcf:datasource>"));
+        }
+        request.push_str("<bcf:datasource>refs</bcf:datasource>".repeat(2).as_str());
+        fs::write(output.join("main.bcf"), &request).unwrap();
         let cancel = AtomicBool::new(false);
-        let resolve = || {
-            resolve_bibliography_input(&dir, &output, Path::new("bibtex"), "refs", false, &cancel)
-        };
-        assert_eq!(resolve(), Some(found));
+        let resolve = || bibliography_inputs(&dir, &output, Path::new("pdflatex"), true, &cancel);
+        let verified = resolve().unwrap();
+        assert_eq!(verified.files, expected);
+        assert_eq!(verified.request, request);
         fs::write(dir.join("books/refs.bib"), "book").unwrap();
-        assert_eq!(resolve(), None);
+        assert!(resolve().is_err());
+        fs::remove_file(dir.join("books/refs.bib")).unwrap();
+        fs::remove_file(dir.join("papers/source15.bib")).unwrap();
+        assert!(resolve().is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(resolve().err().unwrap().kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
@@ -1346,23 +1319,6 @@ mod tests {
             hash_source_file(&path, &mut changed, &changed_stamp, &remaining, &cancel).unwrap();
         assert_eq!(rehashed, *blake3::hash(b"figure-v3-longer").as_bytes());
         assert_ne!(rehashed, first);
-    }
-
-    #[test]
-    fn verification_preserves_path_order_and_propagates_errors_across_batches() {
-        let paths: Vec<usize> = (0..137).collect();
-        let small = &paths[..5];
-        assert_eq!(verify_files(small, |path| Ok(*path)).unwrap(), small);
-        let values = verify_files(&paths, |path| Ok(*path)).unwrap();
-        assert_eq!(paths, values);
-        let result = verify_files(&paths, |path| {
-            if *path == 110 {
-                Err(invalid("missing figure"))
-            } else {
-                Ok(*path)
-            }
-        });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

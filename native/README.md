@@ -114,7 +114,17 @@ cargo run --release --locked --manifest-path native/Cargo.toml --no-default-feat
 
 The first two positional arguments select the sample count and engine (`pdflatex`, `xelatex` or `lualatex`). To limit the run to one case, append `article`, `references`, `bibtex` or `biber`. For multi-section cases you can then specify a section count and a directory of test images. For example, `3 pdflatex bibtex 512 figures` uses 512 section files and copies the directory's `.jpg`, `.jpeg` and `.png` files in filename order, one per section. Keep the images within the project and preview size limits.
 
-Put optional flags before the sample count. `--book` uses separate `\include` chapters, and `--prose` fills each section with text. `--edit=heading` changes the outline. For the `bibtex` and `biber` cases, `--edit=citation` adds citations and `--edit=database` changes only the publisher in the `.bib` file. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
+Put optional flags before the sample count. `--book` uses separate `\include` chapters, and `--prose` fills each section with text. For a single-pass workload, `--prose 3 pdflatex article 512` puts 512 groups of prose and math in the root file with no references. The CSV reports the group count in the sections column. The plain `article` case remains a short control.
+
+`--edit=heading` changes the outline. For the `bibtex` and `biber` cases, `--edit=citation` adds citations and `--edit=database` changes only the publisher in the `.bib` file. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
+
+Use `--databases=32 5 pdflatex bibtex 48` or `--databases=32 5 pdflatex biber 48` to measure a bibliography split across folders. The count includes the main database. Each additional database lives in its own folder, and the benchmark checks its entry in the generated bibliography after each request. Omit the option for the single-database control.
+
+Use `--prose --edit=interrupted 3 pdflatex bibtex 96` to measure typing during a build. Before each timed edit, the benchmark saves an intermediate revision, waits for TeX to write page positions, then cancels it. With `--book` it temporarily changes chapter numbering and waits until TeX has rewritten the first chapter's labels. The CSV excludes the abandoned build. The time from requesting cancellation until the build returns is printed separately on stderr. Use enough sections for the interruption to happen before TeX finishes.
+
+During an edit, Refract keeps a temporary copy of the verified main references, contents lists, chapter references and Biber request. If the edit interrupts a build, Refract can restore those files under the build lock. For chapters it only restores files directly in the build directory. The next request checks the references again, including nested chapter files, bibliography inputs and generated bibliography. Changed or incomplete data still requires a fresh build.
+
+Use `--prose --edit=corrected 3 pdflatex biber 96` to time fixes after two consecutive undefined commands. The benchmark reports each failed attempt on stderr and the successful correction in the CSV. For documents with a verified bibliography or a preliminary layout pass, Refract can restore references after a failed clean retry. This can add a retry on a subsequent typo in a short bibliography project. Include the time for both errors when comparing the whole sequence.
 
 Compare the same request and image set across revisions. A first build starts with an empty project build directory, though TeX's system caches can already be warm. Report unchanged cache hits separately from edits. The pass count comes from a marker emitted near the end of the document in each retained LaTeX pass. It includes reference-only passes. A forced compile always runs the engine.
 
@@ -126,9 +136,17 @@ cargo test --locked --manifest-path native/Cargo.toml --no-default-features --li
 
 Use `large_prose_book` in the same command for the book without images or a bibliography. The test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
 
+Use `switching_project_tabs` to compile five projects, return to the first and edit it. The test checks for a cache hit on return and one verified pass on the edit, then compares the result with a clean build.
+
 With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare a slide deck and a paper with a code index. The test checks both a text edit and adding a slide or listing that changes the index.
 
-On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. The final pass uses the normal settings and produces the PDF and SyncTeX data together. This is independent of the editor's draft setting, which still requests graphic placeholders.
+On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
+
+XeLaTeX uses a separate PDF converter. Refract can skip the conversion on preliminary passes even in a short paper. On Windows the project font cache also falls back to the installed TinyTeX index when available. New entries go into the project's own cache. Run the ignored `xelatex_converts` test with XeLaTeX and xdvipdfmx installed to compare a first build and an edit against clean builds.
+
+LuaLaTeX can read several MiB of Unicode tables and font code even for a short document. When checking for sources that read the previous page count, Refract scans up to 8 MiB of project inputs and up to 8 MiB of external inputs. An unreadable input or either group exceeding its limit disables the shortcut. Use `lualatex_verifies_large_sources` in the test command above to check a project with a 2 MiB input against full builds before and after editing.
+
+On long pdfLaTeX documents, including single-pass articles, the engine can write an uncompressed SyncTeX map alongside the PDF. Refract compresses it while checking the recorded sources. For maps of at least 2 MiB, up to eight CPU workers can compress blocks in parallel. Refract writes them in order as one gzip stream for the editor and the SyncTeX tool. The layout scan skips this optimization for sources that use the SyncTeX setting, output mode or previous page count. If the recorder check finds an incompatible input, the map exceeds 64 MiB, or compression fails, Refract retries with the engine's normal settings.
 
 ### Generated sources and CI
 
