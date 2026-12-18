@@ -414,18 +414,31 @@ pub(super) fn try_reuse(
     if project != saved.project || check_preview_cancel(cancel).is_err() {
         return None;
     }
-    let current = dependencies(dir, output, key, cancel).ok()?;
-    if saved.fingerprint != fingerprint(&(project, current))?
-        || check_preview_cancel(cancel).is_err()
-    {
-        return None;
-    }
-    // Check stamps and source hashes first. An ordinary edit should not
-    // copy or hash the old PDF just to discover a cache miss.
     let pdf = output.join("main.pdf");
-    if pdf_hash(&pdf, capture(&pdf, Some(saved.pdf_hash)), cancel)? != saved.pdf_hash
-        || check_preview_cancel(cancel).is_err()
+    let verify_inputs = || {
+        let current = dependencies(dir, output, key, cancel).ok()?;
+        (saved.fingerprint == fingerprint(&(project, current))?).then_some(())
+    };
+    let mut read_pdf = || pdf_hash(&pdf, capture(&pdf, Some(saved.pdf_hash)), cancel);
+    // For large PDFs, check the recorder and fonts while reading the PDF.
+    // Capture stays on the calling thread. Both checks finish under the
+    // build lock before a candidate can be returned or replaced.
+    let digest = if pdf.symlink_metadata().ok()?.len() >= 4 * 1024 * 1024
+        && let Some(pool) = super::workers::pool()
     {
+        let mut verified = None;
+        let digest = pool.in_place_scope(|scope| {
+            scope.spawn(|_| verified = verify_inputs());
+            read_pdf()
+        });
+        verified?;
+        digest?
+    } else {
+        verify_inputs()?;
+        check_preview_cancel(cancel).ok()?;
+        read_pdf()?
+    };
+    if digest != saved.pdf_hash || check_preview_cancel(cancel).is_err() {
         return None;
     }
     Some(BuildResult {

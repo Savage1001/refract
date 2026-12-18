@@ -318,7 +318,7 @@ fn shares_live_previews_only_after_checking_the_current_pdf() {
 }
 
 #[test]
-fn candidate_digest_mismatch_never_publishes_stale_preview_on_failed_rebuild() {
+fn failed_cache_checks_never_publish_a_stale_preview_on_rebuild() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.toolchain.bin()).unwrap();
     fs::write(fixture.toolchain.executable("pdflatex"), "engine").unwrap();
@@ -376,6 +376,16 @@ fn candidate_digest_mismatch_never_publishes_stale_preview_on_failed_rebuild() {
             _ => panic!("unexpected preview: {preview:?}"),
         }
     }
+    // A large PDF and a live preview can both match while a dependency
+    // fails its independent check. A failed rebuild must discard both.
+    let mut large = b"%PDF-large".to_vec();
+    large.resize(4 * 1024 * 1024 + 1, 0);
+    let (_, _, held) = compile(true, Some(0), Some(&large));
+    assert!(matches!(held, Some(Ok(_))));
+    assert!(compile(false, None, None).1.cached);
+    fs::write(fixture.output.join("main.synctex.gz"), "changed").unwrap();
+    let (ran, failed, preview) = compile(false, Some(1), None);
+    assert!(ran && !failed.cached && failed.pdf.is_none() && preview.is_none());
 }
 
 #[test]
