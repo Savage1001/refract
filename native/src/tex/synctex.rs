@@ -19,6 +19,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod gzip;
+
 const NO_MATCH: &str = "No matching source or PDF position";
 
 /// Why a SyncTeX query produced no fields. The unicode-source fallback in
@@ -57,20 +59,10 @@ pub(super) fn compress_output(output: &Path, cancel: &AtomicBool) -> io::Result<
         return Err(invalid("Unexpected SyncTeX output size"));
     }
     write_transfer(&output.join("main.synctex.gz"), false, |file| {
-        let mut encoder = GzEncoder::new(file, Compression::fast());
-        let mut remaining = size;
-        let mut block = [0u8; 64 * 1024];
-        while remaining > 0 {
-            check_preview_cancel(cancel)?;
-            let count = remaining.min(block.len() as u64) as usize;
-            source.read_exact(&mut block[..count])?;
-            encoder.write_all(&block[..count])?;
-            remaining -= count as u64;
-        }
+        gzip::encode(&mut source, size as usize, file, cancel)?;
         if source.metadata()?.len() != size {
             return Err(invalid("SyncTeX output changed during compression"));
         }
-        encoder.finish()?;
         check_preview_cancel(cancel)
     })?;
     drop(source);

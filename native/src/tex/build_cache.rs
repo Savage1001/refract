@@ -476,17 +476,8 @@ pub(super) fn record(
             bibliography,
             outline,
         }) => recorded_pass(dir, output, key.settings.engine)
-            .filter(|pass| {
-                pass.read_aux
-                    && pass.backend == bibliography.map(|bib| bib.backend)
-                    && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
-            })
-            .and_then(|pass| ReferenceFiles::read(output, pass.lists))
-            .map(|references| WarmStart {
-                references,
-                bibliography,
-                outline,
-            }),
+            .filter(|pass| !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true))
+            .and_then(|pass| pass.warm_start(output, bibliography, outline)),
         None => None,
     };
     if let Some(start) = start

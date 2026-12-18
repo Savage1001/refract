@@ -652,8 +652,8 @@ struct WarmStart {
     outline: Option<blake3::Hash>,
 }
 
-// A successful one-pass edit already verified the recorder, the sources
-// and every reference file. Only a further pass can change that evidence.
+// A stable edit and a pass checked during map compression can both
+// supply verified references. Only a further pass changes that evidence.
 enum ReferenceState {
     Verified(WarmStart),
     Inspect {
@@ -919,10 +919,16 @@ fn execute_build(
     // A conditional citation or data source can change when TeX switches
     // back to PDF output or reads a new contents list. Check the final
     // request and ensure the generated file was actually read.
+    let final_backend = || {
+        build
+            .checked_pass
+            .as_ref()
+            .map(|pass| pass.backend)
+            .or_else(|| recorded_pass(dir, output, settings.engine).map(|pass| pass.backend))
+    };
     if (preliminary || (retained_bibliography.is_some() && second_pass))
         && (inspect_aux(&output.join("main.aux"))?.bibliography != aux.bibliography
-            || recorded_pass(dir, output, settings.engine)
-                .is_none_or(|pass| pass.backend != backend)
+            || final_backend() != Some(backend)
             || backend.is_some()
                 && (requests_bibliography(&build.last_step_log)
                     || bibliography.is_none_or(|bib| {
@@ -946,13 +952,18 @@ fn execute_build(
             .insert_str(0, "Compilation finished without producing a PDF.\n");
     }
     let outline = start.layout.map(|layout| layout.outline);
-    let references = if second_pass {
+    let references = if !second_pass {
+        previous.map(|last| ReferenceState::Verified(WarmStart { outline, ..last }))
+    } else if let Some(pass) = build.checked_pass {
+        // finish_plain_sync already checked every recorded source for
+        // previous page counts. Still hash the final reference files.
+        pass.warm_start(output, bibliography, outline)
+            .map(ReferenceState::Verified)
+    } else {
         Some(ReferenceState::Inspect {
             bibliography,
             outline,
         })
-    } else {
-        previous.map(|last| ReferenceState::Verified(WarmStart { outline, ..last }))
     };
     Ok((build.result, references))
 }
@@ -979,6 +990,8 @@ where
         engine: LatexEngine,
         pass: Pass,
     ) -> io::Result<bool> {
+        // A recorder check belongs only to the pass that produced it.
+        self.checked_pass = None;
         let mut arguments = self.result.arguments.clone();
         if pass == Pass::Full {
             if !self.step(engine.name(), dir, arguments)? {
@@ -1628,6 +1641,24 @@ struct RecordedPass {
     backend: Option<Backend>,
     lists: [bool; CONTENT_LISTS.len()],
     sources: BTreeSet<PathBuf>,
+}
+
+impl RecordedPass {
+    fn warm_start(
+        &self,
+        output: &Path,
+        bibliography: Option<Bibliography>,
+        outline: Option<blake3::Hash>,
+    ) -> Option<WarmStart> {
+        if !self.read_aux || self.backend != bibliography.map(|bib| bib.backend) {
+            return None;
+        }
+        Some(WarmStart {
+            references: ReferenceFiles::read(output, self.lists)?,
+            bibliography,
+            outline,
+        })
+    }
 }
 
 fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<RecordedPass> {

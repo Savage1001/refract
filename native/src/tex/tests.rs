@@ -1640,8 +1640,16 @@ fn long_prose_uses_layout_passes_only_for_multipass_pdflatex_documents() {
 #[test]
 fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
     let map = "SyncTeX Version:1\nInput:1:./main.tex\n".repeat(4000);
-    for scenario in ["normal", "package reads setting", "missing map", "cancel"] {
+    for scenario in [
+        "normal",
+        "package reads setting",
+        "last pass skips aux",
+        "missing map",
+        "cancel",
+    ] {
         let f = Fixture::new();
+        fs::create_dir_all(f.toolchain.bin()).unwrap();
+        fs::write(f.toolchain.executable("pdflatex"), "engine").unwrap();
         fs::write(
             f.dir.join("main.tex"),
             format!("\\label{{start}}\n{}", "Some text. ".repeat(25_000)),
@@ -1663,11 +1671,14 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
                 if sync == -1 && scenario == "package reads setting" {
                     recorder.push_str("INPUT extra.sty\n");
                 }
-                if f.output.join("main.aux").is_file() {
+                if f.output.join("main.aux").is_file()
+                    && !(scenario == "last pass skips aux" && passes.len() == 3)
+                {
                     recorder.push_str("INPUT .refract-build/main.aux\n");
                 }
                 recorder.push_str("OUTPUT .refract-build/main.aux\n");
                 fs::write(f.output.join("main.fls"), recorder)?;
+                fs::write(f.output.join("main.log"), "log")?;
                 fs::write(
                     f.output.join("main.aux"),
                     "\\relax\n\\gdef \\@abspage@last{1}\n",
@@ -1684,6 +1695,12 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
                     fs::write(f.output.join("main.synctex.gz"), b"normal gzip")?;
                     fs::write(f.output.join("main.pdf"), b"%PDF-recovered")?;
                 }
+                if scenario == "last pass skips aux" && passes.len() == 2 {
+                    fs::write(f.output.join("main.aux"), "changed labels")?;
+                    return Ok(success(
+                        "LaTeX Warning: Rerun to get cross-references right.",
+                    ));
+                }
                 Ok(success("pass"))
             })
             .unwrap();
@@ -1692,11 +1709,17 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
         match scenario {
             "normal" => {
                 assert_eq!(passes, [0, -1]);
+                assert!(build_cache::take(&f.dir).is_some());
                 assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-plain");
                 let mut decoder = flate2::read::GzDecoder::new(File::open(compressed).unwrap());
                 let mut recovered = String::new();
                 decoder.read_to_string(&mut recovered).unwrap();
                 assert_eq!(recovered, map);
+            }
+            "last pass skips aux" => {
+                assert_eq!(passes, [0, -1, -1]);
+                assert!(result.pdf.is_some());
+                assert!(build_cache::take(&f.dir).is_none());
             }
             "cancel" => {
                 assert_eq!(passes, [0, -1]);
@@ -2305,6 +2328,23 @@ See Section~\ref{result:16:64}.
     let edited = compile("Second edition.", &["pdflatex"]);
     assert!(!edited.same_content(&first));
     drop(first);
+    if !illustrated {
+        // Navigate near the end of a map spanning several compression windows.
+        let cancel = AtomicBool::new(false);
+        let position = synctex::forward(
+            &f.projects,
+            &f.project,
+            &toolchain,
+            "site16.tex",
+            180,
+            &cancel,
+        )
+        .unwrap();
+        assert!(position.page > 900);
+        let source =
+            synctex::reverse(&f.projects, &f.project, &toolchain, position, &cancel).unwrap();
+        assert_eq!(source.file, "site16.tex");
+    }
     assert_full_output_matches(&f, &toolchain, &edited);
 }
 
