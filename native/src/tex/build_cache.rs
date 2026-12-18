@@ -148,12 +148,12 @@ impl BuildKey {
         if self.settings.draft_mode {
             return None;
         }
-        // On long pdfLaTeX documents, writing the position map for every
-        // line can cost more than the disposable PDF. Avoid reading even
-        // the root when the entire project falls below the threshold.
+        // XeLaTeX starts a separate PDF converter even for short documents.
+        // Other engines benefit most when there are large images to embed
+        // or a long pdfLaTeX position map to write.
         const LONG_TEXT: u64 = 256 * 1024;
-        let illustrated = self.has_large_figures();
-        if !illustrated
+        let defer_pdf = self.settings.engine == LatexEngine::XeLatex || self.has_large_figures();
+        if !defer_pdf
             && (self.settings.engine != LatexEngine::PdfLatex
                 || self
                     .files
@@ -236,7 +236,7 @@ impl BuildKey {
             })
             .collect();
         let chapter_bytes = files.iter().map(|(_, (stamp, _))| stamp.size).sum::<u64>();
-        if chapter_bytes > budget || (!illustrated && root_size + chapter_bytes < LONG_TEXT) {
+        if chapter_bytes > budget || (!defer_pdf && root_size + chapter_bytes < LONG_TEXT) {
             return None;
         }
         let hints = verify_files(&files, |&(name, file)| scan(name, file)).ok()?;

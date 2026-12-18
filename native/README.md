@@ -136,6 +136,8 @@ With Beamer, listings and hyperref installed, use `illustrated_slides_and_listin
 
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
 
+XeLaTeX uses a separate PDF converter. Refract can skip the conversion on preliminary passes even in a short paper. On Windows the project font cache also falls back to the installed TinyTeX index when available. New entries go into the project's own cache. Run the ignored `xelatex_converts` test with XeLaTeX and xdvipdfmx installed to compare a first build and an edit against clean builds.
+
 On long pdfLaTeX documents, including single-pass articles, the engine can write an uncompressed SyncTeX map alongside the PDF. Refract compresses it while checking the recorded sources. For maps of at least 2 MiB, up to eight CPU workers can compress blocks in parallel. Refract writes them in order as one gzip stream for the editor and the SyncTeX tool. The layout scan skips this optimization for sources that use the SyncTeX setting, output mode or previous page count. If the recorder check finds an incompatible input, the map exceeds 64 MiB, or compression fails, Refract retries with the engine's normal settings.
 
 ### Generated sources and CI

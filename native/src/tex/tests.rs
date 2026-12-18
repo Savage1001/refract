@@ -1614,7 +1614,7 @@ fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
 }
 
 #[test]
-fn long_prose_uses_layout_passes_only_for_multipass_pdflatex_documents() {
+fn layout_hints_follow_the_engine_document_size_and_output_requirements() {
     let f = Fixture::new();
     let cancel = AtomicBool::new(false);
     let mut settings = build_settings(&f.projects, &f.project).unwrap();
@@ -1645,10 +1645,15 @@ fn long_prose_uses_layout_passes_only_for_multipass_pdflatex_documents() {
     settings.draft_mode = true;
     assert!(!hint(book, &settings));
     settings.draft_mode = false;
-    for engine in [LatexEngine::XeLatex, LatexEngine::LuaLatex] {
-        settings.engine = engine;
-        assert!(!hint(book, &settings));
-    }
+    settings.engine = LatexEngine::LuaLatex;
+    assert!(!hint(book, &settings));
+    settings.engine = LatexEngine::XeLatex;
+    assert!(hint(book, &settings));
+    assert!(hint(
+        r"See \ref{part}. \section{First}\label{part}",
+        &settings
+    ));
+    assert!(!hint("A short note.", &settings));
 }
 
 #[test]
@@ -2047,11 +2052,21 @@ fn write_large_png(path: &Path, shade: u8) {
 }
 
 fn measured_tex_step(
-    command: Command,
+    mut command: Command,
     cancel: &AtomicBool,
     steps: &mut Vec<String>,
 ) -> io::Result<ProcessOutput> {
-    let step = if command.get_args().any(|arg| arg == "-draftmode") {
+    if tool_name(&command) == "xelatex" {
+        // Keep PDF dates and document IDs stable between clean builds.
+        command
+            .env("SOURCE_DATE_EPOCH", "1704067200")
+            .env("FORCE_SOURCE_DATE", "1")
+            .env("TZ", "UTC");
+    }
+    let step = if command
+        .get_args()
+        .any(|arg| arg == "-draftmode" || arg == "-no-pdf")
+    {
         "layout".to_owned()
     } else {
         tool_name(&command)
@@ -2277,6 +2292,65 @@ name = 'Book'
             previous = Some(preview);
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn xelatex_font_cache_is_local_first_with_an_optional_installed_index() {
+    let f = Fixture::new();
+    let root = f._profile.path().join("TeX & Fonts");
+    fs::create_dir_all(root.join("texmf-dist/fonts")).unwrap();
+    let toolchain = TexToolchain::from_bin(root.join("bin/windows")).unwrap();
+    let config = || {
+        let path = font_config(&f.output, &toolchain, LatexEngine::XeLatex)
+            .unwrap()
+            .unwrap();
+        fs::read_to_string(path).unwrap()
+    };
+    let local = config();
+    assert_eq!(local.matches("<cachedir>").count(), 1);
+    assert!(local.contains("/font-cache</cachedir>"));
+    let installed = root.join("texmf-var/fonts/cache");
+    fs::create_dir_all(&installed).unwrap();
+    let both = config();
+    assert_eq!(both.matches("<cachedir>").count(), 2);
+    let (first, second) = both.split_once("/font-cache</cachedir>").unwrap();
+    assert!(first.contains("<cachedir>"));
+    assert!(second.contains("TeX &amp; Fonts/texmf-var/fonts/cache</cachedir>"));
+    assert_eq!(fs::read_dir(&installed).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "requires XeLaTeX and xdvipdfmx"]
+fn xelatex_converts_only_the_final_pass_of_a_short_paper() {
+    let mut f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    f.project = crate::update_project_setting(
+        &f.projects,
+        &f.project,
+        crate::ProjectSetting::Engine(LatexEngine::XeLatex),
+    )
+    .unwrap();
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\begin{document}
+\input{intro}
+See Section~\ref{result}.
+\section{Findings}\label{result} Some results.
+\end{document}",
+    )
+    .unwrap();
+    fs::write(f.dir.join("intro.tex"), "Introduction.").unwrap();
+    let (steps, initial) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["layout", "xelatex"]);
+    assert!(!f.output.join("main.xdv").exists());
+    assert_full_output_matches(&f, &toolchain, &initial);
+    fs::write(f.dir.join("intro.tex"), "Edited introduction.").unwrap();
+    let (steps, edited) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["xelatex"]);
+    assert!(!initial.same_content(&edited));
+    assert_full_output_matches(&f, &toolchain, &edited);
 }
 
 #[test]

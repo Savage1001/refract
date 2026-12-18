@@ -1186,7 +1186,7 @@ fn font_config(
     }
     let cache = output.join("font-cache");
     fs::create_dir_all(&cache)?;
-    let system_fonts =
+    let mut system_fonts =
         PathBuf::from(env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
     let convert = |path: &Path| {
         tool_path(path)
@@ -1197,11 +1197,29 @@ fn font_config(
             .replace('>', "&gt;")
             .replace('"', "&quot;")
     };
+    // TinyTeX's fontconfig cache keys include the exact directory spelling.
+    // Prefer its spelling of Windows/fonts only if it resolves to the same
+    // directory. Fontconfig checks freshness and writes new entries locally.
+    let installed = root.join("texmf-var/fonts/cache");
+    let fallback = if installed
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+    {
+        if let Ok(actual) = system_fonts.canonicalize() {
+            let name = actual.with_file_name("fonts");
+            if name.canonicalize().is_ok_and(|path| path == actual) {
+                system_fonts = name;
+            }
+        }
+        format!("<cachedir>{}</cachedir>", convert(&installed))
+    } else {
+        String::new()
+    };
     let config = output.join("fontconfig.conf");
     fs::write(
         &config,
         format!(
-            "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\"><fontconfig><dir>{}</dir><dir>{}</dir><dir>{}</dir><cachedir>{}</cachedir></fontconfig>",
+            "<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"fonts.dtd\"><fontconfig><dir>{}</dir><dir>{}</dir><dir>{}</dir><cachedir>{}</cachedir>{fallback}</fontconfig>",
             convert(&fonts.join("opentype")),
             convert(&fonts.join("truetype")),
             convert(&system_fonts),
