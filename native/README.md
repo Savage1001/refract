@@ -118,6 +118,8 @@ Put optional flags before the sample count. `--book` uses separate `\include` ch
 
 `--edit=heading` changes the outline. For the `bibtex` and `biber` cases, `--edit=citation` adds citations and `--edit=database` changes only the publisher in the `.bib` file. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
 
+Use `--databases=32 5 pdflatex bibtex 48` or `--databases=32 5 pdflatex biber 48` to measure a bibliography split across folders. The count includes the main database. Each additional database lives in its own folder, and the benchmark checks its entry in the generated bibliography after each request. Omit the option for the single-database control.
+
 Use `--prose --edit=interrupted 3 pdflatex bibtex 96` to measure typing during a build. Before each timed edit, the benchmark saves an intermediate revision, waits for TeX to write page positions, then cancels it. With `--book` it temporarily changes chapter numbering and waits until TeX has rewritten the first chapter's labels. The CSV excludes the abandoned build. The time from requesting cancellation until the build returns is printed separately on stderr. Use enough sections for the interruption to happen before TeX finishes.
 
 During an edit, Refract keeps a temporary copy of the verified main references, contents lists, chapter references and Biber request. If the edit interrupts a build, Refract can restore those files under the build lock. For chapters it only restores files directly in the build directory. The next request checks the references again, including nested chapter files, bibliography inputs and generated bibliography. Changed or incomplete data still requires a fresh build.
@@ -133,6 +135,8 @@ cargo test --locked --manifest-path native/Cargo.toml --no-default-features --li
 ```
 
 Use `large_prose_book` in the same command for the book without images or a bibliography. The test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
+
+Use `switching_project_tabs` to compile five projects, return to the first and edit it. The test checks for a cache hit on return and one verified pass on the edit, then compares the result with a clean build.
 
 With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare a slide deck and a paper with a code index. The test checks both a text edit and adding a slide or listing that changes the index.
 

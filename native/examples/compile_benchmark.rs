@@ -29,6 +29,7 @@ struct Workload {
     book: bool,
     prose: bool,
     edit: &'static str,
+    databases: usize,
 }
 
 const PARAGRAPH: &str = "The measurements for a single observation were recorded on paper. \
@@ -55,6 +56,25 @@ fn paper(
         format!("\\documentclass{{{class}}}\n\\usepackage{{amsmath,amssymb,graphicx}}\n");
     if case == "biber" {
         source.push_str("\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n");
+    }
+    let mut databases = String::from("refs");
+    for volume in 2..=workload.databases {
+        // Bare database names exercise the same recursive search as
+        // references stored alongside each chapter in a large project.
+        let name = format!("volume{volume}");
+        let folder = dir.join(&name);
+        fs::create_dir(&folder)?;
+        fs::write(
+            folder.join(format!("{name}.bib")),
+            format!(
+                "@book{{{name},author={{A. Writer}},title={{Volume{volume}}},year={{2026}},publisher={{Press}}}}\n"
+            ),
+        )?;
+        if case == "biber" {
+            source.push_str(&format!("\\addbibresource{{{name}.bib}}\n"));
+        } else {
+            databases.push_str(&format!(",{name}"));
+        }
     }
     if case != "article" {
         source.push_str("\\usepackage{hyperref}\n");
@@ -116,11 +136,16 @@ fn paper(
         if !workload.book {
             source.push_str("See~\\cite{sample}.\n");
         }
-        source.push_str(if case == "bibtex" {
-            "\\bibliographystyle{plain}\\bibliography{refs}\n"
+        for volume in 2..=workload.databases {
+            source.push_str(&format!("\\nocite{{volume{volume}}}\n"));
+        }
+        if case == "bibtex" {
+            source.push_str(&format!(
+                "\\bibliographystyle{{plain}}\\bibliography{{{databases}}}\n"
+            ));
         } else {
-            "\\printbibliography\n"
-        });
+            source.push_str("\\printbibliography\n");
+        }
     }
     // Keep the marker near the end of each pass, inside the bounded log.
     source.push_str("\\typeout{\\revision}\n\\end{document}\n");
@@ -220,6 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         book: false,
         prose: false,
         edit: "text",
+        databases: 1,
     };
     while let Some(flag) = args.next_if(|arg| arg.starts_with("--")) {
         match flag.as_str() {
@@ -230,6 +256,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--edit=database" => workload.edit = "database",
             "--edit=interrupted" => workload.edit = "interrupted",
             "--edit=corrected" => workload.edit = "corrected",
+            _ if flag.starts_with("--databases=") => {
+                workload.databases = flag["--databases=".len()..].parse()?;
+                if workload.databases == 0 {
+                    return Err("expected a positive database count".into());
+                }
+            }
             _ => return Err(format!("unknown benchmark option {flag}").into()),
         }
     }
@@ -246,10 +278,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if multi_section && case_filter.as_deref() == Some("article") {
         return Err("use a multi-section case for this workload".into());
     }
-    if matches!(workload.edit, "citation" | "database")
+    if (workload.databases > 1 || matches!(workload.edit, "citation" | "database"))
         && !matches!(case_filter.as_deref(), Some("bibtex" | "biber"))
     {
-        return Err("citation or database edits require the bibtex or biber case".into());
+        return Err("bibliography options require the bibtex or biber case".into());
     }
     let parts = args
         .next()
@@ -283,7 +315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let toolchain = TexToolchain::discover()?;
     let cancel = AtomicBool::new(false);
     println!(
-        "engine,case,book,prose,edit,sections,figures,sample,request,ms,cached,passes,pdf_bytes"
+        "engine,case,book,prose,edit,sections,figures,sample,request,ms,cached,passes,pdf_bytes,databases"
     );
     for sample in 1..=samples {
         for case in cases {
@@ -346,6 +378,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let output = dir.join(".refract-build/main.bbl");
                     assert!(fs::read_to_string(output)?.contains(&publisher));
                 }
+                if workload.databases > 1 {
+                    let bbl = fs::read_to_string(dir.join(".refract-build/main.bbl"))?;
+                    for volume in 2..=workload.databases {
+                        assert!(bbl.contains(&format!("{{volume{volume}}}")));
+                    }
+                }
                 assert!(!result.cached || request == "unchanged");
                 let preview = preview.ok_or("missing preview")??;
                 if let Some(old) = &previous
@@ -366,13 +404,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     parts
                 };
                 println!(
-                    "{},{case},{},{},{},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes}",
+                    "{},{case},{},{},{},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes},{}",
                     engine.name(),
                     workload.book,
                     workload.prose,
                     workload.edit,
                     figures.len(),
-                    result.cached
+                    result.cached,
+                    if matches!(case, "bibtex" | "biber") {
+                        workload.databases
+                    } else {
+                        0
+                    }
                 );
             }
         }

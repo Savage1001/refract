@@ -609,6 +609,49 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
     .unwrap();
     assert!(interrupted.cancelled);
     compile(1, label, "Introduction", true, false, 1);
+    // Cancellation can also arrive after a forced compile has finished
+    // typesetting, while the editor is retaining its PDF. Even then the
+    // next request must detect an intervening change to the references.
+    for changed in [false, true] {
+        let cancel = AtomicBool::new(false);
+        let interrupted = build(
+            &fixture.dir,
+            &build_settings(&fixture.projects, &fixture.project).unwrap(),
+            &fixture.toolchain,
+            &cancel,
+            true,
+            |_, _| {
+                assert!(aux.exists() && toc.exists());
+                fs::write(
+                    fixture.output.join("main.fls"),
+                    "INPUT main.tex\nINPUT .refract-build/main.aux\n\
+                     OUTPUT .refract-build/main.aux\nOUTPUT .refract-build/main.toc\n",
+                )?;
+                fs::write(fixture.output.join("main.pdf"), b"%PDF-new")?;
+                Ok(success("rendered"))
+            },
+            |_, expected| {
+                assert!(expected.is_none());
+                cancel.store(true, Ordering::Relaxed);
+                None
+            },
+        )
+        .unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(interrupted.cancelled && interrupted.pdf.is_none());
+        assert!(!fixture.output.join("preview-v1.json").exists());
+        if changed {
+            fs::write(&aux, "modified after capture").unwrap();
+        }
+        compile(
+            10,
+            label,
+            "Introduction",
+            !changed,
+            false,
+            1 + usize::from(changed),
+        );
+    }
     let before = reference_digest(&fixture.output).unwrap();
     fs::write(&root, "Interrupted while typesetting").unwrap();
     let cancelled = fixture
@@ -974,6 +1017,45 @@ fn draft_roots_with_literal_backslashes_are_unsafe_off_windows() {
     assert!(draft_root_is_safe(Path::new("/tmp/paper/main.tex")));
     assert!(!draft_root_is_safe(Path::new("/tmp/pa\\per/main.tex")));
     assert!(!draft_root_is_safe(Path::new("/tmp/paper/re%port.tex")));
+}
+
+#[test]
+fn bibliography_hashes_keep_path_order_and_share_one_read_limit() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.toolchain.bin()).unwrap();
+    fs::write(f.toolchain.executable("biber"), "biber").unwrap();
+    fs::create_dir(&f.output).unwrap();
+    let mut request = String::new();
+    for index in (0..12).rev() {
+        let name = format!("volume{index}.bib");
+        fs::write(f.dir.join(&name), index.to_string()).unwrap();
+        request.push_str(&format!("<bcf:datasource>{name}</bcf:datasource>"));
+    }
+    fs::write(f.output.join("main.bcf"), &request).unwrap();
+    let cancel = AtomicBool::new(false);
+    let inputs = || {
+        Backend::Biber.inputs(
+            &f.dir,
+            &f.output,
+            &f.toolchain,
+            LatexEngine::PdfLatex,
+            &cancel,
+        )
+    };
+    let original = inputs().unwrap();
+    assert_eq!(original.1, request);
+    for _ in 0..3 {
+        assert!(inputs().unwrap() == original);
+    }
+    fs::write(f.dir.join("volume9.bib"), "x").unwrap();
+    assert!(inputs().unwrap().0 != original.0);
+    for index in [2, 10] {
+        File::create(f.dir.join(format!("volume{index}.bib")))
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+    }
+    assert!(inputs().is_none());
 }
 
 #[test]
@@ -2499,6 +2581,45 @@ fn lualatex_verifies_large_sources_alongside_the_font_loader() {
     assert_eq!(steps, ["lualatex"]);
     assert!(!first.same_content(&edited));
     assert_full_output_matches(&f, &toolchain, &edited);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX"]
+fn switching_project_tabs_preserves_verified_references() {
+    let toolchain = TexToolchain::discover().unwrap();
+    let mut tabs = Vec::new();
+    for number in 1..=5 {
+        let f = Fixture::new();
+        fs::write(
+            f.dir.join("main.tex"),
+            r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\begin{document}
+\input{intro} See Section~\ref{result}.
+\section{Findings}\label{result} Some results.
+\end{document}",
+        )
+        .unwrap();
+        fs::write(f.dir.join("intro.tex"), format!("Project {number}.")).unwrap();
+        let (steps, first) = measured_preview(&f, &toolchain, false);
+        assert_eq!(steps, ["pdflatex", "pdflatex"]);
+        tabs.push((f, first));
+    }
+    let (f, first) = &tabs[0];
+    let (cached, preview) = compile_project_with_preview(
+        &f.projects,
+        &f.project,
+        &toolchain,
+        &AtomicBool::new(false),
+        false,
+    )
+    .unwrap();
+    assert!(cached.cached && preview.unwrap().unwrap().same_content(first));
+    fs::write(f.dir.join("intro.tex"), "Updated project one.").unwrap();
+    let (steps, edited) = measured_preview(f, &toolchain, false);
+    assert_eq!(steps, ["pdflatex"]);
+    assert!(!first.same_content(&edited));
+    assert_full_output_matches(f, &toolchain, &edited);
 }
 
 #[test]

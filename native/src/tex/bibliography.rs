@@ -3,12 +3,13 @@
 use super::{
     AUX_SCAN_LIMIT, LatexEngine, TexToolchain,
     build_cache::{Dependency, bibliography_inputs},
-    build_file,
+    build_file, check_preview_cancel, invalid,
+    workers::verify_files,
 };
 use std::{
-    io::Read,
+    io::{self, Read},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,14 +69,19 @@ impl Backend {
         serde_json::to_writer(&mut hash, &executable).ok()?;
         // Bound the extra reads regardless of how many data sources the
         // document requests. Any uncertainty just runs the usual tool.
-        let mut budget = 32 * 1024 * 1024;
-        for path in inputs.files {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let resolved = path.canonicalize().ok()?;
+        let budget = AtomicU64::new(32 * 1024 * 1024);
+        let paths: Vec<_> = inputs.files.into_iter().collect();
+        let values = verify_files(&paths, |path| {
+            check_preview_cancel(cancel)?;
+            let resolved = path.canonicalize()?;
+            let value = digest(&resolved, &budget)?;
+            Ok((resolved, value))
+        })
+        .ok()?;
+        // Preserve the request's sorted path order even when different
+        // workers finish the files out of order.
+        for (resolved, value) in values {
             serde_json::to_writer(&mut hash, &resolved).ok()?;
-            let value = digest(&resolved, &mut budget)?;
             if database(&resolved) {
                 data.update(value.as_bytes());
             } else {
@@ -98,7 +104,11 @@ impl Bibliography {
     }
 
     pub(super) fn capture(output: &Path, backend: Backend, inputs: InputHashes) -> Option<Self> {
-        let bbl = digest(&output.join("main.bbl"), &mut (AUX_SCAN_LIMIT as u64))?;
+        let bbl = digest(
+            &output.join("main.bbl"),
+            &AtomicU64::new(AUX_SCAN_LIMIT as u64),
+        )
+        .ok()?;
         Some(Self {
             backend,
             inputs,
@@ -150,11 +160,17 @@ impl Bibliography {
     }
 }
 
-fn digest(path: &Path, budget: &mut u64) -> Option<blake3::Hash> {
-    let file = build_file(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    *budget = budget.checked_sub(size)?;
+fn digest(path: &Path, budget: &AtomicU64) -> io::Result<blake3::Hash> {
+    let file = build_file(path)?;
+    let size = file.metadata()?.len();
+    budget
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(size)
+        })
+        .map_err(|_| invalid("Too much bibliography data to verify"))?;
     let mut hash = blake3::Hasher::new();
-    let count = std::io::copy(&mut file.take(size + 1), &mut hash).ok()?;
-    (count == size).then(|| hash.finalize())
+    if io::copy(&mut file.take(size + 1), &mut hash)? != size {
+        return Err(invalid("A bibliography input changed during verification"));
+    }
+    Ok(hash.finalize())
 }

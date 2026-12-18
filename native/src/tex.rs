@@ -622,8 +622,23 @@ fn build(
     }
     if let Some(path) = result.pdf.as_deref() {
         let digest = capture(path, None);
-        if let Some(key) = key {
-            build_cache::record(dir, &output, key, &result, cancel, digest, references);
+        let recorded = key.and_then(|key| {
+            build_cache::record(dir, &output, key, &result, cancel, digest, references)
+        });
+        let cancelled = cancel.load(Ordering::Relaxed);
+        if let Some(current) = recorded {
+            build_cache::remember(dir, current);
+        } else if cancelled
+            && can_restore
+            && let Some(previous) = previous
+        {
+            // A new edit can arrive while we copy the PDF or verify its
+            // dependencies. Leave the completed files alone. Reuse the
+            // old evidence only if the next edit verifies them again.
+            build_cache::remember(dir, previous);
+        }
+        if cancelled {
+            return Ok(cancelled_build());
         }
     } else {
         remove_outputs(

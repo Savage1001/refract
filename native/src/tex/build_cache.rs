@@ -15,13 +15,16 @@ use std::{
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, Weak,
+        Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::SystemTime,
 };
 
-const MAX_ENTRIES: usize = 3;
+// Each tab leaves only reference digests, tool identity, settings and
+// weak PDF pointers here. Keep a bounded history across project switches
+// without keeping any PDF, file handle or project file list alive.
+const MAX_ENTRIES: usize = 16;
 const MAX_FILES: usize = 10_000;
 // A project can contain up to 1,000 MiB of imported figures. Hashes are
 // streamed, so covering that full range costs no document-sized allocation.
@@ -464,19 +467,17 @@ pub(super) fn record(
     cancel: &AtomicBool,
     captured_hash: Option<[u8; 32]>,
     references: Option<ReferenceState>,
-) {
+) -> Option<CachedBuild> {
     // The cache stores a path and stamps. The PDF itself stays on disk.
     if build.pdf.is_none() || build.exit_code != Some(0) || check_preview_cancel(cancel).is_err() {
-        return;
+        return None;
     }
-    let Ok(mut dependencies) = dependencies(dir, output, &key, cancel) else {
-        return;
-    };
+    let mut dependencies = dependencies(dir, output, &key, cancel).ok()?;
     // Verify inputs by stamp instead of rehashing the whole project: the
     // reuse check recomputes content hashes before trusting this record,
     // so a stamp-preserving edit during the build still misses there.
     if !sources_unchanged(dir, &key, &dependencies, cancel) {
-        return;
+        return None;
     }
     if let Some(project) = project_fingerprint(&key)
         && let Some(fingerprint) = fingerprint(&(&project, &dependencies))
@@ -504,22 +505,15 @@ pub(super) fn record(
             .filter(|pass| !uses_previous_page_count(dir, &pass.sources, cancel).unwrap_or(true))
             .and_then(|pass| pass.warm_start(output, bibliography, outline)),
         None => None,
-    };
-    if let Some(start) = start
-        && let Some(compiler) = dependencies.remove(&key.executable)
-    {
-        remember(
-            dir,
-            CachedBuild {
-                other_sources: start.bibliography.map(|_| key.other_sources()),
-                executable: key.executable,
-                compiler,
-                settings: key.settings,
-                environment: key.environment,
-                start,
-            },
-        );
-    }
+    }?;
+    Some(CachedBuild {
+        other_sources: start.bibliography.map(|_| key.other_sources()),
+        compiler: dependencies.remove(&key.executable)?,
+        executable: key.executable,
+        settings: key.settings,
+        environment: key.environment,
+        start,
+    })
 }
 
 pub(super) fn build_key(
@@ -843,23 +837,36 @@ pub(super) fn bibliography_inputs(
     cancel: &AtomicBool,
 ) -> io::Result<BibliographyInputs> {
     let unverifiable = || invalid("Bibliography dependencies cannot be verified");
-    let mut files = BTreeSet::new();
+    // A bare database name may require a recursive BIBINPUTS search.
+    // Share one listing within this verification only. A later request
+    // must notice a new file that makes a formerly unique name ambiguous.
+    let leaves = OnceLock::new();
+    let resolve = |name: &str, style| {
+        check_preview_cancel(cancel)?;
+        resolve_bibliography_input(dir, output, executable, name, style, || {
+            leaves
+                .get_or_init(|| project_files(dir, cancel).ok())
+                .as_deref()
+        })
+        .ok_or_else(unverifiable)
+    };
+    let databases = |mut names: Vec<String>| -> io::Result<BTreeSet<PathBuf>> {
+        names.sort_unstable();
+        names.dedup();
+        if names.is_empty() || names.len() > MAX_FILES {
+            return Err(unverifiable());
+        }
+        Ok(verify_files(&names, |name| resolve(name, false))?
+            .into_iter()
+            .collect())
+    };
     if has_bcf {
         // Biber: the .bcf names its datasources. The .bcf itself is
         // already stamped as a build output above.
         let bcf = read_bounded_text(&output.join("main.bcf"), AUX_SCAN_LIMIT as u64)?;
-        let names = bcf_datasources(&bcf);
-        if names.is_empty() {
-            return Err(unverifiable());
-        }
-        for name in &names {
-            let resolved = resolve_bibliography_input(dir, output, executable, name, false, cancel)
-                .ok_or_else(unverifiable)?;
-            files.insert(resolved);
-        }
         return Ok(BibliographyInputs {
+            files: databases(bcf_datasources(&bcf))?,
             request: bcf,
-            files,
             chapters: Vec::new(),
         });
     }
@@ -877,25 +884,12 @@ pub(super) fn bibliography_inputs(
                 .map(ToOwned::to_owned),
         );
     }
-    if names.is_empty() {
-        return Err(unverifiable());
-    }
-    names.sort_unstable();
-    names.dedup();
-    for name in &names {
-        let resolved = resolve_bibliography_input(dir, output, executable, name, false, cancel)
-            .ok_or_else(unverifiable)?;
-        files.insert(resolved);
-    }
     let styles = braced_values(&aux, "bibstyle");
     if styles.len() != 1 || env::var_os("BSTINPUTS").is_some_and(|value| !value.is_empty()) {
         return Err(unverifiable());
     }
-    for style in styles {
-        let resolved = resolve_bibliography_input(dir, output, executable, &style, true, cancel)
-            .ok_or_else(unverifiable)?;
-        files.insert(resolved);
-    }
+    let mut files = databases(names)?;
+    files.insert(resolve(&styles[0], true)?);
     Ok(BibliographyInputs {
         request: aux,
         files,
@@ -956,13 +950,13 @@ fn bcf_datasources(bcf: &str) -> Vec<String> {
     names
 }
 
-fn resolve_bibliography_input(
+fn resolve_bibliography_input<'a>(
     dir: &Path,
     output: &Path,
     executable: &Path,
     name: &str,
     style: bool,
-    cancel: &AtomicBool,
+    project: impl FnOnce() -> Option<&'a [String]>,
 ) -> Option<PathBuf> {
     let name = name.trim().trim_matches('"').replace('\\', "/");
     if name.is_empty() {
@@ -996,9 +990,8 @@ fn resolve_bibliography_input(
     // bare name may live in a nested folder. Accept only a unique match.
     // Styles skip this search: the project directory is not in BSTINPUTS.
     if !style && !Path::new(&name).is_absolute() {
-        let leaves = project_files(dir, cancel).ok()?;
         let mut matches = Vec::new();
-        for leaf in &leaves {
+        for leaf in project()? {
             for variant in &variants {
                 if leaf
                     .strip_suffix(variant)
@@ -1155,13 +1148,29 @@ mod tests {
         let found = dir.join("papers/refs.bib");
         fs::write(&found, "paper").unwrap();
         fs::write(dir.join("books/morerefs.bib"), "unrelated").unwrap();
+        let mut expected = BTreeSet::from([found]);
+        let mut request = String::new();
+        for index in 0..16 {
+            let name = format!("source{index}.bib");
+            let nested = dir.join("papers").join(&name);
+            fs::write(&nested, "another database").unwrap();
+            expected.insert(nested);
+            request.push_str(&format!("<bcf:datasource>{name}</bcf:datasource>"));
+        }
+        request.push_str("<bcf:datasource>refs</bcf:datasource>".repeat(2).as_str());
+        fs::write(output.join("main.bcf"), &request).unwrap();
         let cancel = AtomicBool::new(false);
-        let resolve = || {
-            resolve_bibliography_input(&dir, &output, Path::new("bibtex"), "refs", false, &cancel)
-        };
-        assert_eq!(resolve(), Some(found));
+        let resolve = || bibliography_inputs(&dir, &output, Path::new("pdflatex"), true, &cancel);
+        let verified = resolve().unwrap();
+        assert_eq!(verified.files, expected);
+        assert_eq!(verified.request, request);
         fs::write(dir.join("books/refs.bib"), "book").unwrap();
-        assert_eq!(resolve(), None);
+        assert!(resolve().is_err());
+        fs::remove_file(dir.join("books/refs.bib")).unwrap();
+        fs::remove_file(dir.join("papers/source15.bib")).unwrap();
+        assert!(resolve().is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(resolve().err().unwrap().kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
