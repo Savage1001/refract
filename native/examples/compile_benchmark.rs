@@ -128,35 +128,55 @@ fn paper(
 }
 
 // Model typing again while the preceding autosave is being typeset. Wait
-// for actual page output so this exercises a partially written build on
-// both fast and slow machines. Exclude the abandoned edit from the timer.
-fn interrupt_edit(projects: &Path, project: &Project, toolchain: &TexToolchain) -> io::Result<()> {
+// for actual page or chapter output so this exercises a partially written
+// build on both fast and slow machines. Exclude it from the edit timer.
+fn interrupt_edit(
+    projects: &Path,
+    project: &Project,
+    toolchain: &TexToolchain,
+    book: bool,
+) -> io::Result<()> {
     let dir = projects.join(&project.id);
-    fs::write(
-        dir.join("sections/intro.tex"),
-        "\\def\\revision{Typing more}\n\\revision.",
-    )?;
+    let mut intro = String::from("\\def\\revision{Typing more}\n\\revision.");
+    if book {
+        // Wait until TeX has replaced a real chapter's labels, even if the
+        // contents list alone fills the first few pages of the book.
+        intro.push_str(r"\renewcommand{\thechapter}{Draft\arabic{chapter}}");
+    }
+    fs::write(dir.join("sections/intro.tex"), intro)?;
+    let chapter = dir.join(".refract-build/part1.aux");
     let maps = ["main.synctex(busy)", "main.synctex.gz(busy)"]
         .map(|name| dir.join(".refract-build").join(name));
     let cancel = AtomicBool::new(false);
     let (result, _) = thread::scope(|scope| {
         let (done, finished) = mpsc::channel::<()>();
         let flag = &cancel;
-        scope.spawn(move || {
+        let interrupt = scope.spawn(move || {
             while let Err(RecvTimeoutError::Timeout) =
                 finished.recv_timeout(Duration::from_millis(2))
             {
-                if maps
-                    .iter()
-                    .any(|path| path.metadata().is_ok_and(|m| m.len() > 0))
-                {
+                let started = if book {
+                    fs::read_to_string(&chapter).is_ok_and(|text| text.contains("Draft1"))
+                } else {
+                    maps.iter()
+                        .any(|path| path.metadata().is_ok_and(|m| m.len() > 0))
+                };
+                if started {
+                    let requested = Instant::now();
                     flag.store(true, Ordering::Relaxed);
-                    break;
+                    return Some(requested);
                 }
             }
+            None
         });
         let build = compile_project_with_preview(projects, project, toolchain, &cancel, false);
         drop(done);
+        if let Some(requested) = interrupt.join().unwrap() {
+            eprintln!(
+                "Cancellation took {:.2} ms",
+                requested.elapsed().as_secs_f64() * 1000.
+            );
+        }
         build
     })?;
     if !result.cancelled || result.pdf.is_some() {
@@ -288,7 +308,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ] {
                 if matches!(request, "edit" | "compile") {
                     match workload.edit {
-                        "interrupted" => interrupt_edit(projects, &project, &toolchain)?,
+                        "interrupted" => {
+                            interrupt_edit(projects, &project, &toolchain, workload.book)?
+                        }
                         "corrected" => invalid_edits(projects, &project, &toolchain)?,
                         _ => {}
                     }

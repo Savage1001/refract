@@ -631,6 +631,31 @@ fn uses_one_pass_only_when_warm_references_stay_stable() {
 }
 
 #[test]
+fn restores_interrupted_chapters_only_in_the_locked_directory() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.output.join("nested")).unwrap();
+    let nested = f.output.join("nested/sub.aux");
+    fs::write(&nested, "original").unwrap();
+    let mut main = String::from("\\@input{nested/sub.aux}\n");
+    for n in 0..12 {
+        main.push_str(&format!("\\@input{{part{n}.aux}}\n"));
+        fs::write(f.output.join(format!("part{n}.aux")), n.to_string()).unwrap();
+    }
+    fs::write(f.output.join("main.aux"), main).unwrap();
+    let mut backup = ReferenceBackup::default();
+    let lists = [false; CONTENT_LISTS.len()];
+    let before = ReferenceFiles::read_with_backup(&f.output, lists, Some(&mut backup)).unwrap();
+    fs::write(f.output.join("part2.aux"), "partial").unwrap();
+    fs::write(&nested, "changed").unwrap();
+    backup.restore(&f.output).unwrap();
+    assert_eq!(fs::read(f.output.join("part2.aux")).unwrap(), b"2");
+    assert_eq!(fs::read(&nested).unwrap(), b"changed");
+    assert!(ReferenceFiles::read(&f.output, lists).unwrap() != before);
+    fs::write(&nested, "original").unwrap();
+    assert!(ReferenceFiles::read(&f.output, lists).unwrap() == before);
+}
+
+#[test]
 fn interrupted_build_does_not_restore_over_a_link() {
     let f = Fixture::new();
     fs::create_dir(&f.output).unwrap();
@@ -638,7 +663,8 @@ fn interrupted_build_does_not_restore_over_a_link() {
     let aux = f.output.join("main.aux");
     fs::write(&source, "keep").unwrap();
     fs::hard_link(&source, &aux).unwrap();
-    let backup = ReferenceBackup(vec![("main.aux", b"verified".to_vec())]);
+    let mut backup = ReferenceBackup::default();
+    backup.keep("main.aux", b"verified".to_vec());
     assert!(backup.restore(&f.output).is_err());
     assert_eq!(fs::read(&source).unwrap(), b"keep");
     assert_eq!(fs::read(&aux).unwrap(), b"keep");

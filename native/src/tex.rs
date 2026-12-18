@@ -1566,12 +1566,20 @@ struct ReferenceFiles {
 }
 
 // Keep the bytes already read for a warm start only while the compiler
-// runs. Restrict recovery to fixed output names. The next edit still
-// verifies all the files, including chapters and bibliography data.
+// runs. The next edit still verifies all the files, including chapters
+// and bibliography data.
 #[derive(Default)]
-struct ReferenceBackup(Vec<(&'static str, Vec<u8>)>);
+struct ReferenceBackup(Vec<(String, Vec<u8>)>);
 
 impl ReferenceBackup {
+    fn keep(&mut self, name: &str, contents: Vec<u8>) {
+        // Only restore direct children of the locked directory. Nested
+        // chapters still participate in the reference digest.
+        if valid_project_component(name) {
+            self.0.push((name.to_owned(), contents));
+        }
+    }
+
     fn prepare_for_retry(&mut self, output: &Path, start: Start) -> bool {
         // A clean retry discards the bibliography. Only keep a copy if
         // the failed pass left the previously verified bytes intact.
@@ -1579,7 +1587,7 @@ impl ReferenceBackup {
             let Some(bytes) = bib.verified_output(output) else {
                 return false;
             };
-            self.0.push(("main.bbl", bytes));
+            self.keep("main.bbl", bytes);
             return true;
         }
         // Small papers without a bibliography can spend as long retrying
@@ -1592,23 +1600,25 @@ impl ReferenceBackup {
         if output.canonicalize()? != output || is_link(&output.symlink_metadata()?) {
             return Err(invalid("Invalid compilation directory"));
         }
-        for (name, bytes) in self.0 {
+        // Check chapters in the same bounded pool as the initial read.
+        // Only replace files that TeX changed before the interruption.
+        workers::verify_files(&self.0, |(name, bytes)| {
             let path = output.join(name);
             match build_file(&path) {
                 Ok(file) => {
                     let mut current = Vec::new();
                     file.take(bytes.len() as u64 + 1)
                         .read_to_end(&mut current)?;
-                    if current == bytes {
-                        continue;
+                    if current == *bytes {
+                        return Ok(());
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            write_transfer(&path, true, |file| file.write_all(&bytes))?;
-        }
-        Ok(())
+            write_transfer(&path, true, |file| file.write_all(bytes))
+        })
+        .map(drop)
     }
 }
 
@@ -1646,10 +1656,13 @@ impl ReferenceFiles {
                 for (chapter, contents) in chapters::read(output, &main, &mut remaining).ok()? {
                     hasher.update(chapter.as_bytes());
                     hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
+                    if let Some(backup) = backup.as_deref_mut() {
+                        backup.keep(chapter, contents.into_bytes());
+                    }
                 }
             }
             if let Some(backup) = backup.as_deref_mut() {
-                backup.0.push((name, std::mem::take(&mut bytes)));
+                backup.keep(name, std::mem::take(&mut bytes));
             }
         }
         Some(Self {

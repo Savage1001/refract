@@ -353,7 +353,7 @@ impl CachedBuild {
                 start.refresh = Some(inputs);
             } else if bib.backend == super::Backend::Biber {
                 // The engine recreates the Biber request on every pass.
-                backup.0.push(("main.bcf", request.into_bytes()));
+                backup.keep("main.bcf", request.into_bytes());
             }
         }
         Some((start, backup))
