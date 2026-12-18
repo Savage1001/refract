@@ -985,7 +985,7 @@ where
     ) -> Option<RecordedPass> {
         self.checked_pass.take().or_else(|| {
             recorded_pass(dir, output, engine).filter(|pass| {
-                !uses_previous_page_count(&pass.sources, self.cancel).unwrap_or(true)
+                !uses_previous_page_count(dir, &pass.sources, self.cancel).unwrap_or(true)
             })
         })
     }
@@ -1059,10 +1059,7 @@ where
         let Some(record) = read_pass(dir, output, engine, pass) else {
             return Ok(false);
         };
-        Ok(
-            !requires_full_passes(&record.sources, Some((dir, engine)), self.cancel)
-                .unwrap_or(true),
-        )
+        Ok(!requires_full_passes(dir, &record.sources, Some(engine), self.cancel).unwrap_or(true))
     }
 
     fn bibliography(&mut self, dir: &Path, output: &Path, backend: Backend) -> io::Result<bool> {
@@ -1128,7 +1125,7 @@ fn finish_plain_sync(
             .spawn_scoped(scope, || synctex::compress_output(output, cancel))
             .ok()?;
         let pass = recorded_pass(dir, output, engine).filter(|pass| {
-            !requires_full_passes(&pass.sources, Some((dir, engine)), cancel).unwrap_or(true)
+            !requires_full_passes(dir, &pass.sources, Some(engine), cancel).unwrap_or(true)
         });
         compression.join().ok()?.ok()?;
         pass
@@ -1864,8 +1861,12 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
     })
 }
 
-fn uses_previous_page_count(sources: &BTreeSet<PathBuf>, cancel: &AtomicBool) -> io::Result<bool> {
-    requires_full_passes(sources, None, cancel)
+fn uses_previous_page_count(
+    dir: &Path,
+    sources: &BTreeSet<PathBuf>,
+    cancel: &AtomicBool,
+) -> io::Result<bool> {
+    requires_full_passes(dir, sources, None, cancel)
 }
 
 // LaTeX can silently read the previous page count from the aux file.
@@ -1877,13 +1878,18 @@ static SYNCTEX: LazyLock<regex::bytes::Regex> =
     LazyLock::new(|| regex::bytes::Regex::new("synctex").unwrap());
 
 fn requires_full_passes(
+    dir: &Path,
     sources: &BTreeSet<PathBuf>,
-    preliminary: Option<(&Path, LatexEngine)>,
+    preliminary: Option<LatexEngine>,
     cancel: &AtomicBool,
 ) -> io::Result<bool> {
-    // LuaLaTeX can record several MiB of Unicode data and font-loading code.
-    // Reserve each read against one shared bound, even for parallel scans.
-    let remaining = AtomicU64::new(8 * 1024 * 1024);
+    // LuaLaTeX alone can record nearly 7 MiB of Unicode data and font code.
+    // Keep separate bounds for the project and external inputs. Every
+    // worker reserves its whole read before allocating either kind.
+    const SCAN_LIMIT: u64 = 8 * 1024 * 1024;
+    let project = AtomicU64::new(SCAN_LIMIT);
+    let external = AtomicU64::new(SCAN_LIMIT);
+    let dir = tool_path(dir);
     let required = AtomicBool::new(false);
     let paths: Vec<_> = sources.iter().collect();
     workers::verify_files(&paths, |&path| {
@@ -1893,6 +1899,8 @@ fn requires_full_passes(
         }
         let file = build_file(&path.canonicalize()?)?;
         let len = file.metadata()?.len();
+        let local = path.starts_with(dir);
+        let remaining = if local { &project } else { &external };
         remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(len)
@@ -1903,9 +1911,9 @@ fn requires_full_passes(
             return Err(invalid("A source changed during verification"));
         }
         if PAGE_COUNT.is_match(&contents)
-            || preliminary.is_some_and(|(dir, engine)| {
+            || preliminary.is_some_and(|engine| {
                 (engine == LatexEngine::PdfLatex && SYNCTEX.is_match(&contents))
-                    || path.starts_with(tool_path(dir)) && OUTPUT_DEPENDENT.is_match(&contents)
+                    || local && OUTPUT_DEPENDENT.is_match(&contents)
             })
         {
             required.store(true, Ordering::Relaxed);

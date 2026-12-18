@@ -140,6 +140,8 @@ On large illustrated documents, Refract can ask the selected engine to typeset p
 
 XeLaTeX uses a separate PDF converter. Refract can skip the conversion on preliminary passes even in a short paper. On Windows the project font cache also falls back to the installed TinyTeX index when available. New entries go into the project's own cache. Run the ignored `xelatex_converts` test with XeLaTeX and xdvipdfmx installed to compare a first build and an edit against clean builds.
 
+LuaLaTeX can read several MiB of Unicode tables and font code even for a short document. When checking for sources that read the previous page count, Refract scans up to 8 MiB of project inputs and up to 8 MiB of external inputs. An unreadable input or either group exceeding its limit disables the shortcut. Use `lualatex_verifies_large_sources` in the test command above to check a project with a 2 MiB input against full builds before and after editing.
+
 On long pdfLaTeX documents, including single-pass articles, the engine can write an uncompressed SyncTeX map alongside the PDF. Refract compresses it while checking the recorded sources. For maps of at least 2 MiB, up to eight CPU workers can compress blocks in parallel. Refract writes them in order as one gzip stream for the editor and the SyncTeX tool. The layout scan skips this optimization for sources that use the SyncTeX setting, output mode or previous page count. If the recorder check finds an incompatible input, the map exceeds 64 MiB, or compression fails, Refract retries with the engine's normal settings.
 
 ### Generated sources and CI

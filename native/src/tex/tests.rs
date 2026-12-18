@@ -467,7 +467,7 @@ fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
 }
 
 #[test]
-fn source_scans_share_one_budget_and_check_every_chapter() {
+fn source_scans_share_the_project_budget_and_check_every_chapter() {
     let fixture = Fixture::new();
     let cancel = AtomicBool::new(false);
     let sources: BTreeSet<_> = (0..64)
@@ -478,25 +478,21 @@ fn source_scans_share_one_budget_and_check_every_chapter() {
         })
         .collect();
     let last = sources.last().unwrap();
-    assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
+    let page_count = || uses_previous_page_count(&fixture.dir, &sources, &cancel);
+    assert!(!page_count().unwrap());
     fs::write(last, r"\ifnum\pdfdraftmode=1").unwrap();
-    assert!(!uses_previous_page_count(&sources, &cancel).unwrap());
+    assert!(!page_count().unwrap());
     let needs_full =
-        |engine| requires_full_passes(&sources, Some((&fixture.dir, engine)), &cancel).unwrap();
+        |engine| requires_full_passes(&fixture.dir, &sources, Some(engine), &cancel).unwrap();
     assert!(needs_full(LatexEngine::PdfLatex));
     fs::write(last, r"\ifnum\synctex=0").unwrap();
     assert!(needs_full(LatexEngine::PdfLatex));
     assert!(!needs_full(LatexEngine::LuaLatex));
     assert!(!needs_full(LatexEngine::XeLatex));
     fs::write(last, r"\PreviousTotalPages").unwrap();
-    assert!(uses_previous_page_count(&sources, &cancel).unwrap());
+    assert!(page_count().unwrap());
     cancel.store(true, Ordering::Relaxed);
-    assert_eq!(
-        uses_previous_page_count(&sources, &cancel)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::Interrupted
-    );
+    assert_eq!(page_count().unwrap_err().kind(), io::ErrorKind::Interrupted);
     cancel.store(false, Ordering::Relaxed);
     for path in sources.iter().rev().take(2) {
         File::create(path)
@@ -504,12 +500,38 @@ fn source_scans_share_one_budget_and_check_every_chapter() {
             .set_len(4 * 1024 * 1024)
             .unwrap();
     }
-    assert_eq!(
-        uses_previous_page_count(&sources, &cancel)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::InvalidData
-    );
+    assert_eq!(page_count().unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn external_font_data_leaves_room_for_the_document_but_still_gets_checked() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let source = f.dir.join("chapter.tex");
+    let data = f._profile.path().join("UnicodeData.txt");
+    let package = f._profile.path().join("extra.sty");
+    File::create(&source)
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    File::create(&data)
+        .unwrap()
+        .set_len(7 * 1024 * 1024)
+        .unwrap();
+    fs::write(&package, "standard package").unwrap();
+    let paths = [&source, &data, &package]
+        .map(|path| tool_path(path).to_owned())
+        .into_iter()
+        .collect();
+    let check = || uses_previous_page_count(&f.dir, &paths, &cancel);
+    assert!(!check().unwrap());
+    fs::write(&package, r"\PreviousTotalPages").unwrap();
+    assert!(check().unwrap());
+    File::create(&package)
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(check().unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -2147,7 +2169,7 @@ fn measured_tex_step(
     cancel: &AtomicBool,
     steps: &mut Vec<String>,
 ) -> io::Result<ProcessOutput> {
-    if tool_name(&command) == "xelatex" {
+    if matches!(tool_name(&command).as_str(), "xelatex" | "lualatex") {
         // Keep PDF dates and document IDs stable between clean builds.
         command
             .env("SOURCE_DATE_EPOCH", "1704067200")
@@ -2441,6 +2463,41 @@ See Section~\ref{result}.
     let (steps, edited) = measured_preview(&f, &toolchain, false);
     assert_eq!(steps, ["xelatex"]);
     assert!(!initial.same_content(&edited));
+    assert_full_output_matches(&f, &toolchain, &edited);
+}
+
+#[test]
+#[ignore = "requires LuaLaTeX, graphicx, amsmath, amssymb and hyperref"]
+fn lualatex_verifies_large_sources_alongside_the_font_loader() {
+    let mut f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    f.project = crate::update_project_setting(
+        &f.projects,
+        &f.project,
+        crate::ProjectSetting::Engine(LatexEngine::LuaLatex),
+    )
+    .unwrap();
+    // Exercise the source scan without typesetting thousands of pages.
+    let data = format!("%{}\n", "x".repeat(254)).repeat(8192);
+    fs::write(f.dir.join("data.tex"), data).unwrap();
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\usepackage{amsmath,amssymb,graphicx,hyperref}
+\begin{document}
+\input{data}\input{intro} See Section~\ref{result}.
+\section{Findings}\label{result} Some results.
+\end{document}",
+    )
+    .unwrap();
+    fs::write(f.dir.join("intro.tex"), "Introduction.").unwrap();
+    let (steps, first) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_full_output_matches(&f, &toolchain, &first);
+    fs::write(f.dir.join("intro.tex"), "Revised introduction.").unwrap();
+    let (steps, edited) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["lualatex"]);
+    assert!(!first.same_content(&edited));
     assert_full_output_matches(&f, &toolchain, &edited);
 }
 

@@ -501,7 +501,7 @@ pub(super) fn record(
             bibliography,
             outline,
         }) => recorded_pass(dir, output, key.settings.engine)
-            .filter(|pass| !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true))
+            .filter(|pass| !uses_previous_page_count(dir, &pass.sources, cancel).unwrap_or(true))
             .and_then(|pass| pass.warm_start(output, bibliography, outline)),
         None => None,
     };
