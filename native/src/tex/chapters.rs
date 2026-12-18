@@ -1,6 +1,6 @@
 //! LaTeX writes a separate auxiliary file for each \include. Only accept
 //! the literal, single-level include records emitted by the standard kernel.
-use super::{build_cache::verify_files, build_file, invalid, valid_project_component};
+use super::{build_file, invalid, valid_project_component, workers::verify_files};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read},

@@ -28,6 +28,7 @@ pub mod synctex;
 #[cfg(test)]
 mod tests;
 mod toolchain;
+mod workers;
 
 use bibliography::{Backend, Bibliography};
 use process::{ProcessOutput, run_process};
@@ -1209,7 +1210,7 @@ fn validate_build_directory(dir: &Path) -> io::Result<()> {
     // A book can leave thousands of chapter .aux files. Check the same
     // handles as before, with bounded batches for large directories.
     let verify = |paths: &[PathBuf]| {
-        build_cache::verify_files(paths, |path| build_file(path).map(drop)).map(drop)
+        workers::verify_files(paths, |path| build_file(path).map(drop)).map(drop)
     };
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -1799,7 +1800,7 @@ fn requires_full_passes(
     let remaining = AtomicU64::new(8 * 1024 * 1024);
     let required = AtomicBool::new(false);
     let paths: Vec<_> = sources.iter().collect();
-    build_cache::verify_files(&paths, |&path| {
+    workers::verify_files(&paths, |&path| {
         check_preview_cancel(cancel)?;
         if required.load(Ordering::Relaxed) {
             return Ok(());

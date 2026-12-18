@@ -2,7 +2,7 @@ use super::{
     AUX_SCAN_LIMIT, BuildResult, BuildSettings, CONTENT_LISTS, LatexEngine, MAX_SNAPSHOT_PDF_BYTES,
     PreviewFile, ReferenceBackup, ReferenceFiles, ReferenceState, RetainedPdf, TexToolchain,
     WarmStart, build_file, chapters, check_preview_cancel, invalid, recorded_pass, recorder_path,
-    uses_previous_page_count, write_transfer,
+    uses_previous_page_count, workers::verify_files, write_transfer,
 };
 use crate::file_hash::{FileStamp, HashMemo, file_stamp};
 use crate::{ProjectFilePath, project_store::visit_project_directory, source_path};
@@ -18,7 +18,6 @@ use std::{
         Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
     time::SystemTime,
 };
 
@@ -591,50 +590,6 @@ fn sources_unchanged(
         Ok(())
     })
     .is_ok()
-}
-
-// Large documents have many independent figure reads and TeX dependency
-// probes. Bound worker threads and keep small projects serial.
-pub(super) fn verify_files<T: Sync, U: Send>(
-    paths: &[T],
-    verify: impl Fn(&T) -> io::Result<U> + Sync,
-) -> io::Result<Vec<U>> {
-    if paths.len() < 32 {
-        return paths.iter().map(verify).collect();
-    }
-    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    if workers == 1 {
-        return paths.iter().map(verify).collect();
-    }
-    // A whole directory of photos often precedes a much larger number of
-    // tiny .tex files. Fixed slices can leave one worker hashing all the
-    // photos. Claim one file at a time, writing to its original position.
-    let mut results: Vec<_> = std::iter::repeat_with(|| None).take(paths.len()).collect();
-    let queue = Mutex::new(paths.iter().zip(&mut results));
-    let work = || loop {
-        let job = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
-        let Some((path, slot)) = job else {
-            return Ok::<_, io::Error>(());
-        };
-        *slot = Some(verify(path)?);
-    };
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 1..workers {
-            handles.push(thread::Builder::new().spawn_scoped(scope, work)?);
-        }
-        work()?;
-        for handle in handles {
-            handle
-                .join()
-                .map_err(|_| io::Error::other("File verification failed"))??;
-        }
-        Ok::<_, io::Error>(())
-    })?;
-    results
-        .into_iter()
-        .collect::<Option<_>>()
-        .ok_or_else(|| io::Error::other("Incomplete file verification"))
 }
 
 fn project_files(dir: &Path, cancel: &AtomicBool) -> io::Result<Vec<String>> {
@@ -1351,23 +1306,6 @@ mod tests {
             hash_source_file(&path, &mut changed, &changed_stamp, &remaining, &cancel).unwrap();
         assert_eq!(rehashed, *blake3::hash(b"figure-v3-longer").as_bytes());
         assert_ne!(rehashed, first);
-    }
-
-    #[test]
-    fn verification_preserves_path_order_and_propagates_errors_across_batches() {
-        let paths: Vec<usize> = (0..137).collect();
-        let small = &paths[..5];
-        assert_eq!(verify_files(small, |path| Ok(*path)).unwrap(), small);
-        let values = verify_files(&paths, |path| Ok(*path)).unwrap();
-        assert_eq!(paths, values);
-        let result = verify_files(&paths, |path| {
-            if *path == 110 {
-                Err(invalid("missing figure"))
-            } else {
-                Ok(*path)
-            }
-        });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
