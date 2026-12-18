@@ -805,24 +805,12 @@ fn pdf_hash(path: &Path, captured: Option<[u8; 32]>, cancel: &AtomicBool) -> Opt
         .or_else(|| content_hash(&mut build_file(path).ok()?, MAX_SNAPSHOT_PDF_BYTES, cancel).ok())
 }
 
-fn content_hash(file: &mut File, mut remaining: u64, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
-    if file.metadata()?.len() > remaining {
+fn content_hash(file: &mut File, limit: u64, cancel: &AtomicBool) -> io::Result<[u8; 32]> {
+    let length = file.metadata()?.len();
+    if length > limit {
         return Err(invalid("The build output is too large to cache"));
     }
-    let mut hash = blake3::Hasher::new();
-    let mut chunk = [0; 64 * 1024];
-    loop {
-        check_preview_cancel(cancel)?;
-        let bytes = file.read(&mut chunk)?;
-        if bytes == 0 {
-            break;
-        }
-        remaining = remaining
-            .checked_sub(bytes as u64)
-            .ok_or_else(|| invalid("The build output is too large to cache"))?;
-        hash.update(&chunk[..bytes]);
-    }
-    Ok(*hash.finalize().as_bytes())
+    super::copy_and_hash_output(file, length, &[], &mut io::sink(), cancel)
 }
 
 pub(super) struct BibliographyInputs {

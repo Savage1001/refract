@@ -351,31 +351,33 @@ fn snapshot_pdf(
     if file.read_exact(&mut header).is_err() || &header != b"%PDF-" {
         return Err(invalid("Invalid PDF data"));
     }
-    let remaining = length
-        .checked_sub(header.len() as u64)
-        .ok_or_else(|| invalid("Invalid PDF data"))?;
-    // Both snapshot types supply the cache digest in the same pass.
-    // File-backed snapshots also keep it for same-content comparisons.
-    let mut copy = |snapshot: &mut dyn Write| -> io::Result<[u8; 32]> {
-        let mut digest = DigestWriter {
-            inner: snapshot,
-            hasher: blake3::Hasher::new(),
-        };
-        digest.write_all(&header)?;
-        copy_pdf_bytes(&mut file, &mut digest, remaining, cancel)?;
-        if file.metadata()?.len() != length {
-            return Err(invalid(
-                "The compiled PDF changed before the preview was ready",
-            ));
-        }
-        Ok(*digest.hasher.finalize().as_bytes())
-    };
+    if length < header.len() as u64 {
+        return Err(invalid("Invalid PDF data"));
+    }
     if length <= memory_limit {
+        // Read straight into the retained allocation. Keep reads bounded
+        // so an edit can still interrupt a large snapshot.
         let mut bytes = Vec::with_capacity(length as usize);
-        let digest = copy(&mut bytes)?;
+        bytes.extend_from_slice(&header);
+        while bytes.len() < length as usize {
+            check_preview_cancel(cancel)?;
+            let count = (length as usize - bytes.len()).min(1024 * 1024);
+            if (&mut file).take(count as u64).read_to_end(&mut bytes)? != count {
+                return Err(invalid("The compiled PDF was truncated"));
+            }
+        }
+        let mut hash = blake3::Hasher::new();
+        for block in bytes.chunks(16 * 1024 * 1024) {
+            check_preview_cancel(cancel)?;
+            workers::update_hash(&mut hash, block);
+        }
+        let digest = finish_output_hash(&file, length, hash, cancel)?;
         return Ok((RetainedPdf::Bytes(Arc::new(bytes)), digest));
     }
 
+    let mut copy = |snapshot: &mut dyn Write| {
+        copy_and_hash_output(&mut file, length, &header, snapshot, cancel)
+    };
     // Windows' PDF renderer reopens by name. Retain the cleanup guard for
     // the entire lifetime of the preview and any render work in flight.
     #[cfg(windows)]
@@ -407,23 +409,6 @@ fn snapshot_pdf(
     Ok((RetainedPdf::File(Arc::new(snapshot)), digest))
 }
 
-struct DigestWriter<'a> {
-    inner: &'a mut dyn Write,
-    hasher: blake3::Hasher,
-}
-
-impl Write for DigestWriter<'_> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let count = self.inner.write(buffer)?;
-        self.hasher.update(&buffer[..count]);
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 #[cfg(windows)]
 fn open_preview_read_only(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -453,23 +438,43 @@ pub fn disk_pdf_fixture(bytes: &[u8]) -> io::Result<RetainedPdf> {
     snapshot_pdf(file, 0, &AtomicBool::new(false)).map(|(pdf, _)| pdf)
 }
 
-fn copy_pdf_bytes(
-    source: &mut File,
-    snapshot: &mut dyn Write,
-    mut remaining: u64,
+// File-backed snapshots and cache verification stream the same bounded
+// windows. Include any bytes already consumed to validate the PDF header.
+fn copy_and_hash_output(
+    file: &mut File,
+    length: u64,
+    prefix: &[u8],
+    destination: &mut dyn Write,
     cancel: &AtomicBool,
-) -> io::Result<()> {
-    let mut buffer = [0; 64 * 1024];
-    loop {
+) -> io::Result<[u8; 32]> {
+    let mut input = prefix.chain(&mut *file);
+    let mut remaining = length;
+    let mut hash = blake3::Hasher::new();
+    let mut buffer = vec![0; length.min(4 * 1024 * 1024) as usize];
+    while remaining > 0 {
         check_preview_cancel(cancel)?;
-        if remaining == 0 {
-            return Ok(());
-        }
-        let chunk = remaining.min(buffer.len() as u64) as usize;
-        source.read_exact(&mut buffer[..chunk])?;
-        snapshot.write_all(&buffer[..chunk])?;
-        remaining -= chunk as u64;
+        let count = remaining.min(buffer.len() as u64) as usize;
+        let block = &mut buffer[..count];
+        input.read_exact(block)?;
+        check_preview_cancel(cancel)?;
+        destination.write_all(block)?;
+        workers::update_hash(&mut hash, block);
+        remaining -= count as u64;
     }
+    finish_output_hash(file, length, hash, cancel)
+}
+
+fn finish_output_hash(
+    file: &File,
+    length: u64,
+    hash: blake3::Hasher,
+    cancel: &AtomicBool,
+) -> io::Result<[u8; 32]> {
+    check_preview_cancel(cancel)?;
+    if file.metadata()?.len() != length {
+        return Err(invalid("The build output changed during verification"));
+    }
+    Ok(*hash.finalize().as_bytes())
 }
 
 fn check_preview_cancel(cancel: &AtomicBool) -> io::Result<()> {

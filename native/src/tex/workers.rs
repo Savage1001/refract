@@ -18,6 +18,20 @@ pub(super) fn pool() -> Option<&'static ThreadPool> {
     POOL.as_ref()
 }
 
+// Parallel BLAKE3 pays for dispatch on large buffers. Always run it in
+// the build pool so it shares the limit with concurrent file checks.
+pub(super) fn update_hash(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    if bytes.len() >= 1024 * 1024
+        && let Some(pool) = pool()
+    {
+        pool.install(|| {
+            hash.update_rayon(bytes);
+        });
+    } else {
+        hash.update(bytes);
+    }
+}
+
 // Keep the original path order when work is stolen between workers.
 // Small batches and machines without workers use the caller's thread.
 pub(super) fn verify_files<T: Sync, U: Send>(

@@ -1185,6 +1185,66 @@ fn toc_tampering_and_same_size_output_replacement_invalidate_reuse() {
 }
 
 #[test]
+fn large_preview_hashes_cover_full_windows_and_the_last_partial_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("main.pdf");
+    let cancel = AtomicBool::new(false);
+    let mut bytes = vec![0; 16 * 1024 * 1024 + 17];
+    bytes[..5].copy_from_slice(b"%PDF-");
+    for (index, chunk) in bytes[5..].chunks_mut(1024).enumerate() {
+        chunk[..4].copy_from_slice(&(index as u32).to_le_bytes());
+    }
+    fs::write(&path, &bytes).unwrap();
+    let expected = *blake3::hash(&bytes).as_bytes();
+    let (memory, hash) = snapshot_with_digest(&path, &cancel).unwrap();
+    assert_eq!(hash, expected);
+    let (disk, hash) = snapshot_pdf(build_file(&path).unwrap(), 0, &cancel).unwrap();
+    assert_eq!(hash, expected);
+    assert!(memory.same_content(&disk));
+    let mut input = build_file(&path).unwrap();
+    let mut copied = Vec::new();
+    let hash =
+        copy_and_hash_output(&mut input, bytes.len() as u64, &[], &mut copied, &cancel).unwrap();
+    assert_eq!(hash, expected);
+    assert!(copied == bytes);
+}
+
+#[test]
+fn streaming_output_rejects_length_changes_and_cancellation_during_copy() {
+    struct Interrupt<'a>(&'a AtomicBool);
+    impl Write for Interrupt<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.store(true, Ordering::Relaxed);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.pdf");
+    let bytes = b"%PDF-1.4\nTest\n";
+    fs::write(&path, bytes).unwrap();
+    let cancel = AtomicBool::new(false);
+    let copy = |size, sink: &mut dyn Write| {
+        copy_and_hash_output(&mut build_file(&path).unwrap(), size, &[], sink, &cancel)
+    };
+    let size = bytes.len() as u64;
+    assert_eq!(
+        copy(size - 1, &mut io::sink()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        copy(size + 1, &mut io::sink()).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        copy(size, &mut Interrupt(&cancel)).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
 fn oversized_pdf_snapshots_are_refused() {
     let fixture = Fixture::new();
     fs::create_dir_all(&fixture.output).unwrap();
