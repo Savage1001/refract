@@ -6537,7 +6537,7 @@ dependencies = [
  "rayon",
  "refract-latex-syntax",
  "regex",
- "resvg 0.45.1",
+ "resvg 0.46.0",
  "ring",
  "rustix",
  "rusty-leveldb",
