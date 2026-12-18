@@ -31,6 +31,10 @@ struct Workload {
     edit: &'static str,
 }
 
+const PARAGRAPH: &str = "The measurements for a single observation were recorded on paper. \
+    Measurements and standard errors were computed after completing all observations \
+    at this site. The report below includes the range and average over all observations. ";
+
 fn sample_entry(publisher: &str) -> String {
     format!(
         "@book{{sample,author={{A. Writer}},title={{Sample}},year={{2025}},publisher={{{publisher}}}}}\n"
@@ -56,7 +60,16 @@ fn paper(
         source.push_str("\\usepackage{hyperref}\n");
     }
     source.push_str("\\begin{document}\n\\input{sections/intro}\n");
-    if case != "article" {
+    if case == "article" && workload.prose {
+        // Keep these paragraphs in the root, with no references or contents list.
+        let group = format!(
+            "\\par\\[ \\sum_{{i=1}}^n i^2 \\]\n{}\n",
+            PARAGRAPH.repeat(8)
+        );
+        for _ in 0..parts {
+            source.push_str(&group);
+        }
+    } else if case != "article" {
         source.push_str(&format!(
             "See Section~\\ref{{part:{parts}}}.\n\\tableofcontents\n"
         ));
@@ -78,10 +91,7 @@ fn paper(
                 ));
             }
             if workload.prose {
-                let paragraph = "The measurements for a single observation were recorded on paper. \
-                    Measurements and standard errors were computed after completing all observations \
-                    at this site. The report below includes the range and average over all observations. ";
-                text.push_str(&paragraph.repeat(if part <= figures.len() { 2 } else { 8 }));
+                text.push_str(&PARAGRAPH.repeat(if part <= figures.len() { 2 } else { 8 }));
                 text.push('\n');
             }
             if workload.book {
@@ -184,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cases = ["article", "references", "bibtex", "biber"];
     let case_filter = args.next();
-    let multi_section = workload.book || workload.prose || workload.edit != "text";
+    let multi_section = workload.book || workload.edit != "text";
     if multi_section && case_filter.as_deref() == Some("article") {
         return Err("use a multi-section case for this workload".into());
     }
@@ -230,7 +240,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for sample in 1..=samples {
         for case in cases {
             if case_filter.as_ref().is_some_and(|filter| filter != case)
-                || (case == "article" && multi_section)
+                || (case == "article" && (multi_section || !figures.is_empty()))
             {
                 continue;
             }
@@ -296,7 +306,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     result.log.matches(&marker).count()
                 };
                 let bytes = fs::metadata(result.pdf.ok_or("missing PDF")?)?.len();
-                let sections = if case == "article" { 0 } else { parts };
+                let sections = if case == "article" && !workload.prose {
+                    0
+                } else {
+                    parts
+                };
                 println!(
                     "{},{case},{},{},{},{sections},{},{sample},{request},{elapsed:.2},{},{passes},{bytes}",
                     engine.name(),

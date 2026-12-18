@@ -609,7 +609,7 @@ fn build(
     };
     let (mut result, mut references) = run(start)?;
     let mut can_restore = start.previous.is_some() && start.refresh.is_none();
-    if (start.previous.is_some() || start.preliminary())
+    if (start.previous.is_some() || start.preliminary() || start.plain_sync(settings.engine))
         && result.pdf.is_none()
         && !cancel.load(Ordering::Relaxed)
     {
@@ -677,6 +677,10 @@ struct Start {
 }
 
 impl Start {
+    fn plain_sync(self, engine: LatexEngine) -> bool {
+        engine == LatexEngine::PdfLatex && self.layout.is_some_and(|hint| hint.long_text)
+    }
+
     // A scheduling hint can avoid an expensive discarded PDF. It never
     // proves convergence or decides whether to reuse a bibliography.
     fn preliminary(self) -> bool {
@@ -722,12 +726,8 @@ fn execute_build(
     } else {
         format!("./{}", settings.root_file)
     };
-    // For a long document, pdfTeX's serial gzip step can cost more
-    // than checking all the sources. Only change its SyncTeX setting
-    // on speculative builds that have a clean full-output fallback.
-    let plain_sync = settings.engine == LatexEngine::PdfLatex
-        && start.layout.is_some_and(|hint| hint.long_text)
-        && (start.previous.is_some() || start.preliminary());
+    // pdfTeX's serial gzip step can dominate even a single pass on long prose.
+    let plain_sync = start.plain_sync(settings.engine);
     let mut arguments: Vec<OsString> = [
         "-interaction=nonstopmode",
         "-halt-on-error",
@@ -807,10 +807,7 @@ fn execute_build(
     };
     let retained_bibliography = previous.and_then(|start| start.bibliography);
     let warm = previous.and_then(|previous| {
-        let pass = build.checked_pass.take().or_else(|| {
-            recorded_pass(dir, output, settings.engine)
-                .filter(|pass| !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true))
-        })?;
+        let pass = build.verified_pass(dir, output, settings.engine)?;
         if let Some(bib) = retained_bibliography
             && (backend != Some(bib.backend) || pass.backend != backend || !pass.read_aux)
         {
@@ -861,14 +858,7 @@ fn execute_build(
     let second_pass = preliminary
         || run_tool.is_some()
         || !(aux.single_pass_candidate || warm.is_some())
-        || !first_pass_complete(
-            dir,
-            output,
-            settings.engine,
-            &build.last_step_log,
-            warm,
-            cancel,
-        );
+        || !build.first_pass_complete(dir, output, settings.engine, warm);
     if second_pass {
         if let Some(lists) = warm_lists {
             // Remove list files from the prior build that this pass stopped
@@ -983,6 +973,36 @@ impl<R> BuildExecution<'_, R>
 where
     R: FnMut(Command, &AtomicBool) -> io::Result<ProcessOutput>,
 {
+    fn verified_pass(
+        &mut self,
+        dir: &Path,
+        output: &Path,
+        engine: LatexEngine,
+    ) -> Option<RecordedPass> {
+        self.checked_pass.take().or_else(|| {
+            recorded_pass(dir, output, engine).filter(|pass| {
+                !uses_previous_page_count(&pass.sources, self.cancel).unwrap_or(true)
+            })
+        })
+    }
+
+    fn first_pass_complete(
+        &mut self,
+        dir: &Path,
+        output: &Path,
+        engine: LatexEngine,
+        warm: Option<(ReferenceFiles, RecordedPass)>,
+    ) -> bool {
+        if needs_rerun(&self.last_step_log) {
+            return false;
+        }
+        if let Some((previous, pass)) = warm {
+            return pass.read_aux && ReferenceFiles::read(output, pass.lists) == Some(previous);
+        }
+        self.verified_pass(dir, output, engine)
+            .is_some_and(|pass| !pass.lists.into_iter().any(|present| present))
+    }
+
     fn latex(
         &mut self,
         dir: &Path,
@@ -1615,27 +1635,6 @@ fn reference_digest(output: &Path) -> Option<blake3::Hash> {
     Some(ReferenceFiles::read(output, lists)?.digest)
 }
 
-fn first_pass_complete(
-    dir: &Path,
-    output: &Path,
-    engine: LatexEngine,
-    log: &str,
-    warm: Option<(ReferenceFiles, RecordedPass)>,
-    cancel: &AtomicBool,
-) -> bool {
-    if needs_rerun(log) {
-        return false;
-    }
-    if let Some((previous, pass)) = warm {
-        return pass.read_aux && ReferenceFiles::read(output, pass.lists) == Some(previous);
-    }
-    let Some(pass) = recorded_pass(dir, output, engine) else {
-        return false;
-    };
-    !pass.lists.into_iter().any(|present| present)
-        && !uses_previous_page_count(&pass.sources, cancel).unwrap_or(true)
-}
-
 struct RecordedPass {
     read_aux: bool,
     backend: Option<Backend>,
@@ -1818,19 +1817,19 @@ fn uses_previous_page_count(sources: &BTreeSet<PathBuf>, cancel: &AtomicBool) ->
     requires_full_passes(sources, None, cancel)
 }
 
+// LaTeX can silently read the previous page count from the aux file.
+static PAGE_COUNT: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new("PreviousTotalPages|@abspage@last").unwrap());
+static OUTPUT_DEPENDENT: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new("draftmode|savepos|last[xy]pos").unwrap());
+static SYNCTEX: LazyLock<regex::bytes::Regex> =
+    LazyLock::new(|| regex::bytes::Regex::new("synctex").unwrap());
+
 fn requires_full_passes(
     sources: &BTreeSet<PathBuf>,
     preliminary: Option<(&Path, LatexEngine)>,
     cancel: &AtomicBool,
 ) -> io::Result<bool> {
-    // LaTeX reads the previous page count from the aux file without warning
-    // when it is missing.
-    static PAGE_COUNT: LazyLock<regex::bytes::Regex> =
-        LazyLock::new(|| regex::bytes::Regex::new("PreviousTotalPages|@abspage@last").unwrap());
-    static OUTPUT_DEPENDENT: LazyLock<regex::bytes::Regex> =
-        LazyLock::new(|| regex::bytes::Regex::new("draftmode|savepos|last[xy]pos").unwrap());
-    static SYNCTEX: LazyLock<regex::bytes::Regex> =
-        LazyLock::new(|| regex::bytes::Regex::new("synctex").unwrap());
     // LuaLaTeX can record several MiB of Unicode data and font-loading code.
     // Reserve each read against one shared bound, even for parallel scans.
     let remaining = AtomicU64::new(8 * 1024 * 1024);

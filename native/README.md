@@ -114,7 +114,9 @@ cargo run --release --locked --manifest-path native/Cargo.toml --no-default-feat
 
 The first two positional arguments select the sample count and engine (`pdflatex`, `xelatex` or `lualatex`). To limit the run to one case, append `article`, `references`, `bibtex` or `biber`. For multi-section cases you can then specify a section count and a directory of test images. For example, `3 pdflatex bibtex 512 figures` uses 512 section files and copies the directory's `.jpg`, `.jpeg` and `.png` files in filename order, one per section. Keep the images within the project and preview size limits.
 
-Put optional flags before the sample count. `--book` uses separate `\include` chapters, and `--prose` fills each section with text. `--edit=heading` changes the outline. For the `bibtex` and `biber` cases, `--edit=citation` adds citations and `--edit=database` changes only the publisher in the `.bib` file. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
+Put optional flags before the sample count. `--book` uses separate `\include` chapters, and `--prose` fills each section with text. For a single-pass workload, `--prose 3 pdflatex article 512` puts 512 groups of prose and math in the root file with no references. The CSV reports the group count in the sections column. The plain `article` case remains a short control.
+
+`--edit=heading` changes the outline. For the `bibtex` and `biber` cases, `--edit=citation` adds citations and `--edit=database` changes only the publisher in the `.bib` file. For example, `--book --prose --edit=citation 3 pdflatex bibtex 512 figures` measures three illustrated books with 512 chapters each.
 
 Use `--prose --edit=interrupted 3 pdflatex bibtex 96` to measure typing during a build. Before each timed edit, the benchmark saves an intermediate revision, waits for TeX to write page positions, then cancels it. The reported edit times exclude that abandoned build. Use enough sections for the interruption to happen before TeX finishes.
 
@@ -134,7 +136,7 @@ With Beamer, listings and hyperref installed, use `illustrated_slides_and_listin
 
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
 
-On long pdfLaTeX builds with reference passes or verified references from an earlier build, the engine can write an uncompressed SyncTeX map alongside the PDF. Refract compresses it while checking the recorded sources. For maps of at least 2 MiB, up to eight CPU workers can compress blocks in parallel. Refract writes them in order as one gzip stream for the editor and the SyncTeX tool. If a source or package reads the SyncTeX setting, the map exceeds 64 MiB, or either check fails, Refract retries with the engine's normal compression.
+On long pdfLaTeX documents, including single-pass articles, the engine can write an uncompressed SyncTeX map alongside the PDF. Refract compresses it while checking the recorded sources. For maps of at least 2 MiB, up to eight CPU workers can compress blocks in parallel. Refract writes them in order as one gzip stream for the editor and the SyncTeX tool. The layout scan skips this optimization for sources that use the SyncTeX setting, output mode or previous page count. If the recorder check finds an incompatible input, the map exceeds 64 MiB, or compression fails, Refract retries with the engine's normal settings.
 
 ### Generated sources and CI
 

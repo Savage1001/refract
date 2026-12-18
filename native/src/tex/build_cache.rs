@@ -108,6 +108,7 @@ pub(super) struct BuildKey {
 struct Outline {
     multiple: bool,
     nested: bool,
+    needs_full_output: bool,
     digest: blake3::Hash,
 }
 
@@ -200,6 +201,11 @@ impl BuildKey {
             let outline = Outline {
                 multiple: MULTIPLE.is_match(&bytes),
                 nested: INPUT.is_match(&bytes),
+                // Avoid a predictable retry. The recorder still checks the
+                // actual inputs, including packages and generated sources.
+                needs_full_output: super::PAGE_COUNT.is_match(&bytes)
+                    || super::OUTPUT_DEPENDENT.is_match(&bytes)
+                    || super::SYNCTEX.is_match(&bytes),
                 digest: hash.finalize(),
             };
             if let Ok(mut outlines) = OUTLINES.lock() {
@@ -215,6 +221,9 @@ impl BuildKey {
         let root_size = file.0.size;
         let budget = (AUX_SCAN_LIMIT as u64).checked_sub(root_size)?;
         let root_outline = scan(root, file).ok()?;
+        if root_outline.needs_full_output {
+            return None;
+        }
         let files: Vec<_> = self
             .files
             .iter()
@@ -235,6 +244,9 @@ impl BuildKey {
         let mut outline = blake3::Hasher::new();
         outline.update(root_outline.digest.as_bytes());
         for hint in hints {
+            if hint.needs_full_output {
+                return None;
+            }
             multiple_passes |= hint.multiple;
             outline.update(hint.digest.as_bytes());
         }

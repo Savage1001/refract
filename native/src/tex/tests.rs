@@ -1521,7 +1521,8 @@ fn discards_unusable_reference_passes_and_does_not_retry_cancellation() {
             } else {
                 r"\ifnum\pdfdraftmode=1 Different\fi"
             };
-            fs::write(f.dir.join("chapter.tex"), condition).unwrap();
+            // The project scan only saw main.tex and chapter.tex.
+            fs::write(f.dir.join("extra.sty"), condition).unwrap();
         }
         let mut passes = Vec::new();
         let result = f
@@ -1534,10 +1535,12 @@ fn discards_unusable_reference_passes_and_does_not_retry_cancellation() {
                     fs::write(f.output.join("main.xdv"), b"partial")?;
                     fs::write(f.output.join("main.pdf"), b"%PDF-partial")?;
                     if scenario != "missing recorder" {
-                        fs::write(
-                            f.output.join("main.fls"),
-                            "INPUT main.tex\nINPUT chapter.tex\nOUTPUT .refract-build/main.aux\n",
-                        )?;
+                        let mut record = String::from("INPUT main.tex\nINPUT chapter.tex\n");
+                        if scenario.ends_with("branch") {
+                            record.push_str("INPUT extra.sty\n");
+                        }
+                        record.push_str("OUTPUT .refract-build/main.aux\n");
+                        fs::write(f.output.join("main.fls"), record)?;
                     }
                     if scenario.starts_with("cancel") {
                         cancel.store(true, Ordering::Relaxed);
@@ -1628,6 +1631,17 @@ fn long_prose_uses_layout_passes_only_for_multipass_pdflatex_documents() {
     let book = r"\tableofcontents\input{chapter}";
     assert!(hint(book, &settings));
     assert!(hint(&format!("\\label{{x}}{text}"), &settings));
+    for command in [
+        r"\synctex",
+        r"\pdfdraftmode",
+        r"\pdfsavepos",
+        r"\PreviousTotalPages",
+    ] {
+        assert!(!hint(&format!("{command}{book}"), &settings));
+        fs::write(f.dir.join("chapter.tex"), format!("{command}{text}")).unwrap();
+        assert!(!hint(book, &settings));
+        fs::write(f.dir.join("chapter.tex"), &text).unwrap();
+    }
     settings.draft_mode = true;
     assert!(!hint(book, &settings));
     settings.draft_mode = false;
@@ -1642,6 +1656,9 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
     let map = "SyncTeX Version:1\nInput:1:./main.tex\n".repeat(4000);
     for scenario in [
         "normal",
+        "single pass",
+        "single pass missing map",
+        "single pass reads setting",
         "package reads setting",
         "last pass skips aux",
         "missing map",
@@ -1650,9 +1667,14 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
         let f = Fixture::new();
         fs::create_dir_all(f.toolchain.bin()).unwrap();
         fs::write(f.toolchain.executable("pdflatex"), "engine").unwrap();
+        let label = if scenario.starts_with("single pass") {
+            ""
+        } else {
+            r"\label{start}"
+        };
         fs::write(
             f.dir.join("main.tex"),
-            format!("\\label{{start}}\n{}", "Some text. ".repeat(25_000)),
+            format!("{label}\n{}", "Some text. ".repeat(25_000)),
         )
         .unwrap();
         fs::write(f.dir.join("extra.sty"), r"\ifnum\synctex<0 Different\fi").unwrap();
@@ -1668,7 +1690,7 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
                 assert!(!f.output.join("main.synctex").exists());
                 assert!(!f.output.join("main.synctex.gz").exists());
                 let mut recorder = String::from("INPUT main.tex\n");
-                if sync == -1 && scenario == "package reads setting" {
+                if sync == -1 && scenario.ends_with("reads setting") {
                     recorder.push_str("INPUT extra.sty\n");
                 }
                 if f.output.join("main.aux").is_file()
@@ -1684,7 +1706,7 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
                     "\\relax\n\\gdef \\@abspage@last{1}\n",
                 )?;
                 if sync == -1 {
-                    if scenario != "missing map" {
+                    if !scenario.ends_with("missing map") {
                         fs::write(f.output.join("main.synctex"), &map)?;
                     }
                     fs::write(f.output.join("main.pdf"), b"%PDF-plain")?;
@@ -1707,9 +1729,14 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
         assert!(!f.output.join("main.synctex").exists());
         let compressed = f.output.join("main.synctex.gz");
         match scenario {
-            "normal" => {
-                assert_eq!(passes, [0, -1]);
-                assert!(build_cache::take(&f.dir).is_some());
+            "normal" | "single pass" => {
+                if scenario == "single pass" {
+                    assert_eq!(passes, [-1]);
+                    assert!(build_cache::take(&f.dir).is_none());
+                } else {
+                    assert_eq!(passes, [0, -1]);
+                    assert!(build_cache::take(&f.dir).is_some());
+                }
                 assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-plain");
                 let mut decoder = flate2::read::GzDecoder::new(File::open(compressed).unwrap());
                 let mut recovered = String::new();
@@ -1726,7 +1753,11 @@ fn long_pdftex_builds_keep_the_exact_map_and_retry_unverifiable_output() {
                 assert!(result.cancelled && result.pdf.is_none() && !compressed.exists());
             }
             _ => {
-                assert_eq!(passes, [0, -1, 1], "{scenario}");
+                if scenario.starts_with("single pass") {
+                    assert_eq!(passes, [-1, 1], "{scenario}");
+                } else {
+                    assert_eq!(passes, [0, -1, 1], "{scenario}");
+                }
                 assert_eq!(fs::read(result.pdf.unwrap()).unwrap(), b"%PDF-recovered");
                 assert_eq!(fs::read(compressed).unwrap(), b"normal gzip");
             }
@@ -2246,6 +2277,37 @@ name = 'Book'
             previous = Some(preview);
         }
     }
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX"]
+fn long_single_pass_article_matches_full_output() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let text = "These observations were made at a single site over the course of a day. ";
+    fs::write(
+        f.dir.join("main.tex"),
+        format!(
+            "\\documentclass{{article}}\n\\pdfinfoomitdate=1\\pdftrailerid{{}}\n\
+             \\begin{{document}}\n{}\\end{{document}}\n",
+            format!("{}\\par\n", text.repeat(8)).repeat(600)
+        ),
+    )
+    .unwrap();
+    let mut steps = Vec::new();
+    let (result, preview) = compile_with_preview(
+        &f.projects,
+        &f.project,
+        &toolchain,
+        &AtomicBool::new(false),
+        false,
+        |command, cancel| measured_tex_step(command, cancel, &mut steps),
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert_eq!(steps, ["pdflatex"]);
+    assert!(result.arguments.iter().any(|arg| arg == "-synctex=-1"));
+    assert_full_output_matches(&f, &toolchain, &preview.unwrap().unwrap());
 }
 
 #[test]
