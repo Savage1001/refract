@@ -294,7 +294,7 @@ fn with_agent<T>(
     let stdout = process.child.stdout.take().ok_or_else(wire_error)?;
     thread::scope(move |scope| {
         let mut process = process;
-        let (requests, outgoing) = mpsc::sync_channel::<Value>(2);
+        let (requests, outgoing) = mpsc::sync_channel::<Value>(16);
         let (incoming, replies) = mpsc::sync_channel(2);
         let write_failed = incoming.clone();
         scope.spawn(move || {
@@ -355,14 +355,33 @@ fn rpc_error(error: &Value) -> ProviderError {
 }
 
 impl Agent {
-    fn send(&self, message: Value) -> Result<(), ProviderError> {
-        self.requests.try_send(message).map_err(|_| wire_error())
+    fn send_with_timeout(
+        &self,
+        message: Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), ProviderError> {
+        super::send_bounded(&self.requests, message, timeout, cancel, wire_error, || {
+            ProviderError::timeout("Antigravity CLI input timed out.")
+        })
     }
 
-    fn start(&self, method: &str, params: Value) -> Result<u64, ProviderError> {
+    fn send(&self, message: Value, cancel: &AtomicBool) -> Result<(), ProviderError> {
+        self.send_with_timeout(message, RPC_TIMEOUT, Some(cancel))
+    }
+
+    fn start(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &AtomicBool,
+    ) -> Result<u64, ProviderError> {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        self.send(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
+        self.send(
+            json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
+            cancel,
+        )?;
         Ok(id)
     }
 
@@ -376,7 +395,7 @@ impl Agent {
         if cancelled(cancel) {
             return Err(ProviderError::cancelled());
         }
-        let id = self.start(method, params)?;
+        let id = self.start(method, params, cancel)?;
         self.wait(
             id,
             cancel,
@@ -400,8 +419,12 @@ impl Agent {
                 let Some(session) = session else {
                     return Err(ProviderError::cancelled());
                 };
-                self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}))
-                    .map_err(|_| ProviderError::cancelled())?;
+                self.send_with_timeout(
+                    json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}),
+                    super::STOP_TIMEOUT,
+                    None,
+                )
+                .map_err(|_| ProviderError::cancelled())?;
                 stopping = Some(Instant::now());
             }
             let now = Instant::now();
@@ -440,7 +463,13 @@ impl Agent {
                         response["error"] =
                             json!({"code": -32601, "message": "Method not supported"});
                     }
-                    self.send(response)?;
+                    self.send(response, cancel).map_err(|error| {
+                        if stopping.is_some() {
+                            ProviderError::cancelled()
+                        } else {
+                            error
+                        }
+                    })?;
                 }
             } else if message["id"] == id {
                 if stopping.is_some() {
@@ -564,6 +593,7 @@ impl Agent {
         let id = self.start(
             "session/prompt",
             json!({"sessionId":session,"prompt":prompt}),
+            cancel,
         )?;
         let mut text = String::new();
         let mut tool_calls = HashMap::new();
@@ -1033,6 +1063,59 @@ mod tests {
             &mut |_| {},
         );
         assert_eq!(answer, permission_outcome(Some("no")));
+    }
+
+    #[test]
+    fn send_waits_for_headroom_and_distinguishes_cancel_from_disconnect() {
+        let (requests, outgoing) = mpsc::sync_channel(2);
+        let (_, replies) = mpsc::sync_channel(1);
+        let agent = Agent {
+            requests,
+            replies,
+            next_id: Cell::new(1),
+        };
+        let drainer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            outgoing.into_iter().take(3).collect::<Vec<_>>()
+        });
+        let cancel = AtomicBool::new(false);
+        for index in 1..=3 {
+            agent
+                .send(json!({"jsonrpc": "2.0", "id": index}), &cancel)
+                .unwrap();
+        }
+        assert_eq!(drainer.join().unwrap().len(), 3);
+
+        // Full + cancel returns Cancelled immediately rather than wire_error().
+        let (requests, _outgoing) = mpsc::sync_channel(1);
+        let (_, replies) = mpsc::sync_channel(1);
+        let agent = Agent {
+            requests,
+            replies,
+            next_id: Cell::new(1),
+        };
+        agent
+            .send(json!({"id": 1}), &AtomicBool::new(false))
+            .unwrap();
+        let error = agent
+            .send(json!({"id": 2}), &AtomicBool::new(true))
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+
+        // Disconnected returns wire_error().
+        let (requests, outgoing) = mpsc::sync_channel(1);
+        drop(outgoing);
+        let (_, replies) = mpsc::sync_channel(1);
+        let agent = Agent {
+            requests,
+            replies,
+            next_id: Cell::new(1),
+        };
+        let error = agent
+            .send(json!({"id": 1}), &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Protocol);
+        assert_eq!(error.message(), wire_error().message());
     }
 
     #[test]

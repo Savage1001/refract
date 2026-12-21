@@ -1,4 +1,5 @@
 use super::{Project, encode_metadata, move_project, new_metadata, write_new_file};
+use crate::MAX_PROJECT_FILE_DEPTH;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
@@ -55,6 +56,16 @@ impl ProjectArchive {
         }
         let roots = find_roots(&mut source, &entries)?;
         let project_folders = independent_folders(&roots);
+        for entry in &entries {
+            let relative = if project_folders.contains(first_component(&entry.path)) {
+                entry.path.split_once('/').map_or("", |(_, rest)| rest)
+            } else {
+                entry.path.as_str()
+            };
+            if path_depth(relative) > MAX_PROJECT_FILE_DEPTH {
+                return Err(invalid("Archive path is nested too deeply"));
+            }
+        }
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let title = if name.trim().is_empty() {
             "Imported Project"
@@ -205,8 +216,13 @@ fn read_entries(source: &mut ZipArchive<File>) -> io::Result<Vec<ArchiveEntry>> 
             return Err(invalid("Invalid path in project archive"));
         }
         let mut parent = 0;
+        let mut depth = 0usize;
         let mut parts = name.split('/').peekable();
         while let Some(part) = parts.next() {
+            depth += 1;
+            if depth > MAX_PROJECT_FILE_DEPTH + 2 {
+                return Err(invalid("Archive path is nested too deeply"));
+            }
             let lower = part.to_lowercase();
             if !valid_archive_component(part, &lower) {
                 return Err(invalid("Invalid path in project archive"));
@@ -358,7 +374,13 @@ fn extract_project(
 ) -> io::Result<()> {
     let Some(project_folder) = project_folder else {
         for entry in entries {
-            extract_entry(source, entry, &directory.join(&entry.path), budget)?;
+            extract_entry(
+                source,
+                entry,
+                &directory.join(&entry.path),
+                path_depth(&entry.path),
+                budget,
+            )?;
         }
         return Ok(());
     };
@@ -369,7 +391,13 @@ fn extract_project(
         let first = first_component(&entry.path);
         if first == project_folder {
             if let Some((_, relative)) = entry.path.split_once('/') {
-                extract_entry(source, entry, &directory.join(relative), budget)?;
+                extract_entry(
+                    source,
+                    entry,
+                    &directory.join(relative),
+                    path_depth(relative),
+                    budget,
+                )?;
                 occupied.insert(first_component(relative).to_lowercase());
             }
         } else if !project_folders.contains(first) {
@@ -384,7 +412,7 @@ fn extract_project(
         if occupied.contains(&name.to_lowercase()) || path_occupied(&directory.join(name))? {
             conflicts.push_back(group);
         } else {
-            conflicts.extend(extract_shared_group(source, group, directory, budget)?);
+            conflicts.extend(extract_shared_group(source, group, directory, 0, budget)?);
             occupied.insert(name.to_lowercase());
         }
     }
@@ -394,7 +422,7 @@ fn extract_project(
     while let Some(group) = conflicts.pop_front() {
         let target = create_shared_directory(directory, &occupied, &mut names)?;
         let count = group.len();
-        let deferred = extract_shared_group(source, group, &target, budget)?;
+        let deferred = extract_shared_group(source, group, &target, 1, budget)?;
         if deferred.iter().map(Vec::len).sum::<usize>() == count {
             return Err(invalid(
                 "Shared archive paths cannot be created on this volume",
@@ -409,6 +437,7 @@ fn extract_shared_group<'a>(
     source: &mut ZipArchive<File>,
     group: Vec<&'a ArchiveEntry>,
     directory: &Path,
+    extra_depth: usize,
     budget: &mut ExtractionBudget,
 ) -> io::Result<Vec<Vec<&'a ArchiveEntry>>> {
     let mut created_directories = HashSet::new();
@@ -437,7 +466,13 @@ fn extract_shared_group<'a>(
         if let Some(prefix) = conflict {
             conflicts.entry(prefix).or_default().push(entry);
         } else {
-            extract_entry(source, entry, &directory.join(&entry.path), budget)?;
+            extract_entry(
+                source,
+                entry,
+                &directory.join(&entry.path),
+                extra_depth + path_depth(&entry.path),
+                budget,
+            )?;
             created_directories.extend(ancestors);
             if entry.directory {
                 created_directories.insert(entry.path.as_str());
@@ -475,8 +510,12 @@ fn extract_entry(
     source: &mut ZipArchive<File>,
     entry: &ArchiveEntry,
     path: &Path,
+    depth: usize,
     budget: &mut ExtractionBudget,
 ) -> io::Result<()> {
+    if depth > MAX_PROJECT_FILE_DEPTH {
+        return Err(invalid("Archive path is nested too deeply"));
+    }
     if budget.entries == 0 || entry.size > budget.bytes {
         return Err(invalid(
             "Imported projects exceed the archive extraction limit",
@@ -495,6 +534,14 @@ fn extract_entry(
     }
     target.sync_all()?;
     Ok(())
+}
+
+fn path_depth(path: &str) -> usize {
+    if path.is_empty() {
+        0
+    } else {
+        path.split('/').count()
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -944,6 +991,42 @@ mod tests {
         let archive = ProjectArchive::open(&archive).unwrap();
         let roots = archive.roots().to_vec();
         assert!(archive.import(&projects, &roots).is_err());
+        assert!(fs::read_dir(&projects).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn rejects_archives_exceeding_project_file_depth() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = profile.path().join("deep.zip");
+        let deep = format!("{}main.tex", "a/".repeat(140));
+        write_zip(&archive, &[(&deep, br"\documentclass{article}")]);
+        let error = ProjectArchive::open(&archive).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let wrapper_deep = format!("{}main.tex", "a/".repeat(129));
+        write_zip(&archive, &[(&wrapper_deep, br"\documentclass{article}")]);
+        let error = ProjectArchive::open(&archive).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_shared_archive_conflict_shifted_beyond_depth_cap() {
+        let profile = tempfile::tempdir().unwrap();
+        let archive = profile.path().join("bundle.zip");
+        let projects = profile.path().join("projects");
+        let shared = format!("{}leaf.tex", "s/".repeat(MAX_PROJECT_FILE_DEPTH - 1));
+        write_zip(
+            &archive,
+            &[
+                ("One/main.tex", br"\documentclass{article}"),
+                ("One/s/local.tex", b"Local"),
+                ("Two/main.tex", br"\documentclass{book}"),
+                (&shared, b"Shared"),
+            ],
+        );
+        let opened = ProjectArchive::open(&archive).unwrap();
+        let roots = opened.roots().to_vec();
+        let error = opened.import(&projects, &roots).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(fs::read_dir(&projects).unwrap().next().is_none());
     }
 }

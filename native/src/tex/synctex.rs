@@ -3,13 +3,18 @@ use super::{
     process::query_process, recorder_path, remove_outputs, tool_path, validate_input,
     write_transfer,
 };
-use crate::{Project, project_entries::checked_project_directory, valid_project_component};
+use crate::{
+    Project,
+    file_hash::{FileStamp, STABLE_STAMP_AGE, file_stamp},
+    project_entries::checked_project_directory,
+    valid_project_component,
+};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -832,8 +837,15 @@ fn normalize_sync_path(path: &str) -> String {
     }
 }
 
-type FileStamp = (SystemTime, u64);
-type SyncIndexCache = Mutex<VecDeque<(PathBuf, FileStamp, Arc<SyncTexIndex>)>>;
+struct CachedSyncIndex {
+    path: PathBuf,
+    stamp: FileStamp,
+    hash: [u8; 32],
+    recorded_at: SystemTime,
+    index: Arc<SyncTexIndex>,
+}
+
+type SyncIndexCache = Mutex<VecDeque<CachedSyncIndex>>;
 
 const SYNC_INDEX_CACHE_CAPACITY: usize = 4;
 
@@ -843,40 +855,88 @@ fn cached_index(path: &Path) -> Option<Arc<SyncTexIndex>> {
     cached_index_in(&SYNC_INDEX_CACHE, path)
 }
 
+fn hash_compressed_file(file: &mut File) -> Option<[u8; 32]> {
+    if file.metadata().ok()?.len() > MAX_SYNC_BYTES {
+        return None;
+    }
+    file.rewind().ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut limited = (&mut *file).take(MAX_SYNC_BYTES + 1);
+    if io::copy(&mut limited, &mut hasher).ok()? > MAX_SYNC_BYTES {
+        return None;
+    }
+    Some(*hasher.finalize().as_bytes())
+}
+
 /// The index for `path` (the canonical `main.synctex.gz`), reusing a cached
-/// parse while the file's `(mtime, len)` stamp is unchanged and parsing
-/// afresh after a rebuild. Returns `None` on any failure so callers fall
-/// back to the `synctex` CLI.
+/// parse while its `FileStamp` is unchanged and settled past
+/// `STABLE_STAMP_AGE`. Unsettled entries re-verify the compressed bytes with
+/// BLAKE3 before reuse so same-length, same-tick rebuilds cannot serve a stale
+/// index. Returns `None` on any failure so callers fall back to the CLI.
 fn cached_index_in(cache: &SyncIndexCache, path: &Path) -> Option<Arc<SyncTexIndex>> {
     // Reject a linked file at the given path before canonicalizing it into
     // the cache key; the canonical handle is then rechecked by `build_file`.
     drop(build_file(path).ok()?);
     let canonical = path.canonicalize().ok()?;
-    let file = build_file(&canonical).ok()?;
-    let metadata = file.metadata().ok()?;
-    // An unreadable mtime bypasses the cache entirely: a fallback stamp
-    // could serve a stale index after a same-length rebuild.
-    let stamp = (metadata.modified().ok()?, metadata.len());
-    {
+    let mut file = build_file(&canonical).ok()?;
+    let recorded_at = SystemTime::now();
+    let stamp = file_stamp(&file).ok()?;
+    let candidate = {
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(position) = guard.iter().position(|(cached_path, cached_stamp, _)| {
-            *cached_path == canonical && *cached_stamp == stamp
-        }) {
-            let entry = guard.remove(position)?;
-            let index = Arc::clone(&entry.2);
-            guard.push_back(entry);
-            return Some(index);
+        if let Some(position) = guard
+            .iter()
+            .position(|entry| entry.path == canonical && entry.stamp == stamp)
+        {
+            let settled = guard[position]
+                .recorded_at
+                .duration_since(stamp.latest())
+                .is_ok_and(|age| age >= STABLE_STAMP_AGE);
+            if settled {
+                let entry = guard.remove(position)?;
+                let index = Arc::clone(&entry.index);
+                guard.push_back(entry);
+                return Some(index);
+            }
+            Some((guard[position].hash, Arc::clone(&guard[position].index)))
+        } else {
+            None
         }
-    }
-    let index = Arc::new(SyncTexIndex::parse(file).ok()?);
+    };
+    let hash = hash_compressed_file(&mut file)?;
+    let stamp_after_hash = file_stamp(&file).ok()?;
+    if let Some((expected_hash, index)) = candidate
+        && hash == expected_hash
+        && stamp_after_hash == stamp
     {
         let mut guard = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|(cached_path, _, _)| *cached_path != canonical);
-        guard.push_back((canonical, stamp, Arc::clone(&index)));
+        if let Some(position) = guard
+            .iter()
+            .position(|entry| entry.path == canonical && entry.stamp == stamp && entry.hash == hash)
+        {
+            let mut entry = guard.remove(position)?;
+            entry.recorded_at = recorded_at;
+            guard.push_back(entry);
+        }
+        return Some(index);
+    }
+    file.rewind().ok()?;
+    let index = Arc::new(SyncTexIndex::parse(&mut file).ok()?);
+    if stamp_after_hash == stamp && file_stamp(&file).is_ok_and(|after| after == stamp) {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|entry| entry.path != canonical);
+        guard.push_back(CachedSyncIndex {
+            path: canonical,
+            stamp,
+            hash,
+            recorded_at,
+            index: Arc::clone(&index),
+        });
         while guard.len() > SYNC_INDEX_CACHE_CAPACITY {
             guard.pop_front();
         }
@@ -1126,6 +1186,12 @@ fn checked_source_position(dir: &Path, input: &str, line: u32) -> io::Result<Sou
         return Err(invalid("SyncTeX source is outside the project"));
     }
     validate_input(dir, &file)?;
+    let has_parent = Path::new(input)
+        .components()
+        .any(|component| component == std::path::Component::ParentDir);
+    if has_parent && (cfg!(windows) || !recorded_input_matches(dir, input, &file)) {
+        return Err(invalid("SyncTeX source is outside the project"));
+    }
     Ok(SourcePosition { file, line })
 }
 
@@ -1162,7 +1228,6 @@ fn rewrite_unicode_source(
     dir: &Path,
     file: &str,
 ) -> io::Result<()> {
-    let wanted = recorder_path(dir, file).to_string_lossy().to_lowercase();
     let mut rewritten = false;
     let mut line = Vec::new();
     let mut total = 0u64;
@@ -1187,7 +1252,7 @@ fn rewrite_unicode_source(
                 .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
                 .map_or(path_start, |last| (last + 1).max(path_start));
             let input = decode_line(&line[path_start..path_end])?;
-            if recorder_path(dir, &input).to_string_lossy().to_lowercase() == wanted {
+            if recorded_input_matches(dir, &input, file) {
                 writer.write_all(&line[..path_start])?;
                 writer.write_all(UNICODE_ALIAS.as_bytes())?;
                 writer.write_all(&line[path_end..])?;
@@ -1819,6 +1884,8 @@ Post scriptum:
     #[test]
     fn rewrites_only_the_matching_unicode_source_spelling() {
         let profile = tempfile::tempdir().unwrap();
+        fs::write(profile.path().join("résumé.tex"), "").unwrap();
+        fs::write(profile.path().join("other.tex"), "").unwrap();
         let input = "SyncTeX Version:1\r\nInput:1:./résumé.tex\r\nInput:2:./other.tex\nInput:3:résumé.tex\nContent:\n";
         let mut output = Vec::new();
         rewrite_unicode_source(input.as_bytes(), &mut output, profile.path(), "résumé.tex")
@@ -1827,5 +1894,113 @@ Post scriptum:
             String::from_utf8(output).unwrap(),
             "SyncTeX Version:1\r\nInput:1:refract-sync-source.tex\r\nInput:2:./other.tex\nInput:3:refract-sync-source.tex\nContent:\n"
         );
+    }
+
+    #[test]
+    fn cache_invalidates_same_length_same_mtime_and_unsettled_rebuilds() {
+        let cache: SyncIndexCache = Mutex::new(VecDeque::new());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.synctex.gz");
+        let first_text = UNICODE_FIXTURE;
+        let second_text = UNICODE_FIXTURE.replace("x1,1:", "x1,2:");
+        let gz_padded = |text: &str, pad: usize| {
+            let mut encoder = flate2::GzBuilder::new()
+                .extra(vec![0u8; pad])
+                .write(Vec::new(), Compression::default());
+            encoder.write_all(text.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        };
+        let a = gz_padded(first_text, 1);
+        let b = gz_padded(&second_text, 1);
+        let target = a.len().max(b.len());
+        let first_gz = gz_padded(first_text, 1 + target - a.len());
+        let second_gz = gz_padded(&second_text, 1 + target - b.len());
+        assert_eq!(first_gz.len(), second_gz.len());
+
+        fs::write(&path, &first_gz).unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let first = cached_index_in(&cache, &path).unwrap();
+        let first_pos = first.forward("sections/résumé.tex", 1).unwrap();
+
+        // Replace with equal-length bytes and restore the original mtime.
+        fs::write(&path, &second_gz).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), first_gz.len() as u64);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+
+        let rebuilt = cached_index_in(&cache, &path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
+        assert!(rebuilt.forward("sections/résumé.tex", 2).is_some());
+        assert_eq!(rebuilt.forward("sections/résumé.tex", 1), None);
+
+        // Even if a coarse filesystem leaves the entire FileStamp unchanged
+        // within STABLE_STAMP_AGE, the unsettled BLAKE3 check rejects a stale
+        // cached entry and reparses from disk.
+        let canonical = path.canonicalize().unwrap();
+        let stamp = file_stamp(&build_file(&canonical).unwrap()).unwrap();
+        {
+            let mut guard = cache.lock().unwrap();
+            guard.clear();
+            guard.push_back(CachedSyncIndex {
+                path: canonical,
+                stamp,
+                hash: [0u8; 32],
+                recorded_at: SystemTime::now(),
+                index: Arc::clone(&first),
+            });
+        }
+        let refreshed = cached_index_in(&cache, &path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        assert_eq!(refreshed.forward("sections/résumé.tex", 1), None);
+        assert_eq!(refreshed.forward("sections/résumé.tex", 2), Some(first_pos));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unicode_rewrite_and_checked_source_reject_symlink_dotdot_and_preserve_case() {
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path().join("project");
+        fs::create_dir_all(dir.join("sections")).unwrap();
+        fs::write(dir.join("sections/résumé.tex"), "Project").unwrap();
+        fs::write(dir.join("main.tex"), "Project main").unwrap();
+
+        let external = profile.path().join("external");
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir_all(profile.path().join("sections")).unwrap();
+        fs::write(profile.path().join("sections/résumé.tex"), "Outside").unwrap();
+        fs::write(profile.path().join("main.tex"), "Outside main").unwrap();
+        std::os::unix::fs::symlink(&external, dir.join("alias")).unwrap();
+
+        let input = "SyncTeX Version:1\nInput:1:alias/../sections/résumé.tex\nInput:2:sections/résumé.tex\nContent:\n";
+        let mut output = Vec::new();
+        rewrite_unicode_source(input.as_bytes(), &mut output, &dir, "sections/résumé.tex").unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "SyncTeX Version:1\nInput:1:alias/../sections/résumé.tex\nInput:2:refract-sync-source.tex\nContent:\n"
+        );
+
+        assert!(checked_source_position(&dir, "alias/../main.tex", 1).is_err());
+        assert_eq!(
+            checked_source_position(&dir, "main.tex", 1).unwrap().file,
+            "main.tex"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(dir.join("sections/café.tex"), "lower").unwrap();
+            fs::write(dir.join("sections/Café.tex"), "upper").unwrap();
+            let cased = "SyncTeX Version:1\nInput:1:sections/Café.tex\nInput:2:sections/café.tex\nContent:\n";
+            let mut out = Vec::new();
+            rewrite_unicode_source(cased.as_bytes(), &mut out, &dir, "sections/café.tex").unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "SyncTeX Version:1\nInput:1:sections/Café.tex\nInput:2:refract-sync-source.tex\nContent:\n"
+            );
+        }
     }
 }

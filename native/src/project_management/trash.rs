@@ -79,7 +79,7 @@ pub fn trash_project(projects_dir: &Path, project: &Project) -> io::Result<Delet
         if read_local_file(&trash, &record_path, METADATA_LIMIT)
             .is_ok_and(|current| current == bytes)
         {
-            let _ = fs::remove_file(&record_path);
+            let _ = remove_record_file(&record_path);
         }
         return Err(error);
     }
@@ -114,8 +114,10 @@ pub fn list_deleted_projects(projects_dir: &Path) -> io::Result<Vec<DeletedProje
     }
     records.sort_by(|left, right| {
         right
-            .deleted
-            .cmp(&left.deleted)
+            .deleted_at()
+            .map(|date| date.with_timezone(&Utc))
+            .cmp(&left.deleted_at().map(|date| date.with_timezone(&Utc)))
+            .then_with(|| right.deleted.cmp(&left.deleted))
             .then_with(|| left.id.cmp(&right.id))
     });
     Ok(records)
@@ -258,8 +260,29 @@ fn expire_entry(trash: &Path, record: &DeletedProject) -> io::Result<()> {
 }
 
 fn remove_record(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match remove_record_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn remove_record_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let Ok(info) = path.symlink_metadata() else {
+                return Err(error);
+            };
+            let mut permissions = info.permissions();
+            if !info.is_file() || is_link(&info) || !permissions.readonly() {
+                return Err(error);
+            }
+            permissions.set_readonly(false);
+            if fs::set_permissions(path, permissions).is_err() {
+                return Err(error);
+            }
+            fs::remove_file(path)
+        }
         result => result,
     }
 }
@@ -384,9 +407,37 @@ mod tests {
         set_readonly(&payload.join(".refract.json"));
         set_readonly(&payload);
         backdate_record(&trash, &record.id);
+        set_readonly(&trash.join(format!("{}.json", record.id)));
         assert!(list_deleted_projects(root.path()).unwrap().is_empty());
         assert!(!payload.exists());
         assert!(!trash.join(format!("{}.json", record.id)).exists());
+    }
+
+    #[test]
+    fn lists_deleted_projects_sorted_by_utc_instant_across_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let older =
+            trash_project(root.path(), &create_project(root.path(), "Older").unwrap()).unwrap();
+        let newer =
+            trash_project(root.path(), &create_project(root.path(), "Newer").unwrap()).unwrap();
+        let trash = root.path().join(TRASH_DIR);
+        let base = Utc::now() - TimeDelta::hours(4);
+        let offset = FixedOffset::east_opt(2 * 3600).unwrap();
+        let older_ts = base
+            .with_timezone(&offset)
+            .to_rfc3339_opts(SecondsFormat::Secs, false);
+        let newer_ts = (base + TimeDelta::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        assert!(older_ts > newer_ts);
+        for (id, ts) in [(&older.id, &older_ts), (&newer.id, &newer_ts)] {
+            let record = trash.join(format!("{id}.json"));
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            value["deleted"] = serde_json::json!(ts);
+            fs::write(&record, value.to_string()).unwrap();
+        }
+        let projects = list_deleted_projects(root.path()).unwrap();
+        let ids: Vec<&str> = projects.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, [newer.id.as_str(), older.id.as_str()]);
     }
 
     #[test]

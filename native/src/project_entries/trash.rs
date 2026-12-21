@@ -69,7 +69,7 @@ pub fn trash_project_entry(
     let source = checked_target(&folder, &path)?;
     check_entry(&source, kind)?;
     if kind == ProjectEntryKind::Folder {
-        check_children(&source)?;
+        check_children(&source, 0)?;
     }
 
     let trash = folder.join(TRASH_DIR);
@@ -154,8 +154,10 @@ pub fn list_deleted_entries_with_expiry(
     }
     records.sort_by(|left, right| {
         right
-            .deleted
-            .cmp(&left.deleted)
+            .deleted_at()
+            .map(|date| date.with_timezone(&Utc))
+            .cmp(&left.deleted_at().map(|date| date.with_timezone(&Utc)))
+            .then_with(|| right.deleted.cmp(&left.deleted))
             .then_with(|| left.id.cmp(&right.id))
     });
     Ok((records, expired))
@@ -197,7 +199,7 @@ fn expire_entry(trash: &Path, record: &DeletedEntry, expected_bytes: &[u8]) -> i
             "Deleted file changed during cleanup",
         ));
     }
-    fs::remove_file(&record_path)?;
+    remove_record_file(&record_path)?;
     Ok(())
 }
 
@@ -226,7 +228,7 @@ pub fn restore_deleted_entry(
     }
     let source = trash.join(id);
     if record.kind() == ProjectEntryKind::Folder {
-        check_children(&source)?;
+        check_children(&source, record.path.depth())?;
     }
     let mut parents = CreatedFolders::new(&folder)?;
     let parent = record.path.parent().ok_or_else(invalid_destination)?;
@@ -290,7 +292,28 @@ fn remove_matching_record(trash: &Path, path: &Path, bytes: &[u8]) {
         .and_then(|()| read_local_file(trash, path, METADATA_LIMIT))
         .is_ok_and(|current| current == bytes)
     {
-        let _ = fs::remove_file(path);
+        let _ = remove_record_file(path);
+    }
+}
+
+fn remove_record_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let Ok(info) = path.symlink_metadata() else {
+                return Err(error);
+            };
+            let mut permissions = info.permissions();
+            if !info.is_file() || is_link(&info) || !permissions.readonly() {
+                return Err(error);
+            }
+            permissions.set_readonly(false);
+            if fs::set_permissions(path, permissions).is_err() {
+                return Err(error);
+            }
+            fs::remove_file(path)
+        }
+        result => result,
     }
 }
 
@@ -569,6 +592,7 @@ mod tests {
         set_readonly(&trash.join(&tree.id));
         for id in [&file.id, &tree.id] {
             backdate_record(&trash, id);
+            set_readonly(&trash.join(format!("{id}.json")));
         }
         let (entries, expired) = list_deleted_entries_with_expiry(root.path(), &project).unwrap();
         assert_eq!(expired, 2);
@@ -577,6 +601,70 @@ mod tests {
             assert!(!trash.join(id).exists());
             assert!(!trash.join(format!("{id}.json")).exists());
         }
+    }
+
+    #[test]
+    fn restore_rejects_folder_whose_combined_depth_exceeds_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        #[cfg(windows)]
+        let folder =
+            Path::new(&format!(r"\\?\{}", root.path().join(&project.id).display())).to_path_buf();
+        #[cfg(not(windows))]
+        let folder = root.path().join(&project.id);
+        let trash = folder.join(TRASH_DIR);
+        let id = "66666666-6666-4666-8666-666666666666";
+        let payload = trash.join(id);
+        let deep = payload.join("d/".repeat(49) + "d");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.tex"), "Leaf").unwrap();
+        let record_path = "p/".repeat(99) + "p/src";
+        fs::write(
+            trash.join(format!("{id}.json")),
+            json!({
+                "id": id,
+                "name": record_path,
+                "kind": "folder",
+                "deleted": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = restore_deleted_entry(root.path(), &project, id).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(payload.is_dir());
+        assert!(!folder.join("p").exists());
+        fs::remove_dir_all(payload).unwrap();
+    }
+
+    #[test]
+    fn lists_deleted_entries_sorted_by_utc_instant_across_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        let folder = root.path().join(&project.id);
+        fs::write(folder.join("older.tex"), "older").unwrap();
+        fs::write(folder.join("newer.tex"), "newer").unwrap();
+        let older = trash_project_entry(root.path(), &project, "older.tex", ProjectEntryKind::File)
+            .unwrap();
+        let newer = trash_project_entry(root.path(), &project, "newer.tex", ProjectEntryKind::File)
+            .unwrap();
+        let trash = folder.join(TRASH_DIR);
+        let base = Utc::now() - TimeDelta::hours(4);
+        let offset = FixedOffset::east_opt(2 * 3600).unwrap();
+        let older_ts = base
+            .with_timezone(&offset)
+            .to_rfc3339_opts(SecondsFormat::Secs, false);
+        let newer_ts = (base + TimeDelta::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        assert!(older_ts > newer_ts);
+        for (id, ts) in [(&older.id, &older_ts), (&newer.id, &newer_ts)] {
+            let record = trash.join(format!("{id}.json"));
+            let mut value: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            value["deleted"] = json!(ts);
+            fs::write(&record, value.to_string()).unwrap();
+        }
+        let entries = list_deleted_entries(root.path(), &project).unwrap();
+        let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, [newer.id.as_str(), older.id.as_str()]);
     }
 
     #[test]

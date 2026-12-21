@@ -2,6 +2,7 @@ use super::{
     MANIFEST_LIMIT, Project, copy_and_hash, is_project_id, open_local_file, open_version,
     project_directory, read_local_file, valid_project_component, valid_version_path, version_file,
 };
+use crate::MAX_PROJECT_FILE_DEPTH;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -527,43 +528,51 @@ fn inspect_entry(
     archive: &mut ZipArchive<File>,
     removals: &mut Vec<(PathBuf, Metadata)>,
 ) -> io::Result<()> {
-    let info = checked_info(&path)?;
-    if info.is_file() && files.iter().any(|file| file == name) {
-        let entry = version_file(archive, name)?;
-        let size = entry.size();
-        if size != info.len() {
+    let mut pending = vec![(path, name.to_owned(), name.split('/').count(), None)];
+    while let Some((path, name, depth, visited_info)) = pending.pop() {
+        if let Some(info) = visited_info {
+            removals.push((path, info));
+            continue;
+        }
+        if depth > MAX_PROJECT_FILE_DEPTH {
             return Err(invalid_stage());
         }
-        let expected = copy_and_hash(entry.take(size.saturating_add(1)), &mut io::sink())?;
-        let actual = copy_and_hash(
-            open_local_file(folder, &path)?.take(size.saturating_add(1)),
-            &mut io::sink(),
-        )?;
-        if expected != actual || actual.0 != size {
-            return Err(invalid_stage());
-        }
-    } else if info.is_dir() && directories.iter().any(|directory| directory == name) {
-        for entry in fs::read_dir(&path)? {
-            let entry = entry?;
-            let child = entry.file_name();
-            let child = child
-                .to_str()
-                .filter(|name| valid_project_component(name))
-                .ok_or_else(invalid_stage)?;
-            inspect_entry(
-                folder,
-                entry.path(),
-                &format!("{name}/{child}"),
-                files,
-                directories,
-                archive,
-                removals,
+        let info = checked_info(&path)?;
+        if info.is_file() && files.iter().any(|file| file == &name) {
+            let entry = version_file(archive, &name)?;
+            let size = entry.size();
+            if size != info.len() {
+                return Err(invalid_stage());
+            }
+            let expected = copy_and_hash(entry.take(size.saturating_add(1)), &mut io::sink())?;
+            let actual = copy_and_hash(
+                open_local_file(folder, &path)?.take(size.saturating_add(1)),
+                &mut io::sink(),
             )?;
+            if expected != actual || actual.0 != size {
+                return Err(invalid_stage());
+            }
+            removals.push((path, info));
+        } else if info.is_dir() && directories.iter().any(|directory| directory == &name) {
+            let mut children = Vec::new();
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                let child = entry.file_name();
+                let child = child
+                    .to_str()
+                    .filter(|name| valid_project_component(name))
+                    .ok_or_else(invalid_stage)?;
+                if depth == MAX_PROJECT_FILE_DEPTH {
+                    return Err(invalid_stage());
+                }
+                children.push((entry.path(), format!("{name}/{child}"), depth + 1, None));
+            }
+            pending.push((path, name, depth, Some(info)));
+            pending.extend(children);
+        } else {
+            return Err(invalid_stage());
         }
-    } else {
-        return Err(invalid_stage());
     }
-    removals.push((path, info));
     Ok(())
 }
 

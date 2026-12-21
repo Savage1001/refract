@@ -194,6 +194,10 @@ pub(super) fn load_existing_key<F: KeyFiles + ?Sized, B: OsKeyBackend + ?Sized>(
                 },
                 // Missing entry, garbled length, or unavailable backend.
                 Ok(_) | Err(BackendUnavailable) => match &file_key {
+                    Some(file_key) if is_zeroed_key(file_key) => {
+                        let _ = files.remove_file_key();
+                        Err(ResolveError::Unavailable)
+                    }
                     Some(file_key) => {
                         // Heal a missing/garbled entry from the file copy;
                         // tolerant fallback while the backend is down. The
@@ -206,6 +210,10 @@ pub(super) fn load_existing_key<F: KeyFiles + ?Sized, B: OsKeyBackend + ?Sized>(
             }
         }
         Some(_foreign_backend) => match &file_key {
+            Some(file_key) if is_zeroed_key(file_key) => {
+                let _ = files.remove_file_key();
+                Err(ResolveError::Unavailable)
+            }
             // The wrapped copy lives in another OS's store (e.g. a profile
             // directory moved between macOS and Linux): unusable here, but
             // the file copy can be migrated into this backend.
@@ -217,6 +225,10 @@ pub(super) fn load_existing_key<F: KeyFiles + ?Sized, B: OsKeyBackend + ?Sized>(
             None => Err(ResolveError::Unavailable),
         },
         None => match &file_key {
+            Some(file_key) if is_zeroed_key(file_key) => {
+                let _ = files.remove_file_key();
+                Err(ResolveError::Unavailable)
+            }
             Some(file_key) => {
                 // RF-034 state: try to wrap the existing file key; on any
                 // backend failure keep using the file exactly as before.
@@ -487,6 +499,66 @@ pub(crate) mod tests {
         assert_eq!(&*resolved, &key(29));
         assert!(files.file_key.is_none(), "zeroed residue must be removed");
         assert_eq!(backend.entry("id-1").unwrap(), key(29));
+    }
+
+    #[test]
+    fn zeroed_file_key_is_never_migrated_in_fallback_branches() {
+        // Missing entry with matching backend ref.
+        let backend = FakeBackend::available();
+        let mut files = FakeFiles::with_file_key(key(0));
+        files.wrapped_ref = Some(WrappedKeyRef::new("fake-os-store", "id-1".into()));
+        assert!(matches!(
+            load_existing_key(&mut files, &backend),
+            Err(ResolveError::Unavailable)
+        ));
+        assert!(files.file_key.is_none(), "zeroed residue must be removed");
+        assert!(backend.entry("id-1").is_none());
+
+        // Wrong-length entry with matching backend ref.
+        let backend = FakeBackend::available();
+        backend.seed("id-1", b"short");
+        let mut files = FakeFiles::with_file_key(key(0));
+        files.wrapped_ref = Some(WrappedKeyRef::new("fake-os-store", "id-1".into()));
+        assert!(matches!(
+            load_existing_key(&mut files, &backend),
+            Err(ResolveError::Unavailable)
+        ));
+        assert!(files.file_key.is_none(), "zeroed residue must be removed");
+        assert_eq!(backend.entry("id-1").as_deref(), Some(&b"short"[..]));
+
+        // Unavailable backend.
+        let backend = FakeBackend::unavailable();
+        let mut files = FakeFiles::with_file_key(key(0));
+        files.wrapped_ref = Some(WrappedKeyRef::new("fake-os-store", "id-1".into()));
+        assert!(matches!(
+            load_existing_key(&mut files, &backend),
+            Err(ResolveError::Unavailable)
+        ));
+        assert!(files.file_key.is_none(), "zeroed residue must be removed");
+
+        // Foreign backend reference.
+        let backend = FakeBackend::available();
+        let mut files = FakeFiles::with_file_key(key(0));
+        files.wrapped_ref = Some(WrappedKeyRef::new("macos-keychain", "elsewhere".into()));
+        assert!(matches!(
+            load_existing_key(&mut files, &backend),
+            Err(ResolveError::Unavailable)
+        ));
+        assert!(files.file_key.is_none(), "zeroed residue must be removed");
+        assert_eq!(
+            files.wrapped_ref.as_ref().map(|r| r.backend.as_str()),
+            Some("macos-keychain")
+        );
+
+        // No wrapped reference (RF-034 file-only state).
+        let backend = FakeBackend::available();
+        let mut files = FakeFiles::with_file_key(key(0));
+        assert!(matches!(
+            load_existing_key(&mut files, &backend),
+            Err(ResolveError::Unavailable)
+        ));
+        assert!(files.file_key.is_none(), "zeroed residue must be removed");
+        assert!(files.wrapped_ref.is_none());
     }
 
     #[test]

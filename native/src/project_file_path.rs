@@ -73,7 +73,11 @@ fn component_is_valid(part: &str, reject_leading_dot: bool) -> bool {
     if lower.starts_with(".refract") {
         return false;
     }
-    let device = lower.split('.').next().unwrap_or(lower.as_str());
+    let device = lower
+        .split('.')
+        .next()
+        .unwrap_or(lower.as_str())
+        .trim_end_matches(' ');
     if matches!(device, "con" | "prn" | "aux" | "nul") {
         return false;
     }
@@ -425,6 +429,12 @@ mod tests {
             "lpt9.txt",
             "aux",
             "AUX.tex",
+            "AUX .tex",
+            "con .txt",
+            "CON   .tex",
+            "com1 .md",
+            "lpt9 .tex",
+            "nul  .foo.bar",
             "nul",
             "NUL.txt",
             "file.",
@@ -442,10 +452,15 @@ mod tests {
         for bad_component in [
             "CON",
             "con.tex",
+            "con .txt",
+            "AUX .tex",
             "COM1",
+            "com1 .md",
             "lpt9.txt",
+            "lpt9 .tex",
             "aux",
             "NUL.txt",
+            "nul  .foo.bar",
             "file.",
             "file ",
             ".REFRACT.json",

@@ -1,6 +1,7 @@
 use crate::{
-    METADATA_LIMIT, Project, is_project_id, open_local_file, project_directory,
-    project_entries::checked_project_directory, read_local_file, stage_file, tex::LatexEngine,
+    MAX_PROJECT_FILE_DEPTH, METADATA_LIMIT, Project, is_project_id, open_local_file,
+    project_directory, project_entries::checked_project_directory, read_local_file, stage_file,
+    tex::LatexEngine,
 };
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Map, Value};
@@ -123,26 +124,41 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn copy_visible_files(root: &Path, source: &Path, target: &Path) -> io::Result<()> {
-    if source.canonicalize()? != source {
-        return Err(invalid_metadata());
-    }
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
+    let mut pending = vec![(source.to_path_buf(), target.to_path_buf(), 0usize)];
+    while let Some((source, target, depth)) = pending.pop() {
+        if depth > MAX_PROJECT_FILE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Folder is nested too deeply",
+            ));
         }
-        let from = entry.path();
-        let to = target.join(name);
-        let info = from.symlink_metadata()?;
-        if is_link(&info) {
-            continue;
+        if source.canonicalize()? != source {
+            return Err(invalid_metadata());
         }
-        if info.is_dir() {
-            fs::create_dir(&to)?;
-            copy_visible_files(root, &from, &to)?;
-        } else if info.is_file() {
-            copy_project_file(root, &from, &to, false)?;
+        for entry in fs::read_dir(&source)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let from = entry.path();
+            let to = target.join(name);
+            let info = from.symlink_metadata()?;
+            if is_link(&info) {
+                continue;
+            }
+            if depth == MAX_PROJECT_FILE_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Folder is nested too deeply",
+                ));
+            }
+            if info.is_dir() {
+                fs::create_dir(&to)?;
+                pending.push((from, to, depth + 1));
+            } else if info.is_file() {
+                copy_project_file(root, &from, &to, false)?;
+            }
         }
     }
     Ok(())

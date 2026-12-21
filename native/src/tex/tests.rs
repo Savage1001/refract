@@ -896,6 +896,22 @@ fn inspect_aux_stops_scanning_at_the_byte_cap() {
     assert!(!info.single_pass_candidate);
     fs::write(&path, b"\\relax\n\\bibdata{references}").unwrap();
     assert!(inspect_aux(&path).unwrap().bibliography);
+
+    let chapter = fixture.output.join("chapter1.aux");
+    let needle = br"\bibdata{references}";
+    fs::write(&chapter, needle).unwrap();
+    let header = b"\\relax\n\\@input{chapter1.aux}\n";
+    let mut over = header.to_vec();
+    over.resize(AUX_SCAN_LIMIT - needle.len() + 1, b'x');
+    fs::write(&path, &over).unwrap();
+    assert!(
+        !inspect_aux(&path).unwrap().bibliography,
+        "chapter aux past the shared scan cap must not be scanned"
+    );
+    let mut fits = header.to_vec();
+    fits.resize(AUX_SCAN_LIMIT - needle.len(), b'x');
+    fs::write(&path, &fits).unwrap();
+    assert!(inspect_aux(&path).unwrap().bibliography);
 }
 
 #[test]
@@ -1473,6 +1489,34 @@ fn finished_build_unlocks_even_when_a_duplicate_handle_survives() {
     assert!(lock_build_directory(dir.path()).is_err());
     drop(lock);
     let _next = lock_build_directory(dir.path()).unwrap();
+}
+
+#[test]
+fn lock_build_directory_rejects_symlink_and_hard_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target-lock");
+    fs::write(&target, b"target").unwrap();
+    let lock_path = dir.path().join(".refract-lock");
+
+    fs::hard_link(&target, &lock_path).unwrap();
+    assert_eq!(
+        lock_build_directory(dir.path()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::remove_file(&lock_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        assert_eq!(
+            lock_build_directory(dir.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(&lock_path).unwrap();
+    }
+
+    let _ok = lock_build_directory(dir.path()).unwrap();
 }
 
 #[test]
@@ -2070,6 +2114,38 @@ fn runs_bibliography_tools_and_the_additional_latex_passes() {
         assert_eq!(runs, ["pdflatex", bibliography, "pdflatex", "pdflatex"]);
         assert!(result.pdf.is_some());
     }
+}
+
+#[test]
+fn runs_bibtex_for_bibliography_in_included_chapter_aux() {
+    let project = Fixture::new();
+    let mut runs = Vec::new();
+    let result = project
+        .build(&AtomicBool::new(false), |command, _| {
+            let tool = tool_name(&command);
+            if runs.is_empty() {
+                fs::write(
+                    project.output.join("main.aux"),
+                    "\\relax\n\\@input{chapter1.aux}\n",
+                )
+                .unwrap();
+                fs::write(
+                    project.output.join("chapter1.aux"),
+                    "\\bibdata{refs}\n\\bibstyle{plain}\n",
+                )
+                .unwrap();
+            }
+            if tool == "bibtex" {
+                assert_eq!(command.get_args().last().unwrap(), "main");
+                assert_eq!(command.get_current_dir(), Some(tool_path(&project.output)));
+            }
+            runs.push(tool);
+            fs::write(project.output.join("main.pdf"), b"%PDF-fixture").unwrap();
+            Ok(success("rendered"))
+        })
+        .unwrap();
+    assert_eq!(runs, ["pdflatex", "bibtex", "pdflatex", "pdflatex"]);
+    assert!(result.pdf.is_some());
 }
 
 #[test]

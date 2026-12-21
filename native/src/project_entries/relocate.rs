@@ -141,7 +141,7 @@ pub fn move_project_entry_with_references(
                 "Choose a destination outside the original path",
             ));
         }
-        check_children(&source)?;
+        check_children(&source, entry.destination.depth())?;
     }
 
     let metadata_path = folder.join(".refract.json");
@@ -295,10 +295,10 @@ pub(super) fn check_entry(path: &Path, kind: ProjectEntryKind) -> io::Result<()>
     Ok(())
 }
 
-pub(super) fn check_children(folder: &Path) -> io::Result<()> {
+pub(super) fn check_children(folder: &Path, base_depth: usize) -> io::Result<()> {
     // Iterative walk with an explicit depth cap: deeply nested folders are a
     // visible error, never a stack overflow.
-    let mut pending = vec![(folder.to_path_buf(), 0usize)];
+    let mut pending = vec![(folder.to_path_buf(), base_depth)];
     while let Some((folder, depth)) = pending.pop() {
         if depth > MAX_PROJECT_FILE_DEPTH {
             return Err(io::Error::new(
@@ -307,6 +307,12 @@ pub(super) fn check_children(folder: &Path) -> io::Result<()> {
             ));
         }
         for entry in fs::read_dir(&folder)? {
+            if depth == MAX_PROJECT_FILE_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Folder is nested too deeply",
+                ));
+            }
             let entry = entry?.path();
             let info = entry.symlink_metadata()?;
             if is_link(&info) || !(info.is_dir() || info.is_file()) {
@@ -425,6 +431,12 @@ pub(crate) fn rename_without_replacement(_source: &Path, _destination: &Path) ->
         io::ErrorKind::Unsupported,
         "Safe project entry moves are unavailable on this platform",
     ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_without_replacement(source: &Path, destination: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -620,14 +632,32 @@ mod tests {
         let deep = base.join("a").join("a/".repeat(150));
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("leaf.tex"), "Leaf").unwrap();
-        let error = check_children(&base.join("a")).unwrap_err();
+        let error = check_children(&base.join("a"), 0).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         fs::remove_dir_all(base.join("a")).unwrap();
     }
-}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn rename_without_replacement(source: &Path, destination: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
+    #[test]
+    fn move_folder_rejects_combined_depth_beyond_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let project = create_project(root.path(), "Paper").unwrap();
+        #[cfg(windows)]
+        let folder =
+            Path::new(&format!(r"\\?\{}", root.path().join(&project.id).display())).to_path_buf();
+        #[cfg(not(windows))]
+        let folder = root.path().join(&project.id);
+        let src_deep = folder.join("src").join("d/".repeat(49) + "d");
+        fs::create_dir_all(&src_deep).unwrap();
+        fs::write(src_deep.join("leaf.tex"), "Leaf").unwrap();
+        let dest = "p/".repeat(99) + "p";
+        fs::create_dir_all(folder.join(&dest)).unwrap();
+        let destination = format!("{dest}/src");
+        let entry = ProjectEntryMove::new("src", &destination, ProjectEntryKind::Folder).unwrap();
+        let error = move_project_entry(root.path(), &project, &entry).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(folder.join("src").is_dir());
+        assert!(!folder.join(&destination).exists());
+        fs::remove_dir_all(folder.join("src")).unwrap();
+        fs::remove_dir_all(folder.join("p")).unwrap();
+    }
 }

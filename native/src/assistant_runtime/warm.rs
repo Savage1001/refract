@@ -1,5 +1,6 @@
 use crate::provider_error::ProviderError;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -56,8 +57,18 @@ struct WarmEntry<S> {
 struct PoolInner<S> {
     entry: Option<WarmEntry<S>>,
     generation: u64,
-    checked_out_group: Option<i32>,
+    next_checkout_token: u64,
+    checked_out_groups: HashMap<u64, i32>,
     shut_down: bool,
+}
+
+impl<S> PoolInner<S> {
+    fn insert_checked_out_group(&mut self, group: i32) -> u64 {
+        let token = self.next_checkout_token;
+        self.next_checkout_token = self.next_checkout_token.wrapping_add(1);
+        self.checked_out_groups.insert(token, group);
+        token
+    }
 }
 
 /// Project-scoped pool holding at most one warm provider process.
@@ -78,7 +89,8 @@ impl<S: WarmSession + 'static> WarmAssistantPool<S> {
         let inner = Arc::new(Mutex::new(PoolInner {
             entry: None,
             generation: 0,
-            checked_out_group: None,
+            next_checkout_token: 0,
+            checked_out_groups: HashMap::new(),
             shut_down: false,
         }));
         spawn_reaper(&inner, idle_timeout);
@@ -102,7 +114,7 @@ impl<S: WarmSession> WarmAssistantPool<S> {
 
     /// Take the stored session when it matches `key`, has not expired, and
     /// is still alive. A mismatched, expired, or dead entry is dropped.
-    fn checkout(&self, key: &WarmKey) -> Option<(S, u64)> {
+    fn checkout(&self, key: &WarmKey) -> Option<(S, u64, Option<u64>)> {
         let mut discarded = None;
         let checked_out = {
             let mut inner = self.lock_inner();
@@ -117,8 +129,11 @@ impl<S: WarmSession> WarmAssistantPool<S> {
                             && !expired(entry.last_used, self.idle_timeout, Instant::now())
                             && entry.session.is_alive();
                         if usable {
-                            inner.checked_out_group = entry.session.process_group();
-                            Some((entry.session, generation))
+                            let token = entry
+                                .session
+                                .process_group()
+                                .map(|group| inner.insert_checked_out_group(group));
+                            Some((entry.session, generation, token))
                         } else {
                             discarded = Some(entry.session);
                             None
@@ -155,26 +170,27 @@ impl<S: WarmSession> WarmAssistantPool<S> {
     }
 
     /// Record the checked-out session's process group so [`Self::shutdown`]
-    /// can stop it mid-turn. Returns `false` (storing nothing) after
+    /// can stop it mid-turn. Returns `None` (storing nothing) after
     /// shutdown, so a session spawned concurrently with shutdown is
     /// discarded by the caller instead of orphaned.
-    fn track_checked_out(&self, group: Option<i32>) -> bool {
+    fn track_checked_out(&self, token: Option<u64>, group: Option<i32>) -> Option<Option<u64>> {
         let mut inner = self.lock_inner();
         if inner.shut_down {
-            return false;
+            if let Some(token) = token {
+                inner.checked_out_groups.remove(&token);
+            }
+            return None;
         }
-        if let Some(group) = group {
-            inner.checked_out_group = Some(group);
+        if token.is_some() {
+            return Some(token);
         }
-        true
+        let token = group.map(|group| inner.insert_checked_out_group(group));
+        Some(token)
     }
 
-    fn untrack_checked_out(&self, group: Option<i32>) {
-        if let Some(group) = group {
-            let mut inner = self.lock_inner();
-            if inner.checked_out_group == Some(group) {
-                inner.checked_out_group = None;
-            }
+    fn untrack_checked_out(&self, token: Option<u64>) {
+        if let Some(token) = token {
+            self.lock_inner().checked_out_groups.remove(&token);
         }
     }
 
@@ -189,25 +205,32 @@ impl<S: WarmSession> WarmAssistantPool<S> {
         drop(discarded);
     }
 
-    /// App-quit teardown: invalidate, and also stop the process tree of a
-    /// session currently checked out by a running turn. Shutdown is
+    /// App-quit teardown: invalidate, and also stop the process trees of all
+    /// sessions currently checked out by running turns. Shutdown is
     /// terminal — checkout and spawn refuse afterwards, and a session
     /// whose spawn raced shutdown is discarded by `with_warm_session`
     /// instead of orphaned. The pool cannot
-    /// drop that session (the turn owns it), and on Unix it runs in its
-    /// own process group, so signal the group directly; the turn then
-    /// fails its connection read and drops the handle. On Windows the
+    /// drop those sessions (the turns own them), and on Unix they run in their
+    /// own process groups, so signal each group directly; the turns then
+    /// fail their connection reads and drop their handles. On Windows the
     /// job object terminates the tree once handles close at exit.
     pub fn shutdown(&self) {
-        let (discarded, group) = {
+        let (discarded, groups) = {
             let mut inner = self.lock_inner();
             inner.shut_down = true;
             inner.generation = inner.generation.wrapping_add(1);
             let discarded = inner.entry.take().map(|entry| entry.session);
-            (discarded, inner.checked_out_group.take())
+            let groups: Vec<i32> = inner
+                .checked_out_groups
+                .drain()
+                .map(|(_, group)| group)
+                .collect();
+            (discarded, groups)
         };
         drop(discarded);
-        kill_process_group(group);
+        for group in groups {
+            kill_process_group(Some(group));
+        }
     }
 
     /// Drop the stored session when it expired at `now`. Returns whether a
@@ -287,6 +310,17 @@ fn spawn_reaper<S: WarmSession + 'static>(
         });
 }
 
+struct CheckoutGuard<'a, S: WarmSession> {
+    pool: &'a WarmAssistantPool<S>,
+    token: Option<u64>,
+}
+
+impl<S: WarmSession> Drop for CheckoutGuard<'_, S> {
+    fn drop(&mut self) {
+        self.pool.untrack_checked_out(self.token.take());
+    }
+}
+
 /// Run one turn on the warm session for `key`, spawning a fresh process
 /// when the pool holds none (or holds a stale one). The session is kept
 /// for the next turn only when the turn succeeded and was not cancelled;
@@ -299,7 +333,7 @@ pub fn with_warm_session<S: WarmSession, R>(
     run: impl FnOnce(&mut S) -> Result<R, ProviderError>,
     cancel: &AtomicBool,
 ) -> Result<R, ProviderError> {
-    let (mut session, generation) = match pool.checkout(key) {
+    let (mut session, generation, checkout_token) = match pool.checkout(key) {
         Some(checked_out) => checked_out,
         // Capture the generation before spawning: an invalidation during
         // the (slow) spawn must still discard the fresh session.
@@ -308,20 +342,27 @@ pub fn with_warm_session<S: WarmSession, R>(
                 return Err(ProviderError::cancelled());
             }
             let generation = pool.generation();
-            (spawn()?, generation)
+            (spawn()?, generation, None)
         }
     };
     // Track (spawn path; checkout already recorded it) so pool shutdown
     // can stop this process tree even while the turn owns the session.
     // If shutdown raced the spawn, it could not see this group yet:
     // discard the fresh session instead of orphaning its process.
-    let group = session.process_group();
-    if !pool.track_checked_out(group) {
+    let group = if checkout_token.is_some() {
+        None
+    } else if session.is_alive() {
+        session.process_group()
+    } else {
+        None
+    };
+    let Some(token) = pool.track_checked_out(checkout_token, group) else {
         drop(session);
         return Err(ProviderError::cancelled());
-    }
+    };
+    let guard = CheckoutGuard { pool, token };
     let result = run(&mut session);
-    pool.untrack_checked_out(group);
+    drop(guard);
     match result {
         Ok(value) => {
             if !cancel.load(Ordering::Acquire) && session.is_alive() {
@@ -673,5 +714,172 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(counters.dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_overlapping_checked_out_process_groups() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let wait_exited = |child: &mut std::process::Child, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{label} was not stopped by shutdown"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+
+        // Case 1: shutdown while both overlapping checkouts are active.
+        let mut child_a = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child_b = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid_a = child_a.id() as i32;
+        let pid_b = child_b.id() as i32;
+        let counters = Arc::new(MockCounters::default());
+        let pool = Arc::new(WarmAssistantPool::new(Duration::from_secs(60)));
+        let cancel = AtomicBool::new(false);
+        let c1 = counters.clone();
+        let c2 = counters.clone();
+        let pool_inner = pool.clone();
+        with_warm_session(
+            &pool,
+            &key("project-a"),
+            move || {
+                c1.spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(MockSession {
+                    id: 1,
+                    alive: Arc::new(AtomicBool::new(true)),
+                    counters: c1,
+                    group: Some(pid_a),
+                })
+            },
+            |_| {
+                with_warm_session(
+                    &pool_inner,
+                    &key("project-b"),
+                    move || {
+                        c2.spawned.fetch_add(1, Ordering::SeqCst);
+                        Ok(MockSession {
+                            id: 2,
+                            alive: Arc::new(AtomicBool::new(true)),
+                            counters: c2,
+                            group: Some(pid_b),
+                        })
+                    },
+                    |_| {
+                        pool_inner.shutdown();
+                        Ok(())
+                    },
+                    &cancel,
+                )
+            },
+            &cancel,
+        )
+        .unwrap();
+        wait_exited(&mut child_a, "first overlapping process group");
+        wait_exited(&mut child_b, "second overlapping process group");
+        assert!(pool.lock_inner().checked_out_groups.is_empty());
+
+        // Case 2: second checkout exits first, then shutdown still kills the first.
+        let mut child_a = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut child_b = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid_a = child_a.id() as i32;
+        let pid_b = child_b.id() as i32;
+        let counters = Arc::new(MockCounters::default());
+        let pool = Arc::new(WarmAssistantPool::new(Duration::from_secs(60)));
+        let c1 = counters.clone();
+        let c2 = counters.clone();
+        let pool_inner = pool.clone();
+        with_warm_session(
+            &pool,
+            &key("project-a"),
+            move || {
+                c1.spawned.fetch_add(1, Ordering::SeqCst);
+                Ok(MockSession {
+                    id: 1,
+                    alive: Arc::new(AtomicBool::new(true)),
+                    counters: c1,
+                    group: Some(pid_a),
+                })
+            },
+            |_| {
+                with_warm_session(
+                    &pool_inner,
+                    &key("project-b"),
+                    move || {
+                        c2.spawned.fetch_add(1, Ordering::SeqCst);
+                        Ok(MockSession {
+                            id: 2,
+                            alive: Arc::new(AtomicBool::new(true)),
+                            counters: c2,
+                            group: Some(pid_b),
+                        })
+                    },
+                    |_| Ok(()),
+                    &cancel,
+                )?;
+                assert_eq!(pool_inner.lock_inner().checked_out_groups.len(), 1);
+                pool_inner.shutdown();
+                Ok(())
+            },
+            &cancel,
+        )
+        .unwrap();
+        wait_exited(
+            &mut child_a,
+            "first process group after second exited first",
+        );
+        let _ = child_b.kill();
+        let _ = child_b.wait();
+        assert!(pool.lock_inner().checked_out_groups.is_empty());
+    }
+
+    #[test]
+    fn dead_spawned_session_is_not_tracked_in_checked_out_groups() {
+        let counters = Arc::new(MockCounters::default());
+        let pool = Arc::new(WarmAssistantPool::new(Duration::from_secs(60)));
+        let cancel = AtomicBool::new(false);
+        let c1 = counters.clone();
+        let pool_inner = pool.clone();
+        with_warm_session(
+            &pool,
+            &key("project-a"),
+            move || {
+                Ok(MockSession {
+                    id: 1,
+                    alive: Arc::new(AtomicBool::new(false)),
+                    counters: c1,
+                    group: Some(999_999),
+                })
+            },
+            |_| {
+                assert!(pool_inner.lock_inner().checked_out_groups.is_empty());
+                Ok(())
+            },
+            &cancel,
+        )
+        .unwrap();
     }
 }

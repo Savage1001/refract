@@ -4,7 +4,7 @@ use crate::{
         CodexResult, CodexServerRequest, CodexThreadOptions,
     },
     process_output::CapturedOutput,
-    provider_error::diagnostics_text,
+    provider_error::{diagnostics_text, redact_secrets},
     tex::process::ManagedProcess,
 };
 
@@ -27,7 +27,7 @@ use std::{
     process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -77,9 +77,38 @@ impl Default for TurnDeadline {
     }
 }
 const CANCEL_POLL: Duration = Duration::from_millis(25);
+const SEND_POLL: Duration = Duration::from_millis(2);
 const OUTGOING_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(super) const REPLY_LIMIT: usize = 64 * 1024 * 1024;
+
+pub(super) fn send_bounded<T>(
+    sender: &SyncSender<T>,
+    mut value: T,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    disconnected: impl FnOnce() -> ProviderError,
+    timed_out: impl FnOnce() -> ProviderError,
+) -> Result<(), ProviderError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match sender.try_send(value) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(_)) => return Err(disconnected()),
+            Err(TrySendError::Full(returned)) => {
+                if cancel.is_some_and(cancelled) {
+                    return Err(ProviderError::cancelled());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(timed_out());
+                }
+                thread::sleep(SEND_POLL.min(remaining));
+                value = returned;
+            }
+        }
+    }
+}
 
 pub struct CodexTurnRequest<'a> {
     pub account_connection: bool,
@@ -139,6 +168,11 @@ pub fn run_codex(
     if cancelled(cancel) {
         return Err(ProviderError::cancelled().with_session(session_id));
     }
+    let tool_token = request
+        .options
+        .tools
+        .as_ref()
+        .map(|tools| tools.token.to_owned());
     let handle = CodexServerHandle::spawn(command)?;
     let cwd = handle.cwd.clone();
     let mut undelivered_steers = Vec::new();
@@ -159,9 +193,15 @@ pub fn run_codex(
             text,
             undelivered_steers,
         }),
-        Err(error) => Err(attach_diagnostics(error, status.as_ref(), &stderr)
-            .with_session(session_id)
-            .with_undelivered_steers(undelivered_steers)),
+        Err(error) => {
+            let secrets = [tool_token.as_deref().unwrap_or("")];
+            let error = redact_provider_error(error, &secrets);
+            Err(
+                attach_diagnostics(error, status.as_ref(), &stderr, &secrets)
+                    .with_session(session_id)
+                    .with_undelivered_steers(undelivered_steers),
+            )
+        }
     }
 }
 
@@ -179,17 +219,37 @@ fn with_connection<T>(
     let (status, stderr) = handle.shutdown();
     match result {
         Ok(value) => Ok(value),
-        Err(error) => Err(attach_diagnostics(error, status.as_ref(), &stderr)),
+        Err(error) => {
+            let error = redact_provider_error(error, &[]);
+            Err(attach_diagnostics(error, status.as_ref(), &stderr, &[]))
+        }
     }
+}
+
+fn redact_provider_error(error: ProviderError, secrets: &[&str]) -> ProviderError {
+    let message = redact_secrets(error.message(), secrets);
+    let diagnostics = error
+        .diagnostics()
+        .map(|diagnostics| redact_secrets(diagnostics, secrets));
+    let mut redacted = ProviderError::new(error.kind(), message)
+        .with_session(error.session_id().map(str::to_owned))
+        .with_diagnostics(diagnostics)
+        .with_exit_code(error.exit_code())
+        .with_undelivered_steers(error.undelivered_steers().to_vec());
+    if let Some(io_kind) = error.io_kind() {
+        redacted = redacted.with_io_kind(io_kind);
+    }
+    redacted
 }
 
 fn attach_diagnostics(
     mut error: ProviderError,
     status: Option<&ExitStatus>,
     stderr: &[u8],
+    secrets: &[&str],
 ) -> ProviderError {
     if error.diagnostics().is_none() {
-        let diagnostics = diagnostics_text(status, stderr, &[]);
+        let diagnostics = diagnostics_text(status, stderr, secrets);
         if !diagnostics.is_empty() {
             error = error
                 .with_exit_code(status.and_then(|status| status.code()))
@@ -261,8 +321,8 @@ impl CodexServerHandle {
                 .ok_or_else(|| ProviderError::other("Codex error pipe is unavailable"))?;
             let (events, incoming) = mpsc::sync_channel(2);
             // Headroom so interleaved turn/steer, denial, and interrupt
-            // writes cannot spuriously fail a non-blocking send.
-            let (outgoing, requests) = mpsc::sync_channel(16);
+            // writes cannot spuriously fail or stall.
+            let (outgoing, requests) = mpsc::sync_channel(32);
             let reader_events = events.clone();
             handle.io_threads.push(
                 thread::Builder::new()
@@ -388,6 +448,11 @@ impl CodexWarmSession {
                 "Codex warm session is no longer usable",
             ));
         };
+        let tool_token = request
+            .options
+            .tools
+            .as_ref()
+            .map(|tools| tools.token.to_owned());
         let cwd = handle.cwd.clone();
         let initialize = !handle.initialized;
         let mut undelivered_steers = Vec::new();
@@ -424,7 +489,9 @@ impl CodexWarmSession {
                 })
             }
             Err(error) => {
-                let error = self.discard_with_diagnostics(error);
+                let secrets = [tool_token.as_deref().unwrap_or("")];
+                let error = redact_provider_error(error, &secrets);
+                let error = self.discard_with_diagnostics(error, &secrets);
                 Err(error
                     .with_session(session_id)
                     .with_undelivered_steers(undelivered_steers))
@@ -440,11 +507,15 @@ impl CodexWarmSession {
 
     /// Tear the process down and fold its exit status and redacted stderr
     /// tail into the error, exactly as the cold path reports them.
-    fn discard_with_diagnostics(&mut self, error: ProviderError) -> ProviderError {
+    fn discard_with_diagnostics(
+        &mut self,
+        error: ProviderError,
+        secrets: &[&str],
+    ) -> ProviderError {
         match self.handle.take() {
             Some(handle) => {
                 let (status, stderr) = handle.shutdown();
-                attach_diagnostics(error, status.as_ref(), &stderr)
+                attach_diagnostics(error, status.as_ref(), &stderr, secrets)
             }
             None => error,
         }
@@ -457,7 +528,7 @@ fn unsubscribe_thread(
     cancel: &AtomicBool,
 ) -> Result<(), ProviderError> {
     let id = connection.next_id();
-    connection.request(CodexRequest::unsubscribe(id, thread_id))?;
+    connection.request_with_cancel(CodexRequest::unsubscribe(id, thread_id), cancel)?;
     // Unsubscribing only starts the close: a resume raced against it is
     // rejected ("thread is closing; retry ... after the thread is
     // closed"). Wait for both the reply and the thread/closed
@@ -471,12 +542,14 @@ fn unsubscribe_thread(
         if Instant::now() >= deadline {
             return Err(ProviderError::timeout("Codex thread/unsubscribe timed out"));
         }
-        match connection.poll(Some(deadline))?.1 {
+        match connection.poll_with_cancel(Some(deadline), Some(cancel))?.1 {
             Some(CodexMessage::Reply {
                 id: reply_id,
                 result,
             }) if reply_id == id => {
-                result.map_err(|error| ProviderError::protocol(error.message))?;
+                result.map_err(|error| {
+                    ProviderError::protocol(redact_secrets(&error.message, &[]))
+                })?;
                 replied = true;
             }
             Some(CodexMessage::Notification(event))
@@ -584,14 +657,36 @@ impl Connection {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn send_with_timeout(
+        &self,
+        message: Outgoing,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), ProviderError> {
+        send_bounded(
+            &self.outgoing,
+            message,
+            timeout,
+            cancel,
+            || ProviderError::other("Codex app-server input is unavailable"),
+            || ProviderError::timeout("Codex app-server input timed out"),
+        )
+    }
+
     fn send(&self, message: Outgoing) -> Result<(), ProviderError> {
-        self.outgoing
-            .try_send(message)
-            .map_err(|_| ProviderError::other("Codex app-server input is unavailable"))
+        self.send_with_timeout(message, RPC_TIMEOUT, None)
     }
 
     fn request(&self, request: CodexRequest) -> Result<(), ProviderError> {
         self.send(Outgoing::Request(request))
+    }
+
+    fn request_with_cancel(
+        &self,
+        request: CodexRequest,
+        cancel: &AtomicBool,
+    ) -> Result<(), ProviderError> {
+        self.send_with_timeout(Outgoing::Request(request), RPC_TIMEOUT, Some(cancel))
     }
 
     /// Poll once. The bool reports any provider activity, including a server
@@ -601,12 +696,23 @@ impl Connection {
         &self,
         deadline: Option<Instant>,
     ) -> Result<(bool, Option<CodexMessage>), ProviderError> {
+        self.poll_with_cancel(deadline, None)
+    }
+
+    fn poll_with_cancel(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(bool, Option<CodexMessage>), ProviderError> {
         let wait = deadline.map_or(CANCEL_POLL, |deadline| {
             CANCEL_POLL.min(deadline.saturating_duration_since(Instant::now()))
         });
         match self.incoming.recv_timeout(wait) {
             Ok(Incoming::Message(CodexMessage::ServerRequest(request))) => {
-                self.send(Outgoing::Denial(request))?;
+                let send_timeout = deadline.map_or(RPC_TIMEOUT, |deadline| {
+                    RPC_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+                });
+                self.send_with_timeout(Outgoing::Denial(request), send_timeout, cancel)?;
                 Ok((true, None))
             }
             Ok(Incoming::Message(message)) => Ok((true, Some(message))),
@@ -629,10 +735,12 @@ impl Connection {
             if cancelled(cancel) {
                 return Err(ProviderError::cancelled());
             }
-            if let Some(CodexMessage::Reply { id, result }) = self.poll(Some(deadline))?.1
+            if let Some(CodexMessage::Reply { id, result }) =
+                self.poll_with_cancel(Some(deadline), Some(cancel))?.1
                 && id == request_id
             {
-                return result.map_err(|error| ProviderError::protocol(error.message));
+                return result
+                    .map_err(|error| ProviderError::protocol(redact_secrets(&error.message, &[])));
             }
         }
         Err(ProviderError::timeout(format!("Codex {method} timed out")))
@@ -688,21 +796,24 @@ fn run_connection_with_deadline(
         .collect::<Result<Vec<_>, _>>()?;
     if initialize {
         let initialize_id = connection.next_id();
-        connection.request(CodexRequest::initialize(
-            initialize_id,
-            request.account_connection,
-        ))?;
+        connection.request_with_cancel(
+            CodexRequest::initialize(initialize_id, request.account_connection),
+            cancel,
+        )?;
         connection.reply(initialize_id, "initialize", cancel)?;
-        connection.request(CodexRequest::initialized())?;
+        connection.request_with_cancel(CodexRequest::initialized(), cancel)?;
     }
     let thread_request_id = connection.next_id();
-    connection.request(CodexRequest::thread(
-        thread_request_id,
-        cwd,
-        request.session_id,
-        &request.options,
-        request.account_connection,
-    ))?;
+    connection.request_with_cancel(
+        CodexRequest::thread(
+            thread_request_id,
+            cwd,
+            request.session_id,
+            &request.options,
+            request.account_connection,
+        ),
+        cancel,
+    )?;
     let thread = connection
         .reply(thread_request_id, "thread", cancel)?
         .thread
@@ -716,14 +827,17 @@ fn run_connection_with_deadline(
     }
 
     let turn_request_id = connection.next_id();
-    connection.request(CodexRequest::start_turn(
-        turn_request_id,
-        cwd,
-        &thread,
-        request.prompt,
-        &images,
-        request.options.reasoning_effort,
-    ))?;
+    connection.request_with_cancel(
+        CodexRequest::start_turn(
+            turn_request_id,
+            cwd,
+            &thread,
+            request.prompt,
+            &images,
+            request.options.reasoning_effort,
+        ),
+        cancel,
+    )?;
     let mut turn = TurnState::default();
     run_turn_with_deadline(
         connection,
@@ -774,7 +888,10 @@ impl TurnState {
                     if self.id.as_ref().is_some_and(|id| id != &turn.id) {
                         return;
                     }
-                    self.outcome = Some(turn.outcome().map_err(ProviderError::protocol));
+                    self.outcome =
+                        Some(turn.outcome().map_err(|message| {
+                            ProviderError::protocol(redact_secrets(message, &[]))
+                        }));
                 } else {
                     self.outcome = Some(Err(ProviderError::protocol("Codex turn failed")));
                 }
@@ -835,7 +952,11 @@ fn run_turn_with_deadline(
             {
                 let id = connection.next_id();
                 if connection
-                    .request(CodexRequest::interrupt(id, thread_id, turn_id))
+                    .send_with_timeout(
+                        Outgoing::Request(CodexRequest::interrupt(id, thread_id, turn_id)),
+                        STOP_TIMEOUT,
+                        None,
+                    )
                     .is_err()
                 {
                     collect_undelivered!();
@@ -903,13 +1024,16 @@ fn run_turn_with_deadline(
                 match images {
                     Some(images) => {
                         let id = connection.next_id();
-                        match connection.request(CodexRequest::steer_turn(
-                            id,
-                            thread_id,
-                            turn_id,
-                            &steer.prompt,
-                            &images,
-                        )) {
+                        match connection.request_with_cancel(
+                            CodexRequest::steer_turn(
+                                id,
+                                thread_id,
+                                turn_id,
+                                &steer.prompt,
+                                &images,
+                            ),
+                            cancel,
+                        ) {
                             Ok(()) => {
                                 pending_steers.pop_front();
                                 in_flight_steer = Some((id, steer, Instant::now() + steer_timeout));
@@ -941,17 +1065,18 @@ fn run_turn_with_deadline(
                 poll_deadline.map_or(*steer_deadline, |deadline| deadline.min(*steer_deadline)),
             );
         }
-        let (active, message) = match connection.poll(poll_deadline) {
-            Ok(polled) => polled,
-            Err(error) => {
-                collect_undelivered!();
-                return Err(if stopping || cancelled(cancel) {
-                    ProviderError::cancelled()
-                } else {
-                    error
-                });
-            }
-        };
+        let (active, message) =
+            match connection.poll_with_cancel(poll_deadline, (!stopping).then_some(cancel)) {
+                Ok(polled) => polled,
+                Err(error) => {
+                    collect_undelivered!();
+                    return Err(if stopping || cancelled(cancel) {
+                        ProviderError::cancelled()
+                    } else {
+                        error
+                    });
+                }
+            };
         if active {
             deadline.observe();
         }
@@ -982,7 +1107,7 @@ fn run_turn_with_deadline(
                         return Err(if stopping {
                             ProviderError::cancelled()
                         } else {
-                            ProviderError::protocol(error.message)
+                            ProviderError::protocol(redact_secrets(&error.message, &[]))
                         });
                     }
                 };
@@ -1928,5 +2053,143 @@ mod tests {
         assert!(!diagnostics.contains("fixture-secret-token"));
         assert!(!error.message().contains("fixture-secret-token"));
         assert!(!error.history_message().contains("fixture-secret-token"));
+    }
+
+    #[test]
+    fn connection_send_waits_for_headroom_and_distinguishes_cancel_from_disconnect() {
+        let (events, incoming) = mpsc::sync_channel(4);
+        let (outgoing, requests) = mpsc::sync_channel(2);
+        let connection = Connection {
+            incoming,
+            outgoing,
+            next_id: AtomicU64::new(1),
+        };
+        let mut messages = CodexMessages::new(
+            concat!(
+                "{\"id\":\"req-1\",\"method\":\"item/requestApproval\"}\n",
+                "{\"id\":\"req-2\",\"method\":\"item/requestApproval\"}\n",
+                "{\"id\":\"req-3\",\"method\":\"item/requestApproval\"}\n",
+            )
+            .as_bytes(),
+        );
+        while let Some(message) = messages.read_next().unwrap() {
+            events.send(Incoming::Message(message)).unwrap();
+        }
+        let drainer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            requests.into_iter().take(3).collect::<Vec<_>>()
+        });
+        let cancel = AtomicBool::new(false);
+        for _ in 0..3 {
+            let (active, message) = connection.poll_with_cancel(None, Some(&cancel)).unwrap();
+            assert!(active);
+            assert!(message.is_none());
+        }
+        assert_eq!(drainer.join().unwrap().len(), 3);
+
+        // Full + cancel returns Cancelled immediately.
+        let (_, incoming) = mpsc::sync_channel(1);
+        let (outgoing, _requests) = mpsc::sync_channel(1);
+        let connection = Connection {
+            incoming,
+            outgoing,
+            next_id: AtomicU64::new(1),
+        };
+        connection
+            .request_with_cancel(CodexRequest::initialized(), &AtomicBool::new(false))
+            .unwrap();
+        let error = connection
+            .request_with_cancel(CodexRequest::initialized(), &AtomicBool::new(true))
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+
+        // Full + timeout returns Timeout (distinct from Disconnected).
+        let error = connection
+            .send_with_timeout(
+                Outgoing::Request(CodexRequest::initialized()),
+                Duration::from_millis(10),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Timeout);
+
+        // ServerRequest denial respects the poll deadline rather than waiting RPC_TIMEOUT.
+        let (events, incoming) = mpsc::sync_channel(1);
+        let (outgoing, _requests) = mpsc::sync_channel(1);
+        let connection = Connection {
+            incoming,
+            outgoing,
+            next_id: AtomicU64::new(1),
+        };
+        connection.request(CodexRequest::initialized()).unwrap();
+        let mut messages = CodexMessages::new(
+            "{\"id\":\"req-full\",\"method\":\"item/requestApproval\"}\n".as_bytes(),
+        );
+        events
+            .send(Incoming::Message(messages.read_next().unwrap().unwrap()))
+            .unwrap();
+        let started = Instant::now();
+        let error = connection
+            .poll_with_cancel(Some(started + Duration::from_millis(20)), None)
+            .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Disconnected returns "Codex app-server input is unavailable".
+        let (_, incoming) = mpsc::sync_channel(1);
+        let (outgoing, requests) = mpsc::sync_channel(1);
+        drop(requests);
+        let connection = Connection {
+            incoming,
+            outgoing,
+            next_id: AtomicU64::new(1),
+        };
+        let error = connection.request(CodexRequest::initialized()).unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Other);
+        assert_eq!(error.message(), "Codex app-server input is unavailable");
+    }
+
+    #[test]
+    fn a_failed_process_redacts_bare_tool_token_in_rpc_error_and_stderr() {
+        use crate::assistant_protocol::ToolConnection;
+
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.WriteLine('stderr bare-mcp-token-123'); [Console]::In.ReadLine() | Out-Null; [Console]::Out.WriteLine('{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"rejected bare-mcp-token-123 and Bearer rpc-secret-456\"}}'); [Console]::Out.Flush(); exit 2",
+            ]);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "echo 'stderr bare-mcp-token-123' >&2; IFS= read -r _line; printf '%s\\n' '{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"rejected bare-mcp-token-123 and Bearer rpc-secret-456\"}}'; exit 2",
+            ]);
+            command
+        };
+        command.current_dir(std::env::temp_dir());
+        let mut req = request();
+        req.options.tools = Some(ToolConnection {
+            url: "http://127.0.0.1:1/mcp",
+            token: "bare-mcp-token-123",
+        });
+        let error = run_codex(command, req, &AtomicBool::new(false), |_| {}).unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Protocol);
+        assert!(!error.message().contains("bare-mcp-token-123"));
+        assert!(!error.message().contains("rpc-secret-456"));
+        assert!(
+            error.message().contains("[redacted]"),
+            "{}",
+            error.message()
+        );
+        let diagnostics = error.diagnostics().expect("failure carries diagnostics");
+        assert!(!diagnostics.contains("bare-mcp-token-123"));
+        assert!(diagnostics.contains("[redacted]"), "{diagnostics}");
     }
 }

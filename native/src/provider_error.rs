@@ -240,7 +240,12 @@ fn redact_bearer_tokens(text: &str) -> String {
     let mut cursor = 0;
     let mut index = 0;
     while index + 6 <= bytes.len() {
-        if bytes[index..index + 6].eq_ignore_ascii_case(b"bearer") {
+        if bytes[index..index + 6].eq_ignore_ascii_case(b"bearer")
+            && text[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
+        {
             let mut token_start = index + 6;
             if token_start < bytes.len() && matches!(bytes[token_start], b' ' | b'\t') {
                 while token_start < bytes.len() && matches!(bytes[token_start], b' ' | b'\t') {
@@ -492,6 +497,14 @@ mod tests {
         assert_eq!(
             redact_secrets("error \u{00e9} Bearer token", &[]),
             "error \u{00e9} Bearer [redacted]"
+        );
+        assert_eq!(
+            redact_secrets("mybearer secret foo_bearer secret", &[]),
+            "mybearer secret foo_bearer secret"
+        );
+        assert_eq!(
+            redact_secrets("\"Bearer secret-val\"", &[]),
+            "\"Bearer [redacted]\""
         );
     }
 
