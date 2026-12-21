@@ -10,7 +10,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{
@@ -1337,10 +1337,7 @@ fn lock_build_directory(dir: &Path) -> io::Result<BuildLock> {
         .open(&path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            build_file(&path)?;
-            File::options().read(true).write(true).open(&path)?
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open_build_file(&path, true)?,
         Err(error) => return Err(error),
     };
     file.try_lock().map_err(|error| {
@@ -1358,6 +1355,10 @@ fn lock_build_directory(dir: &Path) -> io::Result<BuildLock> {
 }
 
 fn build_file(path: &Path) -> io::Result<File> {
+    open_build_file(path, false)
+}
+
+fn open_build_file(path: &Path, write: bool) -> io::Result<File> {
     let info = path.symlink_metadata()?;
     if !info.is_file() || is_link(&info) {
         return Err(invalid(
@@ -1365,7 +1366,7 @@ fn build_file(path: &Path) -> io::Result<File> {
         ));
     }
     let mut options = File::options();
-    options.read(true);
+    options.read(true).write(write);
     #[cfg(unix)]
     {
         use rustix::fs::OFlags;
@@ -1477,12 +1478,14 @@ fn inspect_aux(path: &Path) -> io::Result<AuxInfo> {
         Err(error) => return Err(error),
     };
     const NEEDLE: &[u8] = br"\bibdata{";
+    const INPUT: &[u8] = br"\@input";
     const AUX_LIMIT: usize = 1024 * 1024;
     let mut sample = Vec::new();
     let mut buffer = [0u8; 8192];
     let mut carry = 0;
     let mut scanned = 0usize;
     let mut bibliography = false;
+    let mut saw_input = false;
     loop {
         let budget = AUX_SCAN_LIMIT - scanned;
         if budget == 0 {
@@ -1504,8 +1507,43 @@ fn inspect_aux(path: &Path) -> io::Result<AuxInfo> {
             bibliography = true;
             break;
         }
-        carry = end.min(NEEDLE.len() - 1);
+        if !saw_input && buffer[..end].windows(INPUT.len()).any(|part| part == INPUT) {
+            saw_input = true;
+        }
+        carry = end.min(NEEDLE.len().max(INPUT.len()) - 1);
         buffer.copy_within(end - carry..end, 0);
+    }
+    if !bibliography
+        && saw_input
+        && scanned < AUX_SCAN_LIMIT
+        && let Some(output) = path.parent()
+    {
+        let overflow;
+        let main = if scanned == sample.len() {
+            sample.as_slice()
+        } else if file.rewind().is_ok() {
+            let mut bytes = Vec::with_capacity(scanned);
+            overflow = if file
+                .take(AUX_SCAN_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() <= AUX_SCAN_LIMIT
+            {
+                bytes
+            } else {
+                Vec::new()
+            };
+            overflow.as_slice()
+        } else {
+            &[]
+        };
+        if !main.is_empty() {
+            let mut remaining = (AUX_SCAN_LIMIT - main.len()) as u64;
+            let text = String::from_utf8_lossy(main);
+            if let Ok(chapters) = chapters::read(output, &text, &mut remaining) {
+                bibliography = chapters.values().any(|part| part.contains(r"\bibdata{"));
+            }
+        }
     }
     Ok(AuxInfo {
         single_pass_candidate: !bibliography

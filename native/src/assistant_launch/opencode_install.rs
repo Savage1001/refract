@@ -108,7 +108,8 @@ fn install(destination: &Path, cancel: &AtomicBool) -> io::Result<()> {
         io::copy(&mut zip.by_name(name)?, &mut executable)?;
     } else {
         let mut tar = std::process::Command::new("/usr/bin/tar");
-        tar.arg("-xOzf")
+        tar.env_remove("TAR_OPTIONS")
+            .arg("-xOzf")
             .arg(archive.path())
             .arg("opencode")
             .stdin(Stdio::null())

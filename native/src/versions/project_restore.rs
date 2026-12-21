@@ -5,7 +5,7 @@ use super::{
     snapshot_restore_backup, source_path, stage_file, valid_project_component, valid_version_path,
     version_file,
 };
-use crate::METADATA_LIMIT;
+use crate::{MAX_PROJECT_FILE_DEPTH, METADATA_LIMIT};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -505,7 +505,7 @@ impl ArchivedProject {
             let path = folder.join(blocker);
             let info = checked_info(&path)?;
             if info.is_dir() {
-                ensure_visible_directory(&path, info)?;
+                ensure_visible_directory(&path, info, path_depth(blocker))?;
             }
             fs::rename(
                 path,
@@ -590,7 +590,7 @@ impl ArchivedProject {
                 continue;
             }
             if info.is_dir() {
-                ensure_visible_directory(&path, info)?;
+                ensure_visible_directory(&path, info, path_depth(&spelling))?;
             } else if !info.is_file() {
                 return Err(invalid_layout());
             }
@@ -605,7 +605,7 @@ impl ArchivedProject {
             if let Some((path, info)) = existing_target(folder, &name)?
                 && !info.is_file()
             {
-                ensure_visible_directory(&path, info)?;
+                ensure_visible_directory(&path, info, path_depth(&name))?;
                 blockers.insert(relative_spelling(folder, &path)?);
             }
         }
@@ -625,6 +625,14 @@ fn covered_by(paths: &BTreeSet<String>, name: &str) -> bool {
         || name
             .match_indices('/')
             .any(|(index, _)| paths.contains(&name[..index]))
+}
+
+fn path_depth(name: &str) -> usize {
+    if name.is_empty() {
+        0
+    } else {
+        name.split('/').count()
+    }
 }
 
 fn normalized_path(name: &str) -> io::Result<String> {
@@ -663,25 +671,40 @@ fn relative_spelling(folder: &Path, path: &Path) -> io::Result<String> {
     normalized_path(name)
 }
 
-fn ensure_visible_directory(dir: &Path, info: Metadata) -> io::Result<()> {
-    if !info.is_dir() {
-        return Err(invalid_layout());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .to_str()
-            .is_some_and(valid_project_component)
-        {
-            return Err(io::Error::other(
-                "Hidden data prevents replacing a project folder.",
+fn ensure_visible_directory(dir: &Path, info: Metadata, base_depth: usize) -> io::Result<()> {
+    let mut pending = vec![(dir.to_path_buf(), info, base_depth)];
+    while let Some((dir, info, depth)) = pending.pop() {
+        if !info.is_dir() {
+            return Err(invalid_layout());
+        }
+        if depth > MAX_PROJECT_FILE_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Folder is nested too deeply",
             ));
         }
-        let path = entry.path();
-        let info = checked_info(&path)?;
-        if !info.is_file() {
-            ensure_visible_directory(&path, info)?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(valid_project_component)
+            {
+                return Err(io::Error::other(
+                    "Hidden data prevents replacing a project folder.",
+                ));
+            }
+            if depth == MAX_PROJECT_FILE_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Folder is nested too deeply",
+                ));
+            }
+            let path = entry.path();
+            let info = checked_info(&path)?;
+            if !info.is_file() {
+                pending.push((path, info, depth + 1));
+            }
         }
     }
     Ok(())

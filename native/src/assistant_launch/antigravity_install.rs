@@ -103,29 +103,7 @@ pub(super) fn install(
     progress("Installing Antigravity CLI…".into());
 
     #[cfg(unix)]
-    let package = {
-        use std::{
-            os::unix::fs::PermissionsExt,
-            process::{Command, Stdio},
-        };
-
-        let executable = tempfile::NamedTempFile::new_in(directory)?;
-        let status = Command::new("/usr/bin/tar")
-            .arg("-xOzf")
-            .arg(package.path())
-            .arg("antigravity")
-            .stdin(Stdio::null())
-            .stdout(executable.reopen()?)
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() || executable.as_file().metadata()?.len() == 0 {
-            return Err(io::Error::other("Could not extract the Antigravity CLI"));
-        }
-        executable
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        executable
-    };
+    let package = extract_cli(package.path(), directory, cancel)?;
     check_cancelled(cancel)?;
     match package.persist_noclobber(destination) {
         Ok(_) => Ok(()),
@@ -183,9 +161,54 @@ fn download(
     Ok(())
 }
 
+#[cfg(unix)]
+fn extract_cli(
+    archive: &Path,
+    directory: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<tempfile::NamedTempFile> {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    let mut tar = Command::new("/usr/bin/tar");
+    tar.env_remove("TAR_OPTIONS")
+        .arg("-xOzf")
+        .arg(archive)
+        .arg("antigravity");
+    let executable = run_extractor(tar, directory, Duration::from_secs(60), cancel)?;
+    executable
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    Ok(executable)
+}
+
+#[cfg(unix)]
+fn run_extractor(
+    mut command: std::process::Command,
+    directory: &Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<tempfile::NamedTempFile> {
+    use crate::tex::process::ManagedProcess;
+    use std::process::Stdio;
+
+    let executable = tempfile::NamedTempFile::new_in(directory)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(executable.reopen()?)
+        .stderr(Stdio::null());
+    let status = ManagedProcess::spawn(command)?.wait_bounded(timeout, cancel)?;
+    if !status.success() || executable.as_file().metadata()?.len() == 0 {
+        return Err(io::Error::other("Could not extract the Antigravity CLI"));
+    }
+    Ok(executable)
+}
+
 fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
     if cancel.load(Ordering::Acquire) {
-        return Err(io::Error::other("Antigravity installation was cancelled"));
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Antigravity installation was cancelled",
+        ));
     }
     Ok(())
 }
@@ -226,6 +249,42 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn check_cancelled_returns_interrupted() {
+        let error = check_cancelled(&AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(check_cancelled(&AtomicBool::new(false)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_extractor_bounds_hung_command_and_honors_cancel() {
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let error = run_extractor(
+            command,
+            directory.path(),
+            Duration::from_millis(100),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let error = run_extractor(
+            command,
+            directory.path(),
+            Duration::from_secs(10),
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

@@ -113,7 +113,7 @@ pub fn upload_project_folder(
     let stage = tempfile::Builder::new()
         .prefix(".refract-upload-")
         .tempdir_in(&destination)?;
-    copy_folder(&source, stage.path())?;
+    copy_folder(&source, stage.path(), joined.depth())?;
     rename_without_replacement(stage.path(), &target)?;
     let _ = stage.keep();
     Ok(joined)
@@ -174,10 +174,10 @@ fn ensure_upload_available(target: &Path, name: &str) -> io::Result<()> {
     }
 }
 
-fn copy_folder(source: &Path, destination: &Path) -> io::Result<()> {
+fn copy_folder(source: &Path, destination: &Path, base_depth: usize) -> io::Result<()> {
     // Iterative walk with an explicit depth cap: deeply nested folders are a
     // visible error, never a stack overflow.
-    let mut pending = vec![(source.to_path_buf(), destination.to_path_buf(), 0usize)];
+    let mut pending = vec![(source.to_path_buf(), destination.to_path_buf(), base_depth)];
     while let Some((source, destination, depth)) = pending.pop() {
         if depth > MAX_PROJECT_FILE_DEPTH {
             return Err(io::Error::new(
@@ -187,6 +187,12 @@ fn copy_folder(source: &Path, destination: &Path) -> io::Result<()> {
         }
         for entry in fs::read_dir(&source)? {
             let entry = entry?;
+            if depth == MAX_PROJECT_FILE_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Folder is nested too deeply",
+                ));
+            }
             let name = entry.file_name();
             if ProjectFilePath::is_refract_reserved(&name.to_string_lossy()) {
                 return Err(io::Error::new(
@@ -521,8 +527,37 @@ mod tests {
         fs::write(deep.join("leaf.tex"), "Leaf").unwrap();
         let destination = base.join("dest");
         fs::create_dir(&destination).unwrap();
-        let error = copy_folder(&source, &destination).unwrap_err();
+        let error = copy_folder(&source, &destination, 0).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         fs::remove_dir_all(source.join("a")).unwrap();
+    }
+
+    #[test]
+    fn upload_folder_rejects_combined_depth_beyond_cap() {
+        let profile = tempfile::tempdir().unwrap();
+        let projects = profile.path().join("projects");
+        let project = create_project(&projects, "Paper").unwrap();
+        let parent = "p/".repeat(99) + "p";
+        #[cfg(windows)]
+        let base =
+            Path::new(&format!(r"\\?\{}", projects.join(&project.id).display())).to_path_buf();
+        #[cfg(not(windows))]
+        let base = projects.join(&project.id);
+        fs::create_dir_all(base.join(&parent)).unwrap();
+
+        #[cfg(windows)]
+        let stage_base = Path::new(&format!(r"\\?\{}", profile.path().display())).to_path_buf();
+        #[cfg(not(windows))]
+        let stage_base = profile.path().to_path_buf();
+        let source = stage_base.join("src");
+        let deep = source.join("d/".repeat(49) + "d");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.tex"), "Leaf").unwrap();
+
+        let error = upload_project_folder(&projects, &project, &parent, &source).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::read_dir(base.join(&parent)).unwrap().next().is_none());
+        fs::remove_dir_all(base.join("p")).unwrap();
+        fs::remove_dir_all(source).unwrap();
     }
 }

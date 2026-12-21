@@ -74,7 +74,7 @@ pub fn run_opencode(
         Err(error) => {
             let token = request.tools.as_ref().map_or("", |tools| tools.token);
             let secrets: [&str; 1] = [token];
-            let message = redact_token(error.message().to_owned(), request.tools.as_ref());
+            let message = crate::provider_error::redact_secrets(error.message(), &secrets);
             let diagnostics = error
                 .diagnostics()
                 .map(|diagnostics| crate::provider_error::redact_secrets(diagnostics, &secrets));
@@ -350,13 +350,6 @@ fn take_object(value: Option<Value>) -> Map<String, Value> {
     }
 }
 
-fn redact_token(message: String, tools: Option<&ToolConnection<'_>>) -> String {
-    match tools.filter(|tools| !tools.token.is_empty()) {
-        Some(tools) => message.replace(tools.token, "[redacted]"),
-        None => message,
-    }
-}
-
 fn execute_turn(
     mut command: Command,
     prompt: &str,
@@ -544,7 +537,9 @@ fn await_turn_with_deadline(
                 drained = true;
             }
             Ok(Output::Unreadable) | Err(RecvTimeoutError::Disconnected) => {
-                return Err(if timed_out {
+                return Err(if stopping {
+                    ProviderError::cancelled()
+                } else if timed_out {
                     ProviderError::timeout(TURN_TIMED_OUT)
                 } else {
                     ProviderError::other("Could not read OpenCode output")
@@ -771,9 +766,13 @@ mod tests {
         assert_eq!(v2["mcp"]["servers"]["refract"]["codemode"], false);
         assert!(v2["mcp"].get("legacy").is_none());
         assert!(tools_config("broken", &tools, true).is_err());
+        let secrets = [tools.token];
         assert_eq!(
-            redact_token("Provider error: fixture-token".into(), Some(&tools)),
-            "Provider error: [redacted]"
+            crate::provider_error::redact_secrets(
+                "Provider error: fixture-token Bearer other-secret",
+                &secrets
+            ),
+            "Provider error: [redacted] Bearer [redacted]"
         );
     }
 
@@ -896,5 +895,70 @@ mod tests {
         assert!(!diagnostics.contains("fixture-token"));
         assert!(!diagnostics.contains("abc123"));
         assert!(!error.message().contains("provider exploded"));
+    }
+
+    #[test]
+    fn cancelled_turn_returns_cancelled_on_disconnect_and_unreadable() {
+        #[cfg(windows)]
+        let mut command = Command::new("powershell");
+        #[cfg(windows)]
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        #[cfg(unix)]
+        let mut command = Command::new("sh");
+        #[cfg(unix)]
+        command.args(["-c", "sleep 30"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut process = ManagedProcess::spawn(command).unwrap();
+        let (messages, incoming) = mpsc::sync_channel(2);
+        drop(messages);
+        let error = await_turn_with_deadline(
+            &mut process,
+            incoming,
+            &AtomicBool::new(true),
+            &mut TurnOutput::default(),
+            &mut |_| {},
+            TurnDeadline::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
+
+        #[cfg(windows)]
+        let mut command = Command::new("powershell");
+        #[cfg(windows)]
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        #[cfg(unix)]
+        let mut command = Command::new("sh");
+        #[cfg(unix)]
+        command.args(["-c", "sleep 30"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut process = ManagedProcess::spawn(command).unwrap();
+        let (messages, incoming) = mpsc::sync_channel(2);
+        messages.send(Output::Unreadable).unwrap();
+        let error = await_turn_with_deadline(
+            &mut process,
+            incoming,
+            &AtomicBool::new(true),
+            &mut TurnOutput::default(),
+            &mut |_| {},
+            TurnDeadline::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Cancelled);
     }
 }
