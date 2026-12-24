@@ -1969,7 +1969,9 @@ fn requires_full_passes(
         if required.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let file = build_file(&path.canonicalize()?)?;
+        // We only need the bytes here. Open a regular file once and
+        // resolve links for TeX packages that are installed via symlinks.
+        let file = build_file(path).or_else(|_| build_file(&path.canonicalize()?))?;
         let len = file.metadata()?.len();
         let local = path.starts_with(dir);
         let remaining = if local { &project } else { &external };

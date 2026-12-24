@@ -744,6 +744,35 @@ fn hash_source_file(
     Ok(source)
 }
 
+fn open_dependency(path: &Path) -> io::Result<(PathBuf, File)> {
+    // On Windows, canonicalize opens a handle just to query its path.
+    // Ask the handle we already checked for its final name instead.
+    #[cfg(windows)]
+    if let Ok(file) = build_file(path) {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let mut name = [0; 512];
+        // SAFETY: file owns the live handle. name is writable for exactly
+        // the advertised number of UTF-16 code units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+                0,
+            )
+        } as usize;
+        if (1..name.len()).contains(&len) {
+            return Ok((OsString::from_wide(&name[..len]).into(), file));
+        }
+    }
+    // Preserve link resolution for installed packages and fonts. Long
+    // paths and filesystems without handle names take the same path.
+    let resolved = path.canonicalize()?;
+    let file = build_file(&resolved)?;
+    Ok((resolved, file))
+}
+
 fn dependencies(
     dir: &Path,
     output: &Path,
@@ -836,18 +865,14 @@ fn dependencies(
         }
         // System TeX distributions can use symlinks for engines and fonts.
         // Include the target path in the stamp so a retargeted link misses.
-        let resolved = path.canonicalize()?;
+        let (resolved, mut file) = open_dependency(path)?;
         if path == &sync {
             // SyncTeX's final rename can also settle after the process
             // exits. Verify all compressed bytes under the build lock.
-            let hash = content_hash(
-                &mut build_file(&resolved)?,
-                super::synctex::MAX_SYNC_BYTES,
-                cancel,
-            )?;
+            let hash = content_hash(&mut file, super::synctex::MAX_SYNC_BYTES, cancel)?;
             return Ok(Dependency::Content { resolved, hash });
         }
-        let stamp = file_stamp(&build_file(&resolved)?)?;
+        let stamp = file_stamp(&file)?;
         Ok(Dependency::File { resolved, stamp })
     })?;
     Ok(paths.into_iter().zip(values).collect())
@@ -1103,6 +1128,69 @@ mod tests {
     use crate::file_hash::STABLE_STAMP_AGE;
     use crate::tex::LatexEngine;
     use std::fs;
+
+    #[test]
+    fn recorded_inputs_keep_their_resolved_name_and_reject_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let source = dir.join("Carte été.tex");
+        fs::write(&source, "A map").unwrap();
+        let path = crate::tex::tool_path(&source);
+        let (name, file) = open_dependency(path).unwrap();
+        assert_eq!(name, path.canonicalize().unwrap());
+        assert_eq!(std::io::read_to_string(file).unwrap(), "A map");
+
+        fs::hard_link(&source, dir.join("other.tex")).unwrap();
+        assert!(open_dependency(path).is_err());
+        let sources = BTreeSet::from([path.to_owned()]);
+        assert!(uses_previous_page_count(&dir, &sources, &AtomicBool::new(false)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_dependency_paths_are_never_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = temp.path().canonicalize().unwrap();
+        for _ in 0..6 {
+            dir.push("x".repeat(92));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("map.tex");
+        fs::write(&path, "A map").unwrap();
+        let (name, file) = open_dependency(&path).unwrap();
+        assert_eq!(name, path.canonicalize().unwrap());
+        assert_eq!(std::io::read_to_string(file).unwrap(), "A map");
+    }
+
+    #[test]
+    fn recorded_packages_follow_symlinks_and_read_the_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let target = dir.join("package.sty");
+        let link = dir.join("shortcut.sty");
+        fs::write(&target, r"\PreviousTotalPages").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(1314) =>
+            {
+                return;
+            }
+            Err(error) => panic!("Could not create test link. {error}"),
+        }
+        let (name, file) = open_dependency(&link).unwrap();
+        assert_eq!(name, target.canonicalize().unwrap());
+        assert_eq!(
+            std::io::read_to_string(file).unwrap(),
+            r"\PreviousTotalPages"
+        );
+        let sources = BTreeSet::from([link]);
+        assert!(uses_previous_page_count(&dir, &sources, &AtomicBool::new(false)).unwrap());
+    }
 
     #[test]
     fn only_png_headers_with_alpha_contribute_to_the_pixel_estimate() {
