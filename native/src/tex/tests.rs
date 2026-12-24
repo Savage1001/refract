@@ -1862,7 +1862,7 @@ fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
     fs::write(f.dir.join("main.tex"), r"\input{chapter}").unwrap();
     let settings = build_settings(&f.projects, &f.project).unwrap();
     let cancel = AtomicBool::new(false);
-    let hint = |source| {
+    let hint = |source: &str| {
         fs::write(f.dir.join("chapter.tex"), source).unwrap();
         build_cache::build_key(&f.dir, &settings, &f.toolchain, &cancel)
             .unwrap()
@@ -1882,6 +1882,18 @@ fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
         r"\section{Methods}\label{intro}\newpage Text. \parencite{one}.",
     ] {
         assert_ne!(first.outline, hint(edit).outline);
+    }
+    for citation in [
+        r"\cite[p.~4]{one}",
+        r"\parencite[see][p.~4]{one}",
+        r"\Textcite* [cf.] [p.~4] {one}",
+    ] {
+        let before = hint(citation);
+        assert_eq!(before.outline, hint(&citation.replace('4', "5")).outline);
+        assert_ne!(
+            before.outline,
+            hint(&citation.replace("one", "two")).outline
+        );
     }
     fs::write(f.dir.join("main.tex"), "A standalone letter.").unwrap();
     let letter = hint(r"\tableofcontents\section{Afterword}");
@@ -3432,6 +3444,31 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
                 .contains("PressTwo")
         );
         assert_full_output_matches(&fixture, &toolchain, &updated);
+
+        // Notes change the rendered citation. Only changing which book
+        // is cited should schedule the bibliography tool and layout passes.
+        let cited_body = fs::read_to_string(fixture.dir.join("body.tex")).unwrap();
+        let note = if backend == "bibtex" {
+            r"\cite[p.~4]{b}"
+        } else {
+            r"\parencite[see][p.~4]{b}"
+        };
+        let with_note = cited_body.replace(r"\cite{b}", note);
+        fs::write(fixture.dir.join("body.tex"), &with_note).unwrap();
+        let (steps, annotated) = measured_preview(&fixture, &toolchain, false);
+        assert_eq!(steps, ["pdflatex"], "{backend}");
+        assert!(!annotated.same_content(&updated));
+        assert_full_output_matches(&fixture, &toolchain, &annotated);
+
+        fs::write(
+            fixture.dir.join("body.tex"),
+            with_note.replace("]{b}", "]{a}"),
+        )
+        .unwrap();
+        let (steps, recited) = measured_preview(&fixture, &toolchain, false);
+        assert_eq!(steps, ["layout", backend, "layout", "pdflatex"]);
+        assert!(!recited.same_content(&annotated));
+        assert_full_output_matches(&fixture, &toolchain, &recited);
     }
 }
 

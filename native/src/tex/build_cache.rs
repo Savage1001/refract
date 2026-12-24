@@ -198,9 +198,11 @@ impl BuildKey {
             ).unwrap()
         });
         static OUTLINE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
-            regex::bytes::Regex::new(
-                r"\\(?:newpage|clearpage|cleardoublepage|pagebreak|pause)\b|\\begin\s*\{frame\}|\\(?:[a-zA-Z]*cite[a-zA-Z]*|(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
-            ).unwrap()
+            regex::bytes::Regex::new(concat!(
+                r"\\(?:newpage|clearpage|cleardoublepage|pagebreak|pause)\b|\\begin\s*\{frame\}|",
+                r"\\[a-zA-Z]*[cC]ite[a-zA-Z]*\b\*?(?:\s*\[[^\]\r\n]*\]){0,2}\s*(\{[^{}\r\n]*\})|",
+                r"\\(?:(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\s*\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
+            )).unwrap()
         });
         let scan = |name: &str, (stamp, hash): &(FileStamp, SourceHash)| -> io::Result<Outline> {
             check_preview_cancel(cancel)?;
@@ -219,7 +221,17 @@ impl BuildKey {
             }
             let mut hash = blake3::Hasher::new();
             for token in OUTLINE.find_iter(&bytes) {
-                hash.update(token.as_bytes());
+                let token = token.as_bytes();
+                // A changed citation note usually keeps the same bibliography.
+                // Only extract captures for tokens that may have such notes.
+                // TeX still checks the final layout and the actual keys.
+                if token.contains(&b'[')
+                    && let Some(keys) = OUTLINE.captures(token).and_then(|m| m.get(1))
+                {
+                    hash.update(b"\\cite").update(keys.as_bytes());
+                } else {
+                    hash.update(token);
+                }
             }
             let outline = Outline {
                 multiple: MULTIPLE.is_match(&bytes),
