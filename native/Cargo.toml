@@ -63,6 +63,10 @@ opt-level = 2
 [profile.dev.package.flate2]
 opt-level = 2
 
+# flate2 uses this backend to write and read SyncTeX maps.
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
 [profile.dev.package.blake3]
 opt-level = 2
 

@@ -426,12 +426,54 @@ fn chapter_references_require_a_complete_recorder_and_matching_bytes() {
 }
 
 #[test]
-fn slide_navigation_and_listing_indexes_participate_in_reference_checks() {
+fn fragile_frames_must_be_written_then_read_in_the_same_slide_pass() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    let pass = |records: &str, slides: bool| {
+        let navigation = if slides {
+            "OUTPUT .refract-build/main.nav\n"
+        } else {
+            ""
+        };
+        fs::write(
+            f.output.join("main.fls"),
+            format!("INPUT main.tex\nOUTPUT .refract-build/main.aux\n{records}{navigation}"),
+        )
+        .unwrap();
+        recorded_pass(&f.dir, &f.output, LatexEngine::PdfLatex)
+    };
+    let write = "OUTPUT .refract-build/main.vrb\n";
+    let read = "INPUT .refract-build/main.vrb\n";
+    let normal = format!("{write}{read}{read}");
+    let labelled = normal.replace("main.vrb", "main.12.vrb");
+    let frames = format!("{normal}{labelled}{normal}");
+    let result = pass(&frames, true).unwrap();
+    for file in ["main.vrb", "main.12.vrb"] {
+        assert!(result.sources.contains(&tool_path(&f.output).join(file)));
+    }
+    assert!(pass(&frames, false).is_none());
+    assert!(pass(&format!("{read}{normal}"), true).is_none());
+    assert!(pass(&format!("{normal}{write}"), true).is_none());
+    assert!(pass(&format!("{write}{normal}"), true).is_none());
+    assert!(pass(&format!("{write}{labelled}"), true).is_none());
+    for name in [
+        "main..vrb",
+        "main.a.vrb",
+        "other.vrb",
+        "part/main.vrb",
+        "../main.vrb",
+    ] {
+        assert!(pass(&normal.replace("main.vrb", name), true).is_none());
+    }
+}
+
+#[test]
+fn slide_navigation_and_generated_indexes_participate_in_reference_checks() {
     let f = Fixture::new();
     fs::create_dir(&f.output).unwrap();
     fs::write(f.output.join("main.aux"), r"\relax").unwrap();
     let recorder = f.output.join("main.fls");
-    for name in ["main.nav", "main.snm", "main.lol"] {
+    for name in ["main.nav", "main.snm", "main.lol", "main.loa"] {
         let path = f.output.join(name);
         fs::write(&path, "first").unwrap();
         fs::write(
@@ -453,6 +495,48 @@ fn slide_navigation_and_listing_indexes_participate_in_reference_checks() {
 }
 
 #[test]
+fn warm_bibtex_uses_the_chapters_in_the_verified_reference_digest() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.output.join("parts")).unwrap();
+    let main = f.output.join("main.aux");
+    let part = f.output.join("parts/a.aux");
+    fs::write(
+        &main,
+        "\\citation{one}\n\\@input{parts/a.aux}\n\\citation{three}\n\\bibdata{papers}\n\\bibstyle{plain}\n",
+    )
+    .unwrap();
+    fs::write(&part, "\\citation{two}\n\\newlabel{x}{{1}{2}}\n").unwrap();
+    let lists = [false; CONTENT_LISTS.len()];
+    let read = || {
+        let mut request = String::new();
+        let refs = ReferenceFiles::read_with_backup(
+            &f.output,
+            lists,
+            Some(&mut ReferenceBackup::default()),
+            Some(&mut request),
+        )?;
+        Some((refs, request))
+    };
+    let (original, request) = read().unwrap();
+    assert!(ReferenceFiles::read(&f.output, lists) == Some(original));
+    assert_eq!(
+        request,
+        "\\citation{one}\n\\citation{two}\n\\citation{three}\n\\bibdata{papers}\n\\bibstyle{plain}\n"
+    );
+    fs::write(&part, "\\citation{two}\n\\newlabel{x}{{1}{3}}\n").unwrap();
+    let (changed, same_request) = read().unwrap();
+    assert!(changed != original);
+    assert_eq!(request, same_request);
+    fs::write(&part, "\\citation{four}\n").unwrap();
+    assert_ne!(read().unwrap().1, request);
+    fs::remove_file(&part).unwrap();
+    assert!(read().is_none());
+    fs::write(&main, b"\\relax\n\\newlabel{a}{{\xe9}{1}}\n").unwrap();
+    assert!(ReferenceFiles::read(&f.output, lists).is_some());
+    assert!(read().is_none());
+}
+
+#[test]
 fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
     let fixture = Fixture::new();
     fs::create_dir_all(&fixture.output).unwrap();
@@ -464,6 +548,33 @@ fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
     assert!(read().is_some_and(|changed| changed != saved));
     fs::write(&aux, b"\\relax\n\\@input{ch\xe9.aux}\n").unwrap();
     assert!(read().is_none());
+}
+
+#[test]
+fn only_skips_page_count_mentions_in_installed_package_documentation() {
+    let package = Path::new("example.sty");
+    let docs = b"%% Documentation\r\n%% See \\PreviousTotalPages or \\@abspage@last.\n";
+    assert!(!reads_previous_page_count(package, false, docs));
+    assert!(reads_previous_page_count(package, true, docs));
+    assert!(reads_previous_page_count(
+        Path::new("chapter.tex"),
+        false,
+        docs
+    ));
+    for code in [
+        r"\ifnum\PreviousTotalPages>2",
+        r"\typeout{\@abspage@last}",
+        r"\catcode37=12",
+        r"\relax %% \@abspage@last",
+    ] {
+        let source = [docs.as_slice(), code.as_bytes()].concat();
+        assert!(reads_previous_page_count(package, false, &source));
+    }
+    assert!(reads_previous_page_count(
+        package,
+        false,
+        b"%% Docs\r\\PreviousTotalPages"
+    ));
 }
 
 #[test]
@@ -494,10 +605,24 @@ fn source_scans_share_the_project_budget_and_check_every_chapter() {
     cancel.store(true, Ordering::Relaxed);
     assert_eq!(page_count().unwrap_err().kind(), io::ErrorKind::Interrupted);
     cancel.store(false, Ordering::Relaxed);
+    // Once the chapters exceed the aux scan limit we still have to
+    // recognize a page count at the very end of a large book.
+    File::create(last)
+        .unwrap()
+        .set_len(AUX_SCAN_LIMIT as u64 + 1)
+        .unwrap();
+    assert!(!page_count().unwrap());
+    File::options()
+        .append(true)
+        .open(last)
+        .unwrap()
+        .write_all(br"\PreviousTotalPages")
+        .unwrap();
+    assert!(page_count().unwrap());
     for path in sources.iter().rev().take(2) {
         File::create(path)
             .unwrap()
-            .set_len(4 * 1024 * 1024)
+            .set_len(PROJECT_SCAN_LIMIT / 2)
             .unwrap();
     }
     assert_eq!(page_count().unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -709,7 +834,8 @@ fn restores_interrupted_chapters_only_in_the_locked_directory() {
     fs::write(f.output.join("main.aux"), main).unwrap();
     let mut backup = ReferenceBackup::default();
     let lists = [false; CONTENT_LISTS.len()];
-    let before = ReferenceFiles::read_with_backup(&f.output, lists, Some(&mut backup)).unwrap();
+    let before =
+        ReferenceFiles::read_with_backup(&f.output, lists, Some(&mut backup), None).unwrap();
     fs::write(f.output.join("part2.aux"), "partial").unwrap();
     fs::write(&nested, "changed").unwrap();
     backup.restore(&f.output).unwrap();
@@ -1039,6 +1165,7 @@ fn bibliography_hashes_keep_path_order_and_share_one_read_limit() {
             &f.output,
             &f.toolchain,
             LatexEngine::PdfLatex,
+            None,
             &cancel,
         )
     };
@@ -1580,9 +1707,42 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
         "\\@writefile{lof}{\\contentsline {figure}{\\numberline {1}Image with \\{braces\\}}{1}{}\\protected@file@percent }\r\n",
         "\\@writefile{lot}{\\contentsline {table}{\\numberline {1}Measurements}{1}{}\\protected@file@percent }\r\n",
     );
+    let source_code = r"\@writefile{lol}{\contentsline {lstlisting}{\numberline {1}Example}{1}{}}";
+    let algorithms = r"\@writefile{loa}{\contentsline {algorithm}{\numberline {1}Estimate}{1}{}}";
+    let hyperref = concat!(
+        "\\providecommand\\hyper@newdestlabel[2]{}\r\n",
+        "\\providecommand\\HyField@AuxAddToFields[1]{}\r\n",
+        "\\providecommand\\HyField@AuxAddToCoFields[2]{}",
+    );
+    let changed = hyperref.replace("[1]{}", "[1]{changed}");
+    let figure_gap = r"\@writefile{lof}{\addvspace {10\p@ }}";
+    let table_gap = r"\@writefile{lot}{\addvspace {10\p@ }}";
     for (records, extra, warning, passes) in [
         ("", "", "", 1),
+        (hyperref, "", "", 1),
+        (&changed, "", "", 2),
+        (r"\providecommand\hyper@newdestlabel[2]{}", "", "", 2),
+        (hyperref, "OUTPUT .refract-build/main.out\n", "", 2),
+        (hyperref, "OUTPUT .refract-build/main.toc\n", "", 2),
+        (hyperref, "", "Rerun to get outlines right.", 2),
         (headings, "", "", 1),
+        (figure_gap, "", "", 1),
+        (table_gap, "", "", 1),
+        (figure_gap, "OUTPUT .refract-build/main.lof\n", "", 2),
+        (table_gap, "OUTPUT .refract-build/main.lot\n", "", 2),
+        (r"\@writefile{lof}{\addvspace {10\p@ }}\extra", "", "", 2),
+        (r"\@writefile{lot}{\addvspace {\custom }}", "", "", 2),
+        (r"\@writefile{toc}{\addvspace {10\p@ }}", "", "", 2),
+        (source_code, "", "", 1),
+        (algorithms, "", "", 1),
+        (source_code, "OUTPUT .refract-build/main.lol\n", "", 2),
+        (algorithms, "OUTPUT .refract-build/main.loa\n", "", 2),
+        (
+            r"\@writefile{lol}{\contentsline {lstlisting}{Title}{1}{}}\extra",
+            "",
+            "",
+            2,
+        ),
         (headings, "OUTPUT .refract-build/main.toc\n", "", 2),
         (headings, "OUTPUT .refract-build/main.lof\n", "", 2),
         (headings, "OUTPUT .refract-build/main.lot\n", "", 2),
@@ -1781,7 +1941,7 @@ fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
     fs::write(f.dir.join("main.tex"), r"\input{chapter}").unwrap();
     let settings = build_settings(&f.projects, &f.project).unwrap();
     let cancel = AtomicBool::new(false);
-    let hint = |source| {
+    let hint = |source: &str| {
         fs::write(f.dir.join("chapter.tex"), source).unwrap();
         build_cache::build_key(&f.dir, &settings, &f.toolchain, &cancel)
             .unwrap()
@@ -1802,10 +1962,42 @@ fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
     ] {
         assert_ne!(first.outline, hint(edit).outline);
     }
+    for citation in [
+        r"\cite[p.~4]{one}",
+        r"\parencite[see][p.~4]{one}",
+        r"\Textcite* [cf.] [p.~4] {one}",
+    ] {
+        let before = hint(citation);
+        assert_eq!(before.outline, hint(&citation.replace('4', "5")).outline);
+        assert_ne!(
+            before.outline,
+            hint(&citation.replace("one", "two")).outline
+        );
+    }
     fs::write(f.dir.join("main.tex"), "A standalone letter.").unwrap();
     let letter = hint(r"\tableofcontents\section{Afterword}");
     assert!(!letter.multiple_passes);
     assert_eq!(letter.outline, hint(r"\chapter{Elsewhere}").outline);
+}
+
+#[test]
+fn layout_planning_accounts_for_root_and_chapters_together() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let settings = build_settings(&f.projects, &f.project).unwrap();
+    let hint = || {
+        let key = build_cache::build_key(&f.dir, &settings, &f.toolchain, &cancel).unwrap();
+        key.layout_hint(&f.dir, &cancel)
+    };
+    let root = f.dir.join("main.tex");
+    let chapter = f.dir.join("chapter.tex");
+    let input = r"\tableofcontents\input{chapter}";
+    fs::write(root, input).unwrap();
+    let room = PROJECT_SCAN_LIMIT - input.len() as u64;
+    File::create(&chapter).unwrap().set_len(room).unwrap();
+    assert!(hint().is_some_and(|h| h.long_text && h.multiple_passes));
+    File::create(chapter).unwrap().set_len(room + 1).unwrap();
+    assert!(hint().is_none());
 }
 
 #[test]
@@ -1823,6 +2015,36 @@ fn layout_hints_follow_the_engine_document_size_and_output_requirements() {
     fs::write(f.dir.join("chapter.tex"), &text).unwrap();
     assert!(!hint(r"\tableofcontents Short article.", &settings));
     assert!(!hint(r"\input{chapter}", &settings));
+    assert!(hint(
+        &format!(r"\usepackage{{xcolor, hyperref, amsmath}}{text}"),
+        &settings
+    ));
+    assert!(!hint(
+        &format!(r"\usepackage[bookmarks=false]{{hyperref}}{text}"),
+        &settings
+    ));
+    assert!(!hint(
+        &format!(r"\usepackage{{myhyperref}}{text}"),
+        &settings
+    ));
+    assert!(hint(
+        &format!(r"\usepackage[hidelinks]{{hyperref}}{text}"),
+        &settings
+    ));
+    assert!(!hint(
+        &format!(r"\usepackage[colorlinks, bookmarks = false]{{hyperref}}{text}"),
+        &settings
+    ));
+    for packages in [
+        r"\usepackage[english]{babel}",
+        r"\RequirePackage{xcolor, lastpage}",
+        r"\usepackage[bookmarks=false]{hyperref,babel}",
+        "\\usepackage[english,\n french]{babel}",
+        "\\usepackage{graphicx,\n hyperref}",
+    ] {
+        assert!(hint(&format!("{packages}{text}"), &settings));
+    }
+    assert!(!hint(&format!(r"\usepackage{{mybabel}}{text}"), &settings));
     let book = r"\tableofcontents\input{chapter}";
     assert!(hint(book, &settings));
     assert!(hint(&format!("\\label{{x}}{text}"), &settings));
@@ -1974,10 +2196,21 @@ fn sync_compression_is_bounded_and_preserves_existing_files() {
     let compress = || synctex::compress_output(&f.output, &AtomicBool::new(false));
     File::create(&raw)
         .unwrap()
-        .set_len(synctex::MAX_SYNC_BYTES + 1)
+        .set_len(synctex::MAX_PLAIN_SYNC_BYTES + 1)
         .unwrap();
     assert!(compress().is_err());
     assert!(!compressed.exists());
+
+    // A map too large to index still streams through the compressor.
+    let size = synctex::MAX_SYNC_BYTES + 1;
+    File::create(&raw).unwrap().set_len(size).unwrap();
+    compress().unwrap();
+    assert!(!raw.exists());
+    let mut decoder = flate2::read::GzDecoder::new(File::open(&compressed).unwrap());
+    assert_eq!(io::copy(&mut decoder, &mut io::sink()).unwrap(), size);
+    drop(decoder);
+    fs::remove_file(&compressed).unwrap();
+
     fs::write(&raw, b"original").unwrap();
     let other = f.dir.join("other");
     fs::hard_link(&raw, &other).unwrap();
@@ -2159,6 +2392,37 @@ fn a_cleanup_failure_does_not_mask_the_step_error() {
 
 #[cfg(windows)]
 #[test]
+fn restore_recovers_bibliography_after_a_briefly_locked_aux() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().canonicalize().unwrap();
+    let aux = output.join("main.aux");
+    let bbl = output.join("main.bbl");
+    fs::write(&aux, b"interrupted").unwrap();
+    let restore = || {
+        let mut backup = ReferenceBackup::default();
+        backup.keep("main.aux", b"complete".to_vec());
+        backup.keep("main.bbl", b"citations".to_vec());
+        backup.restore(&output)
+    };
+    let reader = File::options().read(true).share_mode(1).open(&aux).unwrap();
+    let error = restore().unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+    assert_eq!(fs::read(&aux).unwrap(), b"interrupted");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            drop(reader);
+        });
+        restore().unwrap();
+    });
+    assert_eq!(fs::read(aux).unwrap(), b"complete");
+    assert_eq!(fs::read(bbl).unwrap(), b"citations");
+}
+
+#[cfg(windows)]
+#[test]
 fn output_cleanup_tolerates_brief_windows_readers_and_reports_persistent_locks() {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -2222,8 +2486,91 @@ fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
 }
 
 fn write_large_png(path: &Path, shade: u8) {
-    // A real, uncompressed 2048 x 1536 RGB PNG, large enough to trigger
-    // the fast path without checking a binary fixture into the repository.
+    write_rgb_png(path, shade, 2048, 1536);
+}
+
+fn write_rgb_png(path: &Path, shade: u8, width: u32, height: u32) {
+    // Uncompressed RGB keeps the test independent of binary fixtures.
+    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    let mut row = vec![shade; 1 + width as usize * 3];
+    row[0] = 0;
+    for _ in 0..height {
+        pixels.write_all(&row).unwrap();
+    }
+    write_png(path, width, height, 2, &pixels.finish().unwrap(), &[]);
+}
+
+fn write_chart(path: &Path, shade: u8) {
+    write_grid(
+        path,
+        6,
+        [
+            [55, 110, 162, 160],
+            [255, 255, 255, 0],
+            [shade, 122, 147, 160],
+        ],
+        &[],
+    );
+}
+
+fn write_indexed_chart(path: &Path, shade: u8) {
+    write_grid(
+        path,
+        3,
+        [[1], [0], [2]],
+        &[
+            (b"PLTE", &[255, 255, 255, 55, 110, 162, shade, 122, 147]),
+            (b"tRNS", &[0, 160, 200]),
+        ],
+    );
+}
+
+fn write_color_key_chart(path: &Path, shade: u8) {
+    write_grid(
+        path,
+        2,
+        [[55, 110, 162], [255, 255, 255], [shade, 122, 147]],
+        &[(b"tRNS", &[0, 255, 0, 255, 0, 255])],
+    );
+}
+
+fn write_grid<const N: usize>(
+    path: &Path,
+    color_type: u8,
+    [line, background, fill]: [[u8; N]; 3],
+    extra: &[(&[u8; 4], &[u8])],
+) {
+    // A colored grid with transparent cells, like an exported plot.
+    let mut grid = vec![0; 1 + 2048 * N];
+    let mut bar = grid.clone();
+    for (x, pixel) in grid[1..].as_chunks_mut::<N>().0.iter_mut().enumerate() {
+        *pixel = if x % 96 < 3 { line } else { background };
+    }
+    bar[1..].as_chunks_mut::<N>().0.fill(fill);
+    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for y in 0..1536 {
+        pixels
+            .write_all(if y % 64 < 8 { &bar } else { &grid })
+            .unwrap();
+    }
+    write_png(
+        path,
+        2048,
+        1536,
+        color_type,
+        &pixels.finish().unwrap(),
+        extra,
+    );
+}
+
+fn write_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    color_type: u8,
+    data: &[u8],
+    extra: &[(&[u8; 4], &[u8])],
+) {
     let mut image = File::create(path).unwrap();
     image.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
     let mut chunk = |kind: &[u8; 4], data: &[u8]| {
@@ -2235,14 +2582,15 @@ fn write_large_png(path: &Path, shade: u8) {
         image.write_all(data).unwrap();
         image.write_all(&crc.sum().to_be_bytes()).unwrap();
     };
-    chunk(b"IHDR", &[0, 0, 8, 0, 0, 0, 6, 0, 8, 2, 0, 0, 0]);
-    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
-    let mut row = [shade; 1 + 2048 * 3];
-    row[0] = 0;
-    for _ in 0..1536 {
-        pixels.write_all(&row).unwrap();
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8..10].copy_from_slice(&[8, color_type]);
+    chunk(b"IHDR", &header);
+    for &(kind, bytes) in extra {
+        chunk(kind, bytes);
     }
-    chunk(b"IDAT", &pixels.finish().unwrap());
+    chunk(b"IDAT", data);
     chunk(b"IEND", &[]);
 }
 
@@ -2415,7 +2763,323 @@ See Figure~\ref{result}.
 }
 
 #[test]
-#[ignore = "requires pdfLaTeX, Beamer, listings and graphicx"]
+#[ignore = "requires pdfLaTeX and graphicx"]
+fn transparent_charts_match_full_output_after_text_and_heading_edits() {
+    check_transparent_charts(LatexEngine::PdfLatex, false, write_chart);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx and BibTeX"]
+fn transparent_charts_with_bibtex_match_full_output_after_adding_a_citation() {
+    check_transparent_charts(LatexEngine::PdfLatex, true, write_chart);
+}
+
+#[test]
+#[ignore = "requires LuaLaTeX, graphicx and BibTeX"]
+fn lualatex_transparent_charts_match_full_passes_after_adding_a_citation() {
+    check_transparent_charts(LatexEngine::LuaLatex, true, write_chart);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx and BibTeX"]
+fn transparent_charts_with_palettes_or_a_color_key_match_full_passes() {
+    check_transparent_charts(LatexEngine::PdfLatex, true, write_indexed_chart);
+    check_transparent_charts(LatexEngine::PdfLatex, true, write_color_key_chart);
+}
+
+fn check_transparent_charts(engine: LatexEngine, bibtex: bool, plot: fn(&Path, u8)) {
+    let mut f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let mut root = String::from("\\documentclass{article}\n");
+    if engine == LatexEngine::PdfLatex {
+        root.push_str("\\pdfinfoomitdate=1\\pdftrailerid{}\n");
+    } else {
+        f.project = crate::update_project_setting(
+            &f.projects,
+            &f.project,
+            crate::ProjectSetting::Engine(engine),
+        )
+        .unwrap();
+    }
+    root.push_str(
+        r"\usepackage{graphicx}
+\begin{document}
+\tableofcontents
+See Section~\ref{results}",
+    );
+    if bibtex {
+        fs::write(
+            f.dir.join("papers.bib"),
+            "@book{sample, author={Smith, Sean}, title={A map}, year={2020}, publisher={Examples}}\n\
+             @book{other, author={Jones, J.}, title={A river atlas}, year={2019}, publisher={Examples}}",
+        )
+        .unwrap();
+        root.push_str(r" and Reference~\cite{sample}");
+    }
+    root.push_str(".\n");
+    let mut size = 0;
+    for chart in 1..=12 {
+        let name = format!("plot{chart}.png");
+        let path = f.dir.join(&name);
+        plot(&path, chart * 5);
+        size += path.metadata().unwrap().len();
+        root.push_str(&format!("\\section{{Site {chart}}}\\includegraphics[width=0.6\\linewidth]{{{name}}}\\clearpage\n"));
+    }
+    // File sizes alone would not predict an expensive image pass.
+    assert!(size < 8 * 1024 * 1024);
+    root.push_str(r"EXTRA\section{Results}\label{results}Revision REVISION.");
+    let addition = if bibtex {
+        root.push_str(r"\bibliographystyle{plain}\bibliography{papers}");
+        r"\section{Another site}\cite{other}.\clearpage"
+    } else {
+        r"\section{Another site}\clearpage"
+    };
+    root.push_str(r"\end{document}");
+    let mut prior = None;
+    for (revision, extra) in [("one", ""), ("two", ""), ("three", addition)] {
+        fs::write(
+            f.dir.join("main.tex"),
+            root.replace("REVISION", revision).replace("EXTRA", extra),
+        )
+        .unwrap();
+        let (steps, preview) = measured_preview(&f, &toolchain, false);
+        if revision == "two" {
+            assert_eq!(steps, [engine.name()]);
+        } else if bibtex {
+            assert_eq!(steps, ["layout", "bibtex", "layout", engine.name()]);
+        } else {
+            assert_eq!(steps, ["layout", engine.name()]);
+        }
+        assert!(prior.as_ref().is_none_or(|old| !preview.same_content(old)));
+        assert_full_output_matches(&f, &toolchain, &preview);
+        prior = Some(preview);
+    }
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx, hyperref and lastpage"]
+fn illustrated_page_numbers_match_full_passes_after_replacing_an_image() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let image = f.dir.join("figure.png");
+    write_large_png(&image, 20);
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,hyperref,lastpage}
+\begin{document}
+\tableofcontents
+\section{Map}
+Page \thepage{} of \pageref{LastPage}.
+\par\includegraphics[width=\linewidth]{figure.png}
+\clearpage
+\section{Measurements}
+Page \thepage{} of \pageref{LastPage}.
+\end{document}",
+    )
+    .unwrap();
+    let stamp = image.metadata().unwrap();
+    let (first_steps, first) = measured_preview(&f, &toolchain, false);
+    assert_eq!(first_steps, ["layout", "pdflatex"]);
+    let (result, cached) = compile_project_with_preview(
+        &f.projects,
+        &f.project,
+        &toolchain,
+        &AtomicBool::new(false),
+        false,
+    )
+    .unwrap();
+    assert!(result.cached);
+    assert!(first.same_content(&cached.unwrap().unwrap()));
+    assert_full_output_matches(&f, &toolchain, &first);
+
+    // Change the pixels without changing the source, file size or mtime.
+    write_large_png(&image, 210);
+    File::options()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_modified(stamp.modified().unwrap())
+        .unwrap();
+    let rewritten = image.metadata().unwrap();
+    assert_eq!(stamp.len(), rewritten.len());
+    assert_eq!(stamp.modified().unwrap(), rewritten.modified().unwrap());
+    let (steps, updated) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["pdflatex"]);
+    assert!(!first.same_content(&updated));
+    assert_full_output_matches(&f, &toolchain, &updated);
+
+    // A taller replacement moves the final section. Reuse must stop
+    // until both the contents and the last-page label agree again.
+    let last_page = || {
+        fs::read_to_string(f.output.join("main.aux"))
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with(r"\newlabel{LastPage}"))
+            .unwrap()
+            .to_owned()
+    };
+    let previous = last_page();
+    write_rgb_png(&image, 210, 1536, 2048);
+    let (steps, taller) = measured_preview(&f, &toolchain, false);
+    assert!(steps.len() >= 2);
+    assert_ne!(last_page(), previous);
+    assert_full_output_matches(&f, &toolchain, &taller);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, listings, algorithm and graphicx"]
+fn captions_without_an_index_match_two_full_passes() {
+    let toolchain = TexToolchain::discover().unwrap();
+    let f = Fixture::new();
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,algorithm,listings}
+\begin{document}
+\section{Method}
+\begin{algorithm}[H]\caption{Estimate trend}
+Compute the mean.
+\end{algorithm}
+\begin{lstlisting}[caption={Summation}]
+total = sum(samples)
+\end{lstlisting}
+\includegraphics[width=4cm]{chart.png}
+\end{document}",
+    )
+    .unwrap();
+    write_chart(&f.dir.join("chart.png"), 40);
+    assert_single_pass_matches_control(&f, &toolchain, [5, 7, 10]);
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX and graphicx"]
+fn chapters_without_lists_match_two_full_passes() {
+    let toolchain = TexToolchain::discover().unwrap();
+    for (class, chapters, plots) in [("report", 6, 0), ("book", 512, 12)] {
+        let f = Fixture::new();
+        let mut source = format!(
+            r"\documentclass{{{class}}}
+\pdfinfoomitdate=1\pdftrailerid{{}}
+\usepackage{{graphicx}}
+\begin{{document}}
+"
+        );
+        for n in 0..plots {
+            write_chart(&f.dir.join(format!("plot{n}.png")), n as u8 * 7);
+        }
+        for n in 0..chapters {
+            source.push_str(&format!("\\chapter{{Measurements for region {n}}}\n"));
+            source.push_str("An update from each reporting site. Confidence intervals follow. Equation $y=2x+3$.\\par\n");
+            if plots > 0 {
+                source.push_str(&format!(
+                    "\\begin{{figure}}[ht]\\includegraphics[width=8cm]{{plot{}.png}}\\caption{{Region {n} results}}\\end{{figure}}\n",
+                    n % plots,
+                ));
+            }
+            source
+                .push_str("Raw measurements recorded at noon local time after calibration.\\par\n");
+        }
+        source.push_str("\\end{document}\n");
+        fs::write(f.dir.join("main.tex"), source).unwrap();
+        // Check both ends of the document. Figure chapters add one line.
+        let lines = if plots == 0 { [6, 7, 21] } else { [6, 8, 2050] };
+        assert_single_pass_matches_control(&f, &toolchain, lines);
+    }
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx and hyperref"]
+fn linked_reports_preserve_bookmarks_and_editor_positions() {
+    let toolchain = TexToolchain::discover().unwrap();
+    let f = Fixture::new();
+    let mut charts = String::new();
+    for n in 0..3 {
+        let name = format!("chart{n}.png");
+        write_chart(&f.dir.join(&name), n * 7);
+        charts.push_str(&format!("\\includegraphics[width=4cm]{{{name}}}\n"));
+    }
+    let report = |packages: &str| {
+        fs::write(
+            f.dir.join("main.tex"),
+            format!(
+                r"\documentclass{{article}}
+\pdfinfoomitdate=1\pdftrailerid{{}}
+{packages}
+\begin{{document}}
+\section{{Methods}}
+Visit \href{{https://example.com/}}{{the study}} for the underlying measurements.
+\par Raw measurements follow.
+{charts}
+\end{{document}}"
+            ),
+        )
+        .unwrap();
+    };
+    report(r"\usepackage{graphicx}\usepackage[bookmarks=false]{hyperref}");
+    assert_single_pass_matches_control(&f, &toolchain, [5, 6, 7]);
+
+    build_cache::take(&f.dir);
+    report(r"\usepackage{graphicx,hyperref}");
+    let (steps, preview) = measured_preview(&f, &toolchain, true);
+    assert_eq!(steps, ["layout", "pdflatex"]);
+    assert!(fs::metadata(f.output.join("main.out")).unwrap().len() > 0);
+    assert_full_output_matches(&f, &toolchain, &preview);
+}
+
+fn assert_single_pass_matches_control(f: &Fixture, toolchain: &TexToolchain, lines: [u32; 3]) {
+    let (steps, preview) = measured_preview(f, toolchain, false);
+    assert_eq!(steps, ["pdflatex"]);
+    let refs = reference_digest(&f.output).unwrap();
+    // A second pass adds main.aux as an input to the position map.
+    // Compare the actual editor queries across the two builds.
+    let cancel = AtomicBool::new(false);
+    let locations = || {
+        lines.map(|line| {
+            let position = synctex::forward(
+                &f.projects,
+                &f.project,
+                toolchain,
+                "main.tex",
+                line,
+                &cancel,
+            )
+            .unwrap();
+            let source =
+                synctex::reverse(&f.projects, &f.project, toolchain, position, &cancel).unwrap();
+            assert_eq!(source.file, "main.tex");
+            (position, source)
+        })
+    };
+    let positions = locations();
+    let mut control = Vec::new();
+    let (result, clean) = compile_with_preview(
+        &f.projects,
+        &f.project,
+        toolchain,
+        &cancel,
+        true,
+        |command, cancel| {
+            let mut step = measured_tex_step(command, cancel, &mut control)?;
+            if control.len() == 1 {
+                step.log
+                    .push_str("\nRerun to get cross-references right.\n");
+            }
+            Ok(step)
+        },
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert_eq!(control, ["pdflatex", "pdflatex"]);
+    assert!(preview.same_content(&clean.unwrap().unwrap()));
+    assert_eq!(reference_digest(&f.output), Some(refs));
+    assert_eq!(locations(), positions);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, Beamer, listings, algorithm and graphicx"]
 fn illustrated_slides_and_listings_match_full_passes() {
     let toolchain = TexToolchain::discover().unwrap();
     for (class, source, extra, lists) in [
@@ -2441,6 +3105,33 @@ Slide \insertframenumber{} of \inserttotalframenumber.
             &["main.nav", "main.snm"][..],
         ),
         (
+            "fragile",
+            r"\documentclass{beamer}
+\pdfinfoomitdate=1\pdftrailerid{}
+\begin{document}
+\begin{frame}[fragile,label=setup]{Setup}
+\begin{verbatim}
+total = 1
+\end{verbatim}
+\includegraphics[width=3cm]{plot.png}
+\end{frame}
+\begin{frame}[fragile]{Program}
+\begin{verbatim}
+total += REVISION
+\end{verbatim}
+\end{frame}
+EXTRA
+\begin{frame}[fragile]{Results}
+\verb|total| on slide \insertframenumber{} of \inserttotalframenumber.
+\end{frame}
+\againframe{setup}
+\end{document}",
+            r"\begin{frame}[fragile]{Check}
+\verb|print(total)|
+\end{frame}",
+            &["main.nav", "main.snm", "main.vrb", "main.1.vrb"][..],
+        ),
+        (
             "listings",
             r"\documentclass{article}
 \pdfinfoomitdate=1\pdftrailerid{}
@@ -2459,6 +3150,26 @@ See Listing~\ref{code:count}.
 name = 'Book'
 \end{lstlisting}",
             &["main.lol"][..],
+        ),
+        (
+            "algorithms",
+            r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,algorithm,hyperref}
+\begin{document}
+\listofalgorithms
+\includegraphics[width=3cm]{plot.png}
+Revision REVISION.
+EXTRA
+\begin{algorithm}[H]\caption{Estimate trend}\label{alg:trend}
+Compute the mean.
+\end{algorithm}
+See Algorithm~\ref{alg:trend}.
+\end{document}",
+            r"\begin{algorithm}[H]\caption{Collect data}
+Read the samples.
+\end{algorithm}",
+            &["main.loa"][..],
         ),
     ] {
         let f = Fixture::new();
@@ -2482,6 +3193,8 @@ name = 'Book'
             );
             if revision == "two" {
                 assert_eq!(steps, ["pdflatex"]);
+            } else if matches!(class, "fragile" | "algorithms") {
+                assert_eq!(steps, ["layout", "pdflatex"]);
             }
             assert_full_output_matches(&f, &toolchain, &preview);
             previous = Some(preview);
@@ -2656,33 +3369,65 @@ fn long_single_pass_article_matches_full_output() {
 #[test]
 #[ignore = "large integration test, requires pdfLaTeX, graphicx, BibTeX and 1 GiB of temporary space"]
 fn large_illustrated_book_matches_full_output_after_editing() {
-    check_large_book(true);
+    check_large_book(Book::Illustrated);
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX, graphicx, lastpage, BibTeX and 1 GiB of temporary space"]
+fn large_numbered_book_matches_full_output_after_editing() {
+    check_large_book(Book::IllustratedWithPageTotal);
 }
 
 #[test]
 #[ignore = "large integration test, requires pdfLaTeX and graphicx"]
 fn large_prose_book_matches_full_output_after_editing() {
-    check_large_book(false);
+    check_large_book(Book::Prose);
 }
 
-fn check_large_book(illustrated: bool) {
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX, graphicx, lastpage, BibTeX, SyncTeX and 2 GiB of temporary space"]
+fn very_long_illustrated_book_keeps_its_large_position_map() {
+    check_large_book(Book::LongIllustrated);
+}
+
+enum Book {
+    Prose,
+    Illustrated,
+    LongIllustrated,
+    IllustratedWithPageTotal,
+}
+
+fn check_large_book(book: Book) {
+    let illustrated = !matches!(book, Book::Prose);
     let f = Fixture::new();
     let toolchain = TexToolchain::discover().unwrap();
     let mut root = String::from(
         r"\documentclass[oneside]{book}
 \pdfinfoomitdate=1\pdftrailerid{}
-\usepackage{graphicx}
-\begin{document}
-\input{summary}
-\tableofcontents
-See Section~\ref{result:16:64}.
 ",
     );
+    let long = matches!(book, Book::LongIllustrated);
+    let numbered = long || matches!(book, Book::IllustratedWithPageTotal);
+    root.push_str(if numbered {
+        "\\usepackage{graphicx,lastpage}\n"
+    } else {
+        "\\usepackage{graphicx}\n"
+    });
+    root.push_str(
+        r"\begin{document}
+\input{summary}
+\tableofcontents
+See Section~\ref{result:16:64}",
+    );
+    if numbered {
+        root.push_str(r" and page~\pageref{LastPage}");
+    }
+    root.push_str(".\n");
     let paragraph = "The observations were collected at the same site each day. \
         Each chapter includes the measurements and estimates for one site. \
         The following section compares the observed values and the estimated mean. ";
     for chapter in 1..=16 {
-        if illustrated {
+        if illustrated && !long {
             write_large_png(&f.dir.join(format!("site{chapter}.png")), chapter * 15);
         }
         root.push_str(&format!("\\include{{site{chapter}}}\n"));
@@ -2696,11 +3441,24 @@ See Section~\ref{result:16:64}.
                 \\[S = \\sum_{{i=1}}^{{{section}}} x_i\\]\n"
             ));
             if illustrated && section % 4 == 0 {
+                let image = if long {
+                    // Each placement has its own file and distinct pixels.
+                    let name = format!("site{chapter}-{section}.png");
+                    let shade = (chapter - 1) * 16 + (section / 4 - 1);
+                    if section == 64 {
+                        write_chart(&f.dir.join(&name), shade);
+                    } else {
+                        write_rgb_png(&f.dir.join(&name), shade, 640, 480);
+                    }
+                    name
+                } else {
+                    format!("site{chapter}.png")
+                };
                 text.push_str(&format!(
-                    "\\includegraphics[width=0.6\\linewidth]{{site{chapter}.png}}\\par\n"
+                    "\\includegraphics[width=0.6\\linewidth]{{{image}}}\\par\n"
                 ));
             }
-            text.push_str(&paragraph.repeat(6));
+            text.push_str(&paragraph.repeat(if long { 44 } else { 6 }));
             text.push('\n');
         }
         fs::write(f.dir.join(format!("site{chapter}.tex")), text).unwrap();
@@ -2733,8 +3491,15 @@ See Section~\ref{result:16:64}.
     let edited = compile("Second edition.", &["pdflatex"]);
     assert!(!edited.same_content(&first));
     drop(first);
-    if !illustrated {
-        // Navigate near the end of a map spanning several compression windows.
+    if long {
+        let file = File::open(f.output.join("main.synctex.gz")).unwrap();
+        let mut map = flate2::read::GzDecoder::new(file);
+        let bytes = io::copy(&mut map, &mut io::sink()).unwrap();
+        eprintln!("Uncompressed SyncTeX map contains {bytes} bytes");
+        assert!(bytes > synctex::MAX_SYNC_BYTES);
+    }
+    if !illustrated || long {
+        // Check the native index on long prose and the CLI on larger maps.
         let cancel = AtomicBool::new(false);
         let position = synctex::forward(
             &f.projects,
@@ -2926,6 +3691,31 @@ fn compiles_with_the_configured_toolchain_after_bibliography_edits() {
                 .contains("PressTwo")
         );
         assert_full_output_matches(&fixture, &toolchain, &updated);
+
+        // Notes change the rendered citation. Only changing which book
+        // is cited should schedule the bibliography tool and layout passes.
+        let cited_body = fs::read_to_string(fixture.dir.join("body.tex")).unwrap();
+        let note = if backend == "bibtex" {
+            r"\cite[p.~4]{b}"
+        } else {
+            r"\parencite[see][p.~4]{b}"
+        };
+        let with_note = cited_body.replace(r"\cite{b}", note);
+        fs::write(fixture.dir.join("body.tex"), &with_note).unwrap();
+        let (steps, annotated) = measured_preview(&fixture, &toolchain, false);
+        assert_eq!(steps, ["pdflatex"], "{backend}");
+        assert!(!annotated.same_content(&updated));
+        assert_full_output_matches(&fixture, &toolchain, &annotated);
+
+        fs::write(
+            fixture.dir.join("body.tex"),
+            with_note.replace("]{b}", "]{a}"),
+        )
+        .unwrap();
+        let (steps, recited) = measured_preview(&fixture, &toolchain, false);
+        assert_eq!(steps, ["layout", backend, "layout", "pdflatex"]);
+        assert!(!recited.same_content(&annotated));
+        assert_full_output_matches(&fixture, &toolchain, &recited);
     }
 }
 

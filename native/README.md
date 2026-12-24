@@ -134,11 +134,19 @@ For a correctness check with generated images, run the large book test with pdfL
 cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib large_illustrated_book -- --ignored --nocapture
 ```
 
-Use `large_prose_book` in the same command for the book without images or a bibliography. The test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
+Use `large_numbered_book` in the same command for the illustrated book with a reference to its last page (requires lastpage), or `large_prose_book` for the book without images or a bibliography. Each test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
+
+`very_long_illustrated_book` uses 1,024 sections with 44 repetitions of the observations per section, a last-page reference and 256 distinct images. Each chapter includes fifteen 640 × 480 RGB images and one 2,048 × 1,536 transparent chart. The build checks up to 16 MiB of project text, independently of the 8 MiB allowance for installed packages. The test checks navigation near the end and compares the PDF, references and full position map with a clean build. Refract streams up to 256 MiB of plain pdfTeX map data through the compressor. The in-memory index still stops at 64 MiB and uses the SyncTeX command for larger maps.
 
 Use `switching_project_tabs` to compile five projects, return to the first and edit it. The test checks for a cache hit on return and one verified pass on the edit, then compares the result with a clean build.
 
-With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare a slide deck and a paper with a code index. The test checks both a text edit and adding a slide or listing that changes the index.
+With Beamer, listings, algorithm and hyperref installed, use `illustrated_slides_and_listings` to compare ordinary slides, slides with verbatim code and papers with lists of source code or algorithms. The test checks a text edit and the addition of a slide, listing or algorithm. For fragile frames it also checks a repeated labelled slide and the temporary files Beamer writes and reads during each pass.
+
+Use `illustrated_page_numbers` with graphicx, hyperref and lastpage to test a document with a contents page and “Page X of Y” references. The test replaces an image without changing its size or modification time, then switches to a taller image that moves the last section to a different page.
+
+Use `linked_reports` with graphicx and hyperref to check hyperlinks with and without PDF bookmarks. For a paper with captions but no index, use `captions_without_an_index` with graphicx, algorithm and listings. Use `chapters_without_lists` with graphicx for a six-chapter report and a 512-chapter book with 512 figure placements. Neither prints a list of figures or tables. These tests compare PDF contents and editor navigation against two full passes.
+
+Use `transparent_charts` with pdfLaTeX, LuaLaTeX, graphicx and BibTeX to test reports with 12 PNGs occupying less than 8 MiB on disk. While hashing inputs, Refract checks the first buffer for indexed color, alpha channels and transparent color keys. At 4,194,304 pixels or more across those images, both engines can defer embedding until the final pass. The reports cover initial compilation, a text edit and a new section. The BibTeX reports also cite a new source in the added section.
 
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
 

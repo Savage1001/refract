@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -44,6 +44,9 @@ const BUILD_LOG_LIMIT: usize = 250_000;
 /// Upper bound on bytes scanned for `\bibdata` in an aux file, matching the
 /// 8 MiB recorder limit: a larger aux is not simple, and the scan stops there.
 const AUX_SCAN_LIMIT: usize = 8 * 1024 * 1024;
+// Bound the whole project's source scan separately from any one aux
+// file. A multi-chapter book can contain much more prose than labels.
+const PROJECT_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
 const THUMBNAIL_PDF_LIMIT: u64 = 64 * 1024 * 1024;
 const IN_MEMORY_PDF_LIMIT: u64 = 128 * 1024 * 1024;
 /// Snapshots larger than this are refused instead of being copied into a
@@ -55,17 +58,18 @@ const MAX_LATEX_PASSES: usize = 5;
 const PASS_OUTPUTS: [&str; 4] = ["main.pdf", "main.log", "main.fls", "main.xdv"];
 // Hyperref reads the previous outline before writing a replacement. Track
 // it alongside the contents and figure lists for both warm passes and reruns.
-const CONTENT_LISTS: [&str; 8] = [
+const CONTENT_LISTS: [&str; 9] = [
     "main.toc",
     "main.lof",
     "main.lot",
     "main.out",
     "main.run.xml",
-    // Beamer's frame navigation, slide names and listings' code index
+    // Beamer navigation and the lists of source code and algorithms
     // are generated from the aux file and can affect the next pass.
     "main.nav",
     "main.snm",
     "main.lol",
+    "main.loa",
 ];
 
 const DRAFT_WRAPPER: &str = r"\PassOptionsToPackage{draft}{graphics}
@@ -837,17 +841,35 @@ fn execute_build(
     if previous.is_some() && warm.is_none() {
         return Ok((build.result, None));
     }
+    // For a stable edit, the same aux files establish convergence and
+    // supply BibTeX's control records. Check the bibliography separately
+    // even if the reference files match, since a database may have changed.
+    let warm_lists = warm.as_ref().map(|(_, pass)| pass.lists);
+    let mut bibtex = retained_bibliography
+        .filter(|bib| bib.backend == Backend::Bibtex)
+        .map(|_| String::new());
+    let settled = !preliminary
+        && (backend.is_none() || retained_bibliography.is_some())
+        && (aux.single_pass_candidate || warm.is_some())
+        && build.first_pass_complete(dir, output, settings.engine, warm, bibtex.as_mut());
     // A new citation changes the bibliography request, but LaTeX already
     // wrote the new control file. Feed it directly to the same backend.
     // The final pass must confirm the new request, even on a warm start.
     let mut bibliography = retained_bibliography.filter(|bib| {
         !requests_bibliography(&build.last_step_log)
-            && bib.matches(dir, output, toolchain, settings.engine, cancel)
+            && bib.matches(
+                dir,
+                output,
+                toolchain,
+                settings.engine,
+                if settled { bibtex } else { None },
+                cancel,
+            )
     });
     let run_tool = backend.filter(|_| bibliography.is_none());
     if let Some(backend) = run_tool {
         let inputs = backend
-            .inputs(dir, output, toolchain, settings.engine, cancel)
+            .inputs(dir, output, toolchain, settings.engine, None, cancel)
             .map(|(inputs, _)| inputs);
         if (preliminary || retained_bibliography.is_some()) && inputs.is_none() {
             return Ok((build.result, None));
@@ -873,11 +895,7 @@ fn execute_build(
     // whose reference files are unchanged from the pass before it has
     // reached a fixed point, so persistent warnings (for example a
     // permanently undefined reference) stop there instead of at the cap.
-    let warm_lists = warm.as_ref().map(|(_, pass)| pass.lists);
-    let second_pass = preliminary
-        || run_tool.is_some()
-        || !(aux.single_pass_candidate || warm.is_some())
-        || !build.first_pass_complete(dir, output, settings.engine, warm);
+    let second_pass = !settled || run_tool.is_some();
     if second_pass {
         if let Some(lists) = warm_lists {
             // Remove list files from the prior build that this pass stopped
@@ -897,7 +915,14 @@ fn execute_build(
                         .is_ok_and(|m| m.len() >= 2048)
                 }));
         let minimum_additional = 1 + usize::from(run_tool.is_some() || defer_second);
-        let mut previous_digest = reference_digest(output);
+        // No comparison is possible until the pass immediately before
+        // the minimum. A bibliography or a second layout pass makes the
+        // first set of chapter digests redundant.
+        let mut previous_digest = if minimum_additional == 1 {
+            reference_digest(output)
+        } else {
+            None
+        };
         for additional_passes in 1..MAX_LATEX_PASSES {
             remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
             let pass = if defer_second && additional_passes == 1 {
@@ -909,7 +934,9 @@ fn execute_build(
                 return Ok((build.result, None));
             }
             let minimum_met = additional_passes >= minimum_additional;
-            if minimum_met && !needs_rerun(&build.last_step_log) {
+            if additional_passes + 1 == MAX_LATEX_PASSES
+                || minimum_met && !needs_rerun(&build.last_step_log)
+            {
                 break;
             }
             let current_digest = reference_digest(output);
@@ -941,7 +968,7 @@ fn execute_build(
             || backend.is_some()
                 && (requests_bibliography(&build.last_step_log)
                     || bibliography.is_none_or(|bib| {
-                        !bib.matches(dir, output, toolchain, settings.engine, cancel)
+                        !bib.matches(dir, output, toolchain, settings.engine, None, cancel)
                     })))
     {
         return Ok((build.result, None));
@@ -1011,12 +1038,15 @@ where
         output: &Path,
         engine: LatexEngine,
         warm: Option<(ReferenceFiles, RecordedPass)>,
+        bibtex: Option<&mut String>,
     ) -> bool {
         if needs_rerun(&self.last_step_log) {
             return false;
         }
         if let Some((previous, pass)) = warm {
-            return pass.read_aux && ReferenceFiles::read(output, pass.lists) == Some(previous);
+            return pass.read_aux
+                && ReferenceFiles::read_with_backup(output, pass.lists, None, bibtex)
+                    == Some(previous);
         }
         self.verified_pass(dir, output, engine)
             .is_some_and(|pass| !pass.lists.into_iter().any(|present| present))
@@ -1437,24 +1467,31 @@ fn remove_untracked_lists(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> 
     )
 }
 
+// Windows readers can briefly deny delete sharing on a freshly written
+// output. File replacement can report access denied (5) for the same
+// lock that deletion reports as a sharing violation (32). Retry just
+// that file and propagate persistent errors.
+fn retry_shared_output(mut operation: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut delays = [4, 16, 48].into_iter();
+    loop {
+        match operation() {
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn remove_outputs<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
     for name in names {
         let path = dir.join(name);
-        // A Windows reader can briefly deny delete sharing on a freshly
-        // generated PDF. Only retry that file, never the whole TeX pass.
-        let mut delays = [4, 16, 48].into_iter();
-        loop {
-            match fs::remove_file(&path) {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) => {
-                    let Some(delay) = delays.next() else {
-                        return Err(error);
-                    };
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-                Err(error) => return Err(error),
-            }
+        match retry_shared_output(|| fs::remove_file(&path)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
     }
     Ok(())
@@ -1530,12 +1567,32 @@ fn simple_aux(aux: &str) -> bool {
     else {
         return false;
     };
+    // With bookmarks disabled hyperref can leave just these three
+    // empty fallback declarations. Require the complete header. The
+    // recorder still rejects an open bookmark file or contents list.
+    const HYPERREF: [&str; 3] = [
+        r"\providecommand\hyper@newdestlabel[2]{}",
+        r"\providecommand\HyField@AuxAddToFields[1]{}",
+        r"\providecommand\HyField@AuxAddToCoFields[2]{}",
+    ];
+    let mut rest = lines.clone();
+    if rest.by_ref().take(HYPERREF.len()).eq(HYPERREF) {
+        lines = rest;
+    }
     matches!(pages.as_bytes().first(), Some(b'1'..=b'9'))
         && pages.bytes().all(|byte| byte.is_ascii_digit())
         && lines.all(contents_record)
 }
 
 fn contents_record(line: &str) -> bool {
+    // The standard book and report classes separate chapters in the
+    // figure and table lists even when neither list is printed.
+    if matches!(
+        line,
+        r"\@writefile{lof}{\addvspace {10\p@ }}" | r"\@writefile{lot}{\addvspace {10\p@ }}"
+    ) {
+        return true;
+    }
     // Headings and captions write \contentsline records even when the document
     // never opens a table of contents or list. The recorder check still requires
     // that TeX didn't open any such output stream.
@@ -1543,6 +1600,8 @@ fn contents_record(line: &str) -> bool {
         r"\@writefile{toc}{",
         r"\@writefile{lof}{",
         r"\@writefile{lot}{",
+        r"\@writefile{lol}{",
+        r"\@writefile{loa}{",
     ]
     .into_iter()
     .find_map(|prefix| line.strip_prefix(prefix))
@@ -1628,7 +1687,7 @@ impl ReferenceBackup {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            write_transfer(&path, true, |file| file.write_all(bytes))
+            retry_shared_output(|| write_transfer(&path, true, |file| file.write_all(bytes)))
         })
         .map(drop)
     }
@@ -1636,13 +1695,14 @@ impl ReferenceBackup {
 
 impl ReferenceFiles {
     fn read(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> Option<Self> {
-        Self::read_with_backup(output, lists, None)
+        Self::read_with_backup(output, lists, None, None)
     }
 
     fn read_with_backup(
         output: &Path,
         lists: [bool; CONTENT_LISTS.len()],
         mut backup: Option<&mut ReferenceBackup>,
+        mut bibtex: Option<&mut String>,
     ) -> Option<Self> {
         let mut remaining = 4 * 1024 * 1024;
         let mut hasher = blake3::Hasher::new();
@@ -1665,7 +1725,15 @@ impl ReferenceFiles {
             hasher.update(blake3::hash(&bytes).as_bytes());
             if name == "main.aux" {
                 let main = String::from_utf8_lossy(&bytes);
-                for (chapter, contents) in chapters::read(output, &main, &mut remaining).ok()? {
+                let chapters = chapters::read(output, &main, &mut remaining).ok()?;
+                if let Some(request) = bibtex.take() {
+                    // The reference digest also covers legacy encodings.
+                    // BibTeX reuse requires the original request to be UTF-8.
+                    *request =
+                        chapters::bibtex_request(std::str::from_utf8(&bytes).ok()?, &chapters)
+                            .ok()?;
+                }
+                for (chapter, contents) in chapters {
                     hasher.update(chapter.as_bytes());
                     hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
                     if let Some(backup) = backup.as_deref_mut() {
@@ -1727,6 +1795,21 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
     read_pass(dir, output, engine, Pass::Full)
 }
 
+// A fragile Beamer frame is written to main.vrb (main.N.vrb when
+// labelled) and read back in the same pass, sometimes several times.
+fn frame_file(path: &Path, output: &Path) -> bool {
+    if path.extension().is_none_or(|ext| ext != "vrb") || path.parent() != Some(output) {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+        return false;
+    };
+    stem == "main"
+        || stem.strip_prefix("main.").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Option<RecordedPass> {
     let file = build_file(&output.join("main.fls")).ok()?;
     const RECORDER_LIMIT: u64 = 8 * 1024 * 1024;
@@ -1755,6 +1838,8 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
     let mut wrote_run_xml = false;
     let mut chapter_inputs = BTreeSet::new();
     let mut chapter_outputs = BTreeSet::new();
+    let mut frames = BTreeMap::new();
+    let mut wrote_navigation = false;
     let mut lists = [false; CONTENT_LISTS.len()];
     let mut sources = BTreeSet::new();
     let mut last_input = None;
@@ -1766,6 +1851,11 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
                 continue;
             }
             let path = recorder_path(dir, input);
+            if frame_file(&path, output) {
+                // A pre-existing file read before replacement is an
+                // unverified input. Still check generated sources below.
+                *frames.get_mut(&path)? = true;
+            }
             if path == outline {
                 read_outline = true;
             }
@@ -1812,6 +1902,12 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
             if standard.contains(&path) {
                 continue;
             }
+            if frame_file(&path, output) {
+                if frames.insert(path, false) == Some(false) {
+                    return None;
+                }
+                continue;
+            }
             if path.extension().is_some_and(|ext| ext == "aux") {
                 chapter_outputs.insert(path.strip_prefix(output).ok()?.to_owned());
                 continue;
@@ -1830,6 +1926,7 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
             }
             if let Some(index) = list_paths.iter().position(|list| *list == path) {
                 lists[index] = true;
+                wrote_navigation |= CONTENT_LISTS[index] == "main.nav";
                 continue;
             }
             let discarded_font_probe = engine == LatexEngine::LuaLatex
@@ -1844,6 +1941,9 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
                 return None;
             }
         }
+    }
+    if !frames.is_empty() && (!wrote_navigation || frames.values().any(|read| !read)) {
+        return None;
     }
     if !chapter_inputs.is_empty() || !chapter_outputs.is_empty() {
         // A normal \include writes every referenced chapter. A partial
@@ -1892,6 +1992,23 @@ static OUTPUT_DEPENDENT: LazyLock<regex::bytes::Regex> =
 static SYNCTEX: LazyLock<regex::bytes::Regex> =
     LazyLock::new(|| regex::bytes::Regex::new("synctex").unwrap());
 
+fn reads_previous_page_count(path: &Path, local: bool, contents: &[u8]) -> bool {
+    if !PAGE_COUNT.is_match(contents) {
+        return false;
+    }
+    // Docstrip preserves documentation lines beginning with %% in installed
+    // packages. For instance, lastpage describes both kernel commands but
+    // uses an ordinary label. Keep checking all project files, inline
+    // comments and packages that change category codes conservatively.
+    if local || path.extension().is_none_or(|ext| ext != "sty") || !contents.starts_with(b"%%") {
+        return true;
+    }
+    contents.split(|&b| matches!(b, b'\r' | b'\n')).any(|line| {
+        !line.starts_with(b"%%")
+            && (PAGE_COUNT.is_match(line) || line.windows(7).any(|s| s == b"catcode"))
+    })
+}
+
 fn requires_full_passes(
     dir: &Path,
     sources: &BTreeSet<PathBuf>,
@@ -1901,9 +2018,9 @@ fn requires_full_passes(
     // LuaLaTeX alone can record nearly 7 MiB of Unicode data and font code.
     // Keep separate bounds for the project and external inputs. Every
     // worker reserves its whole read before allocating either kind.
-    const SCAN_LIMIT: u64 = 8 * 1024 * 1024;
-    let project = AtomicU64::new(SCAN_LIMIT);
-    let external = AtomicU64::new(SCAN_LIMIT);
+    const EXTERNAL_SCAN_LIMIT: u64 = 8 * 1024 * 1024;
+    let project = AtomicU64::new(PROJECT_SCAN_LIMIT);
+    let external = AtomicU64::new(EXTERNAL_SCAN_LIMIT);
     let dir = tool_path(dir);
     let required = AtomicBool::new(false);
     let paths: Vec<_> = sources.iter().collect();
@@ -1912,7 +2029,9 @@ fn requires_full_passes(
         if required.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let file = build_file(&path.canonicalize()?)?;
+        // We only need the bytes here. Open a regular file once and
+        // resolve links for TeX packages that are installed via symlinks.
+        let file = build_file(path).or_else(|_| build_file(&path.canonicalize()?))?;
         let len = file.metadata()?.len();
         let local = path.starts_with(dir);
         let remaining = if local { &project } else { &external };
@@ -1925,7 +2044,7 @@ fn requires_full_passes(
         if file.take(len + 1).read_to_end(&mut contents)? as u64 != len {
             return Err(invalid("A source changed during verification"));
         }
-        if PAGE_COUNT.is_match(&contents)
+        if reads_previous_page_count(path, local, &contents)
             || preliminary.is_some_and(|engine| {
                 (engine == LatexEngine::PdfLatex && SYNCTEX.is_match(&contents))
                     || local && OUTPUT_DEPENDENT.is_match(&contents)

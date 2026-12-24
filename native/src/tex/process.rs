@@ -420,23 +420,21 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(4));
     }
 
-    fn sleeping_command(seconds: u32) -> Command {
-        #[cfg(windows)]
-        {
-            let mut command = Command::new("powershell");
-            command.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("Start-Sleep -Seconds {seconds}"),
-            ]);
-            command
-        }
-        #[cfg(unix)]
-        {
-            let mut command = Command::new("sh");
-            command.args(["-c", &format!("sleep {seconds}")]);
-            command
+    // Launch the test executable directly so a slow shell startup or
+    // shutdown cannot consume the timeout being tested.
+    fn sleeping_command() -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "sleeping_compiler_fixture"])
+            .env("REFRACT_TEST_SLEEPING_COMPILER", "1");
+        command
+    }
+
+    #[test]
+    #[ignore = "child process for the timeout and cancellation tests"]
+    fn sleeping_compiler_fixture() {
+        if std::env::var_os("REFRACT_TEST_SLEEPING_COMPILER").is_some() {
+            thread::sleep(Duration::from_secs(30));
         }
     }
 
@@ -444,7 +442,7 @@ mod tests {
     fn a_never_exiting_step_times_out_and_is_killed() {
         let start = Instant::now();
         let error = run_process_with_timeout(
-            sleeping_command(30),
+            sleeping_command(),
             &AtomicBool::new(false),
             Duration::from_millis(200),
         )
@@ -495,7 +493,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
                 cancel.store(true, Ordering::Relaxed);
             });
-            run_process_with_timeout(sleeping_command(30), &cancel, Duration::from_secs(20))
+            run_process_with_timeout(sleeping_command(), &cancel, Duration::from_secs(20))
         })
         .unwrap();
         assert_eq!(output.code, None);
@@ -508,13 +506,13 @@ mod tests {
 
     #[test]
     fn a_step_within_its_timeout_still_completes() {
-        let output = run_process_with_timeout(
-            sleeping_command(0),
-            &AtomicBool::new(false),
-            Duration::from_secs(10),
-        )
-        .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.arg("--help");
+        let output =
+            run_process_with_timeout(command, &AtomicBool::new(false), Duration::from_secs(10))
+                .unwrap();
         assert_eq!(output.code, Some(0));
+        assert!(!output.log.is_empty());
     }
 
     #[test]
