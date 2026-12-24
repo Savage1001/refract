@@ -111,20 +111,20 @@ pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
     })
 }
 
-pub(crate) struct HashMemo {
-    entries: HashMap<PathBuf, MemoEntry>,
+pub(crate) struct HashMemo<T = [u8; 32]> {
+    entries: HashMap<PathBuf, MemoEntry<T>>,
     // Scans revisit the same files in order. Hits and updates leave FIFO order intact.
     order: VecDeque<PathBuf>,
     capacity: usize,
 }
 
-struct MemoEntry {
+struct MemoEntry<T> {
     stamp: FileStamp,
-    hash: [u8; 32],
+    hash: T,
     recorded_at: SystemTime,
 }
 
-impl HashMemo {
+impl<T: Copy> HashMemo<T> {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         assert!(capacity > 0);
         Self {
@@ -139,7 +139,7 @@ impl HashMemo {
         self.entries.contains_key(path)
     }
 
-    pub(crate) fn get(&self, path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
+    pub(crate) fn get(&self, path: &Path, stamp: &FileStamp) -> Option<T> {
         let entry = self.entries.get(path)?;
         if &entry.stamp != stamp {
             return None;
@@ -152,7 +152,7 @@ impl HashMemo {
         &mut self,
         path: PathBuf,
         stamp: FileStamp,
-        hash: [u8; 32],
+        hash: T,
         recorded_at: SystemTime,
     ) {
         let entry = MemoEntry {

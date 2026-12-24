@@ -142,6 +142,8 @@ With Beamer, listings and hyperref installed, use `illustrated_slides_and_listin
 
 Use `illustrated_page_numbers` with graphicx, hyperref and lastpage to test a document with a contents page and “Page X of Y” references. The test replaces an image without changing its size or modification time, then switches to a taller image that moves the last section to a different page.
 
+Use `transparent_charts` with pdfLaTeX and graphicx to test 12 transparent PNGs that together occupy less than 8 MiB on disk. The compiler reads dimensions and color type from the PNG header while hashing inputs. With at least 4,194,304 pixels across grayscale or RGB images with alpha channels, pdfLaTeX can defer embedding the charts until the final pass. The test covers the first build, a text edit and a heading that changes the contents page.
+
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
 
 XeLaTeX uses a separate PDF converter. Refract can skip the conversion on preliminary passes even in a short paper. On Windows the project font cache also falls back to the installed TinyTeX index when available. New entries go into the project's own cache. Run the ignored `xelatex_converts` test with XeLaTeX and xdvipdfmx installed to compare a first build and an edit against clean builds.

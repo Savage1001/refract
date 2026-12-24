@@ -81,16 +81,26 @@ pub(super) fn open_preview(path: &Path, hash: [u8; 32]) -> Option<RetainedPdf> {
     }
 }
 
+// The pixel estimate only affects scheduling. Keep the existing preview
+// fingerprint and the full content hash for every source.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+struct SourceHash {
+    digest: [u8; 32],
+    #[serde(skip)]
+    alpha_pixels: u32,
+}
+
 // Leave room for the compiler and bibliography tool for each build. A
 // cyclic scan larger than the memo would evict every hit before use.
-static HASH_MEMO: LazyLock<Mutex<HashMemo>> =
+static HASH_MEMO: LazyLock<Mutex<HashMemo<SourceHash>>> =
     LazyLock::new(|| Mutex::new(HashMemo::with_capacity(MAX_FILES + 2 * MAX_ENTRIES)));
 
-fn memoized_hash(path: &Path, stamp: &FileStamp) -> Option<[u8; 32]> {
+fn memoized_hash(path: &Path, stamp: &FileStamp) -> Option<SourceHash> {
     HASH_MEMO.lock().ok()?.get(path, stamp)
 }
 
-fn remember_hash(path: PathBuf, stamp: FileStamp, hash: [u8; 32], recorded_at: SystemTime) {
+fn remember_hash(path: PathBuf, stamp: FileStamp, hash: SourceHash, recorded_at: SystemTime) {
     if let Ok(mut memo) = HASH_MEMO.lock() {
         memo.insert(path, stamp, hash, recorded_at);
     }
@@ -126,25 +136,35 @@ impl BuildKey {
         let mut hash = blake3::Hasher::new();
         for (name, (_, contents)) in &self.files {
             if !super::bibliography::database(Path::new(name)) {
-                hash.update(name.as_bytes()).update(&[0]).update(contents);
+                hash.update(name.as_bytes())
+                    .update(&[0])
+                    .update(&contents.digest);
             }
         }
         hash.finalize()
     }
 
     fn has_large_figures(&self) -> bool {
-        self.files
-            .iter()
-            .filter(|(name, _)| {
-                Path::new(name).extension().is_some_and(|ext| {
-                    ["jpg", "jpeg", "png", "pdf"]
-                        .iter()
-                        .any(|kind| ext.eq_ignore_ascii_case(kind))
-                })
-            })
-            .map(|(_, (stamp, _))| stamp.size)
-            .sum::<u64>()
-            >= 8 * 1024 * 1024
+        let mut bytes = 0;
+        let mut alpha_pixels = 0u64;
+        for (name, (stamp, hash)) in &self.files {
+            let Some(ext) = Path::new(name).extension() else {
+                continue;
+            };
+            if ext.eq_ignore_ascii_case("png") {
+                alpha_pixels += u64::from(hash.alpha_pixels);
+            } else if !["jpg", "jpeg", "pdf"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+            {
+                continue;
+            }
+            bytes += stamp.size;
+        }
+        // pdfTeX separates the color and alpha samples of every pixel,
+        // even for charts that compress to just a few kilobytes.
+        bytes >= 8 * 1024 * 1024
+            || (self.settings.engine == LatexEngine::PdfLatex && alpha_pixels >= 4 * 1024 * 1024)
     }
 
     pub(super) fn layout_hint(&self, dir: &Path, cancel: &AtomicBool) -> Option<super::LayoutHint> {
@@ -183,8 +203,9 @@ impl BuildKey {
                 r"\\(?:newpage|clearpage|cleardoublepage|pagebreak|pause)\b|\\begin\s*\{frame\}|\\(?:[a-zA-Z]*cite[a-zA-Z]*|(?:sub){0,2}section|chapter|part|caption|label|include|bibliography|addbibresource)\b\*?(?:\[[^\]\r\n]*\])?\s*\{[^{}\r\n]*\}",
             ).unwrap()
         });
-        let scan = |name: &str, (stamp, key): &(FileStamp, [u8; 32])| -> io::Result<Outline> {
+        let scan = |name: &str, (stamp, hash): &(FileStamp, SourceHash)| -> io::Result<Outline> {
             check_preview_cancel(cancel)?;
+            let key = &hash.digest;
             if let Ok(outlines) = OUTLINES.lock()
                 && let Some(outline) = outlines.get(key)
             {
@@ -261,7 +282,7 @@ impl BuildKey {
     }
 }
 
-type Sources = BTreeMap<String, (FileStamp, [u8; 32])>;
+type Sources = BTreeMap<String, (FileStamp, SourceHash)>;
 type Dependencies = BTreeMap<PathBuf, Dependency>;
 
 #[derive(PartialEq, Serialize)]
@@ -289,7 +310,10 @@ impl Dependency {
             &AtomicU64::new(MAX_TOOL_BYTES),
             cancel,
         )?;
-        Ok(Self::Content { resolved, hash })
+        Ok(Self::Content {
+            resolved,
+            hash: hash.digest,
+        })
     }
 }
 
@@ -644,6 +668,20 @@ fn read_sources(dir: &Path, leaves: Vec<String>, cancel: &AtomicBool) -> io::Res
     Ok(leaves.into_iter().zip(values).collect())
 }
 
+// Inspect IHDR in the first hash buffer. Never decode pixels or allocate
+// from these untrusted dimensions. PNG types 4 and 6 carry alpha samples.
+fn png_alpha_pixels(header: &[u8]) -> u32 {
+    if header.len() < 26
+        || !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+        || !matches!(header[25], 4 | 6)
+    {
+        return 0;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
+    width.saturating_mul(height)
+}
+
 /// Hash one already-open source file, reusing the memoized hash when the
 /// stamp captured from this handle matches a settled previous hash of
 /// the same path (see [`crate::file_hash::STABLE_STAMP_AGE`]). Newly hashed files keep the
@@ -657,7 +695,7 @@ fn hash_source_file(
     before: &FileStamp,
     budget: &AtomicU64,
     cancel: &AtomicBool,
-) -> io::Result<[u8; 32]> {
+) -> io::Result<SourceHash> {
     check_preview_cancel(cancel)?;
     // Reserve the whole file before reading, including memo hits.
     budget
@@ -674,6 +712,7 @@ fn hash_source_file(
     // bytes already read could still reproduce the stamp.
     let read_started_at = SystemTime::now();
     let mut hash = blake3::Hasher::new();
+    let mut alpha_pixels = 0;
     let mut remaining = before.size;
     let mut chunk = [0; 64 * 1024];
     loop {
@@ -684,6 +723,9 @@ fn hash_source_file(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
+        if remaining == before.size {
+            alpha_pixels = png_alpha_pixels(&chunk[..bytes]);
+        }
         let Some(left) = remaining.checked_sub(bytes as u64) else {
             return Err(invalid("A project input changed during verification"));
         };
@@ -694,9 +736,12 @@ fn hash_source_file(
     {
         return Err(invalid("A project input changed during verification"));
     }
-    let digest = *hash.finalize().as_bytes();
-    remember_hash(path.to_owned(), before.clone(), digest, read_started_at);
-    Ok(digest)
+    let source = SourceHash {
+        digest: *hash.finalize().as_bytes(),
+        alpha_pixels,
+    };
+    remember_hash(path.to_owned(), before.clone(), source, read_started_at);
+    Ok(source)
 }
 
 fn dependencies(
@@ -1060,6 +1105,68 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn only_png_headers_with_alpha_contribute_to_the_pixel_estimate() {
+        let mut header = *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x06\0\x08\x06";
+        assert_eq!(png_alpha_pixels(&header), 2048 * 1536);
+        assert_eq!(png_alpha_pixels(&header[..25]), 0);
+        header[25] = 2; // opaque RGB
+        assert_eq!(png_alpha_pixels(&header), 0);
+        header[25] = 4; // grayscale with alpha
+        assert_eq!(png_alpha_pixels(&header), 2048 * 1536);
+        header[16..24].fill(0xff);
+        assert_eq!(png_alpha_pixels(&header), u32::MAX);
+        header[12] = b'X';
+        assert_eq!(png_alpha_pixels(&header), 0);
+    }
+
+    #[test]
+    fn image_hints_survive_memo_hits_without_changing_the_preview_fingerprint() {
+        use std::io::Seek;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = dir.join("chart.PNG");
+        let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x06\0\x08\x06";
+        fs::write(&path, header).unwrap();
+        let cancel = AtomicBool::new(false);
+        let settings = BuildSettings {
+            root_file: "main.tex".into(),
+            engine: LatexEngine::PdfLatex,
+            draft_mode: false,
+        };
+        let toolchain = TexToolchain::from_bin(dir.clone()).unwrap();
+        let mut key = build_key(&dir, &settings, &toolchain, &cancel).unwrap();
+        let (stamp, source) = key.files["chart.PNG"].clone();
+        assert_eq!(source.alpha_pixels, 2048 * 1536);
+        assert_eq!(
+            fingerprint(&source),
+            fingerprint(blake3::hash(header).as_bytes())
+        );
+        assert!(!key.has_large_figures());
+        key.files
+            .insert("another.png".into(), (stamp.clone(), source));
+        assert!(key.has_large_figures());
+        key.settings.engine = LatexEngine::LuaLatex;
+        assert!(!key.has_large_figures());
+        remember_hash(
+            path.clone(),
+            stamp.clone(),
+            source,
+            stamp.latest() + STABLE_STAMP_AGE,
+        );
+        let mut file = build_file(&path).unwrap();
+        let hit = hash_source_file(
+            &path,
+            &mut file,
+            &stamp,
+            &AtomicU64::new(MAX_SOURCE_BYTES),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(hit, source);
+        assert_eq!(file.stream_position().unwrap(), 0);
+    }
+
+    #[test]
     fn project_scan_checks_nested_sources_and_excludes_internal_files() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
@@ -1279,7 +1386,7 @@ mod tests {
         let stamp = file_stamp(&file).unwrap();
         let first = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel).unwrap();
         assert!(HASH_MEMO.lock().unwrap().contains(&path));
-        assert_eq!(first, *blake3::hash(b"figure-v1").as_bytes());
+        assert_eq!(first.digest, *blake3::hash(b"figure-v1").as_bytes());
         assert!(file.stream_position().unwrap() > 0, "first hash must read");
 
         // Record the hash as settled (recorded STABLE_STAMP_AGE after
@@ -1317,7 +1424,10 @@ mod tests {
         assert_ne!(changed_stamp, stamp);
         let rehashed =
             hash_source_file(&path, &mut changed, &changed_stamp, &remaining, &cancel).unwrap();
-        assert_eq!(rehashed, *blake3::hash(b"figure-v3-longer").as_bytes());
+        assert_eq!(
+            rehashed.digest,
+            *blake3::hash(b"figure-v3-longer").as_bytes()
+        );
         assert_ne!(rehashed, first);
     }
 
@@ -1330,11 +1440,15 @@ mod tests {
         let mut file = build_file(&path).unwrap();
         let stamp = file_stamp(&file).unwrap();
         let settled = stamp.latest() + STABLE_STAMP_AGE;
-        remember_hash(path.clone(), stamp.clone(), [1; 32], settled);
+        let expected = SourceHash {
+            digest: [1; 32],
+            alpha_pixels: 0,
+        };
+        remember_hash(path.clone(), stamp.clone(), expected, settled);
         let cancel = AtomicBool::new(false);
         let remaining = AtomicU64::new(MAX_SOURCE_BYTES);
         let hash = hash_source_file(&path, &mut file, &stamp, &remaining, &cancel).unwrap();
-        assert_eq!(hash, [1; 32]);
+        assert_eq!(hash, expected);
         assert_eq!(remaining.load(Ordering::Relaxed), MAX_SOURCE_BYTES - length);
         let short = AtomicU64::new(length - 1);
         assert!(hash_source_file(&path, &mut file, &stamp, &short, &cancel).is_err());

@@ -2327,6 +2327,37 @@ fn write_large_png(path: &Path, shade: u8) {
 
 fn write_rgb_png(path: &Path, shade: u8, width: u32, height: u32) {
     // Uncompressed RGB keeps the test independent of binary fixtures.
+    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    let mut row = vec![shade; 1 + width as usize * 3];
+    row[0] = 0;
+    for _ in 0..height {
+        pixels.write_all(&row).unwrap();
+    }
+    write_png(path, width, height, 2, &pixels.finish().unwrap());
+}
+
+fn write_chart(path: &Path, shade: u8) {
+    // A colored grid with transparent cells, like an exported plot.
+    let mut grid = vec![0; 1 + 2048 * 4];
+    let mut bar = grid.clone();
+    for (x, pixel) in grid[1..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *pixel = if x % 96 < 3 {
+            [55, 110, 162, 160]
+        } else {
+            [255, 255, 255, 0]
+        };
+    }
+    bar[1..].as_chunks_mut::<4>().0.fill([shade, 122, 147, 160]);
+    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for y in 0..1536 {
+        pixels
+            .write_all(if y % 64 < 8 { &bar } else { &grid })
+            .unwrap();
+    }
+    write_png(path, 2048, 1536, 6, &pixels.finish().unwrap());
+}
+
+fn write_png(path: &Path, width: u32, height: u32, color_type: u8, data: &[u8]) {
     let mut image = File::create(path).unwrap();
     image.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
     let mut chunk = |kind: &[u8; 4], data: &[u8]| {
@@ -2341,15 +2372,9 @@ fn write_rgb_png(path: &Path, shade: u8, width: u32, height: u32) {
     let mut header = [0; 13];
     header[..4].copy_from_slice(&width.to_be_bytes());
     header[4..8].copy_from_slice(&height.to_be_bytes());
-    header[8..10].copy_from_slice(&[8, 2]);
+    header[8..10].copy_from_slice(&[8, color_type]);
     chunk(b"IHDR", &header);
-    let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
-    let mut row = vec![shade; 1 + width as usize * 3];
-    row[0] = 0;
-    for _ in 0..height {
-        pixels.write_all(&row).unwrap();
-    }
-    chunk(b"IDAT", &pixels.finish().unwrap());
+    chunk(b"IDAT", data);
     chunk(b"IEND", &[]);
 }
 
@@ -2518,6 +2543,54 @@ See Figure~\ref{result}.
         assert!(!optimized.same_content(&previous));
         assert_full_output_matches(&f, &toolchain, &optimized);
         previous = optimized;
+    }
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX and graphicx"]
+fn transparent_charts_match_full_output_after_text_and_heading_edits() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let mut root = String::from(
+        r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx}
+\begin{document}
+\tableofcontents
+See Section~\ref{results}.
+",
+    );
+    let mut size = 0;
+    for chart in 1..=12 {
+        let name = format!("plot{chart}.png");
+        let path = f.dir.join(&name);
+        write_chart(&path, chart * 5);
+        size += path.metadata().unwrap().len();
+        root.push_str(&format!("\\section{{Site {chart}}}\\includegraphics[width=0.6\\linewidth]{{{name}}}\\clearpage\n"));
+    }
+    // File sizes alone would not predict an expensive image pass.
+    assert!(size < 8 * 1024 * 1024);
+    root.push_str(r"EXTRA\section{Results}\label{results}Revision REVISION.\end{document}");
+    let mut prior = None;
+    for (revision, extra) in [
+        ("one", ""),
+        ("two", ""),
+        ("three", r"\section{Another site}\clearpage"),
+    ] {
+        fs::write(
+            f.dir.join("main.tex"),
+            root.replace("REVISION", revision).replace("EXTRA", extra),
+        )
+        .unwrap();
+        let (steps, preview) = measured_preview(&f, &toolchain, false);
+        if revision == "two" {
+            assert_eq!(steps, ["pdflatex"]);
+        } else {
+            assert_eq!(steps, ["layout", "pdflatex"]);
+        }
+        assert!(prior.as_ref().is_none_or(|old| !preview.same_content(old)));
+        assert_full_output_matches(&f, &toolchain, &preview);
+        prior = Some(preview);
     }
 }
 
