@@ -1379,6 +1379,9 @@ mod tests {
             sources.keys().map(String::as_str).collect::<Vec<_>>(),
             ["chapters/figures/Plot.PNG", "chapters/one.tex", "main.tex"]
         );
+        for (name, (_, source)) in sources {
+            assert_eq!(&source.digest, blake3::hash(name.as_bytes()).as_bytes());
+        }
         // A hard link may look like an ordinary file during enumeration.
         // The independent handle checks must still reject the project.
         fs::hard_link(dir.join("main.tex"), dir.join("chapters/copy.tex")).unwrap();

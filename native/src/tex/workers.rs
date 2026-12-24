@@ -33,12 +33,13 @@ pub(super) fn update_hash(hash: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 // Keep the original path order when work is stolen between workers.
-// Small batches and machines without workers use the caller's thread.
+// A short project can still contain several large figures. Parallelize
+// independent files even when there are only two.
 pub(super) fn verify_files<T: Sync, U: Send>(
     paths: &[T],
     verify: impl Fn(&T) -> io::Result<U> + Sync,
 ) -> io::Result<Vec<U>> {
-    if paths.len() >= 8
+    if paths.len() >= 2
         && let Some(pool) = pool()
     {
         return pool.install(|| paths.par_iter().map(&verify).collect());
@@ -54,8 +55,10 @@ mod tests {
     #[test]
     fn verification_preserves_path_order_and_propagates_errors_across_batches() {
         let paths: Vec<usize> = (0..137).collect();
-        let small = &paths[..5];
-        assert_eq!(verify_files(small, |path| Ok(*path)).unwrap(), small);
+        for count in [0, 1, 2, 5] {
+            let small = &paths[..count];
+            assert_eq!(verify_files(small, |path| Ok(*path)).unwrap(), small);
+        }
         let values = verify_files(&paths, |path| Ok(*path)).unwrap();
         assert_eq!(paths, values);
         let result = verify_files(&paths, |path| {
