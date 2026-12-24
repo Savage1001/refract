@@ -838,17 +838,35 @@ fn execute_build(
     if previous.is_some() && warm.is_none() {
         return Ok((build.result, None));
     }
+    // For a stable edit, the same aux files establish convergence and
+    // supply BibTeX's control records. Check the bibliography separately
+    // even if the reference files match, since a database may have changed.
+    let warm_lists = warm.as_ref().map(|(_, pass)| pass.lists);
+    let mut bibtex = retained_bibliography
+        .filter(|bib| bib.backend == Backend::Bibtex)
+        .map(|_| String::new());
+    let settled = !preliminary
+        && (backend.is_none() || retained_bibliography.is_some())
+        && (aux.single_pass_candidate || warm.is_some())
+        && build.first_pass_complete(dir, output, settings.engine, warm, bibtex.as_mut());
     // A new citation changes the bibliography request, but LaTeX already
     // wrote the new control file. Feed it directly to the same backend.
     // The final pass must confirm the new request, even on a warm start.
     let mut bibliography = retained_bibliography.filter(|bib| {
         !requests_bibliography(&build.last_step_log)
-            && bib.matches(dir, output, toolchain, settings.engine, cancel)
+            && bib.matches(
+                dir,
+                output,
+                toolchain,
+                settings.engine,
+                if settled { bibtex } else { None },
+                cancel,
+            )
     });
     let run_tool = backend.filter(|_| bibliography.is_none());
     if let Some(backend) = run_tool {
         let inputs = backend
-            .inputs(dir, output, toolchain, settings.engine, cancel)
+            .inputs(dir, output, toolchain, settings.engine, None, cancel)
             .map(|(inputs, _)| inputs);
         if (preliminary || retained_bibliography.is_some()) && inputs.is_none() {
             return Ok((build.result, None));
@@ -874,11 +892,7 @@ fn execute_build(
     // whose reference files are unchanged from the pass before it has
     // reached a fixed point, so persistent warnings (for example a
     // permanently undefined reference) stop there instead of at the cap.
-    let warm_lists = warm.as_ref().map(|(_, pass)| pass.lists);
-    let second_pass = preliminary
-        || run_tool.is_some()
-        || !(aux.single_pass_candidate || warm.is_some())
-        || !build.first_pass_complete(dir, output, settings.engine, warm);
+    let second_pass = !settled || run_tool.is_some();
     if second_pass {
         if let Some(lists) = warm_lists {
             // Remove list files from the prior build that this pass stopped
@@ -898,7 +912,14 @@ fn execute_build(
                         .is_ok_and(|m| m.len() >= 2048)
                 }));
         let minimum_additional = 1 + usize::from(run_tool.is_some() || defer_second);
-        let mut previous_digest = reference_digest(output);
+        // No comparison is possible until the pass immediately before
+        // the minimum. A bibliography or a second layout pass makes the
+        // first set of chapter digests redundant.
+        let mut previous_digest = if minimum_additional == 1 {
+            reference_digest(output)
+        } else {
+            None
+        };
         for additional_passes in 1..MAX_LATEX_PASSES {
             remove_outputs(output, SYNC_FILES.into_iter().chain(PASS_OUTPUTS))?;
             let pass = if defer_second && additional_passes == 1 {
@@ -910,7 +931,9 @@ fn execute_build(
                 return Ok((build.result, None));
             }
             let minimum_met = additional_passes >= minimum_additional;
-            if minimum_met && !needs_rerun(&build.last_step_log) {
+            if additional_passes + 1 == MAX_LATEX_PASSES
+                || minimum_met && !needs_rerun(&build.last_step_log)
+            {
                 break;
             }
             let current_digest = reference_digest(output);
@@ -942,7 +965,7 @@ fn execute_build(
             || backend.is_some()
                 && (requests_bibliography(&build.last_step_log)
                     || bibliography.is_none_or(|bib| {
-                        !bib.matches(dir, output, toolchain, settings.engine, cancel)
+                        !bib.matches(dir, output, toolchain, settings.engine, None, cancel)
                     })))
     {
         return Ok((build.result, None));
@@ -1012,12 +1035,15 @@ where
         output: &Path,
         engine: LatexEngine,
         warm: Option<(ReferenceFiles, RecordedPass)>,
+        bibtex: Option<&mut String>,
     ) -> bool {
         if needs_rerun(&self.last_step_log) {
             return false;
         }
         if let Some((previous, pass)) = warm {
-            return pass.read_aux && ReferenceFiles::read(output, pass.lists) == Some(previous);
+            return pass.read_aux
+                && ReferenceFiles::read_with_backup(output, pass.lists, None, bibtex)
+                    == Some(previous);
         }
         self.verified_pass(dir, output, engine)
             .is_some_and(|pass| !pass.lists.into_iter().any(|present| present))
@@ -1658,13 +1684,14 @@ impl ReferenceBackup {
 
 impl ReferenceFiles {
     fn read(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> Option<Self> {
-        Self::read_with_backup(output, lists, None)
+        Self::read_with_backup(output, lists, None, None)
     }
 
     fn read_with_backup(
         output: &Path,
         lists: [bool; CONTENT_LISTS.len()],
         mut backup: Option<&mut ReferenceBackup>,
+        mut bibtex: Option<&mut String>,
     ) -> Option<Self> {
         let mut remaining = 4 * 1024 * 1024;
         let mut hasher = blake3::Hasher::new();
@@ -1687,7 +1714,15 @@ impl ReferenceFiles {
             hasher.update(blake3::hash(&bytes).as_bytes());
             if name == "main.aux" {
                 let main = String::from_utf8_lossy(&bytes);
-                for (chapter, contents) in chapters::read(output, &main, &mut remaining).ok()? {
+                let chapters = chapters::read(output, &main, &mut remaining).ok()?;
+                if let Some(request) = bibtex.take() {
+                    // The reference digest also covers legacy encodings.
+                    // BibTeX reuse requires the original request to be UTF-8.
+                    *request =
+                        chapters::bibtex_request(std::str::from_utf8(&bytes).ok()?, &chapters)
+                            .ok()?;
+                }
+                for (chapter, contents) in chapters {
                     hasher.update(chapter.as_bytes());
                     hasher.update(blake3::hash(contents.as_bytes()).as_bytes());
                     if let Some(backup) = backup.as_deref_mut() {

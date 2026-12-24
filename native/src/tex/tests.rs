@@ -495,6 +495,48 @@ fn slide_navigation_and_generated_indexes_participate_in_reference_checks() {
 }
 
 #[test]
+fn warm_bibtex_uses_the_chapters_in_the_verified_reference_digest() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.output.join("parts")).unwrap();
+    let main = f.output.join("main.aux");
+    let part = f.output.join("parts/a.aux");
+    fs::write(
+        &main,
+        "\\citation{one}\n\\@input{parts/a.aux}\n\\citation{three}\n\\bibdata{papers}\n\\bibstyle{plain}\n",
+    )
+    .unwrap();
+    fs::write(&part, "\\citation{two}\n\\newlabel{x}{{1}{2}}\n").unwrap();
+    let lists = [false; CONTENT_LISTS.len()];
+    let read = || {
+        let mut request = String::new();
+        let refs = ReferenceFiles::read_with_backup(
+            &f.output,
+            lists,
+            Some(&mut ReferenceBackup::default()),
+            Some(&mut request),
+        )?;
+        Some((refs, request))
+    };
+    let (original, request) = read().unwrap();
+    assert!(ReferenceFiles::read(&f.output, lists) == Some(original));
+    assert_eq!(
+        request,
+        "\\citation{one}\n\\citation{two}\n\\citation{three}\n\\bibdata{papers}\n\\bibstyle{plain}\n"
+    );
+    fs::write(&part, "\\citation{two}\n\\newlabel{x}{{1}{3}}\n").unwrap();
+    let (changed, same_request) = read().unwrap();
+    assert!(changed != original);
+    assert_eq!(request, same_request);
+    fs::write(&part, "\\citation{four}\n").unwrap();
+    assert_ne!(read().unwrap().1, request);
+    fs::remove_file(&part).unwrap();
+    assert!(read().is_none());
+    fs::write(&main, b"\\relax\n\\newlabel{a}{{\xe9}{1}}\n").unwrap();
+    assert!(ReferenceFiles::read(&f.output, lists).is_some());
+    assert!(read().is_none());
+}
+
+#[test]
 fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
     let fixture = Fixture::new();
     fs::create_dir_all(&fixture.output).unwrap();
@@ -778,7 +820,8 @@ fn restores_interrupted_chapters_only_in_the_locked_directory() {
     fs::write(f.output.join("main.aux"), main).unwrap();
     let mut backup = ReferenceBackup::default();
     let lists = [false; CONTENT_LISTS.len()];
-    let before = ReferenceFiles::read_with_backup(&f.output, lists, Some(&mut backup)).unwrap();
+    let before =
+        ReferenceFiles::read_with_backup(&f.output, lists, Some(&mut backup), None).unwrap();
     fs::write(f.output.join("part2.aux"), "partial").unwrap();
     fs::write(&nested, "changed").unwrap();
     backup.restore(&f.output).unwrap();
@@ -1108,6 +1151,7 @@ fn bibliography_hashes_keep_path_order_and_share_one_read_limit() {
             &f.output,
             &f.toolchain,
             LatexEngine::PdfLatex,
+            None,
             &cancel,
         )
     };

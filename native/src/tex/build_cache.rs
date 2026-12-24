@@ -384,7 +384,16 @@ impl CachedBuild {
         }
         let aux = self.start.references;
         let mut backup = ReferenceBackup::default();
-        if ReferenceFiles::read_with_backup(output, aux.lists, Some(&mut backup))? != aux {
+        // Build the BibTeX request from the same bytes as the reference
+        // digest. Included books can have thousands of separate aux files.
+        let mut bibtex = self
+            .start
+            .bibliography
+            .filter(|bib| bib.backend == super::Backend::Bibtex)
+            .map(|_| String::new());
+        if ReferenceFiles::read_with_backup(output, aux.lists, Some(&mut backup), bibtex.as_mut())?
+            != aux
+        {
             return None;
         }
         let mut start = super::Start {
@@ -392,8 +401,14 @@ impl CachedBuild {
             ..Default::default()
         };
         if let Some(bib) = self.start.bibliography {
-            let (inputs, request) =
-                bib.validated_inputs(dir, output, &key.toolchain, key.settings.engine, cancel)?;
+            let (inputs, request) = bib.validated_inputs(
+                dir,
+                output,
+                &key.toolchain,
+                key.settings.engine,
+                bibtex,
+                cancel,
+            )?;
             if inputs != bib.inputs {
                 if self.other_sources != Some(key.other_sources()) {
                     return None;
@@ -867,7 +882,7 @@ fn dependencies(
     // doubt fails here and the build simply runs again.
     let mut bibliography_tool = None;
     if has_bcf || has_bbl {
-        let inputs = bibliography_inputs(dir, output, executable, has_bcf, cancel)?;
+        let inputs = bibliography_inputs(dir, output, executable, has_bcf, None, cancel)?;
         // Use the recorder's spelling of Windows paths when safe. The
         // same chapter .aux can appear in both the bibliography and .fls.
         // Count it once against the file limit and open it once below.
@@ -946,6 +961,7 @@ pub(super) fn bibliography_inputs(
     output: &Path,
     executable: &Path,
     has_bcf: bool,
+    bibtex: Option<String>,
     cancel: &AtomicBool,
 ) -> io::Result<BibliographyInputs> {
     let unverifiable = || invalid("Bibliography dependencies cannot be verified");
@@ -982,10 +998,20 @@ pub(super) fn bibliography_inputs(
             chapters: Vec::new(),
         });
     }
-    let main = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
-    let mut remaining = (AUX_SCAN_LIMIT - main.len()) as u64;
-    let chapters = chapters::read(output, &main, &mut remaining)?;
-    let aux = chapters::bibtex_request(&main, &chapters)?;
+    let (aux, chapters) = if let Some(request) = bibtex {
+        // Only a warm-start check supplies a request. A new dependency
+        // record always reads and stamps all of the chapter paths below.
+        (request, Vec::new())
+    } else {
+        let main = read_bounded_text(&output.join("main.aux"), AUX_SCAN_LIMIT as u64)?;
+        let mut remaining = (AUX_SCAN_LIMIT - main.len()) as u64;
+        let chapters = chapters::read(output, &main, &mut remaining)?;
+        let request = chapters::bibtex_request(&main, &chapters)?;
+        (
+            request,
+            chapters.keys().map(|name| output.join(name)).collect(),
+        )
+    };
     let mut names = Vec::new();
     for value in braced_values(&aux, "bibdata") {
         names.extend(
@@ -1005,7 +1031,7 @@ pub(super) fn bibliography_inputs(
     Ok(BibliographyInputs {
         request: aux,
         files,
-        chapters: chapters.keys().map(|name| output.join(name)).collect(),
+        chapters,
     })
 }
 
@@ -1430,7 +1456,8 @@ mod tests {
         request.push_str("<bcf:datasource>refs</bcf:datasource>".repeat(2).as_str());
         fs::write(output.join("main.bcf"), &request).unwrap();
         let cancel = AtomicBool::new(false);
-        let resolve = || bibliography_inputs(&dir, &output, Path::new("pdflatex"), true, &cancel);
+        let resolve =
+            || bibliography_inputs(&dir, &output, Path::new("pdflatex"), true, None, &cancel);
         let verified = resolve().unwrap();
         assert_eq!(verified.files, expected);
         assert_eq!(verified.request, request);
@@ -1515,6 +1542,7 @@ mod tests {
                 &output,
                 Path::new("pdflatex"),
                 false,
+                None,
                 &AtomicBool::new(false)
             )
             .is_err()

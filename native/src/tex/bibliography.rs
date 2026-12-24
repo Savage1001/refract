@@ -47,6 +47,7 @@ impl Backend {
         output: &Path,
         toolchain: &TexToolchain,
         engine: LatexEngine,
+        bibtex: Option<String>,
         cancel: &AtomicBool,
     ) -> Option<(InputHashes, String)> {
         let inputs = bibliography_inputs(
@@ -54,6 +55,7 @@ impl Backend {
             output,
             &toolchain.executable(engine.name()),
             self == Self::Biber,
+            bibtex,
             cancel,
         )
         .ok()?;
@@ -122,11 +124,12 @@ impl Bibliography {
         output: &Path,
         toolchain: &TexToolchain,
         engine: LatexEngine,
+        bibtex: Option<String>,
         cancel: &AtomicBool,
     ) -> Option<(InputHashes, String)> {
         let (inputs, request) = self
             .backend
-            .inputs(dir, output, toolchain, engine, cancel)?;
+            .inputs(dir, output, toolchain, engine, bibtex, cancel)?;
         if inputs.control != self.inputs.control
             || Self::capture(output, self.backend, inputs)?.bbl != self.bbl
         {
@@ -153,9 +156,10 @@ impl Bibliography {
         output: &Path,
         toolchain: &TexToolchain,
         engine: LatexEngine,
+        bibtex: Option<String>,
         cancel: &AtomicBool,
     ) -> bool {
-        self.validated_inputs(dir, output, toolchain, engine, cancel)
+        self.validated_inputs(dir, output, toolchain, engine, bibtex, cancel)
             .is_some_and(|(inputs, _)| inputs == self.inputs)
     }
 }
