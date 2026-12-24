@@ -1551,6 +1551,8 @@ fn contents_record(line: &str) -> bool {
         r"\@writefile{toc}{",
         r"\@writefile{lof}{",
         r"\@writefile{lot}{",
+        r"\@writefile{lol}{",
+        r"\@writefile{loa}{",
     ]
     .into_iter()
     .find_map(|prefix| line.strip_prefix(prefix))

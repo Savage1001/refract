@@ -1649,9 +1649,21 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
         "\\@writefile{lof}{\\contentsline {figure}{\\numberline {1}Image with \\{braces\\}}{1}{}\\protected@file@percent }\r\n",
         "\\@writefile{lot}{\\contentsline {table}{\\numberline {1}Measurements}{1}{}\\protected@file@percent }\r\n",
     );
+    let source_code = r"\@writefile{lol}{\contentsline {lstlisting}{\numberline {1}Example}{1}{}}";
+    let algorithms = r"\@writefile{loa}{\contentsline {algorithm}{\numberline {1}Estimate}{1}{}}";
     for (records, extra, warning, passes) in [
         ("", "", "", 1),
         (headings, "", "", 1),
+        (source_code, "", "", 1),
+        (algorithms, "", "", 1),
+        (source_code, "OUTPUT .refract-build/main.lol\n", "", 2),
+        (algorithms, "OUTPUT .refract-build/main.loa\n", "", 2),
+        (
+            r"\@writefile{lol}{\contentsline {lstlisting}{Title}{1}{}}\extra",
+            "",
+            "",
+            2,
+        ),
         (headings, "OUTPUT .refract-build/main.toc\n", "", 2),
         (headings, "OUTPUT .refract-build/main.lof\n", "", 2),
         (headings, "OUTPUT .refract-build/main.lot\n", "", 2),
@@ -2688,6 +2700,77 @@ Page \thepage{} of \pageref{LastPage}.
     assert!(steps.len() >= 2);
     assert_ne!(last_page(), previous);
     assert_full_output_matches(&f, &toolchain, &taller);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, listings, algorithm and graphicx"]
+fn captions_without_an_index_match_two_full_passes() {
+    let toolchain = TexToolchain::discover().unwrap();
+    let f = Fixture::new();
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,algorithm,listings}
+\begin{document}
+\section{Method}
+\begin{algorithm}[H]\caption{Estimate trend}
+Compute the mean.
+\end{algorithm}
+\begin{lstlisting}[caption={Summation}]
+total = sum(samples)
+\end{lstlisting}
+\includegraphics[width=4cm]{chart.png}
+\end{document}",
+    )
+    .unwrap();
+    write_chart(&f.dir.join("chart.png"), 40);
+    let (steps, preview) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["pdflatex"]);
+    let refs = reference_digest(&f.output).unwrap();
+    // A second pass adds main.aux as an input to the position map.
+    // Compare the actual editor queries across the two builds.
+    let cancel = AtomicBool::new(false);
+    let locations = || {
+        [5, 7, 10].map(|line| {
+            let position = synctex::forward(
+                &f.projects,
+                &f.project,
+                &toolchain,
+                "main.tex",
+                line,
+                &cancel,
+            )
+            .unwrap();
+            let source =
+                synctex::reverse(&f.projects, &f.project, &toolchain, position, &cancel).unwrap();
+            assert_eq!(source.file, "main.tex");
+            (position, source)
+        })
+    };
+    let positions = locations();
+    let mut control = Vec::new();
+    let (result, clean) = compile_with_preview(
+        &f.projects,
+        &f.project,
+        &toolchain,
+        &cancel,
+        true,
+        |command, cancel| {
+            let mut step = measured_tex_step(command, cancel, &mut control)?;
+            if control.len() == 1 {
+                step.log
+                    .push_str("\nRerun to get cross-references right.\n");
+            }
+            Ok(step)
+        },
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.log);
+    assert_eq!(control, ["pdflatex", "pdflatex"]);
+    assert!(preview.same_content(&clean.unwrap().unwrap()));
+    assert_eq!(reference_digest(&f.output), Some(refs));
+    assert_eq!(locations(), positions);
 }
 
 #[test]
