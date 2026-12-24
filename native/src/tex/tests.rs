@@ -2549,6 +2549,16 @@ See Figure~\ref{result}.
 #[test]
 #[ignore = "requires pdfLaTeX and graphicx"]
 fn transparent_charts_match_full_output_after_text_and_heading_edits() {
+    check_transparent_charts(false);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx and BibTeX"]
+fn transparent_charts_with_bibtex_match_full_output_after_adding_a_citation() {
+    check_transparent_charts(true);
+}
+
+fn check_transparent_charts(bibtex: bool) {
     let f = Fixture::new();
     let toolchain = TexToolchain::discover().unwrap();
     let mut root = String::from(
@@ -2557,9 +2567,18 @@ fn transparent_charts_match_full_output_after_text_and_heading_edits() {
 \usepackage{graphicx}
 \begin{document}
 \tableofcontents
-See Section~\ref{results}.
-",
+See Section~\ref{results}",
     );
+    if bibtex {
+        fs::write(
+            f.dir.join("papers.bib"),
+            "@book{sample, author={Smith, Sean}, title={A map}, year={2020}, publisher={Examples}}\n\
+             @book{other, author={Jones, J.}, title={A river atlas}, year={2019}, publisher={Examples}}",
+        )
+        .unwrap();
+        root.push_str(r" and Reference~\cite{sample}");
+    }
+    root.push_str(".\n");
     let mut size = 0;
     for chart in 1..=12 {
         let name = format!("plot{chart}.png");
@@ -2570,13 +2589,16 @@ See Section~\ref{results}.
     }
     // File sizes alone would not predict an expensive image pass.
     assert!(size < 8 * 1024 * 1024);
-    root.push_str(r"EXTRA\section{Results}\label{results}Revision REVISION.\end{document}");
+    root.push_str(r"EXTRA\section{Results}\label{results}Revision REVISION.");
+    let addition = if bibtex {
+        root.push_str(r"\bibliographystyle{plain}\bibliography{papers}");
+        r"\section{Another site}\cite{other}.\clearpage"
+    } else {
+        r"\section{Another site}\clearpage"
+    };
+    root.push_str(r"\end{document}");
     let mut prior = None;
-    for (revision, extra) in [
-        ("one", ""),
-        ("two", ""),
-        ("three", r"\section{Another site}\clearpage"),
-    ] {
+    for (revision, extra) in [("one", ""), ("two", ""), ("three", addition)] {
         fs::write(
             f.dir.join("main.tex"),
             root.replace("REVISION", revision).replace("EXTRA", extra),
@@ -2585,6 +2607,8 @@ See Section~\ref{results}.
         let (steps, preview) = measured_preview(&f, &toolchain, false);
         if revision == "two" {
             assert_eq!(steps, ["pdflatex"]);
+        } else if bibtex {
+            assert_eq!(steps, ["layout", "bibtex", "layout", "pdflatex"]);
         } else {
             assert_eq!(steps, ["layout", "pdflatex"]);
         }

@@ -142,7 +142,7 @@ With Beamer, listings and hyperref installed, use `illustrated_slides_and_listin
 
 Use `illustrated_page_numbers` with graphicx, hyperref and lastpage to test a document with a contents page and “Page X of Y” references. The test replaces an image without changing its size or modification time, then switches to a taller image that moves the last section to a different page.
 
-Use `transparent_charts` with pdfLaTeX and graphicx to test 12 transparent PNGs that together occupy less than 8 MiB on disk. The compiler reads dimensions and color type from the PNG header while hashing inputs. With at least 4,194,304 pixels across grayscale or RGB images with alpha channels, pdfLaTeX can defer embedding the charts until the final pass. The test covers the first build, a text edit and a heading that changes the contents page.
+Use `transparent_charts` with pdfLaTeX, graphicx and BibTeX to test 12 transparent PNGs that together occupy less than 8 MiB on disk. The compiler reads dimensions and color type from the PNG header while hashing inputs. With at least 4,194,304 pixels across grayscale or RGB images with alpha channels, pdfLaTeX can defer embedding the charts until the final pass. The two reports cover initial compilation, a text edit and a new section. The BibTeX report also cites a new source in the added section.
 
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
 
