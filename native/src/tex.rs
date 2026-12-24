@@ -1538,6 +1538,18 @@ fn simple_aux(aux: &str) -> bool {
     else {
         return false;
     };
+    // With bookmarks disabled hyperref can leave just these three
+    // empty fallback declarations. Require the complete header. The
+    // recorder still rejects an open bookmark file or contents list.
+    const HYPERREF: [&str; 3] = [
+        r"\providecommand\hyper@newdestlabel[2]{}",
+        r"\providecommand\HyField@AuxAddToFields[1]{}",
+        r"\providecommand\HyField@AuxAddToCoFields[2]{}",
+    ];
+    let mut rest = lines.clone();
+    if rest.by_ref().take(HYPERREF.len()).eq(HYPERREF) {
+        lines = rest;
+    }
     matches!(pages.as_bytes().first(), Some(b'1'..=b'9'))
         && pages.bytes().all(|byte| byte.is_ascii_digit())
         && lines.all(contents_record)

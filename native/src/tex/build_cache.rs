@@ -197,6 +197,15 @@ impl BuildKey {
                 r"\\(?:tableofcontents|listoffigures|listoftables|lstlistoflistings|listofalgorithms|bibliography|addbibresource|printbibliography|label|pageref|ref|include)\b|\\documentclass(?:\[[^\]\r\n]*\])?\s*\{beamer\}",
             ).unwrap()
         });
+        // Hyperref normally writes a bookmark file, even when the
+        // document contains only external links.
+        static HYPERREF: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+            regex::bytes::Regex::new(
+                r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]\r\n]*\]\s*)?\{(?:[^{}%\r\n]*,)?\s*hyperref\s*[,}]",
+            ).unwrap()
+        });
+        static NO_BOOKMARKS: LazyLock<regex::bytes::Regex> =
+            LazyLock::new(|| regex::bytes::Regex::new(r"\bbookmarks\s*=\s*false\b").unwrap());
         static OUTLINE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
             regex::bytes::Regex::new(concat!(
                 r"\\(?:newpage|clearpage|cleardoublepage|pagebreak|pause)\b|\\begin\s*\{frame\}|",
@@ -234,7 +243,8 @@ impl BuildKey {
                 }
             }
             let outline = Outline {
-                multiple: MULTIPLE.is_match(&bytes),
+                multiple: MULTIPLE.is_match(&bytes)
+                    || (HYPERREF.is_match(&bytes) && !NO_BOOKMARKS.is_match(&bytes)),
                 nested: INPUT.is_match(&bytes),
                 // Avoid a predictable retry. The recorder still checks the
                 // actual inputs, including packages and generated sources.

@@ -1651,8 +1651,20 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
     );
     let source_code = r"\@writefile{lol}{\contentsline {lstlisting}{\numberline {1}Example}{1}{}}";
     let algorithms = r"\@writefile{loa}{\contentsline {algorithm}{\numberline {1}Estimate}{1}{}}";
+    let hyperref = concat!(
+        "\\providecommand\\hyper@newdestlabel[2]{}\r\n",
+        "\\providecommand\\HyField@AuxAddToFields[1]{}\r\n",
+        "\\providecommand\\HyField@AuxAddToCoFields[2]{}",
+    );
+    let changed = hyperref.replace("[1]{}", "[1]{changed}");
     for (records, extra, warning, passes) in [
         ("", "", "", 1),
+        (hyperref, "", "", 1),
+        (&changed, "", "", 2),
+        (r"\providecommand\hyper@newdestlabel[2]{}", "", "", 2),
+        (hyperref, "OUTPUT .refract-build/main.out\n", "", 2),
+        (hyperref, "OUTPUT .refract-build/main.toc\n", "", 2),
+        (hyperref, "", "Rerun to get outlines right.", 2),
         (headings, "", "", 1),
         (source_code, "", "", 1),
         (algorithms, "", "", 1),
@@ -1916,6 +1928,26 @@ fn layout_hints_follow_the_engine_document_size_and_output_requirements() {
     fs::write(f.dir.join("chapter.tex"), &text).unwrap();
     assert!(!hint(r"\tableofcontents Short article.", &settings));
     assert!(!hint(r"\input{chapter}", &settings));
+    assert!(hint(
+        &format!(r"\usepackage{{xcolor, hyperref, amsmath}}{text}"),
+        &settings
+    ));
+    assert!(!hint(
+        &format!(r"\usepackage[bookmarks=false]{{hyperref}}{text}"),
+        &settings
+    ));
+    assert!(!hint(
+        &format!(r"\usepackage{{myhyperref}}{text}"),
+        &settings
+    ));
+    assert!(hint(
+        &format!(r"\usepackage[hidelinks]{{hyperref}}{text}"),
+        &settings
+    ));
+    assert!(!hint(
+        &format!(r"\usepackage[colorlinks, bookmarks = false]{{hyperref}}{text}"),
+        &settings
+    ));
     let book = r"\tableofcontents\input{chapter}";
     assert!(hint(book, &settings));
     assert!(hint(&format!("\\label{{x}}{text}"), &settings));
@@ -2811,25 +2843,68 @@ total = sum(samples)
     )
     .unwrap();
     write_chart(&f.dir.join("chart.png"), 40);
-    let (steps, preview) = measured_preview(&f, &toolchain, false);
+    assert_single_pass_matches_control(&f, &toolchain, [5, 7, 10]);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx and hyperref"]
+fn linked_reports_preserve_bookmarks_and_editor_positions() {
+    let toolchain = TexToolchain::discover().unwrap();
+    let f = Fixture::new();
+    let mut charts = String::new();
+    for n in 0..3 {
+        let name = format!("chart{n}.png");
+        write_chart(&f.dir.join(&name), n * 7);
+        charts.push_str(&format!("\\includegraphics[width=4cm]{{{name}}}\n"));
+    }
+    let report = |packages: &str| {
+        fs::write(
+            f.dir.join("main.tex"),
+            format!(
+                r"\documentclass{{article}}
+\pdfinfoomitdate=1\pdftrailerid{{}}
+{packages}
+\begin{{document}}
+\section{{Methods}}
+Visit \href{{https://example.com/}}{{the study}} for the underlying measurements.
+\par Raw measurements follow.
+{charts}
+\end{{document}}"
+            ),
+        )
+        .unwrap();
+    };
+    report(r"\usepackage{graphicx}\usepackage[bookmarks=false]{hyperref}");
+    assert_single_pass_matches_control(&f, &toolchain, [5, 6, 7]);
+
+    build_cache::take(&f.dir);
+    report(r"\usepackage{graphicx,hyperref}");
+    let (steps, preview) = measured_preview(&f, &toolchain, true);
+    assert_eq!(steps, ["layout", "pdflatex"]);
+    assert!(fs::metadata(f.output.join("main.out")).unwrap().len() > 0);
+    assert_full_output_matches(&f, &toolchain, &preview);
+}
+
+fn assert_single_pass_matches_control(f: &Fixture, toolchain: &TexToolchain, lines: [u32; 3]) {
+    let (steps, preview) = measured_preview(f, toolchain, false);
     assert_eq!(steps, ["pdflatex"]);
     let refs = reference_digest(&f.output).unwrap();
     // A second pass adds main.aux as an input to the position map.
     // Compare the actual editor queries across the two builds.
     let cancel = AtomicBool::new(false);
     let locations = || {
-        [5, 7, 10].map(|line| {
+        lines.map(|line| {
             let position = synctex::forward(
                 &f.projects,
                 &f.project,
-                &toolchain,
+                toolchain,
                 "main.tex",
                 line,
                 &cancel,
             )
             .unwrap();
             let source =
-                synctex::reverse(&f.projects, &f.project, &toolchain, position, &cancel).unwrap();
+                synctex::reverse(&f.projects, &f.project, toolchain, position, &cancel).unwrap();
             assert_eq!(source.file, "main.tex");
             (position, source)
         })
@@ -2839,7 +2914,7 @@ total = sum(samples)
     let (result, clean) = compile_with_preview(
         &f.projects,
         &f.project,
-        &toolchain,
+        toolchain,
         &cancel,
         true,
         |command, cancel| {

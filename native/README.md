@@ -142,6 +142,8 @@ With Beamer, listings, algorithm and hyperref installed, use `illustrated_slides
 
 Use `illustrated_page_numbers` with graphicx, hyperref and lastpage to test a document with a contents page and “Page X of Y” references. The test replaces an image without changing its size or modification time, then switches to a taller image that moves the last section to a different page.
 
+Use `linked_reports` with graphicx and hyperref to check hyperlinks with and without PDF bookmarks. For a paper with captions but no index, use `captions_without_an_index` with graphicx, algorithm and listings. Both tests compare PDF contents and editor navigation against two full passes.
+
 Use `transparent_charts` with pdfLaTeX, LuaLaTeX, graphicx and BibTeX to test reports with 12 PNGs occupying less than 8 MiB on disk. While hashing inputs, Refract checks the first buffer for indexed color, alpha channels and transparent color keys. At 4,194,304 pixels or more across those images, both engines can defer embedding until the final pass. The reports cover initial compilation, a text edit and a new section. The BibTeX reports also cite a new source in the added section.
 
 On large illustrated documents, Refract can ask the selected engine to typeset preliminary passes without embedding all the figures in a disposable PDF. On long pdfLaTeX documents, it can also skip writing temporary SyncTeX files. This is independent of the editor's draft setting, which still requests graphic placeholders.
