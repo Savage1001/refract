@@ -467,6 +467,33 @@ fn references_hash_legacy_text_as_bytes_and_reject_ambiguous_chapter_names() {
 }
 
 #[test]
+fn only_skips_page_count_mentions_in_installed_package_documentation() {
+    let package = Path::new("example.sty");
+    let docs = b"%% Documentation\r\n%% See \\PreviousTotalPages or \\@abspage@last.\n";
+    assert!(!reads_previous_page_count(package, false, docs));
+    assert!(reads_previous_page_count(package, true, docs));
+    assert!(reads_previous_page_count(
+        Path::new("chapter.tex"),
+        false,
+        docs
+    ));
+    for code in [
+        r"\ifnum\PreviousTotalPages>2",
+        r"\typeout{\@abspage@last}",
+        r"\catcode37=12",
+        r"\relax %% \@abspage@last",
+    ] {
+        let source = [docs.as_slice(), code.as_bytes()].concat();
+        assert!(reads_previous_page_count(package, false, &source));
+    }
+    assert!(reads_previous_page_count(
+        package,
+        false,
+        b"%% Docs\r\\PreviousTotalPages"
+    ));
+}
+
+#[test]
 fn source_scans_share_the_project_budget_and_check_every_chapter() {
     let fixture = Fixture::new();
     let cancel = AtomicBool::new(false);
@@ -2222,8 +2249,11 @@ fn rejects_hard_linked_build_outputs_and_serializes_compilation() {
 }
 
 fn write_large_png(path: &Path, shade: u8) {
-    // A real, uncompressed 2048 x 1536 RGB PNG, large enough to trigger
-    // the fast path without checking a binary fixture into the repository.
+    write_rgb_png(path, shade, 2048, 1536);
+}
+
+fn write_rgb_png(path: &Path, shade: u8, width: u32, height: u32) {
+    // Uncompressed RGB keeps the test independent of binary fixtures.
     let mut image = File::create(path).unwrap();
     image.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
     let mut chunk = |kind: &[u8; 4], data: &[u8]| {
@@ -2235,11 +2265,15 @@ fn write_large_png(path: &Path, shade: u8) {
         image.write_all(data).unwrap();
         image.write_all(&crc.sum().to_be_bytes()).unwrap();
     };
-    chunk(b"IHDR", &[0, 0, 8, 0, 0, 0, 6, 0, 8, 2, 0, 0, 0]);
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&width.to_be_bytes());
+    header[4..8].copy_from_slice(&height.to_be_bytes());
+    header[8..10].copy_from_slice(&[8, 2]);
+    chunk(b"IHDR", &header);
     let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
-    let mut row = [shade; 1 + 2048 * 3];
+    let mut row = vec![shade; 1 + width as usize * 3];
     row[0] = 0;
-    for _ in 0..1536 {
+    for _ in 0..height {
         pixels.write_all(&row).unwrap();
     }
     chunk(b"IDAT", &pixels.finish().unwrap());
@@ -2412,6 +2446,78 @@ See Figure~\ref{result}.
         assert_full_output_matches(&f, &toolchain, &optimized);
         previous = optimized;
     }
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx, hyperref and lastpage"]
+fn illustrated_page_numbers_match_full_passes_after_replacing_an_image() {
+    let f = Fixture::new();
+    let toolchain = TexToolchain::discover().unwrap();
+    let image = f.dir.join("figure.png");
+    write_large_png(&image, 20);
+    fs::write(
+        f.dir.join("main.tex"),
+        r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,hyperref,lastpage}
+\begin{document}
+\tableofcontents
+\section{Map}
+Page \thepage{} of \pageref{LastPage}.
+\par\includegraphics[width=\linewidth]{figure.png}
+\clearpage
+\section{Measurements}
+Page \thepage{} of \pageref{LastPage}.
+\end{document}",
+    )
+    .unwrap();
+    let stamp = image.metadata().unwrap();
+    let (first_steps, first) = measured_preview(&f, &toolchain, false);
+    assert_eq!(first_steps, ["layout", "pdflatex"]);
+    let (result, cached) = compile_project_with_preview(
+        &f.projects,
+        &f.project,
+        &toolchain,
+        &AtomicBool::new(false),
+        false,
+    )
+    .unwrap();
+    assert!(result.cached);
+    assert!(first.same_content(&cached.unwrap().unwrap()));
+    assert_full_output_matches(&f, &toolchain, &first);
+
+    // Change the pixels without changing the source, file size or mtime.
+    write_large_png(&image, 210);
+    File::options()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_modified(stamp.modified().unwrap())
+        .unwrap();
+    let rewritten = image.metadata().unwrap();
+    assert_eq!(stamp.len(), rewritten.len());
+    assert_eq!(stamp.modified().unwrap(), rewritten.modified().unwrap());
+    let (steps, updated) = measured_preview(&f, &toolchain, false);
+    assert_eq!(steps, ["pdflatex"]);
+    assert!(!first.same_content(&updated));
+    assert_full_output_matches(&f, &toolchain, &updated);
+
+    // A taller replacement moves the final section. Reuse must stop
+    // until both the contents and the last-page label agree again.
+    let last_page = || {
+        fs::read_to_string(f.output.join("main.aux"))
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with(r"\newlabel{LastPage}"))
+            .unwrap()
+            .to_owned()
+    };
+    let previous = last_page();
+    write_rgb_png(&image, 210, 1536, 2048);
+    let (steps, taller) = measured_preview(&f, &toolchain, false);
+    assert!(steps.len() >= 2);
+    assert_ne!(last_page(), previous);
+    assert_full_output_matches(&f, &toolchain, &taller);
 }
 
 #[test]
@@ -2656,28 +2762,52 @@ fn long_single_pass_article_matches_full_output() {
 #[test]
 #[ignore = "large integration test, requires pdfLaTeX, graphicx, BibTeX and 1 GiB of temporary space"]
 fn large_illustrated_book_matches_full_output_after_editing() {
-    check_large_book(true);
+    check_large_book(Book::Illustrated);
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX, graphicx, lastpage, BibTeX and 1 GiB of temporary space"]
+fn large_numbered_book_matches_full_output_after_editing() {
+    check_large_book(Book::IllustratedWithPageTotal);
 }
 
 #[test]
 #[ignore = "large integration test, requires pdfLaTeX and graphicx"]
 fn large_prose_book_matches_full_output_after_editing() {
-    check_large_book(false);
+    check_large_book(Book::Prose);
 }
 
-fn check_large_book(illustrated: bool) {
+enum Book {
+    Prose,
+    Illustrated,
+    IllustratedWithPageTotal,
+}
+
+fn check_large_book(book: Book) {
+    let illustrated = !matches!(book, Book::Prose);
     let f = Fixture::new();
     let toolchain = TexToolchain::discover().unwrap();
     let mut root = String::from(
         r"\documentclass[oneside]{book}
 \pdfinfoomitdate=1\pdftrailerid{}
-\usepackage{graphicx}
-\begin{document}
-\input{summary}
-\tableofcontents
-See Section~\ref{result:16:64}.
 ",
     );
+    let numbered = matches!(book, Book::IllustratedWithPageTotal);
+    root.push_str(if numbered {
+        "\\usepackage{graphicx,lastpage}\n"
+    } else {
+        "\\usepackage{graphicx}\n"
+    });
+    root.push_str(
+        r"\begin{document}
+\input{summary}
+\tableofcontents
+See Section~\ref{result:16:64}",
+    );
+    if numbered {
+        root.push_str(r" and page~\pageref{LastPage}");
+    }
+    root.push_str(".\n");
     let paragraph = "The observations were collected at the same site each day. \
         Each chapter includes the measurements and estimates for one site. \
         The following section compares the observed values and the estimated mean. ";

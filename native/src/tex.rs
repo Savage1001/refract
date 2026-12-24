@@ -1892,6 +1892,23 @@ static OUTPUT_DEPENDENT: LazyLock<regex::bytes::Regex> =
 static SYNCTEX: LazyLock<regex::bytes::Regex> =
     LazyLock::new(|| regex::bytes::Regex::new("synctex").unwrap());
 
+fn reads_previous_page_count(path: &Path, local: bool, contents: &[u8]) -> bool {
+    if !PAGE_COUNT.is_match(contents) {
+        return false;
+    }
+    // Docstrip preserves documentation lines beginning with %% in installed
+    // packages. For instance, lastpage describes both kernel commands but
+    // uses an ordinary label. Keep checking all project files, inline
+    // comments and packages that change category codes conservatively.
+    if local || path.extension().is_none_or(|ext| ext != "sty") || !contents.starts_with(b"%%") {
+        return true;
+    }
+    contents.split(|&b| matches!(b, b'\r' | b'\n')).any(|line| {
+        !line.starts_with(b"%%")
+            && (PAGE_COUNT.is_match(line) || line.windows(7).any(|s| s == b"catcode"))
+    })
+}
+
 fn requires_full_passes(
     dir: &Path,
     sources: &BTreeSet<PathBuf>,
@@ -1925,7 +1942,7 @@ fn requires_full_passes(
         if file.take(len + 1).read_to_end(&mut contents)? as u64 != len {
             return Err(invalid("A source changed during verification"));
         }
-        if PAGE_COUNT.is_match(&contents)
+        if reads_previous_page_count(path, local, &contents)
             || preliminary.is_some_and(|engine| {
                 (engine == LatexEngine::PdfLatex && SYNCTEX.is_match(&contents))
                     || local && OUTPUT_DEPENDENT.is_match(&contents)
