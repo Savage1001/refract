@@ -468,12 +468,12 @@ fn fragile_frames_must_be_written_then_read_in_the_same_slide_pass() {
 }
 
 #[test]
-fn slide_navigation_and_listing_indexes_participate_in_reference_checks() {
+fn slide_navigation_and_generated_indexes_participate_in_reference_checks() {
     let f = Fixture::new();
     fs::create_dir(&f.output).unwrap();
     fs::write(f.output.join("main.aux"), r"\relax").unwrap();
     let recorder = f.output.join("main.fls");
-    for name in ["main.nav", "main.snm", "main.lol"] {
+    for name in ["main.nav", "main.snm", "main.lol", "main.loa"] {
         let path = f.output.join(name);
         fs::write(&path, "first").unwrap();
         fs::write(
@@ -2691,7 +2691,7 @@ Page \thepage{} of \pageref{LastPage}.
 }
 
 #[test]
-#[ignore = "requires pdfLaTeX, Beamer, listings and graphicx"]
+#[ignore = "requires pdfLaTeX, Beamer, listings, algorithm and graphicx"]
 fn illustrated_slides_and_listings_match_full_passes() {
     let toolchain = TexToolchain::discover().unwrap();
     for (class, source, extra, lists) in [
@@ -2763,6 +2763,26 @@ name = 'Book'
 \end{lstlisting}",
             &["main.lol"][..],
         ),
+        (
+            "algorithms",
+            r"\documentclass{article}
+\pdfinfoomitdate=1\pdftrailerid{}
+\usepackage{graphicx,algorithm,hyperref}
+\begin{document}
+\listofalgorithms
+\includegraphics[width=3cm]{plot.png}
+Revision REVISION.
+EXTRA
+\begin{algorithm}[H]\caption{Estimate trend}\label{alg:trend}
+Compute the mean.
+\end{algorithm}
+See Algorithm~\ref{alg:trend}.
+\end{document}",
+            r"\begin{algorithm}[H]\caption{Collect data}
+Read the samples.
+\end{algorithm}",
+            &["main.loa"][..],
+        ),
     ] {
         let f = Fixture::new();
         write_large_png(&f.dir.join("plot.png"), 120);
@@ -2785,7 +2805,7 @@ name = 'Book'
             );
             if revision == "two" {
                 assert_eq!(steps, ["pdflatex"]);
-            } else if class == "fragile" {
+            } else if matches!(class, "fragile" | "algorithms") {
                 assert_eq!(steps, ["layout", "pdflatex"]);
             }
             assert_full_output_matches(&f, &toolchain, &preview);
