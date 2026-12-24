@@ -6,7 +6,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -1734,6 +1734,21 @@ fn recorded_pass(dir: &Path, output: &Path, engine: LatexEngine) -> Option<Recor
     read_pass(dir, output, engine, Pass::Full)
 }
 
+// A fragile Beamer frame is written to main.vrb (main.N.vrb when
+// labelled) and read back in the same pass, sometimes several times.
+fn frame_file(path: &Path, output: &Path) -> bool {
+    if path.extension().is_none_or(|ext| ext != "vrb") || path.parent() != Some(output) {
+        return false;
+    }
+    let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+        return false;
+    };
+    stem == "main"
+        || stem.strip_prefix("main.").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Option<RecordedPass> {
     let file = build_file(&output.join("main.fls")).ok()?;
     const RECORDER_LIMIT: u64 = 8 * 1024 * 1024;
@@ -1762,6 +1777,8 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
     let mut wrote_run_xml = false;
     let mut chapter_inputs = BTreeSet::new();
     let mut chapter_outputs = BTreeSet::new();
+    let mut frames = BTreeMap::new();
+    let mut wrote_navigation = false;
     let mut lists = [false; CONTENT_LISTS.len()];
     let mut sources = BTreeSet::new();
     let mut last_input = None;
@@ -1773,6 +1790,11 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
                 continue;
             }
             let path = recorder_path(dir, input);
+            if frame_file(&path, output) {
+                // A pre-existing file read before replacement is an
+                // unverified input. Still check generated sources below.
+                *frames.get_mut(&path)? = true;
+            }
             if path == outline {
                 read_outline = true;
             }
@@ -1819,6 +1841,12 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
             if standard.contains(&path) {
                 continue;
             }
+            if frame_file(&path, output) {
+                if frames.insert(path, false) == Some(false) {
+                    return None;
+                }
+                continue;
+            }
             if path.extension().is_some_and(|ext| ext == "aux") {
                 chapter_outputs.insert(path.strip_prefix(output).ok()?.to_owned());
                 continue;
@@ -1837,6 +1865,7 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
             }
             if let Some(index) = list_paths.iter().position(|list| *list == path) {
                 lists[index] = true;
+                wrote_navigation |= CONTENT_LISTS[index] == "main.nav";
                 continue;
             }
             let discarded_font_probe = engine == LatexEngine::LuaLatex
@@ -1851,6 +1880,9 @@ fn read_pass(dir: &Path, output: &Path, engine: LatexEngine, pass: Pass) -> Opti
                 return None;
             }
         }
+    }
+    if !frames.is_empty() && (!wrote_navigation || frames.values().any(|read| !read)) {
+        return None;
     }
     if !chapter_inputs.is_empty() || !chapter_outputs.is_empty() {
         // A normal \include writes every referenced chapter. A partial

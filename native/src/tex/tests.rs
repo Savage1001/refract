@@ -426,6 +426,48 @@ fn chapter_references_require_a_complete_recorder_and_matching_bytes() {
 }
 
 #[test]
+fn fragile_frames_must_be_written_then_read_in_the_same_slide_pass() {
+    let f = Fixture::new();
+    fs::create_dir(&f.output).unwrap();
+    let pass = |records: &str, slides: bool| {
+        let navigation = if slides {
+            "OUTPUT .refract-build/main.nav\n"
+        } else {
+            ""
+        };
+        fs::write(
+            f.output.join("main.fls"),
+            format!("INPUT main.tex\nOUTPUT .refract-build/main.aux\n{records}{navigation}"),
+        )
+        .unwrap();
+        recorded_pass(&f.dir, &f.output, LatexEngine::PdfLatex)
+    };
+    let write = "OUTPUT .refract-build/main.vrb\n";
+    let read = "INPUT .refract-build/main.vrb\n";
+    let normal = format!("{write}{read}{read}");
+    let labelled = normal.replace("main.vrb", "main.12.vrb");
+    let frames = format!("{normal}{labelled}{normal}");
+    let result = pass(&frames, true).unwrap();
+    for file in ["main.vrb", "main.12.vrb"] {
+        assert!(result.sources.contains(&tool_path(&f.output).join(file)));
+    }
+    assert!(pass(&frames, false).is_none());
+    assert!(pass(&format!("{read}{normal}"), true).is_none());
+    assert!(pass(&format!("{normal}{write}"), true).is_none());
+    assert!(pass(&format!("{write}{normal}"), true).is_none());
+    assert!(pass(&format!("{write}{labelled}"), true).is_none());
+    for name in [
+        "main..vrb",
+        "main.a.vrb",
+        "other.vrb",
+        "part/main.vrb",
+        "../main.vrb",
+    ] {
+        assert!(pass(&normal.replace("main.vrb", name), true).is_none());
+    }
+}
+
+#[test]
 fn slide_navigation_and_listing_indexes_participate_in_reference_checks() {
     let f = Fixture::new();
     fs::create_dir(&f.output).unwrap();
@@ -2578,6 +2620,33 @@ Slide \insertframenumber{} of \inserttotalframenumber.
             &["main.nav", "main.snm"][..],
         ),
         (
+            "fragile",
+            r"\documentclass{beamer}
+\pdfinfoomitdate=1\pdftrailerid{}
+\begin{document}
+\begin{frame}[fragile,label=setup]{Setup}
+\begin{verbatim}
+total = 1
+\end{verbatim}
+\includegraphics[width=3cm]{plot.png}
+\end{frame}
+\begin{frame}[fragile]{Program}
+\begin{verbatim}
+total += REVISION
+\end{verbatim}
+\end{frame}
+EXTRA
+\begin{frame}[fragile]{Results}
+\verb|total| on slide \insertframenumber{} of \inserttotalframenumber.
+\end{frame}
+\againframe{setup}
+\end{document}",
+            r"\begin{frame}[fragile]{Check}
+\verb|print(total)|
+\end{frame}",
+            &["main.nav", "main.snm", "main.vrb", "main.1.vrb"][..],
+        ),
+        (
             "listings",
             r"\documentclass{article}
 \pdfinfoomitdate=1\pdftrailerid{}
@@ -2619,6 +2688,8 @@ name = 'Book'
             );
             if revision == "two" {
                 assert_eq!(steps, ["pdflatex"]);
+            } else if class == "fragile" {
+                assert_eq!(steps, ["layout", "pdflatex"]);
             }
             assert_full_output_matches(&f, &toolchain, &preview);
             previous = Some(preview);

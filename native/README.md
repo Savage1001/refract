@@ -138,7 +138,7 @@ Use `large_numbered_book` in the same command for the illustrated book with a re
 
 Use `switching_project_tabs` to compile five projects, return to the first and edit it. The test checks for a cache hit on return and one verified pass on the edit, then compares the result with a clean build.
 
-With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare a slide deck and a paper with a code index. The test checks both a text edit and adding a slide or listing that changes the index.
+With Beamer, listings and hyperref installed, use `illustrated_slides_and_listings` to compare ordinary slides, slides with verbatim code and a paper with a code index. The test checks a text edit and the addition of a slide or listing. For fragile frames it also checks a repeated labelled slide and the temporary files Beamer writes and reads during each pass.
 
 Use `illustrated_page_numbers` with graphicx, hyperref and lastpage to test a document with a contents page and “Page X of Y” references. The test replaces an image without changing its size or modification time, then switches to a taller image that moves the last section to a different page.
 
