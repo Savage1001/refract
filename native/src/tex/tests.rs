@@ -2035,6 +2035,16 @@ fn layout_hints_follow_the_engine_document_size_and_output_requirements() {
         &format!(r"\usepackage[colorlinks, bookmarks = false]{{hyperref}}{text}"),
         &settings
     ));
+    for packages in [
+        r"\usepackage[english]{babel}",
+        r"\RequirePackage{xcolor, lastpage}",
+        r"\usepackage[bookmarks=false]{hyperref,babel}",
+        "\\usepackage[english,\n french]{babel}",
+        "\\usepackage{graphicx,\n hyperref}",
+    ] {
+        assert!(hint(&format!("{packages}{text}"), &settings));
+    }
+    assert!(!hint(&format!(r"\usepackage{{mybabel}}{text}"), &settings));
     let book = r"\tableofcontents\input{chapter}";
     assert!(hint(book, &settings));
     assert!(hint(&format!("\\label{{x}}{text}"), &settings));
@@ -3375,7 +3385,7 @@ fn large_prose_book_matches_full_output_after_editing() {
 }
 
 #[test]
-#[ignore = "large integration test, requires pdfLaTeX, graphicx, BibTeX, SyncTeX and 1 GiB of temporary space"]
+#[ignore = "large integration test, requires pdfLaTeX, graphicx, lastpage, BibTeX, SyncTeX and 2 GiB of temporary space"]
 fn very_long_illustrated_book_keeps_its_large_position_map() {
     check_large_book(Book::LongIllustrated);
 }
@@ -3397,7 +3407,7 @@ fn check_large_book(book: Book) {
 ",
     );
     let long = matches!(book, Book::LongIllustrated);
-    let numbered = matches!(book, Book::IllustratedWithPageTotal);
+    let numbered = long || matches!(book, Book::IllustratedWithPageTotal);
     root.push_str(if numbered {
         "\\usepackage{graphicx,lastpage}\n"
     } else {
@@ -3417,7 +3427,7 @@ See Section~\ref{result:16:64}",
         Each chapter includes the measurements and estimates for one site. \
         The following section compares the observed values and the estimated mean. ";
     for chapter in 1..=16 {
-        if illustrated {
+        if illustrated && !long {
             write_large_png(&f.dir.join(format!("site{chapter}.png")), chapter * 15);
         }
         root.push_str(&format!("\\include{{site{chapter}}}\n"));
@@ -3431,8 +3441,21 @@ See Section~\ref{result:16:64}",
                 \\[S = \\sum_{{i=1}}^{{{section}}} x_i\\]\n"
             ));
             if illustrated && section % 4 == 0 {
+                let image = if long {
+                    // Each placement has its own file and distinct pixels.
+                    let name = format!("site{chapter}-{section}.png");
+                    let shade = (chapter - 1) * 16 + (section / 4 - 1);
+                    if section == 64 {
+                        write_chart(&f.dir.join(&name), shade);
+                    } else {
+                        write_rgb_png(&f.dir.join(&name), shade, 640, 480);
+                    }
+                    name
+                } else {
+                    format!("site{chapter}.png")
+                };
                 text.push_str(&format!(
-                    "\\includegraphics[width=0.6\\linewidth]{{site{chapter}.png}}\\par\n"
+                    "\\includegraphics[width=0.6\\linewidth]{{{image}}}\\par\n"
                 ));
             }
             text.push_str(&paragraph.repeat(if long { 44 } else { 6 }));

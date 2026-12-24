@@ -197,12 +197,13 @@ impl BuildKey {
                 r"\\(?:tableofcontents|listoffigures|listoftables|lstlistoflistings|listofalgorithms|bibliography|addbibresource|printbibliography|label|pageref|ref|include)\b|\\documentclass(?:\[[^\]\r\n]*\])?\s*\{beamer\}",
             ).unwrap()
         });
-        // Hyperref normally writes a bookmark file, even when the
-        // document contains only external links.
-        static HYPERREF: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        // Babel records language switches and lastpage writes a label.
+        // Hyperref normally writes a bookmark file, even for external links.
+        static PACKAGES: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
             regex::bytes::Regex::new(
-                r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]\r\n]*\]\s*)?\{(?:[^{}%\r\n]*,)?\s*hyperref\s*[,}]",
-            ).unwrap()
+                r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\]\s*)?\{([^{}%]+)\}",
+            )
+            .unwrap()
         });
         static NO_BOOKMARKS: LazyLock<regex::bytes::Regex> =
             LazyLock::new(|| regex::bytes::Regex::new(r"\bbookmarks\s*=\s*false\b").unwrap());
@@ -242,9 +243,18 @@ impl BuildKey {
                     hash.update(token);
                 }
             }
+            let bookmarks = std::cell::LazyCell::new(|| !NO_BOOKMARKS.is_match(&bytes));
             let outline = Outline {
                 multiple: MULTIPLE.is_match(&bytes)
-                    || (HYPERREF.is_match(&bytes) && !NO_BOOKMARKS.is_match(&bytes)),
+                    || PACKAGES.captures_iter(&bytes).any(|list| {
+                        list[1]
+                            .split(|&c| c == b',')
+                            .any(|name| match name.trim_ascii() {
+                                b"babel" | b"lastpage" => true,
+                                b"hyperref" => *bookmarks,
+                                _ => false,
+                            })
+                    }),
                 nested: INPUT.is_match(&bytes),
                 // Avoid a predictable retry. The recorder still checks the
                 // actual inputs, including packages and generated sources.
