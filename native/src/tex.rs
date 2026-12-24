@@ -1582,6 +1582,14 @@ fn simple_aux(aux: &str) -> bool {
 }
 
 fn contents_record(line: &str) -> bool {
+    // The standard book and report classes separate chapters in the
+    // figure and table lists even when neither list is printed.
+    if matches!(
+        line,
+        r"\@writefile{lof}{\addvspace {10\p@ }}" | r"\@writefile{lot}{\addvspace {10\p@ }}"
+    ) {
+        return true;
+    }
     // Headings and captions write \contentsline records even when the document
     // never opens a table of contents or list. The recorder check still requires
     // that TeX didn't open any such output stream.

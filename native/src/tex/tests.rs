@@ -1701,6 +1701,8 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
         "\\providecommand\\HyField@AuxAddToCoFields[2]{}",
     );
     let changed = hyperref.replace("[1]{}", "[1]{changed}");
+    let figure_gap = r"\@writefile{lof}{\addvspace {10\p@ }}";
+    let table_gap = r"\@writefile{lot}{\addvspace {10\p@ }}";
     for (records, extra, warning, passes) in [
         ("", "", "", 1),
         (hyperref, "", "", 1),
@@ -1710,6 +1712,13 @@ fn skips_the_second_pass_only_when_the_recorder_and_aux_are_complete() {
         (hyperref, "OUTPUT .refract-build/main.toc\n", "", 2),
         (hyperref, "", "Rerun to get outlines right.", 2),
         (headings, "", "", 1),
+        (figure_gap, "", "", 1),
+        (table_gap, "", "", 1),
+        (figure_gap, "OUTPUT .refract-build/main.lof\n", "", 2),
+        (table_gap, "OUTPUT .refract-build/main.lot\n", "", 2),
+        (r"\@writefile{lof}{\addvspace {10\p@ }}\extra", "", "", 2),
+        (r"\@writefile{lot}{\addvspace {\custom }}", "", "", 2),
+        (r"\@writefile{toc}{\addvspace {10\p@ }}", "", "", 2),
         (source_code, "", "", 1),
         (algorithms, "", "", 1),
         (source_code, "OUTPUT .refract-build/main.lol\n", "", 2),
@@ -2888,6 +2897,42 @@ total = sum(samples)
     .unwrap();
     write_chart(&f.dir.join("chart.png"), 40);
     assert_single_pass_matches_control(&f, &toolchain, [5, 7, 10]);
+}
+
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX and graphicx"]
+fn chapters_without_lists_match_two_full_passes() {
+    let toolchain = TexToolchain::discover().unwrap();
+    for (class, chapters, plots) in [("report", 6, 0), ("book", 512, 12)] {
+        let f = Fixture::new();
+        let mut source = format!(
+            r"\documentclass{{{class}}}
+\pdfinfoomitdate=1\pdftrailerid{{}}
+\usepackage{{graphicx}}
+\begin{{document}}
+"
+        );
+        for n in 0..plots {
+            write_chart(&f.dir.join(format!("plot{n}.png")), n as u8 * 7);
+        }
+        for n in 0..chapters {
+            source.push_str(&format!("\\chapter{{Measurements for region {n}}}\n"));
+            source.push_str("An update from each reporting site. Confidence intervals follow. Equation $y=2x+3$.\\par\n");
+            if plots > 0 {
+                source.push_str(&format!(
+                    "\\begin{{figure}}[ht]\\includegraphics[width=8cm]{{plot{}.png}}\\caption{{Region {n} results}}\\end{{figure}}\n",
+                    n % plots,
+                ));
+            }
+            source
+                .push_str("Raw measurements recorded at noon local time after calibration.\\par\n");
+        }
+        source.push_str("\\end{document}\n");
+        fs::write(f.dir.join("main.tex"), source).unwrap();
+        // Check both ends of the document. Figure chapters add one line.
+        let lines = if plots == 0 { [6, 7, 21] } else { [6, 8, 2050] };
+        assert_single_pass_matches_control(&f, &toolchain, lines);
+    }
 }
 
 #[test]
