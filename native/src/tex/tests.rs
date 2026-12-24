@@ -2186,6 +2186,37 @@ fn a_cleanup_failure_does_not_mask_the_step_error() {
 
 #[cfg(windows)]
 #[test]
+fn restore_recovers_bibliography_after_a_briefly_locked_aux() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().canonicalize().unwrap();
+    let aux = output.join("main.aux");
+    let bbl = output.join("main.bbl");
+    fs::write(&aux, b"interrupted").unwrap();
+    let restore = || {
+        let mut backup = ReferenceBackup::default();
+        backup.keep("main.aux", b"complete".to_vec());
+        backup.keep("main.bbl", b"citations".to_vec());
+        backup.restore(&output)
+    };
+    let reader = File::options().read(true).share_mode(1).open(&aux).unwrap();
+    let error = restore().unwrap_err();
+    assert!(matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+    assert_eq!(fs::read(&aux).unwrap(), b"interrupted");
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            drop(reader);
+        });
+        restore().unwrap();
+    });
+    assert_eq!(fs::read(aux).unwrap(), b"complete");
+    assert_eq!(fs::read(bbl).unwrap(), b"citations");
+}
+
+#[cfg(windows)]
+#[test]
 fn output_cleanup_tolerates_brief_windows_readers_and_reports_persistent_locks() {
     use std::os::windows::fs::OpenOptionsExt;
 

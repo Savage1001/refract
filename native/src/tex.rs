@@ -1437,24 +1437,31 @@ fn remove_untracked_lists(output: &Path, lists: [bool; CONTENT_LISTS.len()]) -> 
     )
 }
 
+// Windows readers can briefly deny delete sharing on a freshly written
+// output. File replacement can report access denied (5) for the same
+// lock that deletion reports as a sharing violation (32). Retry just
+// that file and propagate persistent errors.
+fn retry_shared_output(mut operation: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut delays = [4, 16, 48].into_iter();
+    loop {
+        match operation() {
+            Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn remove_outputs<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
     for name in names {
         let path = dir.join(name);
-        // A Windows reader can briefly deny delete sharing on a freshly
-        // generated PDF. Only retry that file, never the whole TeX pass.
-        let mut delays = [4, 16, 48].into_iter();
-        loop {
-            match fs::remove_file(&path) {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) => {
-                    let Some(delay) = delays.next() else {
-                        return Err(error);
-                    };
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-                Err(error) => return Err(error),
-            }
+        match retry_shared_output(|| fs::remove_file(&path)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
     }
     Ok(())
@@ -1628,7 +1635,7 @@ impl ReferenceBackup {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            write_transfer(&path, true, |file| file.write_all(bytes))
+            retry_shared_output(|| write_transfer(&path, true, |file| file.write_all(bytes)))
         })
         .map(drop)
     }
