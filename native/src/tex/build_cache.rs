@@ -88,7 +88,7 @@ pub(super) fn open_preview(path: &Path, hash: [u8; 32]) -> Option<RetainedPdf> {
 struct SourceHash {
     digest: [u8; 32],
     #[serde(skip)]
-    alpha_pixels: u32,
+    converted_pixels: u32,
 }
 
 // Leave room for the compiler and bibliography tool for each build. A
@@ -146,13 +146,13 @@ impl BuildKey {
 
     fn has_large_figures(&self) -> bool {
         let mut bytes = 0;
-        let mut alpha_pixels = 0u64;
+        let mut converted_pixels = 0u64;
         for (name, (stamp, hash)) in &self.files {
             let Some(ext) = Path::new(name).extension() else {
                 continue;
             };
             if ext.eq_ignore_ascii_case("png") {
-                alpha_pixels += u64::from(hash.alpha_pixels);
+                converted_pixels += u64::from(hash.converted_pixels);
             } else if !["jpg", "jpeg", "pdf"]
                 .iter()
                 .any(|kind| ext.eq_ignore_ascii_case(kind))
@@ -161,10 +161,9 @@ impl BuildKey {
             }
             bytes += stamp.size;
         }
-        // pdfTeX separates the color and alpha samples of every pixel,
-        // even for charts that compress to just a few kilobytes.
-        bytes >= 8 * 1024 * 1024
-            || (self.settings.engine == LatexEngine::PdfLatex && alpha_pixels >= 4 * 1024 * 1024)
+        // Expanding a palette or separating transparency can be costly
+        // even for charts compressed to a few kilobytes.
+        bytes >= 8 * 1024 * 1024 || converted_pixels >= 4 * 1024 * 1024
     }
 
     pub(super) fn layout_hint(&self, dir: &Path, cancel: &AtomicBool) -> Option<super::LayoutHint> {
@@ -668,14 +667,35 @@ fn read_sources(dir: &Path, leaves: Vec<String>, cancel: &AtomicBool) -> io::Res
     Ok(leaves.into_iter().zip(values).collect())
 }
 
-// Inspect IHDR in the first hash buffer. Never decode pixels or allocate
-// from these untrusted dimensions. PNG types 4 and 6 carry alpha samples.
-fn png_alpha_pixels(header: &[u8]) -> u32 {
-    if header.len() < 26
-        || !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-        || !matches!(header[25], 4 | 6)
-    {
+// Inspect only complete chunks from the first hash buffer. Color-key
+// transparency must be declared before the compressed image data.
+fn has_color_key(mut chunks: &[u8], key_bytes: u32) -> bool {
+    while let Some(chunk) = chunks.first_chunk::<8>() {
+        let len = u32::from_be_bytes(chunk[..4].try_into().unwrap());
+        // Include the length, four-byte chunk type and trailing CRC.
+        let Some(next) = chunks.get((len as usize).saturating_add(12)..) else {
+            return false;
+        };
+        match &chunk[4..] {
+            b"tRNS" => return len == key_bytes,
+            b"IDAT" | b"IEND" => return false,
+            _ => chunks = next,
+        }
+    }
+    false
+}
+
+// This is a scheduling estimate. Never allocate from these dimensions.
+fn png_pixels_to_convert(header: &[u8]) -> u32 {
+    if header.len() < 26 || !header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return 0;
+    }
+    match header[25] {
+        // Indexed color, grayscale with alpha or RGB with alpha.
+        3 | 4 | 6 => {}
+        0 if has_color_key(&header[8..], 2) => {}
+        2 if has_color_key(&header[8..], 6) => {}
+        _ => return 0,
     }
     let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
@@ -712,7 +732,7 @@ fn hash_source_file(
     // bytes already read could still reproduce the stamp.
     let read_started_at = SystemTime::now();
     let mut hash = blake3::Hasher::new();
-    let mut alpha_pixels = 0;
+    let mut converted_pixels = 0;
     let mut remaining = before.size;
     let mut chunk = [0; 64 * 1024];
     loop {
@@ -724,7 +744,7 @@ fn hash_source_file(
             Err(error) => return Err(error),
         };
         if remaining == before.size {
-            alpha_pixels = png_alpha_pixels(&chunk[..bytes]);
+            converted_pixels = png_pixels_to_convert(&chunk[..bytes]);
         }
         let Some(left) = remaining.checked_sub(bytes as u64) else {
             return Err(invalid("A project input changed during verification"));
@@ -738,7 +758,7 @@ fn hash_source_file(
     }
     let source = SourceHash {
         digest: *hash.finalize().as_bytes(),
-        alpha_pixels,
+        converted_pixels,
     };
     remember_hash(path.to_owned(), before.clone(), source, read_started_at);
     Ok(source)
@@ -1193,18 +1213,51 @@ mod tests {
     }
 
     #[test]
-    fn only_png_headers_with_alpha_contribute_to_the_pixel_estimate() {
+    fn png_pixel_estimates_include_palettes_and_alpha_channels() {
         let mut header = *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x06\0\x08\x06";
-        assert_eq!(png_alpha_pixels(&header), 2048 * 1536);
-        assert_eq!(png_alpha_pixels(&header[..25]), 0);
+        assert_eq!(png_pixels_to_convert(&header), 2048 * 1536);
+        assert_eq!(png_pixels_to_convert(&header[..25]), 0);
         header[25] = 2; // opaque RGB
-        assert_eq!(png_alpha_pixels(&header), 0);
+        assert_eq!(png_pixels_to_convert(&header), 0);
+        header[25] = 3; // indexed color
+        assert_eq!(png_pixels_to_convert(&header), 2048 * 1536);
         header[25] = 4; // grayscale with alpha
-        assert_eq!(png_alpha_pixels(&header), 2048 * 1536);
+        assert_eq!(png_pixels_to_convert(&header), 2048 * 1536);
         header[16..24].fill(0xff);
-        assert_eq!(png_alpha_pixels(&header), u32::MAX);
+        assert_eq!(png_pixels_to_convert(&header), u32::MAX);
         header[12] = b'X';
-        assert_eq!(png_alpha_pixels(&header), 0);
+        assert_eq!(png_pixels_to_convert(&header), 0);
+    }
+
+    #[test]
+    fn color_keys_must_fit_the_first_buffer_and_precede_image_data() {
+        // Complete IHDR for non-interlaced 8-bit RGB. CRCs are placeholders.
+        let rgb = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x06\0\x08\x02\0\0\0\0\0\0\0";
+        let key = b"\0\0\0\x06tRNS\0\xff\0\xff\0\xff\0\0\0\0";
+        let image = |prefix: &[u8]| [rgb.as_slice(), prefix, key].concat();
+        let pixels = 2048 * 1536;
+        assert_eq!(png_pixels_to_convert(&image(b"")), pixels);
+        assert_eq!(
+            png_pixels_to_convert(&image(b"\0\0\0\x01sRGB\0\0\0\0\0")),
+            pixels
+        );
+        for prefix in [
+            b"\0\0\0\0IDAT\0\0\0\0".as_slice(),
+            b"\0\0\0\0IEND\0\0\0\0",
+            b"\xff\xff\xff\xfftEXt",
+            b"\0\0\0\x04tRNS\0\0\0\0\0\0\0\0",
+        ] {
+            assert_eq!(png_pixels_to_convert(&image(prefix)), 0);
+        }
+        let mut data = image(b"");
+        for length in 0..data.len() {
+            assert_eq!(png_pixels_to_convert(&data[..length]), 0);
+        }
+        data[25] = 0;
+        assert_eq!(png_pixels_to_convert(&data), 0);
+        data[36] = 2;
+        data.truncate(data.len() - 4);
+        assert_eq!(png_pixels_to_convert(&data), pixels);
     }
 
     #[test]
@@ -1224,7 +1277,7 @@ mod tests {
         let toolchain = TexToolchain::from_bin(dir.clone()).unwrap();
         let mut key = build_key(&dir, &settings, &toolchain, &cancel).unwrap();
         let (stamp, source) = key.files["chart.PNG"].clone();
-        assert_eq!(source.alpha_pixels, 2048 * 1536);
+        assert_eq!(source.converted_pixels, 2048 * 1536);
         assert_eq!(
             fingerprint(&source),
             fingerprint(blake3::hash(header).as_bytes())
@@ -1234,7 +1287,7 @@ mod tests {
             .insert("another.png".into(), (stamp.clone(), source));
         assert!(key.has_large_figures());
         key.settings.engine = LatexEngine::LuaLatex;
-        assert!(!key.has_large_figures());
+        assert!(key.has_large_figures());
         remember_hash(
             path.clone(),
             stamp.clone(),
@@ -1530,7 +1583,7 @@ mod tests {
         let settled = stamp.latest() + STABLE_STAMP_AGE;
         let expected = SourceHash {
             digest: [1; 32],
-            alpha_pixels: 0,
+            converted_pixels: 0,
         };
         remember_hash(path.clone(), stamp.clone(), expected, settled);
         let cancel = AtomicBool::new(false);

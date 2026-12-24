@@ -2345,31 +2345,80 @@ fn write_rgb_png(path: &Path, shade: u8, width: u32, height: u32) {
     for _ in 0..height {
         pixels.write_all(&row).unwrap();
     }
-    write_png(path, width, height, 2, &pixels.finish().unwrap());
+    write_png(path, width, height, 2, &pixels.finish().unwrap(), &[]);
 }
 
 fn write_chart(path: &Path, shade: u8) {
+    write_grid(
+        path,
+        6,
+        [
+            [55, 110, 162, 160],
+            [255, 255, 255, 0],
+            [shade, 122, 147, 160],
+        ],
+        &[],
+    );
+}
+
+fn write_indexed_chart(path: &Path, shade: u8) {
+    write_grid(
+        path,
+        3,
+        [[1], [0], [2]],
+        &[
+            (b"PLTE", &[255, 255, 255, 55, 110, 162, shade, 122, 147]),
+            (b"tRNS", &[0, 160, 200]),
+        ],
+    );
+}
+
+fn write_color_key_chart(path: &Path, shade: u8) {
+    write_grid(
+        path,
+        2,
+        [[55, 110, 162], [255, 255, 255], [shade, 122, 147]],
+        &[(b"tRNS", &[0, 255, 0, 255, 0, 255])],
+    );
+}
+
+fn write_grid<const N: usize>(
+    path: &Path,
+    color_type: u8,
+    [line, background, fill]: [[u8; N]; 3],
+    extra: &[(&[u8; 4], &[u8])],
+) {
     // A colored grid with transparent cells, like an exported plot.
-    let mut grid = vec![0; 1 + 2048 * 4];
+    let mut grid = vec![0; 1 + 2048 * N];
     let mut bar = grid.clone();
-    for (x, pixel) in grid[1..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *pixel = if x % 96 < 3 {
-            [55, 110, 162, 160]
-        } else {
-            [255, 255, 255, 0]
-        };
+    for (x, pixel) in grid[1..].as_chunks_mut::<N>().0.iter_mut().enumerate() {
+        *pixel = if x % 96 < 3 { line } else { background };
     }
-    bar[1..].as_chunks_mut::<4>().0.fill([shade, 122, 147, 160]);
+    bar[1..].as_chunks_mut::<N>().0.fill(fill);
     let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     for y in 0..1536 {
         pixels
             .write_all(if y % 64 < 8 { &bar } else { &grid })
             .unwrap();
     }
-    write_png(path, 2048, 1536, 6, &pixels.finish().unwrap());
+    write_png(
+        path,
+        2048,
+        1536,
+        color_type,
+        &pixels.finish().unwrap(),
+        extra,
+    );
 }
 
-fn write_png(path: &Path, width: u32, height: u32, color_type: u8, data: &[u8]) {
+fn write_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    color_type: u8,
+    data: &[u8],
+    extra: &[(&[u8; 4], &[u8])],
+) {
     let mut image = File::create(path).unwrap();
     image.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
     let mut chunk = |kind: &[u8; 4], data: &[u8]| {
@@ -2386,6 +2435,9 @@ fn write_png(path: &Path, width: u32, height: u32, color_type: u8, data: &[u8]) 
     header[4..8].copy_from_slice(&height.to_be_bytes());
     header[8..10].copy_from_slice(&[8, color_type]);
     chunk(b"IHDR", &header);
+    for &(kind, bytes) in extra {
+        chunk(kind, bytes);
+    }
     chunk(b"IDAT", data);
     chunk(b"IEND", &[]);
 }
@@ -2561,22 +2613,44 @@ See Figure~\ref{result}.
 #[test]
 #[ignore = "requires pdfLaTeX and graphicx"]
 fn transparent_charts_match_full_output_after_text_and_heading_edits() {
-    check_transparent_charts(false);
+    check_transparent_charts(LatexEngine::PdfLatex, false, write_chart);
 }
 
 #[test]
 #[ignore = "requires pdfLaTeX, graphicx and BibTeX"]
 fn transparent_charts_with_bibtex_match_full_output_after_adding_a_citation() {
-    check_transparent_charts(true);
+    check_transparent_charts(LatexEngine::PdfLatex, true, write_chart);
 }
 
-fn check_transparent_charts(bibtex: bool) {
-    let f = Fixture::new();
+#[test]
+#[ignore = "requires LuaLaTeX, graphicx and BibTeX"]
+fn lualatex_transparent_charts_match_full_passes_after_adding_a_citation() {
+    check_transparent_charts(LatexEngine::LuaLatex, true, write_chart);
+}
+
+#[test]
+#[ignore = "requires pdfLaTeX, graphicx and BibTeX"]
+fn transparent_charts_with_palettes_or_a_color_key_match_full_passes() {
+    check_transparent_charts(LatexEngine::PdfLatex, true, write_indexed_chart);
+    check_transparent_charts(LatexEngine::PdfLatex, true, write_color_key_chart);
+}
+
+fn check_transparent_charts(engine: LatexEngine, bibtex: bool, plot: fn(&Path, u8)) {
+    let mut f = Fixture::new();
     let toolchain = TexToolchain::discover().unwrap();
-    let mut root = String::from(
-        r"\documentclass{article}
-\pdfinfoomitdate=1\pdftrailerid{}
-\usepackage{graphicx}
+    let mut root = String::from("\\documentclass{article}\n");
+    if engine == LatexEngine::PdfLatex {
+        root.push_str("\\pdfinfoomitdate=1\\pdftrailerid{}\n");
+    } else {
+        f.project = crate::update_project_setting(
+            &f.projects,
+            &f.project,
+            crate::ProjectSetting::Engine(engine),
+        )
+        .unwrap();
+    }
+    root.push_str(
+        r"\usepackage{graphicx}
 \begin{document}
 \tableofcontents
 See Section~\ref{results}",
@@ -2595,7 +2669,7 @@ See Section~\ref{results}",
     for chart in 1..=12 {
         let name = format!("plot{chart}.png");
         let path = f.dir.join(&name);
-        write_chart(&path, chart * 5);
+        plot(&path, chart * 5);
         size += path.metadata().unwrap().len();
         root.push_str(&format!("\\section{{Site {chart}}}\\includegraphics[width=0.6\\linewidth]{{{name}}}\\clearpage\n"));
     }
@@ -2618,11 +2692,11 @@ See Section~\ref{results}",
         .unwrap();
         let (steps, preview) = measured_preview(&f, &toolchain, false);
         if revision == "two" {
-            assert_eq!(steps, ["pdflatex"]);
+            assert_eq!(steps, [engine.name()]);
         } else if bibtex {
-            assert_eq!(steps, ["layout", "bibtex", "layout", "pdflatex"]);
+            assert_eq!(steps, ["layout", "bibtex", "layout", engine.name()]);
         } else {
-            assert_eq!(steps, ["layout", "pdflatex"]);
+            assert_eq!(steps, ["layout", engine.name()]);
         }
         assert!(prior.as_ref().is_none_or(|old| !preview.same_content(old)));
         assert_full_output_matches(&f, &toolchain, &preview);
