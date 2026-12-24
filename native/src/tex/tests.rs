@@ -605,10 +605,24 @@ fn source_scans_share_the_project_budget_and_check_every_chapter() {
     cancel.store(true, Ordering::Relaxed);
     assert_eq!(page_count().unwrap_err().kind(), io::ErrorKind::Interrupted);
     cancel.store(false, Ordering::Relaxed);
+    // Once the chapters exceed the aux scan limit we still have to
+    // recognize a page count at the very end of a large book.
+    File::create(last)
+        .unwrap()
+        .set_len(AUX_SCAN_LIMIT as u64 + 1)
+        .unwrap();
+    assert!(!page_count().unwrap());
+    File::options()
+        .append(true)
+        .open(last)
+        .unwrap()
+        .write_all(br"\PreviousTotalPages")
+        .unwrap();
+    assert!(page_count().unwrap());
     for path in sources.iter().rev().take(2) {
         File::create(path)
             .unwrap()
-            .set_len(4 * 1024 * 1024)
+            .set_len(PROJECT_SCAN_LIMIT / 2)
             .unwrap();
     }
     assert_eq!(page_count().unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -1964,6 +1978,26 @@ fn nested_layout_hints_distinguish_prose_from_changed_citations_and_headings() {
     let letter = hint(r"\tableofcontents\section{Afterword}");
     assert!(!letter.multiple_passes);
     assert_eq!(letter.outline, hint(r"\chapter{Elsewhere}").outline);
+}
+
+#[test]
+fn layout_planning_accounts_for_root_and_chapters_together() {
+    let f = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let settings = build_settings(&f.projects, &f.project).unwrap();
+    let hint = || {
+        let key = build_cache::build_key(&f.dir, &settings, &f.toolchain, &cancel).unwrap();
+        key.layout_hint(&f.dir, &cancel)
+    };
+    let root = f.dir.join("main.tex");
+    let chapter = f.dir.join("chapter.tex");
+    let input = r"\tableofcontents\input{chapter}";
+    fs::write(root, input).unwrap();
+    let room = PROJECT_SCAN_LIMIT - input.len() as u64;
+    File::create(&chapter).unwrap().set_len(room).unwrap();
+    assert!(hint().is_some_and(|h| h.long_text && h.multiple_passes));
+    File::create(chapter).unwrap().set_len(room + 1).unwrap();
+    assert!(hint().is_none());
 }
 
 #[test]
@@ -3401,7 +3435,7 @@ See Section~\ref{result:16:64}",
                     "\\includegraphics[width=0.6\\linewidth]{{site{chapter}.png}}\\par\n"
                 ));
             }
-            text.push_str(&paragraph.repeat(if long { 28 } else { 6 }));
+            text.push_str(&paragraph.repeat(if long { 44 } else { 6 }));
             text.push('\n');
         }
         fs::write(f.dir.join(format!("site{chapter}.tex")), text).unwrap();

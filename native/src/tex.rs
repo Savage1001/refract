@@ -44,6 +44,9 @@ const BUILD_LOG_LIMIT: usize = 250_000;
 /// Upper bound on bytes scanned for `\bibdata` in an aux file, matching the
 /// 8 MiB recorder limit: a larger aux is not simple, and the scan stops there.
 const AUX_SCAN_LIMIT: usize = 8 * 1024 * 1024;
+// Bound the whole project's source scan separately from any one aux
+// file. A multi-chapter book can contain much more prose than labels.
+const PROJECT_SCAN_LIMIT: u64 = 16 * 1024 * 1024;
 const THUMBNAIL_PDF_LIMIT: u64 = 64 * 1024 * 1024;
 const IN_MEMORY_PDF_LIMIT: u64 = 128 * 1024 * 1024;
 /// Snapshots larger than this are refused instead of being copied into a
@@ -2015,9 +2018,9 @@ fn requires_full_passes(
     // LuaLaTeX alone can record nearly 7 MiB of Unicode data and font code.
     // Keep separate bounds for the project and external inputs. Every
     // worker reserves its whole read before allocating either kind.
-    const SCAN_LIMIT: u64 = 8 * 1024 * 1024;
-    let project = AtomicU64::new(SCAN_LIMIT);
-    let external = AtomicU64::new(SCAN_LIMIT);
+    const EXTERNAL_SCAN_LIMIT: u64 = 8 * 1024 * 1024;
+    let project = AtomicU64::new(PROJECT_SCAN_LIMIT);
+    let external = AtomicU64::new(EXTERNAL_SCAN_LIMIT);
     let dir = tool_path(dir);
     let required = AtomicBool::new(false);
     let paths: Vec<_> = sources.iter().collect();

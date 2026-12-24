@@ -264,7 +264,7 @@ impl BuildKey {
         let root = &self.settings.root_file;
         let file = self.files.get(root)?;
         let root_size = file.0.size;
-        let budget = (AUX_SCAN_LIMIT as u64).checked_sub(root_size)?;
+        let budget = super::PROJECT_SCAN_LIMIT.checked_sub(root_size)?;
         let root_outline = scan(root, file).ok()?;
         if root_outline.needs_full_output {
             return None;
