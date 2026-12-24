@@ -2152,10 +2152,21 @@ fn sync_compression_is_bounded_and_preserves_existing_files() {
     let compress = || synctex::compress_output(&f.output, &AtomicBool::new(false));
     File::create(&raw)
         .unwrap()
-        .set_len(synctex::MAX_SYNC_BYTES + 1)
+        .set_len(synctex::MAX_PLAIN_SYNC_BYTES + 1)
         .unwrap();
     assert!(compress().is_err());
     assert!(!compressed.exists());
+
+    // A map too large to index still streams through the compressor.
+    let size = synctex::MAX_SYNC_BYTES + 1;
+    File::create(&raw).unwrap().set_len(size).unwrap();
+    compress().unwrap();
+    assert!(!raw.exists());
+    let mut decoder = flate2::read::GzDecoder::new(File::open(&compressed).unwrap());
+    assert_eq!(io::copy(&mut decoder, &mut io::sink()).unwrap(), size);
+    drop(decoder);
+    fs::remove_file(&compressed).unwrap();
+
     fs::write(&raw, b"original").unwrap();
     let other = f.dir.join("other");
     fs::hard_link(&raw, &other).unwrap();
@@ -3329,9 +3340,16 @@ fn large_prose_book_matches_full_output_after_editing() {
     check_large_book(Book::Prose);
 }
 
+#[test]
+#[ignore = "large integration test, requires pdfLaTeX, graphicx, BibTeX, SyncTeX and 1 GiB of temporary space"]
+fn very_long_illustrated_book_keeps_its_large_position_map() {
+    check_large_book(Book::LongIllustrated);
+}
+
 enum Book {
     Prose,
     Illustrated,
+    LongIllustrated,
     IllustratedWithPageTotal,
 }
 
@@ -3344,6 +3362,7 @@ fn check_large_book(book: Book) {
 \pdfinfoomitdate=1\pdftrailerid{}
 ",
     );
+    let long = matches!(book, Book::LongIllustrated);
     let numbered = matches!(book, Book::IllustratedWithPageTotal);
     root.push_str(if numbered {
         "\\usepackage{graphicx,lastpage}\n"
@@ -3382,7 +3401,7 @@ See Section~\ref{result:16:64}",
                     "\\includegraphics[width=0.6\\linewidth]{{site{chapter}.png}}\\par\n"
                 ));
             }
-            text.push_str(&paragraph.repeat(6));
+            text.push_str(&paragraph.repeat(if long { 28 } else { 6 }));
             text.push('\n');
         }
         fs::write(f.dir.join(format!("site{chapter}.tex")), text).unwrap();
@@ -3415,8 +3434,15 @@ See Section~\ref{result:16:64}",
     let edited = compile("Second edition.", &["pdflatex"]);
     assert!(!edited.same_content(&first));
     drop(first);
-    if !illustrated {
-        // Navigate near the end of a map spanning several compression windows.
+    if long {
+        let file = File::open(f.output.join("main.synctex.gz")).unwrap();
+        let mut map = flate2::read::GzDecoder::new(file);
+        let bytes = io::copy(&mut map, &mut io::sink()).unwrap();
+        eprintln!("Uncompressed SyncTeX map contains {bytes} bytes");
+        assert!(bytes > synctex::MAX_SYNC_BYTES);
+    }
+    if !illustrated || long {
+        // Check the native index on long prose and the CLI on larger maps.
         let cancel = AtomicBool::new(false);
         let position = synctex::forward(
             &f.projects,

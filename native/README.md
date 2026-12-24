@@ -136,6 +136,8 @@ cargo test --locked --manifest-path native/Cargo.toml --no-default-features --li
 
 Use `large_numbered_book` in the same command for the illustrated book with a reference to its last page (requires lastpage), or `large_prose_book` for the book without images or a bibliography. Each test prints elapsed time for each tool, checks the first build and a saved edit, and compares each with a fresh build using full PDF output on every pass.
 
+Use `very_long_illustrated_book` to extend the same 1,024-section book to 28 repetitions of the observations per section. The test checks navigation near the end and compares the PDF, references and full position map with a clean build. Refract streams up to 256 MiB of plain pdfTeX map data through the compressor. The in-memory index still stops at 64 MiB and uses the SyncTeX command for larger maps.
+
 Use `switching_project_tabs` to compile five projects, return to the first and edit it. The test checks for a cache hit on return and one verified pass on the edit, then compares the result with a clean build.
 
 With Beamer, listings, algorithm and hyperref installed, use `illustrated_slides_and_listings` to compare ordinary slides, slides with verbatim code and papers with lists of source code or algorithms. The test checks a text edit and the addition of a slide, listing or algorithm. For fragile frames it also checks a repeated labelled slide and the temporary files Beamer writes and reads during each pass.
