@@ -1015,3 +1015,104 @@ test "ports pure navigation version-restore result branch projections" {
     let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
     assert write_lane_version_restore_result_projection(no_update_update, .Ok(.None), "Restore file").is_none()
 }
+
+test "ports pure navigation version-restore reload-source and comment-reload projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    let project_routed = write_lane_version_restore_update_projection(accepted_project, true, true)
+    let restored = WriteLaneProjectRestoreData { cleanup_pending: 0, comment_warning: .None }
+    let tabs: Vec<WriteLaneReleaseTabProjection> = [
+        WriteLaneReleaseTabProjection { path: "main.tex", editor_ok: true },
+        WriteLaneReleaseTabProjection { path: "sections/a.tex", editor_ok: true },
+    ]
+    let project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"sections/intro.tex"}"#)?
+    let project_folders = std.Set<str>.new()
+    let project_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut project_folders
+    )
+    assert project_reload is .Some(projection) && !projection.editor_cleared
+        && projection.cleared_tab.is_none()
+        && projection.reload_source is .Some(source) && source == "sections/intro.tex"
+        && projection.reload_comments && projection.expanded_folders.contains_str("sections")
+    let file_folders = std.Set<str>.new()
+    let file_reload = write_lane_version_restore_reload_projection(
+        routed, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut file_folders
+    )
+    assert file_reload is .Some(projection) && projection.editor_cleared
+        && projection.cleared_tab is .Some(cleared) && cleared == "main.tex"
+        && projection.reload_source is .Some(source) && source == "main.tex"
+        && projection.reload_comments && projection.expanded_folders.len() == 0
+    let inactive_folders = std.Set<str>.new()
+    let inactive_reload = write_lane_version_restore_reload_projection(
+        routed, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("other.tex"), .Some(.Logs), tabs, mut inactive_folders
+    )
+    assert inactive_reload is .Some(projection) && projection.editor_cleared
+        && projection.cleared_tab is .Some(cleared) && cleared == "main.tex"
+        && projection.reload_source.is_none() && !projection.reload_comments
+        && projection.expanded_folders.len() == 0
+    let error_folders = std.Set<str>.new()
+    let error_reload = write_lane_version_restore_reload_projection(
+        routed, .Some(.File("main.tex")), .Err("disk failed"), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut error_folders
+    )
+    assert error_reload is .Some(projection) && projection.editor_cleared
+        && projection.cleared_tab is .Some(cleared) && cleared == "main.tex"
+        && projection.reload_source is .Some(source) && source == "main.tex"
+        && projection.reload_comments
+    let fallback_project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"missing.tex"}"#)?
+    let fallback_folders = std.Set<str>.new()
+    let fallback_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), fallback_project,
+        file_tree_test_tree(), true, .None, .None, tabs, mut fallback_folders
+    )
+    assert fallback_reload is .Some(projection)
+        && projection.reload_source is .Some(source) && source == "sections/intro.tex"
+        && !projection.reload_comments && projection.expanded_folders.contains_str("sections")
+    let invalid_project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"../evil.tex"}"#)?
+    let invalid_folders = std.Set<str>.new()
+    let invalid_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), invalid_project,
+        file_tree_test_tree(), true, .None, .Some(.Comments), tabs, mut invalid_folders
+    )
+    assert invalid_reload is .Some(projection)
+        && projection.reload_source is .Some(source) && source == "main.tex"
+        && projection.reload_comments && !projection.expanded_folders.contains_str("sections")
+    let no_tree_folders = std.Set<str>.new()
+    let no_tree_reload = write_lane_version_restore_reload_projection(
+        project_routed, .Some(.Project), .Ok(.Some(restored.clone())), project,
+        file_tree_test_tree(), false, .None, .Some(.Comments), tabs, mut no_tree_folders
+    )
+    assert no_tree_reload is .Some(projection) && projection.reload_source.is_none()
+        && projection.reload_comments && projection.expanded_folders.len() == 0
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    let cancelled_folders = std.Set<str>.new()
+    assert write_lane_version_restore_reload_projection(
+        cancelled_update, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut cancelled_folders
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    let no_selection_folders = std.Set<str>.new()
+    assert write_lane_version_restore_reload_projection(
+        no_selection_update, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut no_selection_folders
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    let no_update_folders = std.Set<str>.new()
+    assert write_lane_version_restore_reload_projection(
+        no_update_update, .Some(.File("main.tex")), .Ok(.None), project,
+        file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut no_update_folders
+    ).is_none()
+}

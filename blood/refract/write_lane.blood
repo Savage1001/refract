@@ -1486,6 +1486,84 @@ priv fn write_lane_version_restore_result_projection(
     return .None
 }
 
+// Pure projection of native/src/main.rs request_version_restore reload decisions.
+// Caller-supplied project/tree/selection data keeps open_file, load_comments,
+// editor clearing, filesystem operations, and App/window effects out of this projection.
+@derive(std.Eq)
+priv struct WriteLaneRestoreReloadProjection {
+    editor_cleared: bool,
+    cleared_tab: Option<str>,
+    reload_source: Option<str>,
+    reload_comments: bool,
+    expanded_folders: std.Set<str>,
+}
+
+priv fn write_lane_version_restore_reload_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    operation: Option<WriteLaneRestoreOperation>,
+    result: WriteLaneRestoreResult,
+    project: Project,
+    entries: Vec<ProjectTreeNode>,
+    tree_ok: bool,
+    active_file: Option<str>,
+    tool: Option<WorkspaceTool>,
+    tabs: Vec<WriteLaneReleaseTabProjection>,
+    mut expanded_folders: std.Set<str>
+) -> Option<WriteLaneRestoreReloadProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        let file: Option<str> = .None
+        if operation is .Some(current) {
+            if current is .File(path) { file = .Some(path.clone()) }
+        }
+        let editor_cleared: bool = false
+        let cleared_tab: Option<str> = .None
+        if file is .Some(path) {
+            for index in 0..tabs.len() {
+                if tabs[index].path == path {
+                    editor_cleared = true
+                    cleared_tab = .Some(tabs[index].path.clone())
+                    break
+                }
+            }
+        }
+        let reload_source: Option<str> = .None
+        if result is .Ok(found) {
+            if found is .Some(_) {
+                if tree_ok {
+                    let root: str = "main.tex"
+                    let root_path = project_root_path(project)
+                    if root_path is .Some(path) { root = path.clone() }
+                    reload_source = file_tree_preferred_source(entries, root)
+                    if reload_source is .Some(path) {
+                        for ancestor in project_path_ancestors(path) {
+                            let owned: str = ancestor.clone()
+                            let _inserted = expanded_folders.insert(move owned)
+                        }
+                    }
+                }
+            }
+        }
+        if file is .Some(path) {
+            if active_file is .Some(current) && current == path {
+                reload_source = .Some(path.clone())
+            }
+        }
+        let reload_comments: bool = false
+        if tool is .Some(current) {
+            if current is .Comments { reload_comments = true }
+        }
+        return .Some(WriteLaneRestoreReloadProjection {
+            editor_cleared: editor_cleared,
+            cleared_tab: cleared_tab,
+            reload_source: reload_source,
+            reload_comments: reload_comments,
+            expanded_folders: expanded_folders.clone(),
+        })
+    }
+    return .None
+}
+
 // Pure payload-aware projection of native/src/main.rs resume_navigation queue draining.
 // Caller-supplied outcomes keep window behavior pure; exhausted outcomes are a projection boundary.
 priv fn write_lane_payload_queue_draining_projection(
