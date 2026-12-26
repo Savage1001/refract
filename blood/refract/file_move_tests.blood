@@ -572,3 +572,24 @@ test "ports file move landing numeric data and gates" {
         true, true, false, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
     ).is_none()
 }
+
+test "ports file move start preflight errors and draft reset data" {
+    let busy = file_move_start_preflight_projection(true, true, false, true, true)
+    assert busy.error is .Some(message) && message == "Wait for the current project operation to finish."
+        && !busy.operation_started && !busy.draft_busy && !busy.draft_error_cleared
+    let no_selection = file_move_start_preflight_projection(false, false, false, true, true)
+    assert no_selection.error is .Some(message) && message == "Open a project before moving a folder."
+        && !no_selection.operation_started && !no_selection.draft_busy
+    let conflicting = file_move_start_preflight_projection(false, true, true, false, true)
+    assert conflicting.error is .Some(message) && message == "Save pending changes before moving this item."
+        && !conflicting.operation_started && !conflicting.draft_busy
+    let dialog = file_move_start_preflight_projection(false, true, false, false, true)
+    assert dialog.error.is_none() && dialog.from_dialog && dialog.draft_busy
+        && dialog.draft_error_cleared && dialog.operation_started
+    let drag = file_move_start_preflight_projection(false, true, false, true, true)
+    assert drag.error.is_none() && !drag.from_dialog && !drag.draft_busy
+        && !drag.draft_error_cleared && drag.operation_started
+    let no_draft = file_move_start_preflight_projection(false, true, false, false, false)
+    assert no_draft.error.is_none() && no_draft.from_dialog && !no_draft.draft_busy
+        && !no_draft.draft_error_cleared && no_draft.operation_started
+}

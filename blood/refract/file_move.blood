@@ -914,3 +914,42 @@ priv fn file_move_landing_data_projection(
         landed: true,
     })
 }
+
+// Pure projection of native/src/file_move_view.rs start_entry_move preflight errors and
+// draft reset data. Caller-supplied gates keep tab/editor inspection, filesystem moves,
+// background execution, window, painting, and App effects out of this projection.
+@derive(std.Eq)
+priv struct FileMoveStartPreflightProjection {
+    error: Option<str>,
+    from_dialog: bool,
+    draft_busy: bool,
+    draft_error_cleared: bool,
+    operation_started: bool,
+}
+
+priv fn file_move_start_preflight_projection(
+    busy: bool,
+    selection_present: bool,
+    conflicting: bool,
+    drop_present: bool,
+    draft_present: bool
+) -> FileMoveStartPreflightProjection {
+    let error: Option<str> = .None
+    if busy {
+        error = .Some("Wait for the current project operation to finish.")
+    } else if !selection_present {
+        error = .Some("Open a project before moving a folder.")
+    } else if conflicting {
+        error = .Some("Save pending changes before moving this item.")
+    }
+    let succeeded = error.is_none()
+    let from_dialog = succeeded && !drop_present
+    let reset = from_dialog && draft_present
+    return FileMoveStartPreflightProjection {
+        error: error,
+        from_dialog: from_dialog,
+        draft_busy: reset,
+        draft_error_cleared: reset,
+        operation_started: succeeded,
+    }
+}
