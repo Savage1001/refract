@@ -638,3 +638,45 @@ priv fn project_folder_drop_decision_projection(
     }
     ProjectFolderDropDecisionProjection { root_drop: false, nesting_target: target }
 }
+
+// Pure folder_drag_state data with caller-supplied lift/target/landing values; RefCell/Cell,
+// window mouse/scroll state, painting, notifications, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderDragStateProjection {
+    lift_top: f32,
+    scroll_y: f32,
+    reorder_target: Option<str>,
+    nesting_target: Option<str>,
+    root_drop: bool,
+}
+
+priv fn project_folder_drag_state_projection(
+    lift_present: bool,
+    active_drag: bool,
+    searching: bool,
+    can_land_at_root: bool,
+    nesting_target: Option<str>,
+    parent: Option<str>,
+    lift_target: Option<str>,
+    landing_target: Option<str>,
+    mouse_y: f32,
+    grab_y: f32,
+    scroll_y: f32
+) -> Option<ProjectFolderDragStateProjection> {
+    if !lift_present || !active_drag { return .None }
+    let decision = project_folder_drop_decision_projection(searching, can_land_at_root, nesting_target, parent)
+    let reorder_target: Option<str> = if decision.root_drop {
+        Option<str>.None
+    } else if decision.nesting_target.is_some() {
+        lift_target.clone()
+    } else {
+        landing_target.clone()
+    }
+    .Some(ProjectFolderDragStateProjection {
+        lift_top: mouse_y - grab_y,
+        scroll_y: scroll_y,
+        reorder_target: reorder_target,
+        nesting_target: decision.nesting_target.clone(),
+        root_drop: decision.root_drop,
+    })
+}

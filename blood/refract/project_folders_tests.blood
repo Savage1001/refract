@@ -428,3 +428,18 @@ test "ports pure project folder drop decision" {
     let missing = project_folder_drop_decision_projection(false, false, .None, .None)
     assert !missing.root_drop && missing.nesting_target.is_none()
 }
+
+test "ports pure project folder drag state" {
+    let missing_lift = project_folder_drag_state_projection(false, true, false, false, .None, .None, .None, .None, 50.0, 10.0, 5.0)
+    assert missing_lift.is_none()
+    let inactive = project_folder_drag_state_projection(true, false, false, false, .None, .None, .None, .None, 50.0, 10.0, 5.0)
+    assert inactive.is_none()
+    let root = project_folder_drag_state_projection(true, true, false, true, .Some("beta"), .None, .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert root is .Some(state) && state.root_drop && state.nesting_target.is_none() && state.reorder_target.is_none() && state.lift_top == 40.0 && state.scroll_y == 5.0
+    let nested = project_folder_drag_state_projection(true, true, false, false, .Some("beta"), .None, .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert nested is .Some(state) && !state.root_drop && state.nesting_target is .Some(target) && target == "beta" && state.reorder_target is .Some(reorder) && reorder == "gap" && state.lift_top == 40.0
+    let same_parent = project_folder_drag_state_projection(true, true, false, false, .Some("beta"), .Some("beta"), .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert same_parent is .Some(state) && !state.root_drop && state.nesting_target.is_none() && state.reorder_target is .Some(reorder) && reorder == "land"
+    let searching = project_folder_drag_state_projection(true, true, true, true, .Some("beta"), .None, .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
+    assert searching is .Some(state) && !state.root_drop && state.nesting_target.is_none() && state.reorder_target is .Some(reorder) && reorder == "land"
+}
