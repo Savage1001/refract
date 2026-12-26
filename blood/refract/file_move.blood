@@ -528,3 +528,17 @@ priv fn file_order_reorder_save_projection(
         tree_revision_incremented: tree_changed,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs file-order save error messages.
+// Caller-supplied error text keeps toast delivery, window, notification, painting, and App
+// effects out of this projection.
+priv fn file_order_save_error_message(error: str) -> str {
+    return std.text.concat("Couldn’t save file order: ", error)
+}
+
+priv fn file_order_save_error_projection(error: Option<str>) -> Option<str> {
+    if error is .Some(message) {
+        return .Some(file_order_save_error_message(message))
+    }
+    .None
+}

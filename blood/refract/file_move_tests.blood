@@ -326,3 +326,9 @@ test "ports file order reorder save and pending-tree update decisions" {
         && saved_without_tree.pending_remove_attempted && !saved_without_tree.tree_applied
         && !saved_without_tree.name_cache_refreshed && !saved_without_tree.tree_revision_incremented
 }
+
+test "ports file order save-error toast messages without delivery" {
+    assert file_order_save_error_projection(.None).is_none()
+    let message = file_order_save_error_projection(.Some("disk full"))
+    assert message is .Some(text) && text == "Couldn’t save file order: disk full"
+}
