@@ -48,3 +48,32 @@ priv fn project_folder_slide_resume(start: f32, paused_at: Option<f32>, now: f32
         paused_at: .None,
     }
 }
+
+priv fn project_folder_position(ids: Vec<str>, id: str) -> Option<u64> {
+    let index: u64 = 0
+    for entry in ids {
+        if entry == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn project_folder_remove(mut result: Vec<str>, index: u64) -> Option<str> {
+    try { .Some(result.remove(index)?) } catch { std.NotFound { .. } => .None }
+}
+
+// Pure ProjectFolders::reorder projection; persisted order and GPUI drag state are not implied.
+priv fn project_folder_reorder_projection(
+    order: Vec<str>,
+    source: str,
+    target: str,
+    same_parent: bool
+) -> Option<Vec<str>> {
+    if !same_parent { return .None }
+    let .Some(from) = project_folder_position(order, source) else { return .None }
+    let .Some(to) = project_folder_position(order, target) else { return .None }
+    let result = order.clone()
+    let .Some(moved) = project_folder_remove(mut result, from) else { return .None }
+    result.insert(to, moved)?? ()
+    .Some(result)
+}

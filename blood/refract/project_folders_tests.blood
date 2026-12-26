@@ -34,3 +34,14 @@ test "ports project folder slide hold and resume decisions" {
     let reversed = project_folder_slide_resume(1.0, .Some(0.2), 0.1)
     assert reversed.resumed && reversed.start == 1.0 && reversed.paused_at.is_none()
 }
+
+test "ports project folder reorder gates and order preservation" {
+    let rows: Vec<str> = ["a", "b", "c"]
+    let moved = project_folder_reorder_projection(rows, "a", "c", true)
+    assert moved is .Some(current) && current.len() == 3 && current[0] == "b" && current[1] == "c" && current[2] == "a"
+    let reverse = project_folder_reorder_projection(rows, "c", "a", true)
+    assert reverse is .Some(current) && current.len() == 3 && current[0] == "c" && current[1] == "a" && current[2] == "b"
+    assert project_folder_reorder_projection(rows, "a", "c", false).is_none()
+    assert project_folder_reorder_projection(rows, "missing", "c", true).is_none()
+    assert project_folder_reorder_projection(rows, "a", "missing", true).is_none()
+}
