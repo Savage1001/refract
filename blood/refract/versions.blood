@@ -1,0 +1,27 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+priv struct Version {
+    id: str,
+    created: str,
+    sequence: u64 = 0,
+    digest: str = "",
+    files: Vec<str>,
+    directories: Option<Vec<str>>,
+    root_file: Option<str>,
+}
+
+priv fn version_id_from_name(name: str) -> Option<str> {
+    let id = name.strip_suffix(".json")?? ""
+    if !is_project_id(id) { return .None }
+    .Some(id.clone())
+}
+
+priv fn compare_versions(left: Version, right: Version) -> std.Ordering {
+    let sequence_order = std.Ord.cmp(right.sequence, left.sequence)
+    if sequence_order != .Equal { return sequence_order }
+    let created_order = std.text.cmp(right.created, left.created)
+    if created_order != .Equal { return created_order }
+    std.text.cmp(left.id, right.id)
+}

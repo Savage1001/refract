@@ -1,0 +1,52 @@
+namespace refract
+
+priv fn sample_version(id: str, created: str, sequence: u64) -> Version {
+    Version {
+        id: id.clone(),
+        created: created.clone(),
+        sequence: sequence,
+        digest: "",
+        files: ["main.tex"],
+        directories: .None,
+        root_file: .None,
+    }
+}
+
+test "decodes legacy version manifests with default sequence and digest" {
+    let version = std.json.decode<Version>(r#"{"id":"cd220285-8dd2-57d7-b847-aec2740c249a","created":"2025-08-29T00:00:00.000Z","files":["main.tex"]}"#)?
+    assert version.sequence == 0
+    assert version.digest == ""
+    assert version.files.len() == 1
+    assert version.files[0] == "main.tex"
+    assert version.directories is .None
+    assert version.root_file is .None
+    assert std.json.decode<Version>(std.json.encode<Version>(version))? == version
+}
+
+test "decodes current version manifest layout fields" {
+    let version = std.json.decode<Version>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","created":"2026-12-25T00:00:00.000Z","sequence":7,"digest":"abc","files":["main.tex","sections/a.tex"],"directories":["sections"],"rootFile":"sections/a.tex"}"#)?
+    assert version.sequence == 7
+    assert version.digest == "abc"
+    assert version.files.len() == 2
+    assert version.files[1] == "sections/a.tex"
+    assert version.directories is .Some(d) && d.len() == 1 && d[0] == "sections"
+    assert version.root_file is .Some(path) && path == "sections/a.tex"
+    assert std.json.decode<Version>(std.json.encode<Version>(version))? == version
+}
+
+test "accepts only UUID manifest filenames" {
+    assert (version_id_from_name("cd220285-8dd2-57d7-b847-aec2740c249a.json")?? "") == "cd220285-8dd2-57d7-b847-aec2740c249a"
+    assert version_id_from_name("not-a-uuid.json").is_none()
+    assert version_id_from_name("cd220285-8dd2-57d7-b847-aec2740c249a.zip").is_none()
+    assert version_id_from_name(".json").is_none()
+}
+
+test "sorts versions by sequence creation and id" {
+    let older = sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-01-01T00:00:00Z", 1)
+    let newer = sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-12-25T00:00:00Z", 2)
+    let same_sequence = sample_version("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "2026-12-25T00:00:00Z", 2)
+    assert compare_versions(newer, older) == .Less
+    assert compare_versions(older, newer) == .Greater
+    assert compare_versions(same_sequence, newer) == .Greater
+    assert compare_versions(newer, same_sequence) == .Less
+}
