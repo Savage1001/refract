@@ -1,0 +1,192 @@
+namespace refract
+
+// Pure in-memory projection of native/src/conversation_view/markdown.rs.
+// No Markdown parser, GPUI painting, formula rendering, or I/O is implied.
+@derive(Copy, std.Eq)
+priv enum ConversationDisplayKind {
+    Dollar,
+    Bracket,
+}
+
+@derive(Copy)
+priv struct ConversationFenceState {
+    marker: u8,
+    length: u64,
+}
+
+@derive(Copy)
+priv struct ConversationPendingBoundary {
+    split: u64,
+    is_list: bool,
+    is_quote: bool,
+}
+
+priv fn conversation_slice(text: str, start: u64, end: u64) -> str {
+    let view = std.text.get_view(text, start, end)
+    if view is .Some(view) { return view.to_owned() }
+    ""
+}
+
+priv fn conversation_unicode_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239
+        || c == 8287 || c == 12288
+}
+
+priv fn conversation_trim_end(text: str) -> str {
+    // Rust str::trim_end removes trailing Unicode whitespace but preserves
+    // leading and internal whitespace. Track the end of the last non-space scalar.
+    let index: u64 = 0
+    let end: u64 = 0
+    while index < text.len() {
+        let c = std.text.scalar_at(text, index)
+        let bytes = pdf_text_char_bytes(c)
+        if !conversation_unicode_whitespace(c) { end = index + bytes }
+        index += bytes
+    }
+    conversation_slice(text, 0, end)
+}
+
+priv fn conversation_byte_run(text: str, start: u64, marker: u8) -> u64 {
+    let count: u64 = 0
+    while start + count < text.len() {
+        if std.text.byte(text, start + count) == marker {
+            count += 1
+        } else {
+            break
+        }
+    }
+    count
+}
+
+priv fn conversation_double_dollar_count(text: str) -> u64 {
+    // Non-overlapping occurrences, matching Rust match_indices("$$").
+    let count: u64 = 0
+    let index: u64 = 0
+    while index < text.len() {
+        if std.text.byte(text, index) == 36 && index + 1 < text.len()
+            && std.text.byte(text, index + 1) == 36
+        {
+            count += 1
+            index += 2
+        } else {
+            index += 1
+        }
+    }
+    count
+}
+
+priv fn conversation_stable_block_boundary(text: str) -> Option<u64> {
+    let fence: Option<ConversationFenceState> = .None
+    let display: Option<ConversationDisplayKind> = .None
+    let last: Option<u64> = .None
+    // (split index, block-is-list, block-is-quote) at the latest blank line.
+    let pending: Option<ConversationPendingBoundary> = .None
+    let block_is_list: bool = false
+    let block_is_quote: bool = false
+    let block_has_content: bool = false
+    // Length of the line terminator of the most recent content line.
+    let prev_terminator: u64 = 0
+    let offset: u64 = 0
+    while offset < text.len() {
+        let chunk_start: u64 = offset
+        let cursor: u64 = offset
+        while cursor < text.len() && std.text.byte(text, cursor) != 10 {
+            cursor += 1
+        }
+        let has_lf: bool = cursor < text.len()
+        let chunk_end: u64 = if has_lf { cursor + 1 } else { cursor }
+        // split_inclusive('\n') followed by stripping LF and one CR.
+        let content_end: u64 = if cursor > chunk_start && std.text.byte(text, cursor - 1) == 13
+            { cursor - 1 } else { cursor }
+        let line: str = conversation_slice(text, chunk_start, content_end)
+        let chunk_len: u64 = chunk_end - chunk_start
+        let line_len: u64 = content_end - chunk_start
+        offset = chunk_end
+        if line.trim().is_empty() {
+            if fence.is_none() && display.is_none() {
+                if pending.is_some() {
+                    // Repeated blank lines terminate the same block.
+                } else if block_has_content {
+                    let split: u64 = if chunk_start >= prev_terminator
+                        { chunk_start - prev_terminator } else { 0 }
+                    pending = .Some(ConversationPendingBoundary {
+                        split: split,
+                        is_list: block_is_list,
+                        is_quote: block_is_quote,
+                    })
+                }
+                block_is_list = false
+                block_is_quote = false
+                block_has_content = false
+            }
+        } else {
+            if pending is .Some(state) {
+                pending = .None
+                let first = std.text.byte(line, 0)
+                let indented: bool = first == 32 || first == 9
+                let spaces: u64 = 0
+                while spaces < line.len() && std.text.byte(line, spaces) == 32 {
+                    spaces += 1
+                }
+                let tail: str = conversation_slice(line, spaces, line.len())
+                let next_is_quote: bool = spaces <= 3 && tail.starts_with(">")
+                let next_is_list: bool = spaces <= 3
+                    && conversation_is_list_marker(conversation_trim_end(tail))
+                // An indented continuation paragraph belongs to the list item.
+                if indented && state.is_list { block_is_list = true }
+                if !(indented && state.is_list) && !(next_is_quote && state.is_quote)
+                    && !(next_is_list && state.is_list)
+                {
+                    last = .Some(state.split)
+                }
+            }
+            let spaces: u64 = 0
+            while spaces < line.len() && std.text.byte(line, spaces) == 32 {
+                spaces += 1
+            }
+            let top_level: bool = spaces <= 3
+                && !(spaces < line.len() && std.text.byte(line, spaces) == 9)
+            let trimmed: str = conversation_slice(line, spaces, line.len())
+            let in_fence: bool = fence.is_some()
+            if fence is .Some(state) {
+                let run: u64 = conversation_byte_run(trimmed, 0, state.marker)
+                let after: str = conversation_slice(trimmed, run, trimmed.len())
+                if top_level && run >= state.length && after.trim().is_empty() {
+                    fence = .None
+                }
+            } else if display.is_none() && top_level {
+                let first = std.text.byte(trimmed, 0)
+                if first == 96 || first == 126 {
+                    let run: u64 = conversation_byte_run(trimmed, 0, first)
+                    if run >= 3 {
+                        fence = .Some(ConversationFenceState { marker: first, length: run })
+                    }
+                }
+            }
+            if !in_fence && fence.is_none() {
+                if display is .Some(kind) {
+                    if kind is .Dollar && line.contains(r#"$$"#) { display = .None }
+                    if kind is .Bracket && line.contains(r#"\]"#) { display = .None }
+                } else if top_level && trimmed.starts_with(r#"$$"#) {
+                    if conversation_double_dollar_count(trimmed) == 1 {
+                        display = .Some(.Dollar)
+                    }
+                } else if top_level && trimmed.starts_with(r#"\["#) {
+                    let after: str = conversation_slice(trimmed, 2, trimmed.len())
+                    if !after.contains(r#"\]"#) { display = .Some(.Bracket) }
+                }
+            }
+            if top_level {
+                if trimmed.starts_with(">") { block_is_quote = true }
+                if conversation_is_list_marker(trimmed) { block_is_list = true }
+            }
+            block_has_content = true
+            prev_terminator = chunk_len - line_len
+        }
+    }
+    if pending is .Some(state) {
+        if !state.is_list && !state.is_quote { return .Some(state.split) }
+    }
+    last
+}

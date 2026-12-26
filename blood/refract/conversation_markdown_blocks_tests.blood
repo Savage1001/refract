@@ -1,0 +1,48 @@
+namespace refract
+
+test "finds the last stable top-level block boundary" {
+    let plain = conversation_stable_block_boundary("Intro\n\nTail")
+    assert plain is .Some(index) && index == 5
+    let repeated = conversation_stable_block_boundary("Intro\n\n\nTail")
+    assert repeated is .Some(index) && index == 5
+    let crlf = conversation_stable_block_boundary("Intro\r\n\r\nTail")
+    assert crlf is .Some(index) && index == 5
+    let trailing = conversation_stable_block_boundary("Intro\n\n")
+    assert trailing is .Some(index) && index == 5
+}
+
+test "does not stabilize leading blank lines or an unfinished list or quote" {
+    assert conversation_stable_block_boundary("\n\nText").is_none()
+    assert conversation_stable_block_boundary("- First\n\n").is_none()
+    assert conversation_stable_block_boundary("> Quote\n\n").is_none()
+    assert conversation_stable_block_boundary("- First\n\n- Second").is_none()
+    assert conversation_stable_block_boundary("- First\n\n  Continuation\n\n").is_none()
+}
+
+test "keeps blank lines inside fences and display math active" {
+    let fenced = conversation_stable_block_boundary(
+        "Intro\n\n```tex\n$$$$literal$$$$\n\nstill code\n```"
+    )
+    assert fenced is .Some(index) && index == 5
+    let display = conversation_stable_block_boundary("Intro\n\n$$$$\nx\n\ny\n$$$$")
+    assert display is .Some(index) && index == 5
+    let bracket = conversation_stable_block_boundary("Intro\n\n\\[\nx\n\ny\n\\]")
+    assert bracket is .Some(index) && index == 5
+}
+
+test "preserves a loose list and blockquote across later chunks" {
+    let list = conversation_stable_block_boundary(
+        "Intro\n\n- First\n\n- Second\n\nTail"
+    )
+    assert list is .Some(index) && index == 24
+    let quote = conversation_stable_block_boundary(
+        "Intro\n\n> Quote\n\n> More\n\nTail"
+    )
+    assert quote is .Some(index) && index == 22
+}
+
+test "trims only trailing Unicode whitespace for list continuation checks" {
+    assert conversation_trim_end("item\u{00a0}") == "item"
+    assert conversation_trim_end("  item  ") == "  item"
+    assert conversation_trim_end("\u{00a0}") == ""
+}
