@@ -97,3 +97,24 @@ test "surfaces malformed and mismatched version manifests" {
         assert mismatch
     }
 }
+
+test "encodes snapshot layout and file fingerprints" {
+    let layout = SnapshotLayout { directories: ["sections"], root_file: "main.tex" }
+    assert snapshot_layout_json(layout) == r#"{"directories":["sections"],"rootFile":"main.tex"}"#
+    let file = SnapshotFile { name: "main.tex", size: 3, fingerprint: std.text.repeat("1", 64) }
+    let expected = std.text.concat("[\"main.tex\",3,\"", std.text.concat(std.text.repeat("1", 64), "\"]"))
+    assert snapshot_file_json(file) == expected
+}
+
+test "computes the reference v2 snapshot digest" {
+    let layout = SnapshotLayout { directories: ["sections"], root_file: "main.tex" }
+    let file = SnapshotFile { name: "main.tex", size: 3, fingerprint: std.text.repeat("1", 64) }
+    let files: Vec<SnapshotFile> = [file]
+    assert snapshot_digest_v2(snapshot_layout_json(layout), files) == "d690beaf2f07012b0e311148d5550d90bd8784bd1b150a520f92c7931c863578"
+}
+
+test "checks the next snapshot sequence" {
+    assert (next_version_sequence(.None)?? 0) == 1
+    assert (next_version_sequence(.Some(7))?? 0) == 8
+    assert next_version_sequence(.Some(18446744073709551615)).is_none()
+}

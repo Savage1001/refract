@@ -12,6 +12,20 @@ priv struct Version {
     root_file: Option<str>,
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SnapshotLayout {
+    directories: Vec<str>,
+    root_file: str,
+}
+
+@derive(std.Eq)
+priv struct SnapshotFile {
+    name: str,
+    size: u64,
+    fingerprint: str,
+}
+
 priv fn version_id_from_name(name: str) -> Option<str> {
     let id = name.strip_suffix(".json")?? ""
     if !is_project_id(id) { return .None }
@@ -56,4 +70,43 @@ priv fn list_project_versions(folder: str) -> Vec<Version> needs { std.sys.Fs } 
     }
     versions.sort_by({ (left: Version, right: Version) -> std.Ordering => compare_versions(left, right) })
     versions
+}
+
+priv fn snapshot_layout_json(layout: SnapshotLayout) -> str {
+    std.json.encode<SnapshotLayout>(layout)
+}
+
+priv fn snapshot_file_json(file: SnapshotFile) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    out.push_str(std.json.encode<str>(file.name.clone()))
+    out.push_str(",")
+    out.push_str(std.json.encode<u64>(file.size))
+    out.push_str(",")
+    out.push_str(std.json.encode<str>(file.fingerprint.clone()))
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn snapshot_digest_v2(layout_json: str, files: Vec<SnapshotFile>) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("refract-snapshot-v2:")
+    data.push_str(layout_json)
+    for file in files {
+        data.push_str(snapshot_file_json(file))
+    }
+    let digest = std.crypto.sha256(data.view_of())
+    let hex = std.bytes.Bytes.with_capacity(64)
+    for byte in digest {
+        hex.push_hex(byte.to_u64(), 2, .Lower)
+    }
+    hex.into_str_lossy()
+}
+
+priv fn next_version_sequence(latest_sequence: Option<u64>) -> Option<u64> {
+    if latest_sequence is .Some(sequence) {
+        if sequence == 18446744073709551615 { return .None }
+        return .Some(sequence + 1)
+    }
+    .Some(1)
 }
