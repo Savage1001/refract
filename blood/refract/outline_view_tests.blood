@@ -1,0 +1,40 @@
+namespace refract
+
+test "ports outline theme and accessibility projections" {
+    let dark = outline_theme_from_canvas(0x0a0a0a)
+    assert dark is .Dark && outline_theme_color(dark) == 0xa3a3a3
+    let light = outline_theme_from_canvas(0xffffff)
+    assert light is .Light && outline_theme_color(light) == 0x71717b
+    assert outline_toggle_accessibility() == "Outline"
+    assert outline_row_accessibility("Introduction") == "Introduction"
+}
+
+test "ports outline current-row and recomputed offset fallback" {
+    let source = "\\section{First}\n\\subsection{Second}\n"
+    let sections = outline_sections(source)
+    assert sections.len() == 2
+    let current = outline_row_offset(true, .Some(99), source, 0)
+    assert current is .Some(offset) && offset == 99
+    assert outline_row_offset(true, .None, source, 0).is_none()
+    let fallback = outline_row_offset(false, .None, source, 1)
+    assert fallback is .Some(offset) && offset == sections[1].offset
+    assert outline_row_offset(false, .None, source, 99).is_none()
+}
+
+test "ports outline resize and synced-height gates" {
+    assert outline_resize_height(true, 100.0, 200.0, 100.0, 500.0).is_none()
+    let normal = outline_resize_height(false, 100.0, 200.0, 100.0, 500.0)
+    assert normal is .Some(height) && height == 100.0
+    let low = outline_resize_height(false, 10.0, 200.0, 100.0, 500.0)
+    assert low is .Some(height) && height == 32.0
+    let high = outline_resize_height(false, 1000.0, 200.0, 100.0, 500.0)
+    assert high is .Some(height) && height == 252.0
+    let content_limit = outline_resize_height(false, 1000.0, 200.0, 100.0, 100.0)
+    assert content_limit is .Some(height) && height == 100.0
+    assert outline_synced_height_projection(true, .None, 100.0).is_none()
+    assert outline_synced_height_projection(false, .Some(100.0), 100.0).is_none()
+    let adopted = outline_synced_height_projection(false, .Some(90.0), 100.0)
+    assert adopted is .Some(height) && height == 100.0
+    let fresh = outline_synced_height_projection(false, .None, 100.0)
+    assert fresh is .Some(height) && height == 100.0
+}
