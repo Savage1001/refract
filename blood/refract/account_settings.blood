@@ -248,3 +248,8 @@ priv fn account_completion_projection(preparing_exit: bool) -> AccountCompletion
         resume_navigation: true,
     }
 }
+
+// Pure readiness projection; status reads and background tasks are not implied.
+priv fn account_refresh_gate(refresh_present: bool, work_present: bool) -> bool {
+    !refresh_present && !work_present
+}

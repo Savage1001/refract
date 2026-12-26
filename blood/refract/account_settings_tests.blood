@@ -110,3 +110,10 @@ test "ports account completion state and provider refresh gate" {
     assert exiting.work_cleared && !exiting.can_cancel && exiting.percent_cleared
     assert !exiting.refresh_provider && exiting.resume_navigation
 }
+
+test "ports account status refresh readiness gate" {
+    assert account_refresh_gate(false, false)
+    assert !account_refresh_gate(true, false)
+    assert !account_refresh_gate(false, true)
+    assert !account_refresh_gate(true, true)
+}
