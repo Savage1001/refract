@@ -1,0 +1,51 @@
+namespace refract
+
+priv fn archive_version() -> Version {
+    Version {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "",
+        files: ["main.tex", "sections/a.tex"],
+        directories: .Some(["sections"]),
+        root_file: .Some("sections/a.tex"),
+    }
+}
+
+priv fn archive_entry(name: str, is_file: bool) -> ArchiveEntry {
+    ArchiveEntry {
+        name: name.clone(),
+        is_file: is_file,
+    }
+}
+
+test "accepts the exact archive file set and ignores directories" {
+    let version = archive_version()
+    let entries: Vec<ArchiveEntry> = [
+        archive_entry("main.tex", true),
+        archive_entry("sections/a.tex", true),
+        archive_entry("sections", false),
+    ]
+    assert archive_entry_set_valid(version, entries)
+}
+
+test "rejects missing extra and duplicate archive entries" {
+    let version = archive_version()
+    assert !archive_entry_set_valid(version, [archive_entry("main.tex", true)])
+    assert !archive_entry_set_valid(version, [
+        archive_entry("main.tex", true),
+        archive_entry("sections/a.tex", true),
+        archive_entry("extra.tex", true),
+    ])
+    assert !archive_entry_set_valid(version, [
+        archive_entry("main.tex", true),
+        archive_entry("main.tex", true),
+        archive_entry("sections/a.tex", true),
+    ])
+    assert !archive_entry_set_valid(version, [
+        archive_entry("sections", false),
+        archive_entry("sections", false),
+        archive_entry("main.tex", true),
+        archive_entry("sections/a.tex", true),
+    ])
+}

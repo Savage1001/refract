@@ -1,0 +1,29 @@
+namespace refract
+
+priv struct ArchiveEntry {
+    name: str,
+    is_file: bool,
+}
+
+priv fn archive_entry_set_valid(version: Version, entries: Vec<ArchiveEntry>) -> bool {
+    let all_names = std.Set<str>.new()
+    for entry in entries {
+        if all_names.contains_str(entry.name) { return false }
+        all_names.insert_str_view(entry.name)
+    }
+    let manifest = std.Set<str>.new()
+    for name in version.files {
+        manifest.insert_str_view(name)
+    }
+    let seen = std.Set<str>.new()
+    for entry in entries {
+        if entry.is_file {
+            if !seen.insert_str_view(entry.name) { return false }
+            if !manifest.contains_str(entry.name) { return false }
+        }
+    }
+    for name in version.files {
+        if !seen.contains_str(name) { return false }
+    }
+    true
+}
