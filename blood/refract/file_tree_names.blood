@@ -1,0 +1,47 @@
+namespace refract
+
+// Pure projection of native/src/main.rs refresh_tree_name_cache and cache_tree_child_names.
+// Caller-supplied tree data keeps filesystem operations, notification, painting, and
+// App/window effects out of this projection.
+priv struct FileTreeNameCacheProjection {
+    root_names: Vec<str>,
+    child_names: std.Map<str, Vec<str>>,
+}
+
+priv fn file_tree_child_names_into(
+    entries: Vec<ProjectTreeNode>,
+    mut child_names: std.Map<str, Vec<str>>
+) {
+    for entry in entries {
+        let children = entry.children.clone()
+        if children is .Some(child_nodes) {
+            let names: Vec<str> = []
+            let index: u64 = 0
+            while index < child_nodes.len() {
+                names.push(child_nodes[index].name.clone())
+                index += 1
+            }
+            child_names.insert_str_view(entry.path, names)
+            file_tree_child_names_into(child_nodes, mut child_names)
+        }
+    }
+}
+
+priv fn file_tree_name_cache_projection(
+    tree: Option<Vec<ProjectTreeNode>>
+) -> FileTreeNameCacheProjection {
+    let root_names: Vec<str> = []
+    let child_names = std.Map<str, Vec<str>>.new()
+    if tree is .Some(entries) {
+        let index: u64 = 0
+        while index < entries.len() {
+            root_names.push(entries[index].name.clone())
+            index += 1
+        }
+        file_tree_child_names_into(entries, mut child_names)
+    }
+    return FileTreeNameCacheProjection {
+        root_names: root_names,
+        child_names: child_names,
+    }
+}
