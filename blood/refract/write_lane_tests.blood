@@ -152,3 +152,32 @@ test "ports every draft participant in the drafts gate" {
     assert !write_lane_busy(remove, WRITE_LANE_ENTRY_READY)
     assert !write_lane_busy(deleted, WRITE_LANE_ENTRY_READY)
 }
+
+test "ports pure navigation FIFO queue and exit classification" {
+    let state = write_lane_navigation_state_idle()
+    assert !write_lane_has_pending_navigation(state)
+    assert !write_lane_preparing_exit(state)
+    write_lane_queue_navigation(mut state, .Projects)
+    write_lane_queue_navigation(mut state, .CloseFile)
+    write_lane_queue_navigation(mut state, .CloseProjectTab)
+    assert write_lane_has_pending_navigation(state)
+    assert state.pending.len() == 3
+    assert state.pending[0] is .Projects && state.pending[1] is .CloseFile && state.pending[2] is .CloseProjectTab
+    assert !write_lane_preparing_exit(state)
+    write_lane_queue_navigation(mut state, .CloseWindow)
+    assert write_lane_preparing_exit(state)
+}
+
+test "ports pure navigation exit task and restart classification" {
+    let exiting = WriteLaneNavigationState { pending: [], exit_task: true }
+    assert write_lane_preparing_exit(exiting)
+    let state = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut state, .RestartForUpdate)
+    assert write_lane_has_pending_navigation(state)
+    assert write_lane_preparing_exit(state)
+    assert write_lane_navigation_exits(.CloseWindow)
+    assert write_lane_navigation_exits(.RestartForUpdate)
+    assert !write_lane_navigation_exits(.Projects)
+    assert !write_lane_navigation_exits(.CloseFile)
+    assert !write_lane_navigation_exits(.CloseProjectTab)
+}

@@ -93,3 +93,46 @@ priv fn write_lane_busy(state: WriteLaneState, lane: u16) -> bool {
         || (write_lane_bit(lane, 10) && (state.rename_draft || state.entry_draft
             || state.move_draft || state.entry_delete_prompt || state.deleted_files_dialog))
 }
+
+// Pure FIFO navigation queue and exit classification from native/src/write_lane.rs.
+// CloseFile's path payload and actual window teardown are outside this projection.
+@derive(Copy, std.Eq)
+priv enum WriteLaneNavigation {
+    CloseFile,
+    Projects,
+    CloseProjectTab,
+    CloseWindow,
+    RestartForUpdate,
+}
+
+priv struct WriteLaneNavigationState {
+    pending: Vec<WriteLaneNavigation>,
+    exit_task: bool = false,
+}
+
+priv fn write_lane_navigation_state_idle() -> WriteLaneNavigationState {
+    WriteLaneNavigationState { pending: [], exit_task: false }
+}
+
+priv fn write_lane_queue_navigation(
+    mut state: WriteLaneNavigationState,
+    navigation: WriteLaneNavigation
+) {
+    state.pending.push(navigation)
+}
+
+priv fn write_lane_has_pending_navigation(state: WriteLaneNavigationState) -> bool {
+    !state.pending.is_empty()
+}
+
+priv fn write_lane_navigation_exits(navigation: WriteLaneNavigation) -> bool {
+    navigation is .CloseWindow || navigation is .RestartForUpdate
+}
+
+priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
+    if state.exit_task { return true }
+    for navigation in state.pending {
+        if write_lane_navigation_exits(navigation) { return true }
+    }
+    false
+}
