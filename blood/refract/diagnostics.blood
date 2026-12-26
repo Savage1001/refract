@@ -1,0 +1,109 @@
+namespace refract
+
+@derive(Copy, Eq) priv enum DiagnosticLevel {
+    Error,
+    Warning,
+}
+
+priv struct SourcePosition {
+    file: str,
+    line: u64,
+}
+
+priv fn diagnostic_starts_whitespace(segment: str) -> bool {
+    for c: u32 in segment.chars() {
+        return std.text.is_whitespace(std.text.Char(c))
+    }
+    false
+}
+
+priv fn diagnostic_warning_colon(lower: str) -> bool {
+    let pieces = lower.split("warning:")
+    let i: u64 = 1
+    while i < pieces.len() {
+        let segment = pieces.get(i)?? ""
+        if segment.is_empty() || diagnostic_starts_whitespace(segment) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn has_tex_extension(raw: str) -> bool {
+    let normalized = raw.replace("\\", "/")
+    let pieces = normalized.split("/")
+    let file = pieces.get(pieces.len() - 1)?? raw
+    let extensions = file.split(".")
+    if extensions.len() < 2 { return false }
+    let extension = std.text.ascii_lower_str(extensions.get(extensions.len() - 1)?? "")
+    extension == "aux" || extension == "bbl" || extension == "bib" || extension == "cls" || extension == "dtx" || extension == "ins" || extension == "ltx" || extension == "sty" || extension == "tex" || extension == "toc"
+}
+
+priv fn plausible_source_file(raw: str, prefixed: bool) -> bool {
+    if raw.is_empty() { return false }
+    prefixed || has_tex_extension(raw)
+}
+
+priv fn diagnostic_source(line: str) -> Option<SourcePosition> {
+    let prefixed = line.starts_with("./") || (line.len() >= 2 && line.byte(0) == 46 && line.byte(1) == 92)
+    let local = if prefixed { line[2..].clone() } else { line.clone() }
+    let first = local.find(":")?? local.len()
+    if first == local.len() { return .None }
+    let second = local.find_from(":", first + 1)?? local.len()
+    if second == local.len() { return .None }
+    let raw_file = std.text.trim(local[..first])
+    let number_text = std.text.trim(local[first + 1..second])
+    let number = std.num.parse_u64(number_text)?? 0
+    let rest = std.text.trim(local[second + 1..])
+    if number == 0 || rest.is_empty() { return .None }
+    if !plausible_source_file(raw_file, prefixed) { return .None }
+    let .Some(path) = normalize_project_path(raw_file) else { return .None }
+    if path.is_empty() { return .None }
+    .Some(SourcePosition {
+        file: path,
+        line: number,
+    })
+}
+
+priv fn is_warning_line(lower: str) -> bool {
+    lower.contains(r#"overfull \hbox"#)
+        || lower.contains(r#"underfull \hbox"#)
+        || lower.contains(r#"overfull \vbox"#)
+        || lower.contains(r#"underfull \vbox"#)
+        || lower.contains("warn -")
+        || lower.contains("warning--")
+        || lower.contains("warning (")
+        || diagnostic_warning_colon(lower)
+}
+
+priv fn is_error_line(lower: str) -> bool {
+    let line = std.text.trim_start(lower)
+    if line.starts_with("!")
+        || line.starts_with("error:")
+        || line.starts_with("error - ")
+        || line.starts_with("fatal error")
+        || line.starts_with("latex error:")
+        || line.starts_with("emergency stop")
+    {
+        return true
+    }
+    if line.starts_with("package ") || line.starts_with("class ") {
+        let colon = line.find(":")?? line.len()
+        if colon < line.len() && std.text.trim_end(line[..colon]).ends_with(" error") { return true }
+    }
+    let pieces = lower.split(":")
+    let i: u64 = 1
+    while i < pieces.len() {
+        let segment = std.text.trim_start(pieces.get(i)?? "")
+        if segment == "error" || segment.starts_with("error:") || segment.starts_with("error - ") { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn diagnostic_level(line: str) -> Option<DiagnosticLevel> {
+    let lower = std.text.ascii_lower_str(line)
+    if line.starts_with("!") { return .Some(.Error) }
+    if is_warning_line(lower) { return .Some(.Warning) }
+    if is_error_line(lower) || diagnostic_source(line).is_some() { return .Some(.Error) }
+    .None
+}
