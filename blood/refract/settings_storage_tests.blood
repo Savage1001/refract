@@ -108,3 +108,20 @@ test "storage panel summaries and metrics match native" {
     }
     assert storage_progress_metrics(progress) == "19 / 42 files · 5.4 MB / 11.8 MB"
 }
+
+test "storage panel labels and progress cap match native" {
+    assert storage_progress_percent(64) == 64
+    assert storage_progress_percent(150) == 100
+    let labels = storage_panel_labels()
+    assert labels.confirmation_title == "Move projects directory?"
+    assert labels.current_label == "Current directory" && labels.new_label == "New directory"
+    assert labels.confirmation_note == "Open editors will be saved first, files will be copied and verified before switching, and nothing is removed from the old folder until verification succeeds."
+    assert labels.choose_another_label == "Choose another…" && labels.choose_another_accessibility == "Choose another projects directory"
+    assert labels.confirm_cancel_label == "Cancel" && labels.confirm_cancel_accessibility == "Cancel moving projects directory"
+    assert labels.confirm_move_label == "Move" && labels.confirm_move_accessibility == "Move projects directory"
+    assert labels.progress_cancel_label == "Cancel" && labels.progress_cancel_accessibility == "Cancel moving projects directory"
+    assert labels.completed_title == "Directory moved successfully"
+    assert labels.open_new_label == "Open new folder" && labels.open_new_accessibility == "Open new projects directory folder"
+    assert labels.done_label == "Done" && labels.done_accessibility == "Dismiss projects directory moved confirmation"
+    assert labels.error_dismiss_label == "Dismiss" && labels.error_dismiss_accessibility == "Dismiss projects directory message"
+}

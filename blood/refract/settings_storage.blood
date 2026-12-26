@@ -199,3 +199,54 @@ priv fn storage_progress_metrics(progress: StorageProgress) -> str {
     result.push(storage_format_bytes(progress.bytes_total))
     result
 }
+
+priv fn storage_progress_percent(percent: u8) -> u8 {
+    if percent > 100 { 100 } else { percent }
+}
+
+@derive(std.Eq)
+priv struct StoragePanelLabels {
+    confirmation_title: str,
+    current_label: str,
+    new_label: str,
+    confirmation_note: str,
+    choose_another_label: str,
+    choose_another_accessibility: str,
+    confirm_cancel_label: str,
+    confirm_cancel_accessibility: str,
+    confirm_move_label: str,
+    confirm_move_accessibility: str,
+    progress_cancel_label: str,
+    progress_cancel_accessibility: str,
+    completed_title: str,
+    open_new_label: str,
+    open_new_accessibility: str,
+    done_label: str,
+    done_accessibility: str,
+    error_dismiss_label: str,
+    error_dismiss_accessibility: str,
+}
+
+priv fn storage_panel_labels() -> StoragePanelLabels {
+    StoragePanelLabels {
+        confirmation_title: "Move projects directory?",
+        current_label: "Current directory",
+        new_label: "New directory",
+        confirmation_note: "Open editors will be saved first, files will be copied and verified before switching, and nothing is removed from the old folder until verification succeeds.",
+        choose_another_label: "Choose another…",
+        choose_another_accessibility: "Choose another projects directory",
+        confirm_cancel_label: "Cancel",
+        confirm_cancel_accessibility: "Cancel moving projects directory",
+        confirm_move_label: "Move",
+        confirm_move_accessibility: "Move projects directory",
+        progress_cancel_label: "Cancel",
+        progress_cancel_accessibility: "Cancel moving projects directory",
+        completed_title: "Directory moved successfully",
+        open_new_label: "Open new folder",
+        open_new_accessibility: "Open new projects directory folder",
+        done_label: "Done",
+        done_accessibility: "Dismiss projects directory moved confirmation",
+        error_dismiss_label: "Dismiss",
+        error_dismiss_accessibility: "Dismiss projects directory message",
+    }
+}
