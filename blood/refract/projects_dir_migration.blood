@@ -101,3 +101,43 @@ priv fn migration_progress_sequence_valid(progress: Vec<MoveProgress>) -> bool {
     }
     true
 }
+
+@derive(Copy, std.Eq)
+priv struct WideProduct {
+    high: u64,
+    low: u64,
+}
+
+priv fn wide_product_multiply(value: u64, multiplier: u64) -> WideProduct {
+    let mask: u64 = 4294967295
+    let low_word = value & mask
+    let high_word = (value >> 32) & mask
+    let first = low_word * multiplier
+    let second = high_word * multiplier + (first >> 32)
+    WideProduct {
+        high: second >> 32,
+        low: (first & mask) | ((second & mask) << 32),
+    }
+}
+
+priv fn wide_product_le(left: WideProduct, right: WideProduct) -> bool {
+    if left.high != right.high { return left.high < right.high }
+    left.low <= right.low
+}
+
+priv fn migration_moving_percent(bytes_done: u64, bytes_total: u64) -> u8 {
+    if bytes_total == 0 { return 90 }
+    let product = wide_product_multiply(bytes_done, 85)
+    let low: u64 = 0
+    let high: u64 = 85
+    while low < high {
+        let middle = (low + high + 1) / 2
+        let candidate = wide_product_multiply(bytes_total, middle)
+        if wide_product_le(candidate, product) {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+    (5 + low).to_u8()
+}
