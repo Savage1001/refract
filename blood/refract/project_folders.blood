@@ -1281,3 +1281,37 @@ priv fn project_folder_remove_gate_projection(
         conflict_toast: promotion_conflict,
     }
 }
+
+// Pure has_promotion_conflict projection with caller-supplied catalog maps; missing
+// child names are skipped, and catalog mutation, dialogs, window/GPUI, and persistence
+// are not implied.
+priv fn project_folder_promotion_conflict_projection(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    folder: str
+) -> bool {
+    for parent_entry in parents.entries() {
+        let child = parent_entry.0.clone()
+        let parent_id = parent_entry.1.clone()
+        if parent_id != folder { continue }
+        let child_name = names.lookup_str(child)
+        if child_name is .Some(name) {
+            let folded_child = name.lower()
+            for entry in names.entries() {
+                let id = entry.0.clone()
+                let candidate_name = entry.1.clone()
+                if id == folder { continue }
+                let expected_parent = parents.lookup_str(folder)
+                let actual_parent = parents.lookup_str(id)
+                let same_parent = false
+                if expected_parent is .Some(expected) {
+                    if actual_parent is .Some(actual) { same_parent = actual == expected }
+                } else {
+                    same_parent = actual_parent.is_none()
+                }
+                if same_parent && candidate_name.lower() == folded_child { return true }
+            }
+        }
+    }
+    false
+}
