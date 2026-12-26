@@ -50,3 +50,50 @@ test "sorts versions by sequence creation and id" {
     assert compare_versions(same_sequence, newer) == .Greater
     assert compare_versions(newer, same_sequence) == .Less
 }
+
+test "lists and sorts version manifests from MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("project/.refract-versions")?
+        std.sys.write_text("project/.refract-versions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","created":"2026-01-01T00:00:00Z","sequence":1,"files":["main.tex"]}"#)?
+        std.sys.write_text("project/.refract-versions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.json", r#"{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","created":"2026-12-25T00:00:00Z","sequence":2,"files":["main.tex"]}"#)?
+        std.sys.write_text("project/.refract-versions/not-a-uuid.json", "ignored")?
+        std.sys.write_text("project/.refract-versions/notes.txt", "ignored")?
+        let versions = list_project_versions("project")?
+        assert versions.len() == 2
+        assert versions[0].id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        assert versions[0].sequence == 2
+        assert versions[1].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        assert versions[1].sequence == 1
+    }
+}
+
+test "returns empty version history only for an absent folder" {
+    provide { std.sys.MemFs } {
+        let versions = list_project_versions("absent")?
+        assert versions.len() == 0
+    }
+}
+
+test "surfaces malformed and mismatched version manifests" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("project/.refract-versions")?
+        std.sys.write_text("project/.refract-versions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json", "not json")?
+        let malformed: bool = try {
+            let _ = list_project_versions("project")?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            std.sys.IoError { .. } => true
+        }
+        assert malformed
+        std.sys.write_text("project/.refract-versions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json", r#"{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","created":"2026-01-01T00:00:00Z","files":["main.tex"]}"#)?
+        let mismatch: bool = try {
+            let _ = list_project_versions("project")?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            std.sys.IoError { .. } => true
+        }
+        assert mismatch
+    }
+}
