@@ -1031,3 +1031,17 @@ priv fn file_move_deferred_focus_decision_projection(
         focus_destination: true,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move newer-focus selection.
+// Caller-supplied focus IDs keep window.focused, submitted focus, window, and App effects
+// out of this projection.
+priv fn file_move_newer_focus_projection(
+    focused_present: bool,
+    focused_id: str,
+    submitted_present: bool,
+    submitted_id: str
+) -> Option<str> {
+    if !focused_present { return .None }
+    if submitted_present && focused_id == submitted_id { return .None }
+    return .Some(focused_id.clone())
+}

@@ -658,3 +658,12 @@ test "ports file move deferred-focus decisions" {
     assert !no_newer.return_early && no_newer.clear && !no_newer.focus_newer
         && no_newer.reveal_destination && no_newer.focus_destination
 }
+
+test "ports file move newer-focus selection data" {
+    assert file_move_newer_focus_projection(false, "ignored", true, "ignored").is_none()
+    let newer = file_move_newer_focus_projection(true, "new", false, "ignored")
+    assert newer is .Some(id) && id == "new"
+    assert file_move_newer_focus_projection(true, "same", true, "same").is_none()
+    let different = file_move_newer_focus_projection(true, "new", true, "old")
+    assert different is .Some(id) && id == "new"
+}
