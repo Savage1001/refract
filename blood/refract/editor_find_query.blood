@@ -1,0 +1,134 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct EditorFindQuery {
+    query: str,
+    match_case: bool,
+    whole_word: bool,
+}
+
+priv const EDITOR_CONNECTOR_RANGES: [u32; 12] = [
+    95, 95,
+    8255, 8256,
+    8276, 8276,
+    65075, 65076,
+    65101, 65103,
+    65343, 65343,
+]
+
+priv fn editor_find_query_new(query: str, match_case: bool, whole_word: bool) -> Option<EditorFindQuery> {
+    if query.is_empty() { .None }
+    else {
+        .Some(EditorFindQuery {
+            query: query.clone(),
+            match_case: match_case,
+            whole_word: whole_word,
+        })
+    }
+}
+
+priv fn editor_connector_char(c: u32) -> bool {
+    let low: u64 = 0
+    let high: u64 = 6
+    while low < high {
+        let middle = (low + high) / 2
+        let first = EDITOR_CONNECTOR_RANGES[middle * 2]
+        let last = EDITOR_CONNECTOR_RANGES[middle * 2 + 1]
+        if c < first {
+            high = middle
+        } else if c > last {
+            low = middle + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn editor_word_char(c: u32) -> bool {
+    pdf_unicode_word_char(c) || editor_connector_char(c)
+}
+
+priv fn editor_previous_is_word(text: str, boundary: u64) -> bool {
+    let index: u64 = 0
+    let previous: u32 = 0
+    let found = false
+    while index < boundary {
+        let c = std.text.scalar_at(text, index)
+        previous = c
+        found = true
+        index += pdf_text_char_bytes(c)
+    }
+    found && editor_word_char(previous)
+}
+
+priv fn editor_next_is_word(text: str, boundary: u64) -> bool {
+    if boundary >= text.len() { return false }
+    editor_word_char(std.text.scalar_at(text, boundary))
+}
+
+priv fn editor_find_whole_word(text: str, range: EditorFindRange) -> bool {
+    !editor_previous_is_word(text, range.start) && !editor_next_is_word(text, range.end)
+}
+
+priv fn editor_ascii_fold(byte: u8) -> u8 {
+    if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+}
+
+priv fn editor_literal_match(text: str, query: str, start: u64, match_case: bool) -> bool {
+    if start > text.len() || query.len() > text.len() - start { return false }
+    let index: u64 = 0
+    while index < query.len() {
+        let left = text.byte(start + index)
+        let right = query.byte(index)
+        if match_case {
+            if left != right { return false }
+        } else if editor_ascii_fold(left) != editor_ascii_fold(right) {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+priv fn editor_find_collect_matches(query: EditorFindQuery, text: str) -> Vec<EditorFindRange> {
+    let matches: Vec<EditorFindRange> = []
+    if query.query.is_empty() { return matches }
+    let index: u64 = 0
+    while index < text.len() {
+        if editor_literal_match(text, query.query, index, query.match_case) {
+            let range = EditorFindRange { start: index, end: index + query.query.len() }
+            if !query.whole_word || editor_find_whole_word(text, range) {
+                matches.push(range)
+            }
+            index = range.end
+        } else {
+            index += 1
+        }
+    }
+    matches
+}
+
+priv fn editor_find_replace_all(query: EditorFindQuery, text: str, replacement: str) -> Option<str> {
+    let matches = editor_find_collect_matches(query, text)
+    if matches.len() == 0 { return .None }
+    let result: str = ""
+    let previous: u64 = 0
+    for range in matches {
+        let prefix = std.text.get_view(text, previous, range.start)
+        if prefix is .Some(prefix) {
+            result.push(prefix.to_owned())
+        } else {
+            return .None
+        }
+        result.push(replacement)
+        previous = range.end
+    }
+    let suffix = std.text.get_view(text, previous, text.len())
+    if suffix is .Some(suffix) {
+        result.push(suffix.to_owned())
+        .Some(result)
+    } else {
+        .None
+    }
+}

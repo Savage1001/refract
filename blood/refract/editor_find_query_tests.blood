@@ -1,0 +1,65 @@
+namespace refract
+
+priv fn editor_test_query(actual: Option<EditorFindQuery>) -> EditorFindQuery {
+    if actual is .Some(found) { return found.clone() }
+    EditorFindQuery { query: "", match_case: true, whole_word: false }
+}
+
+priv fn editor_test_replaced(actual: Option<str>) -> str {
+    if actual is .Some(found) { return found.clone() }
+    ""
+}
+
+priv fn editor_test_ranges(actual: Vec<EditorFindRange>, expected: Vec<EditorFindRange>) -> bool {
+    if actual.len() != expected.len() { return false }
+    let index: u64 = 0
+    while index < expected.len() {
+        if actual[index] != expected[index] { return false }
+        index += 1
+    }
+    true
+}
+
+test "rejects empty queries and treats metacharacters as literal text" {
+    assert editor_find_query_new("", true, false).is_none()
+    let literal = editor_test_query(editor_find_query_new("a.b", true, false))
+    let replaced = editor_find_replace_all(literal, "a.b axb A.b a.b", r#"$1\"#)
+    assert editor_test_replaced(replaced) == r#"$1\ axb A.b $1\"#
+    let missing = editor_test_query(editor_find_query_new("a.b", true, false))
+    assert editor_find_replace_all(missing, "axb", "x").is_none()
+}
+
+test "collects literal case-folded byte ranges with optional whole-word filtering" {
+    let query = editor_test_query(editor_find_query_new("cat", false, false))
+    let all = editor_find_collect_matches(query, "cat scatter CAT cat_ café catβ cat cat")
+    let expected_all: Vec<EditorFindRange> = [
+        EditorFindRange { start: 0, end: 3 },
+        EditorFindRange { start: 5, end: 8 },
+        EditorFindRange { start: 12, end: 15 },
+        EditorFindRange { start: 16, end: 19 },
+        EditorFindRange { start: 27, end: 30 },
+        EditorFindRange { start: 33, end: 36 },
+        EditorFindRange { start: 37, end: 40 },
+    ]
+    assert editor_test_ranges(all, expected_all)
+
+    let whole_query = editor_test_query(editor_find_query_new("cat", false, true))
+    let whole = editor_find_collect_matches(whole_query, "cat scatter CAT cat_ café catβ cat cat")
+    let expected_whole: Vec<EditorFindRange> = [
+        EditorFindRange { start: 0, end: 3 },
+        EditorFindRange { start: 12, end: 15 },
+        EditorFindRange { start: 33, end: 36 },
+        EditorFindRange { start: 37, end: 40 },
+    ]
+    assert editor_test_ranges(whole, expected_whole)
+}
+
+test "filters Unicode whole-word boundaries without changing byte offsets" {
+    let query = editor_test_query(editor_find_query_new("cat", false, true))
+    let matches = editor_find_collect_matches(query, "🙂 İ CAT scatter cat́ cat_ catβ cat 😺")
+    assert matches.len() == 2
+    let prefix = "🙂 İ "
+    assert matches[0].start == prefix.len() && matches[0].end == prefix.len() + 3
+    let view = std.text.get_view("🙂 İ CAT scatter cat́ cat_ catβ cat 😺", matches[1].start, matches[1].end)
+    assert view is .Some(found) && found.to_owned() == "cat"
+}
