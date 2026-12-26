@@ -124,3 +124,36 @@ priv fn file_drag_set_tree_rows_projection(
         measured_rows_cleared: true,
     })
 }
+
+// Pure projection of native/src/file_move_view.rs sync_pending_file_drag_rows and
+// EntryDragMotion::take_row_snapshot. Boolean geometry and scroll fields are data only;
+// GPUI hit-testing, painting, filesystem operations, and App/window effects are not implied.
+@derive(Copy, std.Eq)
+priv struct FileDragPendingRowSnapshotProjection {
+    source_geometry_updated: bool,
+    snapshot_accepted: bool,
+    rows_replaced: bool,
+    rows_pending_cleared: bool,
+    scroll_updated: bool,
+    last_hit_cleared: bool,
+}
+
+priv fn file_drag_pending_row_snapshot_projection(
+    drag_present: bool,
+    rows_pending: bool,
+    source_row_present: bool,
+    source_geometry_present: bool,
+    measured_rows_present: bool
+) -> Option<FileDragPendingRowSnapshotProjection> {
+    if !drag_present || !rows_pending { return .None }
+    let source_geometry_updated = source_row_present
+    let snapshot_accepted = (source_row_present || source_geometry_present) && measured_rows_present
+    return .Some(FileDragPendingRowSnapshotProjection {
+        source_geometry_updated: source_geometry_updated,
+        snapshot_accepted: snapshot_accepted,
+        rows_replaced: snapshot_accepted,
+        rows_pending_cleared: snapshot_accepted,
+        scroll_updated: snapshot_accepted,
+        last_hit_cleared: snapshot_accepted,
+    })
+}

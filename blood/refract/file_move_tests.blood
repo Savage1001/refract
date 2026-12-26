@@ -52,3 +52,21 @@ test "ports file drag set-tree row rearm and measured-row clearing gates" {
         && projection.before_cleared && projection.after_cleared && projection.measured_rows_cleared
     assert file_drag_set_tree_rows_projection(false).is_none()
 }
+
+test "ports file drag pending row snapshot acceptance gates" {
+    let accepted = file_drag_pending_row_snapshot_projection(true, true, true, false, true)
+    assert accepted is .Some(projection) && projection.source_geometry_updated
+        && projection.snapshot_accepted && projection.rows_replaced
+        && projection.rows_pending_cleared && projection.scroll_updated && projection.last_hit_cleared
+    let existing_geometry = file_drag_pending_row_snapshot_projection(true, true, false, true, true)
+    assert existing_geometry is .Some(projection) && !projection.source_geometry_updated
+        && projection.snapshot_accepted && projection.rows_replaced
+    let missing_geometry = file_drag_pending_row_snapshot_projection(true, true, false, false, true)
+    assert missing_geometry is .Some(projection) && !projection.source_geometry_updated
+        && !projection.snapshot_accepted && !projection.rows_replaced
+        && !projection.rows_pending_cleared && !projection.scroll_updated && !projection.last_hit_cleared
+    let empty_measured = file_drag_pending_row_snapshot_projection(true, true, false, true, false)
+    assert empty_measured is .Some(projection) && !projection.snapshot_accepted
+    assert file_drag_pending_row_snapshot_projection(false, true, true, false, true).is_none()
+    assert file_drag_pending_row_snapshot_projection(true, false, true, false, true).is_none()
+}
