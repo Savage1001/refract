@@ -1,0 +1,24 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_folders_view.rs.
+// GPUI folders, windows, persistence, and painting are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideProjection {
+    start: f32,
+    from: f32,
+    expanded: bool,
+    paused_at: Option<f32>,
+}
+
+// Pure ProjectFolderSlide::openness; holding/resuming and folder painting are not implied.
+priv fn project_folder_slide_openness(slide: ProjectFolderSlideProjection, now: f32) -> Option<f32> {
+    let sample_at: f32 = now
+    if slide.paused_at is .Some(paused) { sample_at = paused }
+    let progress = workspace_layout_progress(slide.start, sample_at)
+    if progress is .Some(value) {
+        let to: f32 = if slide.expanded { 1.0 } else { 0.0 }
+        .Some(slide.from + (to - slide.from) * value)
+    } else {
+        .None
+    }
+}

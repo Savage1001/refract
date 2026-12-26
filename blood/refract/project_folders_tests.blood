@@ -1,0 +1,23 @@
+namespace refract
+
+priv fn project_folder_test_value(value: Option<f32>) -> f32 {
+    if value is .Some(sample) { return sample }
+    -1.0
+}
+
+priv fn project_folder_test_close(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 0.0001
+}
+
+test "ports project folder slide openness and paused sampling" {
+    let expanding = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .None }, 0.0)
+    assert expanding is .Some(value) && value == 0.0
+    let closing = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 1.0, expanded: false, paused_at: .None }, 0.0)
+    assert closing is .Some(value) && value == 1.0
+    let expired = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .None }, WORKSPACE_LAYOUT_DURATION)
+    assert expired.is_none()
+    let active = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .None }, 0.1)
+    let paused = project_folder_slide_openness(ProjectFolderSlideProjection { start: 0.0, from: 0.0, expanded: true, paused_at: .Some(0.1) }, 1.0)
+    assert active.is_some() && paused.is_some()
+    assert project_folder_test_close(project_folder_test_value(active), project_folder_test_value(paused))
+}
