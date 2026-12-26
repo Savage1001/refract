@@ -1,0 +1,29 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum SettingsTab {
+    General,
+    Keybinds,
+}
+
+priv fn settings_tab_default() -> SettingsTab {
+    .General
+}
+
+priv fn settings_tab_label(tab: SettingsTab) -> str {
+    match tab {
+        .General => "General",
+        .Keybinds => "Keybinds",
+    }
+}
+
+priv fn settings_tab_selector(tab: SettingsTab) -> str {
+    match tab {
+        .General => "settings-tab-general",
+        .Keybinds => "settings-tab-keybinds",
+    }
+}
+
+priv fn settings_tab_adjacent(tab: SettingsTab) -> SettingsTab {
+    if tab is .General { .Keybinds } else { .General }
+}
