@@ -1535,6 +1535,89 @@ priv fn write_lane_version_restore_selection_update_projection(
     return .None
 }
 
+// Pure projection of native/src/file_move_view.rs FileOrder::apply and native/src/main.rs
+// set_tree entry-reorder data. Caller-supplied siblings and tree results keep sidebar
+// disclosure, drag, thumbnail, notification, painting, filesystem, and App/window effects
+// out of this projection.
+priv fn write_lane_file_order_rank(order: Vec<str>, name: str) -> u64 {
+    let rank: u64 = std.u64.MAX
+    let index: u64 = 0
+    while index < order.len() {
+        if order[index] == name { rank = index }
+        index += 1
+    }
+    rank
+}
+
+priv fn write_lane_file_order_sort_level(mut entries: Vec<ProjectTreeNode>, order: Vec<str>) {
+    let index: u64 = 1
+    while index < entries.len() {
+        let current = entries[index].clone()
+        let current_rank = write_lane_file_order_rank(order, current.name)
+        let position: u64 = index
+        while position > 0 {
+            let previous = entries[position - 1].clone()
+            let previous_rank = write_lane_file_order_rank(order, previous.name)
+            if previous_rank <= current_rank { break }
+            entries[position] = previous
+            position -= 1
+        }
+        entries[position] = current
+        index += 1
+    }
+}
+
+priv fn write_lane_file_order_apply(
+    parent: str,
+    mut entries: Vec<ProjectTreeNode>,
+    orders: std.Map<str, Vec<str>>
+) {
+    let found_order = orders.lookup_str(parent)
+    if found_order is .Some(order) {
+        write_lane_file_order_sort_level(mut entries, order)
+    }
+    let index: u64 = 0
+    while index < entries.len() {
+        let children = entries[index].children.clone()
+        if children is .Some(child_nodes) {
+            let path = entries[index].path.clone()
+            write_lane_file_order_apply(path, mut child_nodes, orders)
+            entries[index].children = .Some(child_nodes)
+        }
+        index += 1
+    }
+}
+
+priv struct WriteLaneRestoreSetTreeDataProjection {
+    tree: WriteLaneRestoreTreeResult,
+    entry_reorder_cleared: bool,
+}
+
+priv fn write_lane_version_restore_set_tree_data_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    orders: std.Map<str, Vec<str>>,
+    tree: WriteLaneRestoreTreeResult
+) -> Option<WriteLaneRestoreSetTreeDataProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        if tree is .Ok(entries) {
+            let ordered = entries.clone()
+            write_lane_file_order_apply("", mut ordered, orders)
+            return .Some(WriteLaneRestoreSetTreeDataProjection {
+                tree: .Ok(ordered),
+                entry_reorder_cleared: true,
+            })
+        }
+        if tree is .Err(error) {
+            return .Some(WriteLaneRestoreSetTreeDataProjection {
+                tree: .Err(error.clone()),
+                entry_reorder_cleared: true,
+            })
+        }
+    }
+    return .None
+}
+
 // Pure projection of native/src/main.rs request_version_restore project-selection reset.
 // Caller-supplied restored project data keeps selection mutation, preview-task clearing,
 // filesystem operations, and App/window effects out of this projection.

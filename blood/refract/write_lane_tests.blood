@@ -1209,3 +1209,72 @@ test "ports pure navigation version-restore tree-comparison-versions selection p
         no_update_update, mut no_update_selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
     ).is_none()
 }
+
+test "ports pure navigation version-restore set-tree file-order and entry-reorder projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let orders = std.Map<str, Vec<str>>.new()
+    orders.insert("", ["main.tex", "sections"])
+    orders.insert("sections", ["drafts", "intro.tex"])
+    let ordered = write_lane_version_restore_set_tree_data_projection(
+        routed, orders, .Ok(file_tree_test_tree())
+    )
+    assert ordered is .Some(projection) && projection.entry_reorder_cleared
+        && projection.tree is .Ok(entries) && entries.len() == 2
+        && entries[0].path == "main.tex" && entries[1].path == "sections"
+        && entries[1].children is .Some(children) && children.len() == 2
+        && children[0].path == "sections/drafts" && children[1].path == "sections/intro.tex"
+    let no_orders = std.Map<str, Vec<str>>.new()
+    let unordered = write_lane_version_restore_set_tree_data_projection(
+        routed, no_orders, .Ok(file_tree_test_tree())
+    )
+    assert unordered is .Some(projection) && projection.entry_reorder_cleared
+        && projection.tree is .Ok(entries) && entries[0].path == "sections" && entries[1].path == "main.tex"
+    let error_orders = std.Map<str, Vec<str>>.new()
+    let errored = write_lane_version_restore_set_tree_data_projection(
+        routed, error_orders, .Err("tree failed")
+    )
+    assert errored is .Some(projection) && projection.entry_reorder_cleared
+        && projection.tree is .Err(error) && error == "tree failed"
+    let duplicate_orders = std.Map<str, Vec<str>>.new()
+    duplicate_orders.insert("", ["b.tex", "a.tex", "a.tex"])
+    let duplicate_tree: Vec<ProjectTreeNode> = [
+        file_tree_test_file("a.tex", "a.tex", false),
+        file_tree_test_file("b.tex", "b.tex", false),
+    ]
+    let duplicate = write_lane_version_restore_set_tree_data_projection(
+        routed, duplicate_orders, .Ok(duplicate_tree)
+    )
+    assert duplicate is .Some(projection) && projection.tree is .Ok(entries)
+        && entries[0].path == "b.tex" && entries[1].path == "a.tex"
+    let unknown_orders = std.Map<str, Vec<str>>.new()
+    unknown_orders.insert("", ["a.tex"])
+    let unknown_tree: Vec<ProjectTreeNode> = [
+        file_tree_test_file("b.tex", "b.tex", false),
+        file_tree_test_file("a.tex", "a.tex", false),
+        file_tree_test_file("c.tex", "c.tex", false),
+    ]
+    let unknown = write_lane_version_restore_set_tree_data_projection(
+        routed, unknown_orders, .Ok(unknown_tree)
+    )
+    assert unknown is .Some(projection) && projection.tree is .Ok(entries)
+        && entries[0].path == "a.tex" && entries[1].path == "b.tex" && entries[2].path == "c.tex"
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert write_lane_version_restore_set_tree_data_projection(
+        cancelled_update, orders, .Ok(file_tree_test_tree())
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert write_lane_version_restore_set_tree_data_projection(
+        no_selection_update, orders, .Ok(file_tree_test_tree())
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert write_lane_version_restore_set_tree_data_projection(
+        no_update_update, orders, .Ok(file_tree_test_tree())
+    ).is_none()
+}
