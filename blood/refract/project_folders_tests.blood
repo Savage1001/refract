@@ -767,3 +767,13 @@ test "ports pure project folder promotion conflict" {
     missing_parents.insert_str_view("root", "parent")
     assert !project_folder_promotion_conflict_projection(missing_names, missing_parents, "root")
 }
+
+test "ports pure project folder action selection" {
+    let renamed = project_folder_action_projection("rename", "alpha", "root")
+    assert renamed is .Some(action) && action is .Rename(id) && id == "alpha"
+    let deleted = project_folder_action_projection("delete", "alpha", "root")
+    assert deleted is .Some(action) && action is .Delete(id) && id == "alpha"
+    let nested = project_folder_action_projection("new-subfolder", "alpha", "root")
+    assert nested is .Some(action) && action is .NewSubfolder(parent) && parent == "root"
+    assert project_folder_action_projection("missing", "alpha", "root").is_none()
+}

@@ -1315,3 +1315,23 @@ priv fn project_folder_promotion_conflict_projection(
     }
     false
 }
+
+// Pure folder-action menu data with caller-supplied action/folder/parent ids;
+// folder edits, remove dialogs, window updates, GPUI actions, and persistence are not implied.
+@derive(std.Eq)
+priv enum ProjectFolderActionProjection {
+    Rename(str),
+    Delete(str),
+    NewSubfolder(str),
+}
+
+priv fn project_folder_action_projection(
+    action: str,
+    folder: str,
+    parent: str
+) -> Option<ProjectFolderActionProjection> {
+    if action == "rename" { return .Some(.Rename(folder.clone())) }
+    if action == "delete" { return .Some(.Delete(folder.clone())) }
+    if action == "new-subfolder" { return .Some(.NewSubfolder(parent.clone())) }
+    .None
+}
