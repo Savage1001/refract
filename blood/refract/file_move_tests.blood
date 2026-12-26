@@ -308,3 +308,21 @@ test "ports file order pending-order restore and retry decisions" {
     assert !absent.use_pending && !absent.retry_attempted
         && !absent.pending_remove_attempted && !absent.pending_reinserted && absent.load_from_disk
 }
+
+test "ports file order reorder save and pending-tree update decisions" {
+    let save_failed = file_order_reorder_save_projection(false, true)
+    assert save_failed.save_failed && save_failed.reorder_aborted
+        && !save_failed.drag_cleared && !save_failed.siblings_committed
+        && !save_failed.pending_remove_attempted && !save_failed.tree_applied
+        && !save_failed.name_cache_refreshed && !save_failed.tree_revision_incremented
+    let saved_with_tree = file_order_reorder_save_projection(true, true)
+    assert !saved_with_tree.save_failed && !saved_with_tree.reorder_aborted
+        && saved_with_tree.drag_cleared && saved_with_tree.siblings_committed
+        && saved_with_tree.pending_remove_attempted && saved_with_tree.tree_applied
+        && saved_with_tree.name_cache_refreshed && saved_with_tree.tree_revision_incremented
+    let saved_without_tree = file_order_reorder_save_projection(true, false)
+    assert !saved_without_tree.save_failed && !saved_without_tree.reorder_aborted
+        && saved_without_tree.drag_cleared && saved_without_tree.siblings_committed
+        && saved_without_tree.pending_remove_attempted && !saved_without_tree.tree_applied
+        && !saved_without_tree.name_cache_refreshed && !saved_without_tree.tree_revision_incremented
+}

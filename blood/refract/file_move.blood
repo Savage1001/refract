@@ -496,3 +496,35 @@ priv fn file_order_pending_restore_decision(
         load_from_disk: !pending_present,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs reorder save and pending/tree updates.
+// Caller-supplied save/tree outcomes keep toast, window, notification, painting, motion
+// geometry, landing expiry, and App effects out; persisted save/apply/revision remain separate.
+@derive(Copy, std.Eq)
+priv struct FileOrderReorderSaveProjection {
+    save_failed: bool,
+    reorder_aborted: bool,
+    drag_cleared: bool,
+    siblings_committed: bool,
+    pending_remove_attempted: bool,
+    tree_applied: bool,
+    name_cache_refreshed: bool,
+    tree_revision_incremented: bool,
+}
+
+priv fn file_order_reorder_save_projection(
+    save_succeeded: bool,
+    tree_ok: bool
+) -> FileOrderReorderSaveProjection {
+    let tree_changed = save_succeeded && tree_ok
+    return FileOrderReorderSaveProjection {
+        save_failed: !save_succeeded,
+        reorder_aborted: !save_succeeded,
+        drag_cleared: save_succeeded,
+        siblings_committed: save_succeeded,
+        pending_remove_attempted: save_succeeded,
+        tree_applied: tree_changed,
+        name_cache_refreshed: tree_changed,
+        tree_revision_incremented: tree_changed,
+    }
+}
