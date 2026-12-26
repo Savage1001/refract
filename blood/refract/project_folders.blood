@@ -522,3 +522,87 @@ priv fn project_folder_finish_drag_projection(
         create_landing: move_succeeded && changed && !reduce_motion,
     })
 }
+
+// Pure project_scope_rows row/destination decisions; GPUI elements, canvas slot updates,
+// window drawing, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv enum ProjectFolderScopeRowKind {
+    DropSlot,
+    ProjectRow,
+    Hidden,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderScopeRowProjection {
+    kind: ProjectFolderScopeRowKind,
+    reveal: f32,
+}
+
+priv fn project_folder_scope_destination(
+    preview: Option<ProjectDropPreviewProjection>,
+    folder: Option<str>
+) -> bool {
+    if preview is .Some(current) {
+        if current.target.folder is .Some(target) {
+            if folder is .Some(expected) { return expected == target }
+            return false
+        }
+        return folder.is_none()
+    }
+    false
+}
+
+priv fn project_folder_scope_preview_match(
+    preview: Option<ProjectDropPreviewProjection>,
+    project_id: str
+) -> bool {
+    if preview is .Some(current) { return current.id == project_id }
+    false
+}
+
+priv fn project_folder_scope_row_visible(
+    searching: bool,
+    folder: Option<str>,
+    member: Option<str>
+) -> bool {
+    if searching { return folder.is_none() }
+    if member is .Some(actual) {
+        if folder is .Some(expected) { return actual == expected }
+        return false
+    }
+    folder.is_none()
+}
+
+priv fn project_folder_scope_reveal(
+    landing_present: bool,
+    landing_start: f32,
+    now: f32
+) -> f32 {
+    if !landing_present { return 0.0 }
+    project_drag_landing_motion(landing_start, now).reveal
+}
+
+priv fn project_folder_scope_row_projection(
+    preview: Option<ProjectDropPreviewProjection>,
+    project_id: str,
+    folder: Option<str>,
+    member: Option<str>,
+    searching: bool,
+    landing_present: bool,
+    landing_start: f32,
+    now: f32
+) -> ProjectFolderScopeRowProjection {
+    if project_folder_scope_preview_match(preview, project_id) {
+        if !project_folder_scope_destination(preview, folder) {
+            return ProjectFolderScopeRowProjection { kind: .Hidden, reveal: 0.0 }
+        }
+        return ProjectFolderScopeRowProjection {
+            kind: .DropSlot,
+            reveal: project_folder_scope_reveal(landing_present, landing_start, now),
+        }
+    }
+    if project_folder_scope_row_visible(searching, folder, member) {
+        return ProjectFolderScopeRowProjection { kind: .ProjectRow, reveal: 0.0 }
+    }
+    ProjectFolderScopeRowProjection { kind: .Hidden, reveal: 0.0 }
+}

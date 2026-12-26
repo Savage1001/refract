@@ -384,3 +384,32 @@ test "ports pure project finish drag decision" {
     let unchanged = project_folder_finish_drag_projection(true, "drag", "drag", true, .Folder("beta"), .Some("beta"), true, false)
     assert unchanged is .Some(current) && current.folder is .Some(target) && target == "beta" && !current.create_landing
 }
+
+test "ports pure project scope row decisions" {
+    let library_preview = project_drop_preview_projection("project", false, "")
+    let folder_preview = project_drop_preview_projection("project", true, "beta")
+    let other_preview = project_drop_preview_projection("other", true, "beta")
+    let root: Option<str> = .None
+    let alpha: Option<str> = .Some("alpha")
+    let beta: Option<str> = .Some("beta")
+    let alpha_member: Option<str> = .Some("alpha")
+    let beta_member: Option<str> = .Some("beta")
+    let library_row = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(library_preview.clone()), "project", root, .None, false, false, 0.0, 0.0)
+    assert library_row.kind is .DropSlot && library_row.reveal == 0.0
+    let wrong_library = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(library_preview.clone()), "project", alpha, alpha_member, false, false, 0.0, 0.0)
+    assert wrong_library.kind is .Hidden
+    let folder_row = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(folder_preview.clone()), "project", beta, beta_member, false, true, 0.0, 0.192)
+    assert folder_row.kind is .DropSlot && project_folder_test_close(folder_row.reveal, 0.5)
+    let wrong_folder = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(folder_preview.clone()), "project", alpha, alpha_member, false, false, 0.0, 0.0)
+    assert wrong_folder.kind is .Hidden
+    let ordinary = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", alpha, alpha_member, false, false, 0.0, 0.0)
+    assert ordinary.kind is .ProjectRow
+    let searching_root = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", root, alpha_member, true, false, 0.0, 0.0)
+    assert searching_root.kind is .ProjectRow
+    let searching_folder = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", alpha, alpha_member, true, false, 0.0, 0.0)
+    assert searching_folder.kind is .Hidden
+    let hidden = project_folder_scope_row_projection(Option<ProjectDropPreviewProjection>.Some(other_preview.clone()), "project", beta, alpha_member, false, false, 0.0, 0.0)
+    assert hidden.kind is .Hidden
+    let no_preview = project_folder_scope_row_projection(.None, "project", root, .None, false, false, 0.0, 0.0)
+    assert no_preview.kind is .ProjectRow
+}
