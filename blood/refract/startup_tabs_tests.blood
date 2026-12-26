@@ -126,3 +126,79 @@ test "filesystem save drops stale tab history while remembering is off" {
         assert startup_tabs_load(path) == startup_tabs_default()
     }
 }
+
+test "ports startup session snapshot filtering and normal persist gates" {
+    let tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: true,
+        open_tab_ids: [STARTUP_FIRST],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let projected = startup_tabs_enqueue_projection(
+        tabs,
+        [STARTUP_FIRST, STARTUP_SECOND, STARTUP_THIRD],
+        [STARTUP_SECOND],
+        .Some(STARTUP_SECOND),
+        false,
+        false,
+        false
+    )
+    assert projected.enqueue && projected.tabs.auto_hide_top_bar
+    assert projected.tabs.open_tab_ids.len() == 2
+    assert projected.tabs.open_tab_ids[0] == STARTUP_FIRST && projected.tabs.open_tab_ids[1] == STARTUP_THIRD
+    assert projected.tabs.active_tab_id.is_none()
+    let selected = startup_tabs_enqueue_projection(
+        tabs,
+        [STARTUP_FIRST, STARTUP_SECOND, STARTUP_THIRD],
+        [STARTUP_SECOND],
+        .Some(STARTUP_THIRD),
+        false,
+        false,
+        false
+    )
+    assert selected.enqueue && selected.tabs.active_tab_id is .Some(id) && id == STARTUP_THIRD
+    let restoring = startup_tabs_enqueue_projection(tabs, [], [], .None, true, false, false)
+    assert !restoring.enqueue && restoring.tabs.open_tab_ids.len() == 1
+    assert restoring.tabs.active_tab_id is .Some(id) && id == STARTUP_FIRST
+    let exiting = startup_tabs_enqueue_projection(tabs, [], [], .None, false, true, false)
+    assert !exiting.enqueue && exiting.tabs.open_tab_ids.len() == 1
+    assert exiting.tabs.active_tab_id is .Some(id) && id == STARTUP_FIRST
+}
+
+test "ports startup session snapshot exit gates and remembering off" {
+    let enabled = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: false,
+        open_tab_ids: [STARTUP_FIRST],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let exit = startup_tabs_enqueue_projection(
+        enabled,
+        [STARTUP_FIRST, STARTUP_SECOND],
+        [STARTUP_SECOND],
+        .Some(STARTUP_FIRST),
+        false,
+        true,
+        true
+    )
+    assert exit.enqueue && exit.tabs.open_tab_ids.len() == 1 && exit.tabs.open_tab_ids[0] == STARTUP_FIRST
+    assert exit.tabs.active_tab_id is .Some(id) && id == STARTUP_FIRST
+    let restoring = startup_tabs_enqueue_projection(enabled, [], [], .None, true, false, true)
+    assert !restoring.enqueue && restoring.tabs.open_tab_ids.len() == 1
+    let disabled = StartupTabs {
+        restore_tabs_on_startup: false,
+        auto_hide_top_bar: true,
+        open_tab_ids: [STARTUP_FIRST, STARTUP_SECOND],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let cleared = startup_tabs_enqueue_projection(
+        disabled, [STARTUP_FIRST, STARTUP_SECOND], [], .Some(STARTUP_FIRST), false, false, false
+    )
+    assert cleared.enqueue && !cleared.tabs.restore_tabs_on_startup && cleared.tabs.auto_hide_top_bar
+    assert cleared.tabs.open_tab_ids.len() == 0 && cleared.tabs.active_tab_id.is_none()
+    let suppressed = startup_tabs_enqueue_projection(
+        disabled, [STARTUP_FIRST], [], .Some(STARTUP_FIRST), false, false, true
+    )
+    assert !suppressed.enqueue && suppressed.tabs.open_tab_ids.len() == 2
+    assert suppressed.tabs.active_tab_id is .Some(id) && id == STARTUP_FIRST
+}
