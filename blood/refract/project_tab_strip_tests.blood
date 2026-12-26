@@ -274,3 +274,51 @@ test "ports project tab drag frame from press" {
     let frame = project_tab_drag_frame_from_press(true, true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
     assert frame is .Some(current) && current.lifted == 0 && current.preview_left == 130.0 && current.width == 100.0 && current.dragging && !current.request_animation && current.slot.is_some()
 }
+
+priv fn project_tab_test_landing(
+    id: str,
+    from: f32,
+    to: f32,
+    width: f32,
+    start: f32
+) -> ProjectTabDragLandingProjection {
+    ProjectTabDragLandingProjection { id: id.clone(), from: from, to: to, width: width, start: start }
+}
+
+test "ports project tab drag frame from landing" {
+    let frame = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, 0.0, false, true
+    )
+    assert frame is .Some(current) && current.lifted == 1 && current.preview_left == 130.0 && current.width == 100.0 && !current.dragging && current.request_animation && current.slot.is_none()
+    let expired = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, WORKSPACE_LAYOUT_DURATION, false, true
+    )
+    assert expired.is_none()
+    let reduced = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, 0.0, true, true
+    )
+    assert reduced.is_none()
+    let hidden = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), true, 10.0, 0.0, false, false
+    )
+    assert hidden.is_none()
+    let missing = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("missing", 140.0, 120.0, 100.0, 0.0),
+        .Some("missing"), true, 10.0, 0.0, false, true
+    )
+    assert missing.is_none()
+    let inactive = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("a"), true, 10.0, 0.0, false, true
+    )
+    assert inactive.is_none()
+    let blocked = project_tab_drag_frame_from_landing(
+        ["a", "b"], project_tab_test_landing("b", 140.0, 120.0, 100.0, 0.0),
+        .Some("b"), false, 10.0, 0.0, false, true
+    )
+    assert blocked.is_none()
+}

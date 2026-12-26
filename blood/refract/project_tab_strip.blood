@@ -474,3 +474,38 @@ priv fn project_tab_drag_frame_from_press(
         slot: .Some(current),
     })
 }
+
+@derive(std.Eq)
+priv struct ProjectTabDragLandingProjection {
+    id: str,
+    from: f32,
+    to: f32,
+    width: f32,
+    start: f32,
+}
+
+// Pure DragFrame::new landing branch; window animation, scroll origin, and painting effects are not implied.
+priv fn project_tab_drag_frame_from_landing(
+    ids: Vec<str>,
+    landing: ProjectTabDragLandingProjection,
+    active: Option<str>,
+    can_switch: bool,
+    origin: f32,
+    now: f32,
+    reduce_motion: bool,
+    window_visible: bool
+) -> Option<ProjectTabDragFrameProjection> {
+    let .Some(progress) = workspace_layout_progress(landing.start, now) else { return .None }
+    if reduce_motion || !window_visible { return .None }
+    let .Some(lifted) = project_tab_active_index(ids, .Some(landing.id.clone())) else { return .None }
+    if !project_tab_drag_target_visible(active, landing.id, can_switch) { return .None }
+    let x = landing.from + (landing.to - landing.from) * progress
+    .Some(ProjectTabDragFrameProjection {
+        lifted: lifted,
+        preview_left: x - origin,
+        width: landing.width,
+        dragging: false,
+        request_animation: true,
+        slot: .None,
+    })
+}
