@@ -128,3 +128,11 @@ test "ports shared account busy claim and release transitions" {
     let second = account_try_claim_busy_projection(released.busy)
     assert second.busy && second.claimed && !second.released
 }
+
+test "ports account runtime progress messages" {
+    let downloading = account_runtime_progress_projection(.Downloading(40))
+    assert downloading.message == "Downloading the Codex runtime…"
+    assert downloading.percent is .Some(percent) && percent == 40
+    let installing = account_runtime_progress_projection(.Installing)
+    assert installing.message == "Installing the Codex runtime…" && installing.percent.is_none()
+}

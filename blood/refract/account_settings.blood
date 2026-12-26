@@ -277,3 +277,30 @@ priv fn account_release_busy_projection() -> AccountBusyTransitionProjection {
         released: true,
     }
 }
+
+@derive(Copy, std.Eq)
+priv enum AccountRuntimeProgress {
+    Downloading(u8),
+    Installing,
+}
+
+@derive(std.Eq)
+priv struct AccountRuntimeEventProjection {
+    message: str,
+    percent: Option<u8>,
+}
+
+priv fn account_runtime_progress_projection(
+    progress: AccountRuntimeProgress
+) -> AccountRuntimeEventProjection {
+    if progress is .Downloading(percent) {
+        return AccountRuntimeEventProjection {
+            message: "Downloading the Codex runtime…",
+            percent: .Some(percent),
+        }
+    }
+    AccountRuntimeEventProjection {
+        message: "Installing the Codex runtime…",
+        percent: .None,
+    }
+}
