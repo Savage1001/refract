@@ -1,0 +1,59 @@
+namespace refract
+
+test "ports PDF zoom fit labels and stepping" {
+    assert pdf_zoom_percentage(.FitWidth) == 100
+    assert pdf_zoom_percentage(.FitPage(125)) == 125
+    assert pdf_zoom_percentage(.Percentage(75)) == 75
+    assert pdf_fit_mode(.FitWidth) == .Width
+    assert pdf_fit_mode(.FitPage(125)) == .Page
+    assert pdf_fit_mode(.Percentage(75)) == .Custom
+    assert pdf_zoom_label(.FitWidth) == "Fit"
+    assert pdf_zoom_label(.FitPage(125)) == "125%"
+    assert pdf_zoom_label(.Percentage(75)) == "75%"
+    assert pdf_zoom_step(.FitWidth, -25) == .Percentage(75)
+    assert pdf_zoom_step(.Percentage(250), 25) == .Percentage(250)
+    assert pdf_zoom_step(.FitPage(40), -25) == .Percentage(25)
+    assert pdf_zoom_step(.Percentage(100), -100) == .Percentage(25)
+    assert pdf_zoom_step(.Percentage(200), 100) == .Percentage(250)
+}
+
+test "ports PDF page edit parsing and number widths" {
+    assert pdf_page_edit_index(" 2 ", 3) is .Some(index) && index == 1
+    assert pdf_page_edit_index("0", 3).is_none()
+    assert pdf_page_edit_index("4", 3).is_none()
+    assert pdf_page_edit_index("2x", 3).is_none()
+    assert pdf_page_edit_index("", 3).is_none()
+    assert pdf_page_edit_index("4294967296", 3).is_none()
+    assert pdf_page_edit_index("1", 0).is_none()
+    assert pdf_page_number_width(0) == 18.0
+    assert pdf_page_number_width(1) == 18.0
+    assert pdf_page_number_width(9) == 18.0
+    assert pdf_page_number_width(10) == 26.0
+    assert pdf_page_number_width(99) == 26.0
+    assert pdf_page_number_width(100) == 34.0
+    assert pdf_page_number_width(1000) == 42.0
+}
+
+test "ports PDF control labels and enabled gates" {
+    assert pdf_previous_label() == "Previous compiled PDF page"
+    assert pdf_next_label() == "Next compiled PDF page"
+    assert pdf_zoom_out_label() == "Zoom out compiled PDF"
+    assert pdf_zoom_in_label() == "Zoom in compiled PDF"
+    assert pdf_fit_width_label() == "Fit PDF to width"
+    assert pdf_fit_page_label() == "Fit PDF page to view"
+    assert pdf_current_page_label() == "Change compiled PDF page"
+    assert pdf_page_edit_label() == "Go to compiled PDF page"
+    assert pdf_draft_label(true) == "Draft mode: On — image placeholders for faster compilation"
+    assert pdf_draft_label(false) == "Draft mode: Off — image placeholders for faster compilation"
+    assert pdf_previous_enabled(1) && !pdf_previous_enabled(0)
+    assert pdf_next_enabled(0, 3) && !pdf_next_enabled(2, 3)
+    assert pdf_zoom_out_enabled(.Percentage(50)) && !pdf_zoom_out_enabled(.Percentage(25))
+    assert pdf_zoom_in_enabled(.Percentage(200)) && !pdf_zoom_in_enabled(.Percentage(250))
+    assert pdf_draft_enabled(false) && !pdf_draft_enabled(true)
+    let projection = pdf_controls_projection(1, 3, .Percentage(125), true, false, true)
+    assert projection.zoom_label == "125%"
+    assert projection.draft_label == "Draft mode: On — image placeholders for faster compilation"
+    assert projection.previous_enabled && projection.next_enabled
+    assert projection.zoom_out_enabled && projection.zoom_in_enabled && projection.draft_enabled
+    assert projection.page_edit_active
+}
