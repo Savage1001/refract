@@ -886,3 +886,59 @@ test "ports pure project folder start slide branches" {
     let expanded_previous = project_folder_start_slide_projection(false, true, true, true, false, .Some(three_quarters), .None)
     assert expanded_previous is .Create { from, extent } && from == three_quarters && extent.is_none()
 }
+
+test "ports pure project folder over library gate" {
+    let scroll = ProjectFolderBoundsProjection { left: 0.0, top: 0.0, right: 100.0, bottom: 100.0 }
+    let pointer = ProjectFolderPointProjection { x: 50.0, y: 50.0 }
+    let original = ProjectFolderPointProjection { x: 50.0, y: 50.0 }
+    let empty_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    assert project_folder_over_library_projection(scroll, pointer, original, empty_bounds)
+    let hit_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    hit_bounds.insert_str_view("folder", scroll)
+    assert !project_folder_over_library_projection(scroll, pointer, original, hit_bounds)
+    assert !project_folder_over_library_projection(scroll, ProjectFolderPointProjection { x: 150.0, y: 50.0 }, original, empty_bounds)
+}
+
+test "ports pure project folder root landing gate" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("child", "Child")
+    names.insert_str_view("sibling", "Sibling")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("root", "parent")
+    parents.insert_str_view("child", "root")
+    assert project_folder_can_land_at_root_projection(names, parents, "root", true, false, false)
+    assert project_folder_can_land_at_root_projection(names, parents, "root", false, true, true)
+    assert !project_folder_can_land_at_root_projection(names, parents, "root", false, true, false)
+    let conflict_names = std.Map<str, str>.new()
+    conflict_names.insert_str_view("root", "Root")
+    conflict_names.insert_str_view("sibling", "root")
+    let conflict_parents = std.Map<str, str>.new()
+    conflict_parents.insert_str_view("root", "parent")
+    assert !project_folder_can_land_at_root_projection(conflict_names, conflict_parents, "root", true, false, false)
+    let no_parents = std.Map<str, str>.new()
+    assert !project_folder_can_land_at_root_projection(names, no_parents, "root", true, false, false)
+    let missing_names = std.Map<str, str>.new()
+    assert !project_folder_can_land_at_root_projection(missing_names, parents, "root", true, false, false)
+}
+
+test "ports pure project folder nesting target selection" {
+    let candidates: Vec<ProjectFolderNestingCandidateProjection> = [
+        ProjectFolderNestingCandidateProjection { id: "root", depth: 1, hit_header: true, hit_body: false, path_visible: true, expanded: true },
+        ProjectFolderNestingCandidateProjection { id: "child", depth: 2, hit_header: false, hit_body: true, path_visible: true, expanded: true },
+    ]
+    let selected = project_folder_nesting_target_projection(true, candidates)
+    assert selected is .Some(id) && id == "child"
+    assert project_folder_nesting_target_projection(false, candidates).is_none()
+    let hidden_candidates: Vec<ProjectFolderNestingCandidateProjection> = [
+        ProjectFolderNestingCandidateProjection { id: "root", depth: 1, hit_header: true, hit_body: false, path_visible: true, expanded: true },
+        ProjectFolderNestingCandidateProjection { id: "child", depth: 2, hit_header: false, hit_body: true, path_visible: true, expanded: false },
+    ]
+    assert project_folder_nesting_target_projection(true, hidden_candidates).is_none()
+    let invisible_candidates: Vec<ProjectFolderNestingCandidateProjection> = [
+        ProjectFolderNestingCandidateProjection { id: "root", depth: 1, hit_header: true, hit_body: false, path_visible: true, expanded: true },
+        ProjectFolderNestingCandidateProjection { id: "child", depth: 2, hit_header: true, hit_body: false, path_visible: false, expanded: true },
+    ]
+    let visible = project_folder_nesting_target_projection(true, invisible_candidates)
+    assert visible is .Some(id) && id == "root"
+}

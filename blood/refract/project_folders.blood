@@ -1611,3 +1611,76 @@ priv fn project_folder_start_slide_projection(
     if previous_openness is .Some(value) { from = value }
     .Create { from: from, extent: previous_extent }
 }
+
+// Pure folder drag geometry gates with caller-supplied bounds/pointer/map state;
+// window, RefCell/Cell, GPUI painting, drag mutation, and persistence are not implied.
+priv fn project_folder_over_library_projection(
+    scroll: ProjectFolderBoundsProjection,
+    pointer: ProjectFolderPointProjection,
+    original: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>
+) -> bool {
+    if !project_folder_bounds_contains(scroll, pointer) { return false }
+    for entry in bounds.entries() {
+        let folder_bounds = entry.1
+        if project_folder_bounds_contains(folder_bounds, original) { return false }
+    }
+    true
+}
+
+// Pure can_land_at_root map/geometry decisions with caller-supplied names/parents and
+// root-slot/over-library/landing state; window, RefCell/Cell, GPUI, and persistence
+// are not implied.
+priv fn project_folder_can_land_at_root_projection(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    id: str,
+    root_slot_hit: bool,
+    over_library: bool,
+    landing_absent: bool
+) -> bool {
+    if !parents.contains_str(id) { return false }
+    let source_name = names.lookup_str(id)
+    if source_name is .Some(name) {
+        let folded = name.lower()
+        for entry in names.entries() {
+            let other_id = entry.0.clone()
+            let other_name = entry.1.clone()
+            if !parents.contains_str(other_id) && other_name.lower() == folded { return false }
+        }
+    } else {
+        return false
+    }
+    root_slot_hit || (over_library && landing_absent)
+}
+
+@derive(std.Eq)
+priv struct ProjectFolderNestingCandidateProjection {
+    id: str,
+    depth: u64,
+    hit_header: bool,
+    hit_body: bool,
+    path_visible: bool,
+    expanded: bool,
+}
+
+// Pure nesting_target candidate selection with caller-supplied hit/visibility/geometry
+// rows; window, RefCell/Cell, GPUI painting, drag mutation, and persistence are not implied.
+priv fn project_folder_nesting_target_projection(
+    scroll_contains: bool,
+    candidates: Vec<ProjectFolderNestingCandidateProjection>
+) -> Option<str> {
+    if !scroll_contains { return .None }
+    let best_depth: u64 = 0
+    let best_id: Option<str> = .None
+    let best_expanded = false
+    for candidate in candidates {
+        if !candidate.path_visible || !(candidate.hit_header || candidate.hit_body) { continue }
+        if best_id.is_none() || candidate.depth >= best_depth {
+            best_depth = candidate.depth
+            best_id = .Some(candidate.id.clone())
+            best_expanded = candidate.expanded
+        }
+    }
+    if best_expanded { best_id } else { .None }
+}
