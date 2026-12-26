@@ -119,6 +119,22 @@ test "storage move I/O error preserves native message" {
     assert storage_move_io_error("") == "Couldn’t move the projects directory. "
 }
 
+test "storage move result branches select native outcome actions" {
+    let stats = ProjectsDirStats { project_count: 3, file_count: 42, total_bytes: 12400000 }
+    let success = storage_move_success_projection("C:\\new", stats, .None, true)
+    let succeeded = storage_move_result_projection(true, false, success, "unused")
+    assert succeeded.branch is .Success
+    assert succeeded.success is .Some(completed) && completed.projects_dir == "C:\\new"
+    assert succeeded.error.is_none()
+    let cancelled = storage_move_result_projection(false, true, success, "unused")
+    assert cancelled.branch is .Cancelled && cancelled.success.is_none()
+    assert cancelled.error is .Some(message) && message == "Move cancelled. Your projects directory is unchanged."
+    let io = storage_move_result_projection(false, false, success, "disk missing")
+    assert io.branch is .IoError && io.success.is_none()
+    assert io.error is .Some(message) && message == "Couldn’t move the projects directory. disk missing"
+    assert storage_move_result_branch(true, true) is .Success
+}
+
 test "storage display file prefers loaded names and renders Windows remainders" {
     let loaded: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Loaded paper"}"#)?]
     let open: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Open paper"}"#)?]

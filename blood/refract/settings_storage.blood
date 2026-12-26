@@ -170,6 +170,47 @@ priv fn storage_move_io_error(error: str) -> str {
     result
 }
 
+// Pure projection of native/src/settings_view.rs move result branch selection.
+// Tab aborts, navigation resumes, view updates, and notifications are not implied.
+@derive(Copy, std.Eq)
+priv enum StorageMoveResultBranch {
+    Success,
+    Cancelled,
+    IoError,
+}
+
+@derive(std.Eq)
+priv struct StorageMoveResultProjection {
+    branch: StorageMoveResultBranch,
+    success: Option<StorageMoveSuccessProjection>,
+    error: Option<str>,
+}
+
+priv fn storage_move_result_branch(ok: bool, cancelled: bool) -> StorageMoveResultBranch {
+    if ok { return .Success }
+    if cancelled { return .Cancelled }
+    .IoError
+}
+
+priv fn storage_move_result_projection(
+    ok: bool,
+    cancelled: bool,
+    success: StorageMoveSuccessProjection,
+    io_error: str
+) -> StorageMoveResultProjection {
+    let branch = storage_move_result_branch(ok, cancelled)
+    let completed: Option<StorageMoveSuccessProjection> = .None
+    let error: Option<str> = .None
+    if branch is .Success {
+        completed = .Some(success.clone())
+    } else if branch is .Cancelled {
+        error = .Some("Move cancelled. Your projects directory is unchanged.")
+    } else {
+        error = .Some(storage_move_io_error(io_error))
+    }
+    StorageMoveResultProjection { branch: branch, success: completed, error: error }
+}
+
 priv fn storage_display_file(relative: str, projects: Vec<Project>, open_projects: Vec<Project>) -> str {
     let components = profile_path_parse(relative)
     if components.len() == 0 { return relative.clone() }
