@@ -281,3 +281,56 @@ priv fn next_version_sequence(latest_sequence: Option<u64>) -> Option<u64> {
     }
     .Some(1)
 }
+
+@derive(std.Eq)
+priv struct ComparisonLine {
+    text: str,
+    changed: bool,
+}
+
+@derive(std.Eq)
+priv struct ComparisonSide {
+    lines: Vec<ComparisonLine>,
+    changed_indices: Vec<u64>,
+}
+
+// Pure projection of native/src/version_view.rs LineList calculations; no GPUI
+// ListState, comparison task, or filesystem access is implied.
+@derive(Copy, std.Eq)
+priv struct VersionLineListProjection {
+    unwrapped_width: f32,
+    changed_count: u64,
+    line_count: u64,
+}
+
+priv fn comparison_line_units(line: str) -> u64 {
+    let chars: u64 = 0
+    let tabs: u64 = 0
+    let index: u64 = 0
+    while index < line.len() {
+        let c = std.text.scalar_at(line, index)
+        if c == 9 { tabs += 1 }
+        chars += 1
+        index += pdf_text_char_bytes(c)
+    }
+    chars + 3 * tabs
+}
+
+priv fn version_line_list_projection(side: ComparisonSide) -> VersionLineListProjection {
+    let line_count = side.lines.len()
+    let changed_count = side.changed_indices.len()
+    let max_units: u64 = 0
+    for line in side.lines {
+        let units = comparison_line_units(line.text)
+        if units > max_units { max_units = units }
+    }
+    VersionLineListProjection {
+        unwrapped_width: max_units.to_f32() * 8.0 + 16.0,
+        changed_count: changed_count,
+        line_count: line_count,
+    }
+}
+
+priv fn version_line_list_reset(projection: VersionLineListProjection, changed_only: bool) -> u64 {
+    if changed_only { projection.changed_count } else { projection.line_count }
+}

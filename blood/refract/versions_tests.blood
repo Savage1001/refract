@@ -161,6 +161,45 @@ test "retention always keeps at least the newest version" {
     assert pruned[0].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 }
 
+priv fn version_test_line(text: str, changed: bool) -> ComparisonLine {
+    ComparisonLine {
+        text: text.clone(),
+        changed: changed,
+    }
+}
+
+priv fn version_test_side(lines: Vec<ComparisonLine>, changed_indices: Vec<u64>) -> ComparisonSide {
+    ComparisonSide {
+        lines: lines.clone(),
+        changed_indices: changed_indices.clone(),
+    }
+}
+
+test "ports version comparison line width and reset counts" {
+    let side = version_test_side([
+        version_test_line("abc", false),
+        version_test_line("a\tb", true),
+        version_test_line("λ\t", false),
+    ], [1])
+    let projection = version_line_list_projection(side)
+    assert projection.unwrapped_width == 64.0
+    assert projection.changed_count == 1 && projection.line_count == 3
+    assert version_line_list_reset(projection, true) == 1
+    assert version_line_list_reset(projection, false) == 3
+    let unicode = version_line_list_projection(version_test_side([version_test_line("λ", false)], []))
+    assert unicode.unwrapped_width == 24.0
+    let tab = version_line_list_projection(version_test_side([version_test_line("\t", false)], []))
+    assert tab.unwrapped_width == 48.0
+}
+
+test "ports empty version comparison line defaults" {
+    let projection = version_line_list_projection(version_test_side([], []))
+    assert projection.unwrapped_width == 16.0
+    assert projection.changed_count == 0 && projection.line_count == 0
+    assert version_line_list_reset(projection, true) == 0
+    assert version_line_list_reset(projection, false) == 0
+}
+
 test "ports native version timestamp row and action labels" {
     let date = VersionDate { month: 3, day: 7, year: 2026, hour12: 9, minute: 5, second: 6, pm: false }
     assert version_timestamp_text(date) == "3/7/2026, 9:05:06 AM"
