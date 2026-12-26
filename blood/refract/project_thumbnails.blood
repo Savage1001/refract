@@ -90,3 +90,61 @@ priv fn project_thumbnail_scan_accept(
         batch: batch,
     }
 }
+
+// Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStamp {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    byte_len: u64,
+}
+
+priv fn project_thumbnail_stamp_from_modified(
+    before_epoch: bool,
+    secs: i64,
+    nanos: u32,
+    byte_len: u64
+) -> ProjectThumbnailStamp {
+    if !before_epoch {
+        return ProjectThumbnailStamp {
+            mtime_secs: secs,
+            mtime_nanos: nanos,
+            byte_len: byte_len,
+        }
+    }
+    if nanos == 0 {
+        return ProjectThumbnailStamp {
+            mtime_secs: 0 - secs,
+            mtime_nanos: 0,
+            byte_len: byte_len,
+        }
+    }
+    ProjectThumbnailStamp {
+        mtime_secs: 0 - secs - 1,
+        mtime_nanos: 1_000_000_000 - nanos,
+        byte_len: byte_len,
+    }
+}
+
+priv fn project_thumbnail_record_matches(
+    record: ProjectThumbnailStamp,
+    stamp: ProjectThumbnailStamp
+) -> bool {
+    record == stamp
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWithStampProjection {
+    reused: bool,
+    stamp: ProjectThumbnailStamp,
+}
+
+priv fn project_thumbnail_with_stamp_projection(
+    record: ProjectThumbnailStamp,
+    stamp: ProjectThumbnailStamp
+) -> ProjectThumbnailWithStampProjection {
+    if project_thumbnail_record_matches(record, stamp) {
+        return ProjectThumbnailWithStampProjection { reused: true, stamp: record }
+    }
+    ProjectThumbnailWithStampProjection { reused: false, stamp: stamp }
+}

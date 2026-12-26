@@ -39,3 +39,19 @@ test "ports project thumbnail scan acceptance prefix and cap" {
     assert !rejected.admitted && !rejected.closed && rejected.enqueue_count == 0 && rejected.batch.is_empty()
     assert capped.pending.len() == 0
 }
+
+test "ports project thumbnail stamp normalization and reuse" {
+    let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
+    assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456
+    let before_whole = project_thumbnail_stamp_from_modified(true, 10, 0, 456)
+    assert before_whole.mtime_secs == -10 && before_whole.mtime_nanos == 0 && before_whole.byte_len == 456
+    let before_nanos = project_thumbnail_stamp_from_modified(true, 10, 250, 456)
+    assert before_nanos.mtime_secs == -11 && before_nanos.mtime_nanos == 999_999_750 && before_nanos.byte_len == 456
+    let record = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let same = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+    let reused = project_thumbnail_with_stamp_projection(record, same)
+    assert reused.reused && reused.stamp.mtime_secs == 20 && reused.stamp.mtime_nanos == 30 && reused.stamp.byte_len == 40
+    let changed = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 41 }
+    let replaced = project_thumbnail_with_stamp_projection(record, changed)
+    assert !replaced.reused && replaced.stamp.mtime_secs == 20 && replaced.stamp.mtime_nanos == 30 && replaced.stamp.byte_len == 41
+}
