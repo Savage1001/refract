@@ -346,3 +346,21 @@ test "ports file order pending-map finish updates" {
     let removed = file_order_pending_finish_update(mut retained, "paper", current, false)
     assert removed.len() == 0
 }
+
+test "ports file order pending-map restore updates" {
+    let pending = std.Map<str, std.Map<str, Vec<str>>>.new()
+    let current = std.Map<str, Vec<str>>.new()
+    current.insert("", ["pending.tex"])
+    pending.insert("paper", current)
+    let restored = file_order_pending_restore_update(mut pending, "paper", true)
+    assert restored.len() == 0
+    let pending = std.Map<str, std.Map<str, Vec<str>>>.new()
+    let current = std.Map<str, Vec<str>>.new()
+    current.insert("", ["pending.tex"])
+    pending.insert("paper", current)
+    let retained = file_order_pending_restore_update(mut pending, "paper", false)
+    assert retained.len() == 1
+    let saved = retained.lookup_str("paper")
+    assert saved is .Some(siblings) && siblings.len() == 1
+        && (siblings.lookup_str("") is .Some(order) && order.len() == 1 && order[0] == "pending.tex")
+}

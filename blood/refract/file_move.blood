@@ -559,3 +559,19 @@ priv fn file_order_pending_finish_update(
     }
     return pending.clone()
 }
+
+// Pure projection of native/src/main.rs project-open pending_file_orders map update.
+// Caller-supplied retry outcome keeps persisted retry/load and App/window effects separate.
+priv fn file_order_pending_restore_update(
+    mut pending: std.Map<str, std.Map<str, Vec<str>>>,
+    id: str,
+    retry_succeeded: bool
+) -> std.Map<str, std.Map<str, Vec<str>>> {
+    let removed = pending.remove(id)
+    if removed is .Some(current) {
+        if !retry_succeeded {
+            let _inserted = pending.insert(id.clone(), current.clone())
+        }
+    }
+    return pending.clone()
+}
