@@ -1305,6 +1305,40 @@ priv fn write_lane_version_restore_projection(
     }
 }
 
+// Pure projection of native/src/main.rs request_version_restore prompt payloads.
+// The payload is in-memory data; prompt_view::open, restore tasks, filesystem operations,
+// selection restore-error clearing, and App/window effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneRestorePromptProjection {
+    message: str,
+    detail: Option<str>,
+    action: str,
+    cancel: str,
+}
+
+priv fn write_lane_version_restore_prompt_projection(
+    restore: WriteLaneVersionRestoreProjection
+) -> Option<WriteLaneRestorePromptProjection> {
+    if !restore.found || !restore.can_proceed { return .None }
+    if restore.file is .Some(path) {
+        let message: str = "Restore "
+        message.push(path)
+        message.push(" from this version?")
+        return .Some(WriteLaneRestorePromptProjection {
+            message: message,
+            detail: .None,
+            action: version_restore_file_label(),
+            cancel: "Cancel",
+        })
+    }
+    return .Some(WriteLaneRestorePromptProjection {
+        message: "Restore all project files from this version?",
+        detail: .Some("The current project will be saved as a version first."),
+        action: version_restore_project_label(),
+        cancel: "Cancel",
+    })
+}
+
 // Pure payload-aware projection of native/src/main.rs resume_navigation queue draining.
 // Caller-supplied outcomes keep window behavior pure; exhausted outcomes are a projection boundary.
 priv fn write_lane_payload_queue_draining_projection(

@@ -870,3 +870,43 @@ test "ports pure navigation version-restore lookup and kind-gate projections" {
     )
     assert wrong_file.found && !wrong_file.can_proceed && wrong_file.file.is_none()
 }
+
+test "ports pure navigation version-restore prompt payload projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let file_prompt = write_lane_version_restore_prompt_projection(file_restore)
+    assert file_prompt is .Some(payload) && payload.message == "Restore main.tex from this version?"
+        && payload.detail.is_none() && payload.action == "Restore file" && payload.cancel == "Cancel"
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let project_prompt = write_lane_version_restore_prompt_projection(project_restore)
+    assert project_prompt is .Some(payload) && payload.message == "Restore all project files from this version?"
+        && payload.detail is .Some(detail) && detail == "The current project will be saved as a version first."
+        && payload.action == "Restore project" && payload.cancel == "Cancel"
+    let nested = write_lane_version_restore_prompt_projection(
+        WriteLaneVersionRestoreProjection { found: true, file: .Some("sections/a.tex"), can_proceed: true }
+    )
+    assert nested is .Some(payload) && payload.message == "Restore sections/a.tex from this version?"
+        && payload.detail.is_none() && payload.action == "Restore file"
+    let missing = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "missing", .File, .Some("main.tex"), false, false
+    )
+    assert write_lane_version_restore_prompt_projection(missing).is_none()
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert write_lane_version_restore_prompt_projection(busy).is_none()
+    let unsaved = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), true, false
+    )
+    assert write_lane_version_restore_prompt_projection(unsaved).is_none()
+    let malformed = write_lane_version_restore_prompt_projection(
+        WriteLaneVersionRestoreProjection { found: false, file: .None, can_proceed: true }
+    )
+    assert malformed.is_none()
+}
