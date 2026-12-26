@@ -1,0 +1,46 @@
+namespace refract
+
+test "ports narrow library padding, header offset, and date visibility" {
+    let narrow_with_tab = library_list_layout_projection(800.0, true, 0.0, false)
+    assert narrow_with_tab.narrow && !narrow_with_tab.show_date
+    assert narrow_with_tab.padding == 18.0
+    assert narrow_with_tab.vertical_padding == 24.0
+    assert narrow_with_tab.top_padding == 24.0
+    assert narrow_with_tab.bottom_padding == 24.0
+    assert narrow_with_tab.right_padding == 18.0 && narrow_with_tab.gutter == 0.0
+    let narrow_without_tab = library_list_layout_projection(700.0, false, 0.0, false)
+    assert narrow_without_tab.top_padding == 66.0
+    assert narrow_without_tab.show_date == false
+}
+
+test "ports compact and desktop library padding" {
+    let compact = library_list_layout_projection(1000.0, true, 0.0, false)
+    assert !compact.narrow && compact.show_date
+    assert compact.padding == 28.0 && compact.vertical_padding == 28.0
+    assert compact.top_padding == 28.0
+    let compact_without_tab = library_list_layout_projection(1200.0, false, 0.0, false)
+    assert compact_without_tab.top_padding == 70.0
+    let desktop = library_list_layout_projection(1400.0, true, 0.0, false)
+    assert !desktop.narrow && desktop.show_date
+    assert desktop.padding == 70.0 && desktop.vertical_padding == 44.0
+    assert desktop.top_padding == 44.0
+    let capped = library_list_layout_projection(1600.0, false, 0.0, false)
+    assert capped.padding == 80.0 && capped.top_padding == 86.0
+    let still_capped = library_list_layout_projection(1700.0, true, 0.0, false)
+    assert still_capped.padding == 80.0 && still_capped.vertical_padding == 44.0
+}
+
+test "ports scrollbar gutter and responsive column counts" {
+    let four_columns = library_list_layout_projection(1064.0, true, 0.0, false)
+    assert four_columns.columns == 4 && four_columns.gutter == 0.0
+    assert four_columns.right_padding == 28.0
+    let gutter = library_list_layout_projection(1064.0, true, 1.0, false)
+    assert gutter.columns == 3 && gutter.gutter == 10.0
+    assert gutter.right_padding == 38.0
+    let macos = library_list_layout_projection(1064.0, true, 1.0, true)
+    assert macos.columns == 4 && macos.gutter == 0.0
+    let wide = library_list_layout_projection(1600.0, true, 0.0, false)
+    assert wide.columns == 4
+    let tiny = library_list_layout_projection(0.0, true, 0.0, false)
+    assert tiny.columns == 1 && tiny.narrow && !tiny.show_date
+}
