@@ -1,0 +1,20 @@
+namespace refract
+
+test "keybinds filter labels selectors and clear visibility match native" {
+    assert settings_keybinds_filter_placeholder() == "Filter keybinds..."
+    assert settings_keybinds_filter_label() == "Filter keybinds"
+    assert settings_keybinds_filter_selector() == "settings-keybinds-filter"
+    assert settings_keybinds_clear_selector() == "settings-keybinds-clear"
+    assert settings_keybinds_clear_accessibility() == "Clear filter"
+    assert !settings_keybinds_clear_visible("")
+    assert settings_keybinds_clear_visible(" ")
+    assert settings_keybinds_clear_visible("reopen")
+}
+
+test "keybinds empty state labels and trimmed query message match native" {
+    assert settings_keybinds_empty_selector() == "settings-keybinds-empty"
+    assert settings_keybinds_empty_clear_selector() == "settings-keybinds-clear-filter"
+    assert settings_keybinds_empty_clear_label() == "Clear filter"
+    assert settings_keybinds_empty_message("  reopen  ") == "No keybinds matching \"reopen\""
+    assert settings_keybinds_empty_message("no-such-shortcut") == "No keybinds matching \"no-such-shortcut\""
+}
