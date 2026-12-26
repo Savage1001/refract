@@ -107,3 +107,35 @@ priv fn file_creation_destination_folder(
     if folder_valid && folder_in_choices { return folder.clone() }
     ""
 }
+
+// Pure submit-state projection; dialog focus, background writes, and project I/O are not implied.
+@derive(std.Eq)
+priv struct FileCreationSubmission {
+    path: str,
+}
+
+@derive(std.Eq)
+priv enum FileCreationSubmitProjection {
+    Closed,
+    Invalid(str),
+    Busy,
+    Ready(FileCreationSubmission),
+}
+
+priv fn file_creation_submit_projection(
+    draft_present: bool,
+    selection_present: bool,
+    value: str,
+    destination: str,
+    busy_ready: bool
+) -> FileCreationSubmitProjection {
+    if !draft_present || !selection_present { return .Closed }
+    let name = value.trim()
+    let validation = file_creation_name_error(name)
+    if validation is .Some(error) { return .Invalid(error.clone()) }
+    let path = file_creation_submit_path(destination, name)
+    if path is .None { return .Invalid("Choose a valid file or folder name.") }
+    if busy_ready { return .Busy }
+    let path_text: str = path?? ""
+    .Ready(FileCreationSubmission { path: path_text })
+}

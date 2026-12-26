@@ -42,3 +42,18 @@ test "ports file creation dialog gates and destination fallback" {
     assert file_creation_destination_folder("sections/drafts", true, false) == ""
     assert file_creation_destination_folder("", true, true) == ""
 }
+
+test "ports file creation submit states in native order" {
+    assert file_creation_submit_projection(false, true, "paper.tex", "sections", true) is .Closed
+    assert file_creation_submit_projection(true, false, "paper.tex", "sections", true) is .Closed
+    let empty = file_creation_submit_projection(true, true, "  ", "sections", true)
+    assert empty is .Invalid(message) && message == "Enter a file or folder name."
+    let slash = file_creation_submit_projection(true, true, "a/b", "sections", true)
+    assert slash is .Invalid(message) && message == "Enter a file or folder name without a slash."
+    let join_invalid = file_creation_submit_projection(true, true, "paper.tex", "bad?", false)
+    assert join_invalid is .Invalid(message) && message == "Choose a valid file or folder name."
+    let ready = file_creation_submit_projection(true, true, " paper.tex ", "sections", false)
+    assert ready is .Ready(submission) && submission.path == "sections/paper.tex"
+    let busy = file_creation_submit_projection(true, true, "paper.tex", "sections", true)
+    assert busy is .Busy
+}
