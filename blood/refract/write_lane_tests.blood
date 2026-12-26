@@ -536,3 +536,18 @@ test "ports pure navigation exit drain blocked-requeue projections" {
     let confirmed = write_lane_exit_drain_blocked_projection(idle, false, true, true, true, true)
     assert !confirmed.blocked && !confirmed.queue_exit && !confirmed.resume && !confirmed.returned
 }
+
+test "ports pure navigation exit drain draft-flush projections" {
+    let failed_close = write_lane_exit_drain_draft_projection(.CloseWindow, false)
+    assert failed_close.open_prompt && failed_close.abort_exit && failed_close.returned
+    assert !failed_close.discard_warm_assistant && !failed_close.close_window && !failed_close.restart_update
+    let failed_restart = write_lane_exit_drain_draft_projection(.RestartForUpdate, false)
+    assert failed_restart.open_prompt && failed_restart.abort_exit && failed_restart.returned
+    let saved_close = write_lane_exit_drain_draft_projection(.CloseWindow, true)
+    assert saved_close.discard_warm_assistant && saved_close.close_window
+    assert !saved_close.open_prompt && !saved_close.abort_exit && !saved_close.returned
+    assert !saved_close.restart_update
+    let saved_restart = write_lane_exit_drain_draft_projection(.RestartForUpdate, true)
+    assert saved_restart.discard_warm_assistant && saved_restart.restart_update
+    assert !saved_restart.close_window && !saved_restart.open_prompt && !saved_restart.abort_exit
+}

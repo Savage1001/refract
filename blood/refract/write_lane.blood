@@ -393,6 +393,35 @@ priv fn write_lane_exit_drain_blocked_projection(
     }
 }
 
+// Pure projection of native/src/main.rs exit-drain draft-flush and completion branches.
+// Caller-supplied flush results keep prompt, window, and update effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitDrainDraftProjection {
+    open_prompt: bool,
+    abort_exit: bool,
+    returned: bool,
+    discard_warm_assistant: bool,
+    close_window: bool,
+    restart_update: bool,
+}
+
+priv fn write_lane_exit_drain_draft_projection(
+    navigation: WriteLaneNavigation,
+    flush_saved: bool
+) -> WriteLaneExitDrainDraftProjection {
+    let failed: bool = !flush_saved
+    let close: bool = flush_saved && navigation is .CloseWindow
+    let restart: bool = flush_saved && navigation is .RestartForUpdate
+    return WriteLaneExitDrainDraftProjection {
+        open_prompt: failed,
+        abort_exit: failed,
+        returned: failed,
+        discard_warm_assistant: flush_saved,
+        close_window: close,
+        restart_update: restart,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
