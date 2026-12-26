@@ -1,0 +1,92 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct FileSearchExcerptProjection {
+    excerpt: str,
+    highlight_start: u64,
+    highlight_end: u64,
+}
+
+priv fn file_search_saturating_sub(value: u64, amount: u64) -> u64 {
+    if value >= amount { value - amount } else { 0 }
+}
+
+priv fn file_search_floor_units(text: str, max_units: u64) -> u64 {
+    let units: u64 = 0
+    let byte: u64 = 0
+    while byte < text.len() {
+        let c = std.text.scalar_at(text, byte)
+        units += comment_char_units(c)
+        if units > max_units { return byte }
+        byte += pdf_text_char_bytes(c)
+    }
+    text.len()
+}
+
+priv fn file_search_truncate_utf16(text: str, max_units: u64) -> str {
+    let end = file_search_floor_units(text, max_units)
+    text[..end].clone()
+}
+
+priv fn file_search_extend_back_units(line: str, end: u64, max_units: u64) -> u64 {
+    let starts: Vec<u64> = []
+    let widths: Vec<u64> = []
+    let byte: u64 = 0
+    while byte < end {
+        starts.push(byte)
+        let c = std.text.scalar_at(line, byte)
+        widths.push(comment_char_units(c))
+        byte += pdf_text_char_bytes(c)
+    }
+    let start: u64 = end
+    let units: u64 = 0
+    let cursor: u64 = starts.len()
+    while cursor > 0 {
+        let index = cursor - 1
+        units += widths[index]
+        if units > max_units { break }
+        start = starts[index]
+        cursor = index
+    }
+    start
+}
+
+priv fn file_search_windowed_excerpt(
+    line: str,
+    match_start: u64,
+    match_end: u64,
+    max_units: u64,
+) -> Option<FileSearchExcerptProjection> {
+    if match_start > match_end || match_end > line.len() { return .None }
+    let match_end_units = utf16_len(line[..match_end])
+    if match_end_units <= max_units {
+        return .Some(FileSearchExcerptProjection {
+            excerpt: file_search_truncate_utf16(line, max_units),
+            highlight_start: match_start,
+            highlight_end: match_end,
+        })
+    }
+    let match_start_units = utf16_len(line[..match_start])
+    let match_units = match_end_units - match_start_units
+    let reserved = file_search_saturating_sub(max_units, 2)
+    let shown_limit = if reserved < 1 { 1 } else { reserved }
+    let shown_units = if match_units < shown_limit { match_units } else { shown_limit }
+    let shown_end = match_start + file_search_floor_units(line[match_start..match_end], shown_units)
+    let remaining = file_search_saturating_sub(max_units, shown_units + 2)
+    let leading_units = remaining / 3
+    let trailing_units = remaining - leading_units
+    let window_start = file_search_extend_back_units(line, match_start, leading_units)
+    let window_end = shown_end + file_search_floor_units(line[shown_end..], trailing_units)
+    let excerpt: str = ""
+    if window_start > 0 { excerpt.push(std.text.from_scalar(0x2026)) }
+    let prefix = excerpt.len()
+    excerpt.push(line[window_start..window_end].clone())
+    let highlight_start = prefix + match_start - window_start
+    let highlight_end = prefix + shown_end - window_start
+    if window_end < line.len() { excerpt.push(std.text.from_scalar(0x2026)) }
+    .Some(FileSearchExcerptProjection {
+        excerpt: excerpt,
+        highlight_start: highlight_start,
+        highlight_end: highlight_end,
+    })
+}
