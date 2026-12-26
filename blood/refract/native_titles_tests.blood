@@ -1,0 +1,31 @@
+namespace refract
+
+priv fn native_test_title(value: Option<str>) -> str {
+    if value is .Some(found) { return found.clone() }
+    ""
+}
+
+test "cleans model output to a single valid title" {
+    assert native_clean_title("\n  **Fix TeX compilation**\nMore text") == "Fix TeX compilation"
+    assert native_clean_title("Fix  TeX compilation on Windows and Linux") == "Fix TeX compilation on Windows and"
+    let input: str = ""
+    let expected: str = ""
+    let i: u64 = 0
+    while i < 51 {
+        input.push("📄")
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 50 {
+        expected.push("📄")
+        j += 1
+    }
+    assert native_clean_title(input) == expected
+}
+
+test "rejects short titles and accepts a complete title" {
+    assert native_validated_title("Fix — TeX").is_none()
+    let valid = native_validated_title("Fix TeX compilation")
+    assert valid.is_some()
+    assert native_test_title(valid) == "Fix TeX compilation"
+}
