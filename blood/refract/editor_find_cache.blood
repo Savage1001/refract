@@ -1,0 +1,44 @@
+namespace refract
+
+// Pure in-memory projections of native/src/editor_find_view.rs cache state.
+// Editor identities, tasks, windows, and document I/O are not implied.
+@derive(std.Eq)
+priv struct EditorFindCacheKey {
+    editor: u64,
+    doc_revision: u64,
+    query: str,
+    match_case: bool,
+    whole_word: bool,
+}
+
+priv fn editor_find_cache_key_new(editor: u64, doc_revision: u64, query: str, match_case: bool, whole_word: bool) -> EditorFindCacheKey {
+    EditorFindCacheKey {
+        editor: editor,
+        doc_revision: doc_revision,
+        query: query.clone(),
+        match_case: match_case,
+        whole_word: whole_word,
+    }
+}
+
+priv fn editor_find_cache_key_current(key: EditorFindCacheKey, editor: u64, doc_revision: u64, query: str, match_case: bool, whole_word: bool) -> bool {
+    key.editor == editor && key.doc_revision == doc_revision && key.query == query && key.match_case == match_case && key.whole_word == whole_word
+}
+
+priv fn editor_find_cache_is_current(key: Option<EditorFindCacheKey>, editor: u64, doc_revision: u64, query: str, match_case: bool, whole_word: bool) -> bool {
+    if key is .Some(found) {
+        return editor_find_cache_key_current(found, editor, doc_revision, query, match_case, whole_word)
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn editor_find_wrapping_increment(value: u64) -> u64 {
+    value.wrapping_add(1)
+}
+
+priv fn editor_find_pending_task_reusable(pending_key: Option<EditorFindCacheKey>, task_present: bool, key: EditorFindCacheKey) -> bool {
+    if !task_present { return false }
+    if pending_key is .Some(found) { return found == key }
+    false
+}
