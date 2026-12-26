@@ -374,3 +374,21 @@ test "ports pure navigation dispatch guard projections" {
     let building = WriteLaneState { build_task: true, ..idle }
     assert !write_lane_dispatch_guard_projection(building, .Projects)
 }
+
+test "ports pure navigation dispatch build/sync defer projections" {
+    let idle = write_lane_state_idle()
+    let idle_result = write_lane_dispatch_build_sync_projection(idle, .Projects)
+    assert !idle_result.stop_build && !idle_result.defer_navigation
+    let building = WriteLaneState { build_task: true, ..idle }
+    let build_result = write_lane_dispatch_build_sync_projection(building, .Projects)
+    assert build_result.stop_build && build_result.defer_navigation
+    let syncing = WriteLaneState { sync_task: true, ..idle }
+    let sync_result = write_lane_dispatch_build_sync_projection(syncing, .CloseProjectTab)
+    assert sync_result.stop_build && sync_result.defer_navigation
+    let build_close = write_lane_dispatch_build_sync_projection(building, .CloseFile)
+    assert !build_close.stop_build && !build_close.defer_navigation
+    let sync_close = write_lane_dispatch_build_sync_projection(syncing, .CloseFile)
+    assert !sync_close.stop_build && !sync_close.defer_navigation
+    let build_exit = write_lane_dispatch_build_sync_projection(building, .CloseWindow)
+    assert build_exit.stop_build && build_exit.defer_navigation
+}

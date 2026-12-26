@@ -147,6 +147,26 @@ priv fn write_lane_dispatch_guard_projection(
     return blocked
 }
 
+// Pure projection of native/src/main.rs dispatch_navigation build/sync branch.
+// stop_build and Deferred(navigation) effects are not implied.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchBuildSyncProjection {
+    stop_build: bool,
+    defer_navigation: bool,
+}
+
+priv fn write_lane_dispatch_build_sync_projection(
+    state: WriteLaneState,
+    navigation: WriteLaneNavigation
+) -> WriteLaneDispatchBuildSyncProjection {
+    let close_file = navigation is .CloseFile
+    let defer: bool = (state.build_task || state.sync_task) && !close_file
+    return WriteLaneDispatchBuildSyncProjection {
+        stop_build: defer,
+        defer_navigation: defer,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
