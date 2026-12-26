@@ -1134,3 +1134,22 @@ priv fn project_folder_toggle_projection(
         opening: !expanded,
     }
 }
+
+// Pure project_folder_level row-live decisions with caller-supplied catalog maps and
+// expanded ancestors; folder mutation, window state, GPUI painting, and persistence
+// are not implied.
+priv fn project_folder_row_live_projection(
+    root: bool,
+    id: str,
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>
+) -> bool {
+    if root { return true }
+    let path = project_folder_path(names, parents, id)
+    for ancestor in path {
+        if ancestor == id { break }
+        if !expanded.contains_str(ancestor) { return false }
+    }
+    true
+}

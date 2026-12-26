@@ -649,3 +649,20 @@ test "ports pure project folder toggle decisions" {
     let closing = project_folder_toggle_projection(true, false, true)
     assert closing.handled && !closing.clear_search && !closing.reveal && closing.toggle_expanded && !closing.opening
 }
+
+test "ports pure project folder row live decisions" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("research", "Research")
+    names.insert_str_view("drafts", "Drafts")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("drafts", "research")
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("research")
+    assert project_folder_row_live_projection(true, "drafts", names, parents, expanded)
+    assert project_folder_row_live_projection(false, "drafts", names, parents, expanded)
+    let collapsed = std.Set<str>.new()
+    assert !project_folder_row_live_projection(false, "drafts", names, parents, collapsed)
+    assert project_folder_row_live_projection(true, "drafts", names, parents, collapsed)
+    parents.insert_str_view("drafts", "drafts")
+    assert project_folder_row_live_projection(false, "drafts", names, parents, collapsed)
+}
