@@ -120,6 +120,19 @@ priv fn snapshot_fingerprint(path: str) -> (u64, str) needs { std.sys.Fs } fails
     (size, sha256_hex(bytes))
 }
 
+priv fn retention_prune_list(versions: Vec<Version>, referenced: std.Set<str>, limit: u64) -> Vec<Version> {
+    let keep = if limit < 1 { 1 } else { limit }
+    let pruned = []
+    let index: u64 = 0
+    for version in versions {
+        if index >= keep && !referenced.contains_str(version.id) {
+            pruned.push(version.clone())
+        }
+        index += 1
+    }
+    pruned
+}
+
 priv fn next_version_sequence(latest_sequence: Option<u64>) -> Option<u64> {
     if latest_sequence is .Some(sequence) {
         if sequence == 18446744073709551615 { return .None }

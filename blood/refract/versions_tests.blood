@@ -132,3 +132,31 @@ test "hashes text and binary project file fingerprints" {
         assert binary.1 == "ff5d8507b6a72bee2debce2c0054798deaccdc5d8a1b945b6280ce8aa9cba52e"
     }
 }
+
+test "plans retention pruning with referenced versions exempt" {
+    let versions: Vec<Version> = [
+        sample_version("ffffffff-ffff-4fff-8fff-ffffffffffff", "2026-01-01T00:00:00Z", 6),
+        sample_version("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", "2026-01-01T00:00:00Z", 5),
+        sample_version("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "2026-01-01T00:00:00Z", 4),
+        sample_version("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "2026-01-01T00:00:00Z", 3),
+        sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-01-01T00:00:00Z", 2),
+        sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-01-01T00:00:00Z", 1),
+    ]
+    let referenced = std.Set<str>.new()
+    referenced.insert_str_view("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    referenced.insert_str_view("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    let pruned = retention_prune_list(versions, referenced, 3)
+    assert pruned.len() == 1
+    assert pruned[0].id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+}
+
+test "retention always keeps at least the newest version" {
+    let versions: Vec<Version> = [
+        sample_version("ffffffff-ffff-4fff-8fff-ffffffffffff", "2026-01-01T00:00:00Z", 2),
+        sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-01-01T00:00:00Z", 1),
+    ]
+    let referenced = std.Set<str>.new()
+    let pruned = retention_prune_list(versions, referenced, 0)
+    assert pruned.len() == 1
+    assert pruned[0].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+}
