@@ -1,0 +1,47 @@
+namespace refract
+
+test "project info engine titles and canonical names match native" {
+    assert project_info_engine_title(.PdfLatex) == "pdfLaTeX"
+    assert project_info_engine_title(.XeLatex) == "XeLaTeX"
+    assert project_info_engine_title(.LuaLatex) == "LuaLaTeX"
+    assert latex_engine_name(.PdfLatex) == "pdflatex"
+    assert latex_engine_name(.XeLatex) == "xelatex"
+    assert latex_engine_name(.LuaLatex) == "lualatex"
+    assert latex_engine_parse("") is .Some(engine) && engine == .PdfLatex
+    assert latex_engine_parse("pdflatex") is .Some(engine) && engine == .PdfLatex
+    assert latex_engine_parse("xelatex") is .Some(engine) && engine == .XeLatex
+    assert latex_engine_parse("lualatex") is .Some(engine) && engine == .LuaLatex
+    assert latex_engine_parse("pdfLaTeX").is_none()
+    assert latex_engine_parse("unknown").is_none()
+}
+
+test "project settings draft mode resolves pending then writing with explicit pending flags" {
+    let state = ProjectSettingsState {
+        pending: [.Engine(.PdfLatex), .DraftMode(true), .DraftMode(false)],
+        writing: .Some(.DraftMode(true)),
+        error: .None,
+    }
+    assert !project_settings_draft_mode(state, true)
+    assert project_settings_draft_pending(state)
+    assert project_settings_engine_pending(state)
+    let only_engine = ProjectSettingsState {
+        pending: [.Engine(.XeLatex)],
+        writing: .None,
+        error: .None,
+    }
+    assert project_settings_draft_mode(only_engine, true)
+    assert !project_settings_draft_pending(only_engine)
+    assert project_settings_engine_pending(only_engine)
+    let writing_draft = ProjectSettingsState {
+        pending: [],
+        writing: .Some(.DraftMode(false)),
+        error: .None,
+    }
+    assert !project_settings_draft_mode(writing_draft, true)
+    assert project_settings_draft_pending(writing_draft)
+    assert !project_settings_engine_pending(writing_draft)
+    let empty = ProjectSettingsState { pending: [], writing: .None, error: .None }
+    assert project_settings_draft_mode(empty, true)
+    assert !project_settings_draft_pending(empty)
+    assert !project_settings_engine_pending(empty)
+}
