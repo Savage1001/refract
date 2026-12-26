@@ -551,3 +551,20 @@ test "ports pure navigation exit drain draft-flush projections" {
     assert saved_restart.discard_warm_assistant && saved_restart.restart_update
     assert !saved_restart.close_window && !saved_restart.open_prompt && !saved_restart.abort_exit
 }
+
+test "ports pure navigation exit drain critical-error projections" {
+    let clear = write_lane_exit_drain_critical_projection(false, false, false, false)
+    assert clear.clear_exit_task && !clear.critical_error && !clear.drain_errors
+    assert !clear.abort_exit && !clear.resume && !clear.returned && !clear.notify
+    let serial = write_lane_exit_drain_critical_projection(true, false, true, false)
+    assert serial.critical_error && serial.active_tab_branch && serial.drain_errors && serial.abort_exit
+    assert serial.resume && serial.returned && serial.notify && !serial.tab_defer_branch
+    let existing = write_lane_exit_drain_critical_projection(false, true, false, true)
+    assert existing.critical_error && existing.tab_defer_branch && existing.drain_errors && existing.abort_exit
+    assert existing.resume && existing.returned && existing.notify && !existing.active_tab_branch
+    let no_tab = write_lane_exit_drain_critical_projection(false, true, false, false)
+    assert no_tab.critical_error && !no_tab.drain_errors && !no_tab.abort_exit
+    assert no_tab.resume && no_tab.returned && no_tab.notify
+    let both = write_lane_exit_drain_critical_projection(true, true, true, true)
+    assert both.active_tab_branch && !both.tab_defer_branch && both.drain_errors && both.abort_exit
+}

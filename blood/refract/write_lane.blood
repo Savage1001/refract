@@ -422,6 +422,44 @@ priv fn write_lane_exit_drain_draft_projection(
     }
 }
 
+// Pure projection of native/src/main.rs exit-drain critical-error branch.
+// Caller-supplied error/tab state keeps drain, abort, resume, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitDrainCriticalProjection {
+    clear_exit_task: bool,
+    critical_error: bool,
+    active_tab_branch: bool,
+    tab_defer_branch: bool,
+    drain_errors: bool,
+    abort_exit: bool,
+    resume: bool,
+    returned: bool,
+    notify: bool,
+}
+
+priv fn write_lane_exit_drain_critical_projection(
+    serial_changed: bool,
+    has_critical_errors: bool,
+    active_tab: bool,
+    has_tab: bool
+) -> WriteLaneExitDrainCriticalProjection {
+    let critical: bool = serial_changed || has_critical_errors
+    let active_branch: bool = critical && active_tab
+    let tab_branch: bool = critical && !active_tab && has_tab
+    let drain: bool = active_branch || tab_branch
+    return WriteLaneExitDrainCriticalProjection {
+        clear_exit_task: true,
+        critical_error: critical,
+        active_tab_branch: active_branch,
+        tab_defer_branch: tab_branch,
+        drain_errors: drain,
+        abort_exit: drain,
+        resume: critical,
+        returned: critical,
+        notify: critical,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
