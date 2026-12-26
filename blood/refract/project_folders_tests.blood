@@ -704,3 +704,16 @@ test "ports pure project folder root slot selection" {
     let no_bounds = project_folder_root_slot_projection(true, true, true, "alpha", "alpha", false, 48.0)
     assert !no_bounds.selected && no_bounds.height == 0.0
 }
+
+test "ports pure project folder held card data" {
+    let held = project_folder_held_card_projection(true, "alpha", "alpha", 50.0, 10.0, 5.0, false, true)
+    assert held.held && held.top == 35.0 && held.position_present && held.gap_visible && held.gap_opacity == 1.0
+    let nested = project_folder_held_card_projection(true, "alpha", "alpha", 50.0, 10.0, 5.0, true, true)
+    assert nested.gap_opacity == 0.0
+    let no_gap = project_folder_held_card_projection(true, "alpha", "alpha", 50.0, 10.0, 5.0, false, false)
+    assert !no_gap.gap_visible
+    let no_lift = project_folder_held_card_projection(false, "alpha", "alpha", 50.0, 10.0, 5.0, false, true)
+    assert !no_lift.held && no_lift.top == 0.0 && !no_lift.position_present && !no_lift.gap_visible && no_lift.gap_opacity == 0.0
+    let wrong_lift = project_folder_held_card_projection(true, "beta", "alpha", 50.0, 10.0, 5.0, false, true)
+    assert !wrong_lift.held && !wrong_lift.position_present && !wrong_lift.gap_visible
+}

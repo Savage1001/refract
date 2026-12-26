@@ -1214,3 +1214,42 @@ priv fn project_folder_root_slot_projection(
     if selected { height = source_height }
     ProjectFolderRootSlotProjection { selected: selected, height: height }
 }
+
+// Pure held-card position/gap data with caller-supplied lift/mouse/nesting state;
+// folder_positions and gap_bounds mutation, window state, GPUI painting, and
+// persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderHeldCardProjection {
+    held: bool,
+    top: f32,
+    position_present: bool,
+    gap_visible: bool,
+    gap_opacity: f32,
+}
+
+priv fn project_folder_held_card_projection(
+    lift_present: bool,
+    lift_id: str,
+    id: str,
+    mouse_y: f32,
+    grab_y: f32,
+    scroll_y: f32,
+    nesting_target_present: bool,
+    show_gap: bool
+) -> ProjectFolderHeldCardProjection {
+    let held = lift_present && lift_id == id
+    let top: f32 = 0.0
+    let gap_opacity: f32 = 0.0
+    if held {
+        top = mouse_y - grab_y - scroll_y
+        gap_opacity = 1.0
+        if nesting_target_present { gap_opacity = 0.0 }
+    }
+    ProjectFolderHeldCardProjection {
+        held: held,
+        top: top,
+        position_present: held,
+        gap_visible: held && show_gap,
+        gap_opacity: gap_opacity,
+    }
+}
