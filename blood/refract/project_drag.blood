@@ -175,3 +175,64 @@ priv fn project_drag_content(has_thumbnail: bool, has_icon: bool) -> ProjectDrag
     if has_icon { return .Icon }
     .Tex
 }
+
+@derive(std.Eq)
+priv struct ProjectDropTargetProjection {
+    folder: Option<str>,
+}
+
+@derive(std.Eq)
+priv struct ProjectDropPreviewProjection {
+    id: str,
+    target: ProjectDropTargetProjection,
+}
+
+@derive(std.Eq)
+priv struct ProjectDragLandingProjection {
+    preview: ProjectDropPreviewProjection,
+    start: f32,
+    from_x: f32,
+    from_y: f32,
+    from_width: f32,
+    from_height: f32,
+    scale: f32,
+    opacity: f32,
+}
+
+priv fn project_drop_preview_projection(id: str, folder: bool, folder_id: str) -> ProjectDropPreviewProjection {
+    let target_folder: Option<str> = if folder { .Some(folder_id.clone()) } else { .None }
+    ProjectDropPreviewProjection {
+        id: id.clone(),
+        target: ProjectDropTargetProjection { folder: target_folder },
+    }
+}
+
+// Pure ProjectLanding/DragLanding::new data; card painting, window cursor, and window effects are not implied.
+priv fn project_drag_landing_from_pickup(
+    has_pickup: bool,
+    id: str,
+    folder: bool,
+    folder_id: str,
+    pickup_start: f32,
+    rendered_at: f32,
+    animate: bool,
+    now: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+    viewport_width: f32,
+    viewport_height: f32
+) -> Option<ProjectDragLandingProjection> {
+    if !has_pickup { return .None }
+    let frame = project_drag_pickup_frame(pickup_start, rendered_at, animate, cursor_x, cursor_y, viewport_width, viewport_height)
+    let preview = project_drop_preview_projection(id, folder, folder_id)
+    .Some(ProjectDragLandingProjection {
+        preview: preview,
+        start: now,
+        from_x: cursor_x + frame.offset_x,
+        from_y: cursor_y + frame.offset_y,
+        from_width: PROJECT_DRAG_WIDTH * frame.scale,
+        from_height: PROJECT_DRAG_HEIGHT * frame.scale,
+        scale: frame.scale,
+        opacity: frame.opacity,
+    })
+}

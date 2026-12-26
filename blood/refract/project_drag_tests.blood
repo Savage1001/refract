@@ -85,3 +85,12 @@ test "ports project drag card construction and content fallback" {
     assert project_drag_content(false, true) is .Icon
     assert project_drag_content(false, false) is .Tex
 }
+
+test "ports project drag landing creation and drop targets" {
+    let missing = project_drag_landing_from_pickup(false, "id", false, "", 0.0, 0.0, true, 5.0, 20.0, 30.0, 500.0, 400.0)
+    assert missing.is_none()
+    let library = project_drag_landing_from_pickup(true, "id", false, "", 0.0, 0.0, true, 5.0, 20.0, 30.0, 500.0, 400.0)
+    assert library is .Some(current) && current.start == 5.0 && current.from_x == 20.0 && current.from_y == 30.0 && current.preview.id == "id" && current.preview.target.folder.is_none() && project_drag_test_close(current.from_width, 131.4) && project_drag_test_close(current.from_height, 64.24) && project_drag_test_close(current.scale, 0.73) && project_drag_test_close(current.opacity, 0.4)
+    let folder = project_drag_landing_from_pickup(true, "id", true, "sections", 0.0, 0.0, false, 5.0, 20.0, 30.0, 500.0, 400.0)
+    assert folder is .Some(current) && current.start == 5.0 && current.from_x == 30.0 && current.from_y == 40.0 && current.preview.id == "id" && current.preview.target.folder is .Some(target) && target == "sections" && current.from_width == 180.0 && current.from_height == 88.0 && current.scale == 1.0 && current.opacity == 1.0
+}
