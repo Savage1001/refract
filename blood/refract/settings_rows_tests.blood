@@ -1,0 +1,17 @@
+namespace refract
+
+test "appearance and top bar row labels match native" {
+    assert settings_appearance_label() == "Theme"
+    assert settings_appearance_selector() == "settings-theme"
+    assert settings_top_bar_label() == "Auto-hide top bar"
+    assert settings_top_bar_subtitle() == "Move the pointer to the top of the window to show tabs and window controls."
+    assert settings_top_bar_selector() == "settings-auto-hide-top-bar"
+    assert settings_top_bar_accessibility() == "Auto-hide top bar"
+}
+
+test "startup row labels match native" {
+    assert settings_startup_label() == "On startup"
+    assert settings_startup_subtitle() == "Reopen the previous session, or start fresh with no tabs open."
+    assert settings_startup_selector() == "settings-startup-behavior"
+    assert settings_startup_accessibility() == "On startup"
+}

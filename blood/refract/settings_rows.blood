@@ -1,0 +1,41 @@
+namespace refract
+
+priv fn settings_appearance_label() -> str {
+    "Theme"
+}
+
+priv fn settings_appearance_selector() -> str {
+    "settings-theme"
+}
+
+priv fn settings_top_bar_label() -> str {
+    "Auto-hide top bar"
+}
+
+priv fn settings_top_bar_subtitle() -> str {
+    "Move the pointer to the top of the window to show tabs and window controls."
+}
+
+priv fn settings_top_bar_selector() -> str {
+    "settings-auto-hide-top-bar"
+}
+
+priv fn settings_top_bar_accessibility() -> str {
+    "Auto-hide top bar"
+}
+
+priv fn settings_startup_label() -> str {
+    "On startup"
+}
+
+priv fn settings_startup_subtitle() -> str {
+    "Reopen the previous session, or start fresh with no tabs open."
+}
+
+priv fn settings_startup_selector() -> str {
+    "settings-startup-behavior"
+}
+
+priv fn settings_startup_accessibility() -> str {
+    "On startup"
+}
