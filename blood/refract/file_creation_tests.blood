@@ -75,3 +75,12 @@ test "ports file creation result routing flags" {
     assert !other_selection.expand_folders && !other_selection.open_file && !other_selection.show_error
     assert other_selection.refresh_thumbnails && other_selection.resume_after_write
 }
+
+test "ports file creation upload pick gates" {
+    assert file_creation_upload_pick_projection(false, true, false) is .Skip
+    assert file_creation_upload_pick_projection(true, false, false) is .Skip
+    assert file_creation_upload_pick_projection(false, true, true) is .Skip
+    let busy = file_creation_upload_pick_projection(true, true, true)
+    assert busy is .Busy(message) && message == "Wait for the current project operation to finish."
+    assert file_creation_upload_pick_projection(true, true, false) is .Ready
+}

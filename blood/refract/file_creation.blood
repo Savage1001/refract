@@ -168,3 +168,21 @@ priv fn file_creation_result_projection(
         resume_after_write: true,
     }
 }
+
+// Pure upload-pick gate; path prompts, draft clearing, and upload I/O are not implied.
+@derive(std.Eq)
+priv enum FileCreationUploadPickProjection {
+    Skip,
+    Busy(str),
+    Ready,
+}
+
+priv fn file_creation_upload_pick_projection(
+    draft_present: bool,
+    selection_present: bool,
+    busy_ready: bool
+) -> FileCreationUploadPickProjection {
+    if !draft_present || !selection_present { return .Skip }
+    if busy_ready { return .Busy("Wait for the current project operation to finish.") }
+    .Ready
+}
