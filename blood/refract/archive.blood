@@ -52,3 +52,58 @@ priv fn verify_archive_v2(version: Version, layout_json: str, entries: Vec<Archi
     }
     snapshot_digest_v2(layout_json, files) == version.digest
 }
+
+priv fn utf16_len(name: str) -> u64 {
+    let count: u64 = 0
+    for c: u32 in name.chars() {
+        if c <= 65535 { count += 1 } else { count += 2 }
+    }
+    count
+}
+
+priv fn archive_layout_json(version: Version) -> Option<str> {
+    if version.directories is .Some(directories) && version.root_file is .Some(root_file) {
+        .Some(snapshot_layout_json(SnapshotLayout {
+            directories: directories.clone(),
+            root_file: root_file.clone(),
+        }))
+    } else if version.directories is .None && version.root_file is .None {
+        .Some("")
+    } else {
+        .None
+    }
+}
+
+priv fn legacy_archive_digest(version: Version, layout_json: str, entries: Vec<ArchiveEntry>) -> Option<str> {
+    let data = std.bytes.Bytes.new()
+    if !layout_json.is_empty() { data.push_str(layout_json) }
+    for name in version.files {
+        let found = false
+        for entry in entries {
+            if entry.is_file && entry.name == name {
+                if entry.data.len() != entry.size { return .None }
+                data.push_u64(utf16_len(name))
+                data.push_str(":")
+                data.push_str(name)
+                data.push_str(":")
+                data.push_u64(entry.size)
+                data.push_str(":")
+                data.push_bytes(entry.data.view_of())
+                found = true
+            }
+        }
+        if !found { return .None }
+    }
+    .Some(hex_digest(std.crypto.sha256(data.view_of())))
+}
+
+priv fn verify_archive_legacy(version: Version, entries: Vec<ArchiveEntry>) -> bool {
+    if !archive_entry_set_valid(version, entries) { return false }
+    if version.digest.is_empty() { return true }
+    let layout = archive_layout_json(version)
+    if layout is .Some(layout_json) {
+        let legacy = legacy_archive_digest(version, layout_json, entries)
+        if legacy is .Some(actual) && actual == version.digest { return true }
+    }
+    false
+}

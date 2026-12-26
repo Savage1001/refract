@@ -27,6 +27,14 @@ priv fn archive_bytes(data: [u8]) -> std.bytes.Bytes {
     out
 }
 
+priv fn legacy_entries() -> Vec<ArchiveEntry> {
+    [
+        ArchiveEntry { name: "main.tex", is_file: true, size: 3, data: archive_bytes(b"abc") },
+        ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
+        ArchiveEntry { name: "😀.tex", is_file: true, size: 1, data: archive_bytes(b"g") },
+    ]
+}
+
 test "accepts the exact archive file set and ignores directories" {
     let version = archive_version()
     let entries: Vec<ArchiveEntry> = [
@@ -92,4 +100,77 @@ test "verifies v2 digest from in-memory archive entries" {
         ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
     ]
     assert !verify_archive_v2(version, layout_json, wrong_size)
+}
+
+test "computes UTF-16 lengths and snapshot layout selection" {
+    assert utf16_len("main.tex") == 8
+    assert utf16_len("sections/a.tex") == 14
+    assert utf16_len("😀.tex") == 6
+    let with_layout = Version {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .Some(["sections"]),
+        root_file: .Some("main.tex"),
+    }
+    let layout = archive_layout_json(with_layout)
+    assert layout is .Some(json) && json == "{\"directories\":[\"sections\"],\"rootFile\":\"main.tex\"}"
+    let without_layout = Version {
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .None,
+        root_file: .None,
+    }
+    let empty = archive_layout_json(without_layout)
+    assert empty is .Some(json) && json == ""
+    let incomplete = Version {
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "",
+        files: ["main.tex"],
+        directories: .Some(["sections"]),
+        root_file: .None,
+    }
+    assert archive_layout_json(incomplete).is_none()
+}
+
+test "verifies legacy digest vectors and rejects tampering" {
+    let with_layout = Version {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "43e9508341523be6e52c5d3b3a4b52b5c4bffccbcb76f51146c7f9caf653e7f1",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .Some(["sections"]),
+        root_file: .Some("main.tex"),
+    }
+    assert verify_archive_legacy(with_layout, legacy_entries())
+    let without_layout = Version {
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "77bb739ce3ff01733b0896996fdfd4344e56694b9e9eb93187fc8ecc03844390",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .None,
+        root_file: .None,
+    }
+    assert verify_archive_legacy(without_layout, legacy_entries())
+    let tampered: Vec<ArchiveEntry> = [
+        ArchiveEntry { name: "main.tex", is_file: true, size: 3, data: archive_bytes(b"abc") },
+        ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
+        ArchiveEntry { name: "😀.tex", is_file: true, size: 1, data: archive_bytes(b"x") },
+    ]
+    assert !verify_archive_legacy(with_layout, tampered)
+    let wrong_size: Vec<ArchiveEntry> = [
+        ArchiveEntry { name: "main.tex", is_file: true, size: 3, data: archive_bytes(b"abc") },
+        ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
+        ArchiveEntry { name: "😀.tex", is_file: true, size: 2, data: archive_bytes(b"g") },
+    ]
+    assert !verify_archive_legacy(with_layout, wrong_size)
 }
