@@ -296,3 +296,15 @@ test "ports file order root-order construction gates and destination placement" 
         true, true, false, file_tree_test_tree(), "draft", "draft"
     ).is_none()
 }
+
+test "ports file order pending-order restore and retry decisions" {
+    let restored = file_order_pending_restore_decision(true, true)
+    assert restored.use_pending && restored.retry_attempted
+        && restored.pending_remove_attempted && !restored.pending_reinserted && !restored.load_from_disk
+    let retry_failed = file_order_pending_restore_decision(true, false)
+    assert retry_failed.use_pending && retry_failed.retry_attempted
+        && retry_failed.pending_remove_attempted && retry_failed.pending_reinserted && !retry_failed.load_from_disk
+    let absent = file_order_pending_restore_decision(false, false)
+    assert !absent.use_pending && !absent.retry_attempted
+        && !absent.pending_remove_attempted && !absent.pending_reinserted && absent.load_from_disk
+}

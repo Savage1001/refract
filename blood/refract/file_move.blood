@@ -469,3 +469,30 @@ priv fn file_order_root_order_projection(
     order.push(destination_name.clone())
     return .Some(order)
 }
+
+// Pure projection of native/src/main.rs project-open pending_file_orders selection.
+// Caller-supplied pending/retry outcomes keep pending-map and App/window effects out;
+// persisted retry/load remain in file_order_retry and file_order_load.
+@derive(Copy, std.Eq)
+priv struct FileOrderPendingRestoreProjection {
+    use_pending: bool,
+    retry_attempted: bool,
+    pending_remove_attempted: bool,
+    pending_reinserted: bool,
+    load_from_disk: bool,
+}
+
+priv fn file_order_pending_restore_decision(
+    pending_present: bool,
+    retry_succeeded: bool
+) -> FileOrderPendingRestoreProjection {
+    let retry_attempted = pending_present
+    let retry_failed = pending_present && !retry_succeeded
+    return FileOrderPendingRestoreProjection {
+        use_pending: pending_present,
+        retry_attempted: retry_attempted,
+        pending_remove_attempted: pending_present,
+        pending_reinserted: retry_failed,
+        load_from_disk: !pending_present,
+    }
+}
