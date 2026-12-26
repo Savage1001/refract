@@ -307,3 +307,36 @@ priv fn file_drag_reorder_order_projection(
         order: order,
     })
 }
+
+priv const FILE_ORDER_MAX_BYTES: u64 = 2097152
+
+priv fn file_order_path(projects: str, id: str) -> str {
+    let folder = std.path.join(projects, ".file-order")
+    return std.path.join(folder, std.text.concat(id, ".json"))
+}
+
+priv fn file_order_load(
+    projects: str,
+    id: str
+) -> std.Map<str, Vec<str>> needs { std.sys.Fs } {
+    let path = file_order_path(projects, id)
+    let bytes = std.sys.Fs.read_regular_bounded(path, FILE_ORDER_MAX_BYTES)?? std.bytes.Bytes.new()
+    let decoded: Option<std.Map<str, Vec<str>>> = try {
+        .Some(std.json.decode_bytes<std.Map<str, Vec<str>>>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(siblings) { return siblings.clone() }
+    return std.Map<str, Vec<str>>.new()
+}
+
+priv fn file_order_save(
+    projects: str,
+    id: str,
+    siblings: std.Map<str, Vec<str>>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.join(projects, ".file-order")
+    if !(std.sys.Fs.exists(root)?) { std.sys.Fs.make_dir_all(root)? }
+    let path = file_order_path(projects, id)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(std.json.encode<std.Map<str, Vec<str>>>(siblings))
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}

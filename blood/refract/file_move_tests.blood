@@ -187,3 +187,36 @@ test "ports file drag reorder order construction and gates" {
         file_tree_test_tree(), "main.tex", "sections", "main.tex", true
     ).is_none()
 }
+
+test "file order persistence round-trips siblings through atomic JSON" {
+    provide { std.sys.MemFs } {
+        let siblings = std.Map<str, Vec<str>>.new()
+        siblings.insert("", ["b.tex", "a.tex"])
+        siblings.insert("sections", ["intro.tex", "drafts"])
+        file_order_save("projects", "paper", siblings)?
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 2
+        let root = loaded.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+        let sections = loaded.lookup_str("sections")
+        assert sections is .Some(order) && order.len() == 2 && order[0] == "intro.tex" && order[1] == "drafts"
+        let text = std.sys.Fs.read_text("projects/.file-order/paper.json")?
+        assert text.starts_with("{") && text.ends_with("}")
+    }
+}
+
+test "file order load defaults for missing damaged and oversized records" {
+    provide { std.sys.MemFs } {
+        assert file_order_load("projects", "paper").len() == 0
+        std.sys.Fs.make_dir_all("projects/.file-order")?
+        std.sys.write_text("projects/.file-order/paper.json", "not json")?
+        assert file_order_load("projects", "paper").len() == 0
+        std.sys.write_text("projects/.file-order/paper.json", std.text.repeat("x", 2097153))?
+        assert file_order_load("projects", "paper").len() == 0
+        std.sys.write_text("projects/.file-order/paper.json", r#"{"":["b.tex","a.tex"]}"#)?
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 1
+        let root = loaded.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+    }
+}
