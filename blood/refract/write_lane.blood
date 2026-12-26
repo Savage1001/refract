@@ -1486,6 +1486,42 @@ priv fn write_lane_version_restore_result_projection(
     return .None
 }
 
+// Pure projection of native/src/main.rs request_version_restore project-selection reset.
+// Caller-supplied restored project data keeps selection mutation, preview-task clearing,
+// filesystem operations, and App/window effects out of this projection.
+@derive(std.Eq)
+priv struct WriteLaneRestoreSelectionResetProjection {
+    restored_project: Project,
+    active_file_cleared: bool,
+    tabs_cleared: bool,
+    pending_comment_cleared: bool,
+    comment_status_cleared: bool,
+    preview_task_cleared: bool,
+}
+
+priv fn write_lane_version_restore_selection_reset_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    result: WriteLaneRestoreResult,
+    restored_project: Project
+) -> Option<WriteLaneRestoreSelectionResetProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        if result is .Ok(found) {
+            if found is .Some(_) {
+                return .Some(WriteLaneRestoreSelectionResetProjection {
+                    restored_project: restored_project.clone(),
+                    active_file_cleared: true,
+                    tabs_cleared: true,
+                    pending_comment_cleared: true,
+                    comment_status_cleared: true,
+                    preview_task_cleared: true,
+                })
+            }
+        }
+    }
+    return .None
+}
+
 // Pure projection of native/src/main.rs request_version_restore reload decisions.
 // Caller-supplied project/tree/selection data keeps open_file, load_comments,
 // editor clearing, filesystem operations, and App/window effects out of this projection.

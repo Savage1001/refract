@@ -1116,3 +1116,42 @@ test "ports pure navigation version-restore reload-source and comment-reload pro
         file_tree_test_tree(), true, .Some("main.tex"), .Some(.Comments), tabs, mut no_update_folders
     ).is_none()
 }
+
+test "ports pure navigation version-restore project-selection reset projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    let project_routed = write_lane_version_restore_update_projection(accepted_project, true, true)
+    let restored = WriteLaneProjectRestoreData { cleanup_pending: 0, comment_warning: .None }
+    let restored_project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Restored paper","rootFile":"restored.tex"}"#)?
+    let reset = write_lane_version_restore_selection_reset_projection(
+        project_routed, .Ok(.Some(restored.clone())), restored_project
+    )
+    assert reset is .Some(projection) && projection.restored_project == restored_project
+        && projection.active_file_cleared && projection.tabs_cleared
+        && projection.pending_comment_cleared && projection.comment_status_cleared
+        && projection.preview_task_cleared
+    assert write_lane_version_restore_selection_reset_projection(routed, .Ok(.None), restored_project).is_none()
+    assert write_lane_version_restore_selection_reset_projection(routed, .Err("disk failed"), restored_project).is_none()
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert write_lane_version_restore_selection_reset_projection(
+        cancelled_update, .Ok(.Some(restored.clone())), restored_project
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert write_lane_version_restore_selection_reset_projection(
+        no_selection_update, .Ok(.Some(restored.clone())), restored_project
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert write_lane_version_restore_selection_reset_projection(
+        no_update_update, .Ok(.Some(restored.clone())), restored_project
+    ).is_none()
+}
