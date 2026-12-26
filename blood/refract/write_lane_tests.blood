@@ -817,3 +817,56 @@ test "ports pure navigation file-restore eligibility projections" {
     let no_file = write_lane_restore_eligibility_projection(idle, true, .None, files, false, false)
     assert no_file.file.is_none() && no_file.can_restore_project
 }
+
+test "ports pure navigation version-restore lookup and kind-gate projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [
+        sample_version("wanted", "2026-01-01T00:00:00Z", 1),
+        sample_version("other", "2026-01-02T00:00:00Z", 2),
+    ]
+    let file = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert file.found && file.can_proceed && file.file is .Some(path) && path == "main.tex"
+    let project = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert project.found && project.can_proceed && project.file.is_none()
+    let missing = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "missing", .File, .Some("main.tex"), false, false
+    )
+    assert !missing.found && !missing.can_proceed && missing.file.is_none()
+    let no_selection = write_lane_version_restore_projection(
+        idle, false, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert !no_selection.found && !no_selection.can_proceed && no_selection.file.is_none()
+    let no_versions = write_lane_version_restore_projection(
+        idle, true, false, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert !no_versions.found && !no_versions.can_proceed && no_versions.file.is_none()
+    let not_ok = write_lane_version_restore_projection(
+        idle, true, true, false, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert !not_ok.found && !not_ok.can_proceed && not_ok.file.is_none()
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy_file = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    assert busy_file.found && !busy_file.can_proceed && busy_file.file.is_none()
+    let busy_project = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert busy_project.found && !busy_project.can_proceed && busy_project.file.is_none()
+    let unsaved_file = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), true, false
+    )
+    assert unsaved_file.found && !unsaved_file.can_proceed && unsaved_file.file.is_none()
+    let unsaved_project = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, true
+    )
+    assert unsaved_project.found && !unsaved_project.can_proceed && unsaved_project.file.is_none()
+    let wrong_file = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("missing.tex"), false, false
+    )
+    assert wrong_file.found && !wrong_file.can_proceed && wrong_file.file.is_none()
+}
