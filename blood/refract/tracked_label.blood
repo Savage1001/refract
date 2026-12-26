@@ -1,0 +1,40 @@
+namespace refract
+
+// Pure in-memory projection of native/src/tracked_label.rs tracked_layout.
+// Glyph shaping, GPUI runs, painting, windows, and font features are not implied.
+@derive(Copy, std.Eq)
+priv struct TrackedGlyphProjection {
+    cluster: u64,
+    x: f32,
+}
+
+priv struct TrackedLayoutProjection {
+    width: f32,
+    glyphs: Vec<TrackedGlyphProjection>,
+}
+
+priv fn tracked_layout_projection(
+    layout: TrackedLayoutProjection,
+    letter_spacing: f32
+) -> TrackedLayoutProjection {
+    let tracked: Vec<TrackedGlyphProjection> = []
+    let previous_cluster: Option<u64> = .None
+    let offset: f32 = 0.0
+    for glyph in layout.glyphs {
+        if previous_cluster is .Some(cluster) && cluster != glyph.cluster {
+            offset += letter_spacing
+        }
+        tracked.push(TrackedGlyphProjection {
+            cluster: glyph.cluster,
+            x: glyph.x + offset,
+        })
+        previous_cluster = .Some(glyph.cluster)
+    }
+    if previous_cluster.is_some() {
+        offset += letter_spacing
+    }
+    TrackedLayoutProjection {
+        width: std.f32.max(layout.width + offset, 0.0),
+        glyphs: tracked,
+    }
+}

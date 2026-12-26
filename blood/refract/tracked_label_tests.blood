@@ -1,0 +1,52 @@
+namespace refract
+
+priv fn tracked_label_test_close(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 0.0001
+}
+
+test "ports pure tracked layout repeated-cluster spacing" {
+    let glyphs: Vec<TrackedGlyphProjection> = []
+    glyphs.push(TrackedGlyphProjection { cluster: 0, x: 10.0 })
+    glyphs.push(TrackedGlyphProjection { cluster: 0, x: 20.0 })
+    glyphs.push(TrackedGlyphProjection { cluster: 2, x: 30.0 })
+    let layout = TrackedLayoutProjection { width: 100.0, glyphs: glyphs }
+    let tracked = tracked_layout_projection(layout, 1.25)
+    assert tracked.glyphs.len() == 3
+    assert tracked.glyphs[0].cluster == 0 && tracked_label_test_close(tracked.glyphs[0].x, 10.0)
+    assert tracked.glyphs[1].cluster == 0 && tracked_label_test_close(tracked.glyphs[1].x, 20.0)
+    assert tracked.glyphs[2].cluster == 2 && tracked_label_test_close(tracked.glyphs[2].x, 31.25)
+    assert tracked_label_test_close(tracked.width, 102.5)
+}
+
+test "ports pure tracked layout distinct clusters and zero spacing" {
+    let glyphs: Vec<TrackedGlyphProjection> = []
+    glyphs.push(TrackedGlyphProjection { cluster: 0, x: 0.0 })
+    glyphs.push(TrackedGlyphProjection { cluster: 1, x: 10.0 })
+    glyphs.push(TrackedGlyphProjection { cluster: 2, x: 20.0 })
+    let tracked = tracked_layout_projection(TrackedLayoutProjection { width: 50.0, glyphs: glyphs }, 0.5)
+    assert tracked.glyphs.len() == 3
+    assert tracked_label_test_close(tracked.glyphs[0].x, 0.0)
+    assert tracked_label_test_close(tracked.glyphs[1].x, 10.5)
+    assert tracked_label_test_close(tracked.glyphs[2].x, 21.0)
+    assert tracked_label_test_close(tracked.width, 51.5)
+    let zero_glyphs: Vec<TrackedGlyphProjection> = []
+    zero_glyphs.push(TrackedGlyphProjection { cluster: 0, x: 0.0 })
+    zero_glyphs.push(TrackedGlyphProjection { cluster: 1, x: 10.0 })
+    zero_glyphs.push(TrackedGlyphProjection { cluster: 2, x: 20.0 })
+    let unchanged = tracked_layout_projection(TrackedLayoutProjection { width: 50.0, glyphs: zero_glyphs }, 0.0)
+    assert unchanged.glyphs.len() == 3
+    assert tracked_label_test_close(unchanged.glyphs[0].x, 0.0)
+    assert tracked_label_test_close(unchanged.glyphs[1].x, 10.0)
+    assert tracked_label_test_close(unchanged.glyphs[2].x, 20.0)
+    assert tracked_label_test_close(unchanged.width, 50.0)
+}
+
+test "ports pure tracked layout empty input and width clamp" {
+    let empty = tracked_layout_projection(TrackedLayoutProjection { width: 7.0, glyphs: [] }, 2.0)
+    assert empty.glyphs.is_empty() && tracked_label_test_close(empty.width, 7.0)
+    let glyphs: Vec<TrackedGlyphProjection> = []
+    glyphs.push(TrackedGlyphProjection { cluster: 0, x: 2.0 })
+    let clamped = tracked_layout_projection(TrackedLayoutProjection { width: 1.0, glyphs: glyphs }, -2.0)
+    assert clamped.glyphs.len() == 1 && tracked_label_test_close(clamped.glyphs[0].x, 2.0)
+    assert tracked_label_test_close(clamped.width, 0.0)
+}
