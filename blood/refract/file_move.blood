@@ -953,3 +953,35 @@ priv fn file_move_start_preflight_projection(
         operation_started: succeeded,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs start_entry_move conflicting-tab
+// decisions. Caller-supplied tab paths, remap values, and editor-saved states keep
+// editor inspection, window, painting, and App effects out of this projection.
+@derive(std.Eq)
+priv struct FileMoveStartTabProjection {
+    path: str,
+    editor_present: bool,
+    editor_matches_saved: bool,
+}
+
+priv fn file_move_start_conflicting_projection(
+    tabs: Vec<FileMoveStartTabProjection>,
+    remapped: std.Map<str, str>
+) -> bool {
+    let destinations = std.Set<str>.new()
+    let keys = remapped.keys_view()
+    let key_index: u64 = 0
+    while key_index < keys.len() {
+        let source = keys[key_index].clone()
+        let found = remapped.lookup_str(source)
+        if found is .Some(destination) {
+            let _inserted = destinations.insert(destination.clone())
+        }
+        key_index += 1
+    }
+    for tab in tabs {
+        let path_conflict = remapped.contains_str(tab.path) || destinations.contains_str(tab.path)
+        if path_conflict && tab.editor_present && !tab.editor_matches_saved { return true }
+    }
+    return false
+}

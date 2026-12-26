@@ -593,3 +593,51 @@ test "ports file move start preflight errors and draft reset data" {
     assert no_draft.error.is_none() && no_draft.from_dialog && !no_draft.draft_busy
         && !no_draft.draft_error_cleared && no_draft.operation_started
 }
+
+test "ports file move conflicting-tab decisions" {
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let conflict = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "chapters/paper.tex", editor_present: true, editor_matches_saved: false }],
+        remapped
+    )
+    assert conflict
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let destination = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "draft/paper.tex", editor_present: true, editor_matches_saved: false }],
+        remapped
+    )
+    assert destination
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let unrelated = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "notes.md", editor_present: true, editor_matches_saved: false }],
+        remapped
+    )
+    assert !unrelated
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let no_editor = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "chapters/paper.tex", editor_present: false, editor_matches_saved: false }],
+        remapped
+    )
+    assert !no_editor
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let saved = file_move_start_conflicting_projection(
+        [FileMoveStartTabProjection { path: "chapters/paper.tex", editor_present: true, editor_matches_saved: true }],
+        remapped
+    )
+    assert !saved
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let any = file_move_start_conflicting_projection(
+        [
+            FileMoveStartTabProjection { path: "notes.md", editor_present: true, editor_matches_saved: false },
+            FileMoveStartTabProjection { path: "draft/paper.tex", editor_present: true, editor_matches_saved: false }
+        ],
+        remapped
+    )
+    assert any
+}
