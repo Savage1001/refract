@@ -129,3 +129,52 @@ priv fn project_folder_can_nest(names: std.Map<str, str>, parents: std.Map<str, 
     if target_path.contains(source) { return false }
     !project_folder_nesting_conflict(names, parents, source, target)
 }
+
+priv fn project_folder_rendered_level(
+    ordered: Vec<str>,
+    parents: std.Map<str, str>,
+    members: std.Map<str, str>,
+    visible: Vec<str>,
+    expanded: std.Set<str>,
+    parent: Option<str>
+) -> Vec<str> {
+    let result: Vec<str> = []
+    for id in ordered {
+        let folder_parent = parents.lookup_str(id)
+        let at_parent = false
+        if parent is .Some(expected) {
+            if folder_parent is .Some(actual) { at_parent = actual == expected }
+        } else {
+            at_parent = folder_parent.is_none()
+        }
+        if !at_parent || !expanded.contains_str(id) { continue }
+        let nested = project_folder_rendered_level(ordered, parents, members, visible, expanded, .Some(id.clone()))
+        for nested_id in nested { result.push(nested_id.clone()) }
+        for project_id in visible {
+            let member = members.lookup_str(project_id)
+            if member is .Some(folder) {
+                if folder == id { result.push(project_id.clone()) }
+            }
+        }
+    }
+    result
+}
+
+// Pure rendered-order projection with caller-supplied sorted folder ids;
+// ordered_folders sorting, GPUI state, and painting are not implied.
+priv fn project_folder_rendered_order_projection(
+    ordered: Vec<str>,
+    parents: std.Map<str, str>,
+    members: std.Map<str, str>,
+    visible: Vec<str>,
+    expanded: std.Set<str>,
+    searching: bool
+) -> Vec<str> {
+    if searching { return visible.clone() }
+    let result = project_folder_rendered_level(ordered, parents, members, visible, expanded, .None)
+    for project_id in visible {
+        if members.contains_str(project_id) { continue }
+        result.push(project_id.clone())
+    }
+    result
+}
