@@ -1,0 +1,38 @@
+namespace refract
+
+test "account mode labels and empty display match native settings" {
+    assert account_mode_title(.Account) == "ChatGPT account"
+    assert account_mode_title(.Cli) == "Codex CLI"
+    let empty = account_display_empty(.Account)
+    assert empty.mode is .Account && !empty.installed && !empty.signed_in
+    assert empty.email is .None && !empty.has_registration && empty.remembered is .None
+}
+
+test "account busy display includes shared work but exit waits only locally" {
+    let both = AccountBusyState { local: true, shared: true }
+    assert account_busy_displayed(both) && account_busy_blocks_exit(both)
+    let shared = AccountBusyState { local: false, shared: true }
+    assert account_busy_displayed(shared) && !account_busy_blocks_exit(shared)
+    let local = AccountBusyState { local: true, shared: false }
+    assert account_busy_displayed(local) && account_busy_blocks_exit(local)
+    let idle = AccountBusyState { local: false, shared: false }
+    assert !account_busy_displayed(idle) && !account_busy_blocks_exit(idle)
+}
+
+test "account connection status preserves native priority and labels" {
+    let cli = AccountDisplay { mode: .Cli, installed: false, signed_in: false, email: .None, has_registration: false, remembered: .None }
+    let cli_status = account_connection_status(cli)
+    assert cli_status.status == "CLI" && cli_status.subtitle == "Using local Codex CLI" && cli_status.connected
+    let setup = AccountDisplay { mode: .Account, installed: false, signed_in: true, email: .None, has_registration: false, remembered: .None }
+    let setup_status = account_connection_status(setup)
+    assert setup_status.status == "Setup needed" && setup_status.subtitle == "Download the Codex runtime to continue." && !setup_status.connected
+    let connected = AccountDisplay { mode: .Account, installed: true, signed_in: true, email: .None, has_registration: false, remembered: .None }
+    let connected_status = account_connection_status(connected)
+    assert connected_status.status == "Connected" && connected_status.subtitle == "Signed in to ChatGPT." && connected_status.connected
+    let named = AccountDisplay { mode: .Account, installed: true, signed_in: true, email: .Some("user"), has_registration: false, remembered: .None }
+    let named_status = account_connection_status(named)
+    assert named_status.status == "Connected" && named_status.subtitle == "Signed in as user" && named_status.connected
+    let signed_out = AccountDisplay { mode: .Account, installed: true, signed_in: false, email: .None, has_registration: false, remembered: .None }
+    let signed_out_status = account_connection_status(signed_out)
+    assert signed_out_status.status == "Not signed in" && signed_out_status.subtitle == "Connect your ChatGPT account to use Codex." && !signed_out_status.connected
+}
