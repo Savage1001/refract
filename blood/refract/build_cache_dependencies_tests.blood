@@ -1,0 +1,58 @@
+namespace refract
+
+priv fn build_cache_test_file_entries() -> Vec<BuildCacheDependencyEntry> {
+    let stamp = sample_stamp(3, 116_444_736_010_000_000)
+    [BuildCacheDependencyEntry {
+        path: "main.aux",
+        dependency: BuildCacheDependency {
+            kind: .File,
+            resolved: "resolved-file",
+            stamp: stamp,
+            hash: std.hash.blake3("unused"),
+        },
+    }]
+}
+
+priv fn build_cache_test_content_entries() -> Vec<BuildCacheDependencyEntry> {
+    let stamp = sample_stamp(3, 116_444_736_010_000_000)
+    [BuildCacheDependencyEntry {
+        path: "main.aux",
+        dependency: BuildCacheDependency {
+            kind: .Content,
+            resolved: "resolved-content",
+            stamp: stamp,
+            hash: std.hash.blake3("content"),
+        },
+    }]
+}
+
+test "encodes sorted File and Content dependency variants" {
+    let file = build_cache_test_file_entries()
+    let content = build_cache_test_content_entries()
+    let entries: Vec<BuildCacheDependencyEntry> = [
+        BuildCacheDependencyEntry { path: "z-content", dependency: content[0].dependency.clone() },
+        BuildCacheDependencyEntry { path: "a-file", dependency: file[0].dependency.clone() },
+    ]
+    let json = build_cache_dependencies_json(mut entries)
+    assert json.starts_with("{\"a-file\":")
+    let first = json.find("\"a-file\"")?? 0
+    let second = json.find("\"z-content\"")?? 0
+    assert first < second
+    assert json.contains("\"File\":{") && json.contains("\"Content\":{")
+    assert json.contains("\"resolved\":\"resolved-file\"") && json.contains("\"resolved\":\"resolved-content\"")
+    assert json.contains("\"stamp\":") && json.contains("\"hash\":")
+}
+
+test "encodes the project and dependency tuple in memory" {
+    let entries: Vec<BuildCacheDependencyEntry> = []
+    assert build_cache_inputs_json("project", mut entries) == r#"["project",{}]"#
+}
+
+test "a dependency variant change changes the inputs fingerprint" {
+    let before = build_cache_inputs_fingerprint("project", mut build_cache_test_file_entries())
+    let same = build_cache_inputs_fingerprint("project", mut build_cache_test_file_entries())
+    let changed = build_cache_inputs_fingerprint("project", mut build_cache_test_content_entries())
+    assert before == same
+    assert before != changed
+    assert before.len() == 64
+}
