@@ -45,3 +45,17 @@ test "ports project folder reorder gates and order preservation" {
     assert project_folder_reorder_projection(rows, "missing", "c", true).is_none()
     assert project_folder_reorder_projection(rows, "a", "missing", true).is_none()
 }
+
+test "ports project folder path traversal, missing ids, and cycle cutoff" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("research", "Research")
+    names.insert_str_view("drafts", "Drafts")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("drafts", "research")
+    let path = project_folder_path(names, parents, "drafts")
+    assert path.len() == 2 && path[0] == "research" && path[1] == "drafts"
+    assert project_folder_path(names, parents, "missing").len() == 0
+    parents.insert_str_view("drafts", "drafts")
+    let self_cycle = project_folder_path(names, parents, "drafts")
+    assert self_cycle.len() == 1 && self_cycle[0] == "drafts"
+}

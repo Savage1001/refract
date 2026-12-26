@@ -77,3 +77,20 @@ priv fn project_folder_reorder_projection(
     result.insert(to, moved)?? ()
     .Some(result)
 }
+
+// Pure ProjectFolders::folder_path projection; folder files and GPUI state are not implied.
+priv fn project_folder_path(names: std.Map<str, str>, parents: std.Map<str, str>, id: str) -> Vec<str> {
+    if !names.contains_str(id) { return [] }
+    let path = loop (current: str = id.clone(), path: Vec<str> = []) {
+        if path.contains(current) { break path }
+        path.push(current.clone())
+        let parent = parents.lookup_str(current)
+        if parent is .Some(next) {
+            continue(next, path)
+        } else {
+            break path
+        }
+    }
+    path.reverse()
+    path
+}
