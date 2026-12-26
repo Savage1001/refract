@@ -1,0 +1,53 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct TitleLabelSource {
+    provider: str,
+    label: Option<str>,
+}
+
+@derive(std.Eq)
+priv struct TitleFieldsLabel {
+    configured: bool,
+    provider: Option<TitleProvider>,
+    effort: Option<str>,
+    label: str,
+}
+
+priv fn settings_title_source_label(sources: Vec<TitleLabelSource>, provider: str) -> Option<str> {
+    let index: u64 = 0
+    while index < sources.len() {
+        let source = sources[index]
+        if source.provider == provider { return source.label.clone() }
+        index += 1
+    }
+    .None
+}
+
+priv fn settings_title_fields_label(selected: Option<TitleSettings>, sources: Vec<TitleLabelSource>) -> TitleFieldsLabel {
+    let configured = selected.is_some()
+    let provider: Option<TitleProvider> = .None
+    let effort: Option<str> = .None
+    let label: str = "Use chat model"
+    if selected is .Some(settings) {
+        let parsed = title_provider_parse(settings.provider)
+        if parsed is .Some(parsed) { provider = .Some(parsed) }
+        if settings.effort is .Some(value) {
+            effort = .Some(settings_title_case(value))
+        } else {
+            effort = .Some("Default")
+        }
+        let found = settings_title_source_label(sources, settings.provider)
+        if found is .Some(found_label) {
+            label = found_label.clone()
+        } else {
+            label = settings_pending_model_label(settings.model)
+        }
+    }
+    TitleFieldsLabel {
+        configured: configured,
+        provider: provider,
+        effort: effort.clone(),
+        label: label.clone(),
+    }
+}

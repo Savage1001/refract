@@ -1,0 +1,60 @@
+namespace refract
+
+priv fn title_fields_test_provider(fields: TitleFieldsLabel) -> str {
+    if fields.provider is .Some(provider) { return title_provider_name(provider) }
+    ""
+}
+
+priv fn title_fields_test_effort(fields: TitleFieldsLabel) -> str {
+    if fields.effort is .Some(effort) { return effort.clone() }
+    ""
+}
+
+test "builds unconfigured and pending title labels in memory" {
+    let empty = settings_title_fields_label(.None, [])
+    assert !empty.configured
+    assert empty.provider.is_none() && empty.effort.is_none()
+    assert empty.label == "Use chat model"
+
+    let selected = TitleSettings {
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        effort: .None,
+    }
+    let pending = settings_title_fields_label(.Some(selected), [])
+    assert pending.configured
+    assert title_fields_test_provider(pending) == "antigravity"
+    assert title_fields_test_effort(pending) == "Default"
+    assert pending.label == "Gemini 4 Hydrogen"
+
+    let effort = TitleSettings {
+        provider: "codex",
+        model: "gpt-5",
+        effort: .Some("xhigh"),
+    }
+    let labelled = settings_title_fields_label(.Some(effort), [])
+    assert title_fields_test_effort(labelled) == "Extra high"
+    assert labelled.label == "Gpt 5"
+}
+
+test "uses the first matching source label before pending fallback" {
+    let selected = TitleSettings {
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        effort: .Some("high"),
+    }
+    let sources: Vec<TitleLabelSource> = [
+        TitleLabelSource { provider: "antigravity", label: .Some("Gemini 3 Flash") },
+        TitleLabelSource { provider: "codex", label: .Some("GPT 5") },
+    ]
+    let found = settings_title_fields_label(.Some(selected.clone()), sources)
+    assert found.label == "Gemini 3 Flash"
+    assert title_fields_test_effort(found) == "High"
+
+    let unlabelled: Vec<TitleLabelSource> = [
+        TitleLabelSource { provider: "antigravity", label: .None },
+        TitleLabelSource { provider: "antigravity", label: .Some("Later label") },
+    ]
+    let fallback = settings_title_fields_label(.Some(selected.clone()), unlabelled)
+    assert fallback.label == "Gemini 4 Hydrogen"
+}
