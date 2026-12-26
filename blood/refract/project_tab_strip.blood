@@ -444,3 +444,33 @@ priv fn project_tab_shift_projection(
         position: retained,
     }
 }
+
+@derive(Copy)
+priv struct ProjectTabDragFrameProjection {
+    lifted: u64,
+    preview_left: f32,
+    width: f32,
+    dragging: bool,
+    request_animation: bool,
+    slot: Option<ProjectTabDropSlotProjection>,
+}
+
+// Pure DragFrame::new press branch; window, scroll origin, and painting effects are not implied.
+priv fn project_tab_drag_frame_from_press(
+    has_press: bool,
+    visible: bool,
+    drag_x_present: bool,
+    slot: Option<ProjectTabDropSlotProjection>,
+    origin: f32
+) -> Option<ProjectTabDragFrameProjection> {
+    if !has_press || !visible || !drag_x_present { return .None }
+    let .Some(current) = slot else { return .None }
+    .Some(ProjectTabDragFrameProjection {
+        lifted: current.from,
+        preview_left: current.preview_left - origin,
+        width: current.width,
+        dragging: true,
+        request_animation: false,
+        slot: .Some(current),
+    })
+}

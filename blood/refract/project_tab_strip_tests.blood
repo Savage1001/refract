@@ -261,3 +261,16 @@ test "ports project tab shift projection" {
     let cleared = project_tab_shift_projection(0.0, .Some(SlidingCardPosition { target: 50.0, from: 100.0, start: 0.0 }), 0.2, false)
     assert cleared.shift == 0.0 && !cleared.request_animation && cleared.position.is_none()
 }
+
+test "ports project tab drag frame from press" {
+    let no_press = project_tab_drag_frame_from_press(false, true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert no_press.is_none()
+    let hidden = project_tab_drag_frame_from_press(true, false, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert hidden.is_none()
+    let no_drag_x = project_tab_drag_frame_from_press(true, true, false, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert no_drag_x.is_none()
+    let no_slot = project_tab_drag_frame_from_press(true, true, true, .None, 10.0)
+    assert no_slot.is_none()
+    let frame = project_tab_drag_frame_from_press(true, true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), 10.0)
+    assert frame is .Some(current) && current.lifted == 0 && current.preview_left == 130.0 && current.width == 100.0 && current.dragging && !current.request_animation && current.slot.is_some()
+}
