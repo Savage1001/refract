@@ -1090,3 +1090,47 @@ priv fn project_folder_body_projection(
     }
     ProjectFolderBodyProjection { visible: visible, openness: openness, height: height }
 }
+
+// Pure folder-toggle click decisions with caller-supplied live/searching/expanded
+// state; query and expanded-set mutation, reveal, slide creation, window notification,
+// GPUI painting, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderToggleProjection {
+    handled: bool,
+    clear_search: bool,
+    reveal: bool,
+    toggle_expanded: bool,
+    opening: bool,
+}
+
+priv fn project_folder_toggle_projection(
+    live: bool,
+    searching: bool,
+    expanded: bool
+) -> ProjectFolderToggleProjection {
+    if !live {
+        return ProjectFolderToggleProjection {
+            handled: false,
+            clear_search: false,
+            reveal: false,
+            toggle_expanded: false,
+            opening: false,
+        }
+    }
+    if searching {
+        return ProjectFolderToggleProjection {
+            handled: true,
+            clear_search: true,
+            reveal: true,
+            toggle_expanded: false,
+            opening: false,
+        }
+    }
+    ProjectFolderToggleProjection {
+        handled: true,
+        clear_search: false,
+        reveal: false,
+        toggle_expanded: true,
+        opening: !expanded,
+    }
+}

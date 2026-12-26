@@ -638,3 +638,14 @@ test "ports pure project folder body data" {
     let hidden = project_folder_body_projection(false, .None, false, .None)
     assert !hidden.visible && hidden.openness == 0.0 && hidden.height.is_none()
 }
+
+test "ports pure project folder toggle decisions" {
+    let inactive = project_folder_toggle_projection(false, false, false)
+    assert !inactive.handled && !inactive.clear_search && !inactive.reveal && !inactive.toggle_expanded && !inactive.opening
+    let searching = project_folder_toggle_projection(true, true, false)
+    assert searching.handled && searching.clear_search && searching.reveal && !searching.toggle_expanded && !searching.opening
+    let opening = project_folder_toggle_projection(true, false, false)
+    assert opening.handled && !opening.clear_search && !opening.reveal && opening.toggle_expanded && opening.opening
+    let closing = project_folder_toggle_projection(true, false, true)
+    assert closing.handled && !closing.clear_search && !closing.reveal && closing.toggle_expanded && !closing.opening
+}
