@@ -251,3 +251,11 @@ priv fn project_tab_drag_scroll_projection(
         elapsed_seconds: 0.0,
     }
 }
+
+priv const PROJECT_TAB_DRAG_GAP: f32 = 2.0
+
+priv fn project_tab_drop_shift(from: u64, to: u64, index: u64, width: f32) -> f32 {
+    if to <= index && index < from { return width + PROJECT_TAB_DRAG_GAP }
+    if from + 1 <= index && index <= to { return 0.0 - (width + PROJECT_TAB_DRAG_GAP) }
+    0.0
+}

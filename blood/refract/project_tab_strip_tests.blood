@@ -110,3 +110,19 @@ test "ports project tab drag auto-scroll projection" {
     let at_end = project_tab_drag_scroll_projection(true, true, true, -1.0, -100.0, 100.0, .None)
     assert !at_end.apply && at_end.clear_frame && !at_end.request_animation && at_end.offset_x == -100.0
 }
+
+test "ports project tab drop slot shifts" {
+    assert project_tab_drop_shift(0, 1, 0, 100.0) == 0.0
+    assert project_tab_drop_shift(0, 1, 1, 100.0) == -102.0
+    assert project_tab_drop_shift(0, 1, 2, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 0, 0, 100.0) == 102.0
+    assert project_tab_drop_shift(1, 0, 1, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 0, 2, 100.0) == 0.0
+    assert project_tab_drop_shift(0, 2, 1, 100.0) == -102.0
+    assert project_tab_drop_shift(0, 2, 2, 100.0) == -102.0
+    assert project_tab_drop_shift(2, 0, 0, 100.0) == 102.0
+    assert project_tab_drop_shift(2, 0, 1, 100.0) == 102.0
+    assert project_tab_drop_shift(1, 1, 0, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 1, 1, 100.0) == 0.0
+    assert project_tab_drop_shift(1, 1, 2, 100.0) == 0.0
+}
