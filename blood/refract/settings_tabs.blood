@@ -27,3 +27,26 @@ priv fn settings_tab_selector(tab: SettingsTab) -> str {
 priv fn settings_tab_adjacent(tab: SettingsTab) -> SettingsTab {
     if tab is .General { .Keybinds } else { .General }
 }
+
+priv fn settings_tab_switcher_selector() -> str {
+    "settings-tabs"
+}
+
+priv fn settings_tab_switcher_accessibility() -> str {
+    "Settings pages"
+}
+
+@derive(std.Eq)
+priv struct SettingsTabButtonProjection {
+    label: str,
+    selector: str,
+    selected: bool,
+}
+
+priv fn settings_tab_button_projection(tab: SettingsTab, selected: bool) -> SettingsTabButtonProjection {
+    SettingsTabButtonProjection {
+        label: settings_tab_label(tab),
+        selector: settings_tab_selector(tab),
+        selected: selected,
+    }
+}

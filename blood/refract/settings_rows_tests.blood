@@ -35,3 +35,23 @@ test "settings general section labels and assistant visibility match native" {
     assert settings_section_label(with[4]) == "ASSISTANT"
     assert settings_section_label(with[5]) == "UPDATES"
 }
+
+test "settings header projection preserves close availability and tooltip" {
+    let idle = settings_header_projection(false)
+    assert idle.title == "Settings" && idle.header_selector == "settings-header"
+    assert idle.close_selector == "close-settings" && idle.close_accessibility == "Close settings"
+    assert idle.close_tooltip.is_none() && idle.close_available
+    let moving = settings_header_projection(true)
+    assert moving.close_tooltip is .Some(tooltip) && tooltip == "Finish or cancel the move to close Settings"
+    assert !moving.close_available
+}
+
+test "update track row projection preserves labels selector and disabled state" {
+    let stable = settings_update_track_row_projection(.Stable, false)
+    assert stable.title == "Update track"
+    assert stable.subtitle == "Pre-release gets early builds; Stable gets tested releases."
+    assert stable.selector == "settings-update-track" && stable.accessibility == "Update track"
+    assert stable.selected_label == "Stable" && !stable.disabled
+    let saving = settings_update_track_row_projection(.Beta, true)
+    assert saving.selected_label == "Pre-release" && saving.disabled
+}

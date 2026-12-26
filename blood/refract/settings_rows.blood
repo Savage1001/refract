@@ -67,3 +67,47 @@ priv fn settings_general_sections(has_assistant_titles: bool) -> Vec<SettingsSec
     sections.push(.Updates)
     sections
 }
+
+@derive(std.Eq)
+priv struct SettingsHeaderProjection {
+    title: str,
+    header_selector: str,
+    close_selector: str,
+    close_accessibility: str,
+    close_tooltip: Option<str>,
+    close_available: bool,
+}
+
+priv fn settings_header_projection(storage_move_active: bool) -> SettingsHeaderProjection {
+    let tooltip: Option<str> = .None
+    if storage_move_active { tooltip = .Some("Finish or cancel the move to close Settings") }
+    SettingsHeaderProjection {
+        title: "Settings",
+        header_selector: "settings-header",
+        close_selector: "close-settings",
+        close_accessibility: "Close settings",
+        close_tooltip: tooltip,
+        close_available: !storage_move_active,
+    }
+}
+
+@derive(std.Eq)
+priv struct UpdateTrackRowProjection {
+    title: str,
+    subtitle: str,
+    selector: str,
+    accessibility: str,
+    disabled: bool,
+    selected_label: str,
+}
+
+priv fn settings_update_track_row_projection(track: UpdateTrack, saving: bool) -> UpdateTrackRowProjection {
+    UpdateTrackRowProjection {
+        title: "Update track",
+        subtitle: settings_update_track_description(),
+        selector: "settings-update-track",
+        accessibility: "Update track",
+        disabled: saving,
+        selected_label: update_track_label(track),
+    }
+}
