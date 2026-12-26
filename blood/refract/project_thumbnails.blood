@@ -185,3 +185,39 @@ priv fn project_thumbnail_load_projection(
         render_gate: render_gate,
     }
 }
+
+// Pure projection of native/src/project_thumbnails.rs worker-count and scan enqueue
+// numeric data. Caller-supplied queue lengths and channel state keep workers, channels,
+// rasterization, cache I/O, window, painting, and App effects out.
+priv const PROJECT_THUMBNAIL_MAX_WORKERS: u64 = 4
+priv const PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD: u64 = 16
+priv const PROJECT_THUMBNAIL_CHANNEL_CAPACITY: u64 = 8
+priv const PROJECT_THUMBNAIL_BATCH_SIZE: u64 = 4
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailEnqueueProjection {
+    admitted: u64,
+    closed: bool,
+}
+
+priv fn project_thumbnail_worker_count(queue_len: u64) -> u64 {
+    if queue_len < PROJECT_THUMBNAIL_MAX_WORKERS { return queue_len }
+    return PROJECT_THUMBNAIL_MAX_WORKERS
+}
+
+priv fn project_thumbnail_scan_enqueue_projection(
+    remaining: u64,
+    count: u64,
+    channel_closed: bool
+) -> ProjectThumbnailEnqueueProjection {
+    let admitted: u64 = if channel_closed {
+        0
+    } else {
+        if remaining < count { remaining } else { count }
+    }
+    let remaining_after = remaining - admitted
+    return ProjectThumbnailEnqueueProjection {
+        admitted: admitted,
+        closed: remaining_after == 0,
+    }
+}

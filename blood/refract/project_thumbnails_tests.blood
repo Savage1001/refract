@@ -73,3 +73,20 @@ test "ports project thumbnail load reuse and cancellation data" {
     assert !render.cached_stamp_reuse && !render.pdf_missing && !render.digest_reuse
         && render.fallback_stamp && !render.cancelled_before_render && render.render_gate
 }
+
+test "ports project thumbnail worker and enqueue numeric data" {
+    assert PROJECT_THUMBNAIL_MAX_WORKERS == 4
+    assert PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD == 16
+    assert PROJECT_THUMBNAIL_CHANNEL_CAPACITY == 8
+    assert PROJECT_THUMBNAIL_BATCH_SIZE == 4
+    assert project_thumbnail_worker_count(2) == 2
+    assert project_thumbnail_worker_count(9) == 4
+    let initial = project_thumbnail_scan_enqueue_projection(20, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, false)
+    assert initial.admitted == 16 && !initial.closed
+    let exhausted = project_thumbnail_scan_enqueue_projection(4, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, false)
+    assert exhausted.admitted == 4 && exhausted.closed
+    let closed = project_thumbnail_scan_enqueue_projection(20, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, true)
+    assert closed.admitted == 0 && !closed.closed
+    let empty = project_thumbnail_scan_enqueue_projection(0, PROJECT_THUMBNAIL_QUEUE_LOOKAHEAD, false)
+    assert empty.admitted == 0 && empty.closed
+}
