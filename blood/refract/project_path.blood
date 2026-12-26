@@ -1,0 +1,50 @@
+namespace refract
+
+priv fn is_invalid_byte(b: u8) -> bool {
+    b <= 31 || b == 127 || b == 34 || b == 42 || b == 47 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124
+}
+
+priv fn is_refract_reserved(name: str) -> bool {
+    name.lower().starts_with(".refract")
+}
+
+priv fn is_valid_project_component(name: str, reject_leading_dot: bool) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    if name == "." || name == ".." { return false }
+    if reject_leading_dot && name.starts_with(".") { return false }
+    if name.ends_with(".") || name.ends_with(" ") { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        if is_invalid_byte(name.byte(i)) { return false }
+        i += 1
+    }
+    let lower = name.lower()
+    if is_refract_reserved(lower) { return false }
+    let pieces = lower.split(".")
+    let device = pieces.get(0)?? lower
+    if device == "con" || device == "prn" || device == "aux" || device == "nul" { return false }
+    if device.starts_with("com") {
+        let suffix = device.strip_prefix("com")?? ""
+        if suffix == "1" || suffix == "2" || suffix == "3" || suffix == "4" || suffix == "5" || suffix == "6" || suffix == "7" || suffix == "8" || suffix == "9" || suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+    }
+    if device.starts_with("lpt") {
+        let suffix = device.strip_prefix("lpt")?? ""
+        if suffix == "1" || suffix == "2" || suffix == "3" || suffix == "4" || suffix == "5" || suffix == "6" || suffix == "7" || suffix == "8" || suffix == "9" || suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+    }
+    true
+}
+
+priv fn is_valid_archive_component(name: str) -> bool {
+    is_valid_project_component(name, false)
+}
+
+priv fn normalize_project_path(value: str) -> Option<str> {
+    let normalized = value.replace("\\", "/")
+    if normalized.is_empty() { return .Some("") }
+    let parts = normalized.split("/")
+    if parts.len() > 128 { return .None }
+    for part in parts {
+        if !is_valid_project_component(part, true) { return .None }
+    }
+    .Some(normalized)
+}

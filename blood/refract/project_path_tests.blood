@@ -1,0 +1,61 @@
+namespace refract
+
+test "accepts valid nested and backslash paths" {
+    let nested = normalize_project_path("sections/abstract.tex")
+    assert nested.is_some()
+    assert (nested?? "") == "sections/abstract.tex"
+    assert (normalize_project_path("sections\\abstract.tex")?? "") == "sections/abstract.tex"
+    assert normalize_project_path("").is_some()
+    assert (normalize_project_path("name with spaces.tex")?? "") == "name with spaces.tex"
+    assert normalize_project_path("com10.txt").is_some()
+    assert normalize_project_path("auxiliary.tex").is_some()
+    assert normalize_project_path("concert.tex").is_some()
+    assert is_valid_project_component("notes.tex", true)
+}
+
+test "rejects device trailing and reserved components" {
+    for bad in ["CON", "con.tex", "COM1", "com9.txt", "LPT1", "lpt9.txt", "aux", "AUX.tex", "nul", "NUL.txt", "file.", "file ", "dir./file.tex", "dir /file.tex", ".REFRACT.json", ".Refract-Cache/x.tex", "a/.refract.json", ".hidden", ".gitignore"] {
+        assert normalize_project_path(bad).is_none()
+        assert !is_valid_project_component(bad, true)
+    }
+    for bad_component in ["CON", "con.tex", "COM1", "lpt9.txt", "aux", "NUL.txt", "file.", "file ", ".REFRACT.json", ".refract-cache", ".hidden"] {
+        assert !is_valid_project_component(bad_component, true)
+    }
+}
+
+test "rejects traversal absolute and forbidden characters" {
+    for bad in ["../outside.tex", "..\\outside.tex", "a/../b.tex", "a/./b.tex", "./a.tex", "/absolute.tex", "C:\\outside.tex", "a//b.tex", "a/", "main.tex:stream", "a<b.tex", "a>b.tex", "a\"b.tex", "a|b.tex", "a?b.tex", "a*b.tex"] {
+        assert normalize_project_path(bad).is_none()
+    }
+    for bad_component in ["", ".", "..", "a/b", "a\\b", " name?", "x:"] {
+        assert !is_valid_project_component(bad_component, true)
+    }
+    let control = std.text.concat("a", std.text.from_scalar(1))
+    assert normalize_project_path(std.text.concat(control, "b.tex")).is_none()
+    let delete = std.text.concat("a", std.text.from_scalar(127))
+    assert normalize_project_path(std.text.concat(delete, "b.tex")).is_none()
+}
+
+test "rejects overlong components and excessive depth" {
+    let longest_ok = std.text.repeat("a", 255)
+    assert normalize_project_path(longest_ok).is_some()
+    let too_long = std.text.repeat("a", 256)
+    assert normalize_project_path(too_long).is_none()
+    assert !is_valid_project_component(too_long, true)
+    let thousand_bytes_multibyte = std.text.repeat("é", 200)
+    assert normalize_project_path(thousand_bytes_multibyte).is_none()
+    let deep_ok = std.text.concat(std.text.repeat("a/", 127), "a")
+    assert normalize_project_path(deep_ok).is_some()
+    let too_deep = std.text.concat(std.text.repeat("a/", 128), "a")
+    assert normalize_project_path(too_deep).is_none()
+}
+
+test "archive components allow dotfiles but not refract or devices" {
+    assert is_valid_archive_component(".gitignore")
+    assert is_valid_archive_component(".DS_Store")
+    assert !is_valid_archive_component(".REFRACT.json")
+    assert !is_valid_archive_component("CON.dat")
+    assert !is_valid_archive_component("file.")
+    assert is_refract_reserved(".ReFrAcT-settings")
+    assert !is_refract_reserved(".gitignore")
+}
