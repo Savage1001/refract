@@ -91,3 +91,42 @@ priv fn storage_display_file(relative: str, projects: Vec<Project>, open_project
     }
     relative.clone()
 }
+
+priv fn storage_format_tenths(value: f64) -> u64 {
+    std.f64.floor(value * 10.0 + 0.5).to_u64()
+}
+
+priv fn storage_format_scaled(bytes: u64, denominator: f64, suffix: str) -> str {
+    let tenths = storage_format_tenths(bytes.to_f64() / denominator)
+    let result: str = ""
+    std.text.push_u64(mut result, tenths / 10)
+    result.push(".")
+    std.text.push_u64(mut result, tenths % 10)
+    result.push(suffix)
+    result
+}
+
+priv fn storage_format_bytes(bytes: u64) -> str {
+    if bytes >= 1048576 { return storage_format_scaled(bytes, 1048576.0, " MB") }
+    if bytes >= 1024 { return storage_format_scaled(bytes, 1024.0, " KB") }
+    let result: str = ""
+    std.text.push_u64(mut result, bytes)
+    result.push(" B")
+    result
+}
+
+priv fn storage_stats_text(stats: Option<ProjectsDirStats>, validating: bool) -> str {
+    if validating { return "Checking destination folder…" }
+    if stats is .Some(found) {
+        let result: str = ""
+        std.text.push_u64(mut result, found.project_count)
+        if found.project_count == 1 { result.push(" project") } else { result.push(" projects") }
+        result.push(" · ")
+        std.text.push_u64(mut result, found.file_count)
+        if found.file_count == 1 { result.push(" file") } else { result.push(" files") }
+        result.push(" · ")
+        result.push(storage_format_bytes(found.total_bytes))
+        return result
+    }
+    "Loading directory details…"
+}
