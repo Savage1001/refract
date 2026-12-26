@@ -621,3 +621,50 @@ priv fn version_line_row_projection(
         changed_border: colors.1,
     }
 }
+
+// Pure projections of native/src/workspace_view.rs versions_pane. Version
+// loading, restore errors, and retention work remain external to this model.
+priv fn workspace_version_loading_message() -> str {
+    "Loading versions…"
+}
+
+priv fn workspace_version_error_message(error: str) -> str {
+    let message: str = "Couldn’t load version history: "
+    message.push(error)
+    message
+}
+
+priv fn workspace_version_empty_message() -> str {
+    "No saved versions."
+}
+
+priv fn workspace_version_row_number(total: u64, index: u64) -> u64 requires index < total {
+    total - index
+}
+
+priv fn workspace_retention_notice(pruned: u64, orphans: u64) -> Option<str> {
+    if pruned == 0 && orphans == 0 { return .None }
+    let parts: Vec<str> = []
+    if pruned > 0 {
+        let unit = if pruned == 1 { "version" } else { "versions" }
+        let part: str = "removed "
+        std.text.push_u64(mut part, pruned)
+        part.push(" older ")
+        part.push(unit)
+        part.push(" beyond the newest ")
+        std.text.push_u64(mut part, VERSION_HISTORY_LIMIT)
+        parts.push(part)
+    }
+    if orphans > 0 {
+        let unit = if orphans == 1 { "archive" } else { "archives" }
+        let part: str = "cleaned up "
+        std.text.push_u64(mut part, orphans)
+        part.push(" orphaned ")
+        part.push(unit)
+        parts.push(part)
+    }
+    let notice: str = "Retention "
+    notice.push(std.text.join(parts, " and "))
+    notice.push(".")
+    Option.Some(notice)
+}

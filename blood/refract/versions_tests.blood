@@ -392,3 +392,25 @@ test "ports compared-line text normalization and style projections" {
     assert wrapped.text == "plain" && !wrapped.changed && !wrapped.nowrap
     assert wrapped.changed_surface == 0x654321 && wrapped.changed_border == 0x123456
 }
+
+test "ports workspace version list messages and reverse numbering" {
+    assert workspace_version_loading_message() == "Loading versions…"
+    assert workspace_version_error_message("disk error") == "Couldn’t load version history: disk error"
+    assert workspace_version_empty_message() == "No saved versions."
+    assert workspace_version_row_number(3, 0) == 3
+    assert workspace_version_row_number(3, 2) == 1
+}
+
+test "ports workspace retention notices" {
+    assert workspace_retention_notice(0, 0).is_none()
+    assert workspace_retention_notice(1, 0) is .Some(notice) &&
+        notice == "Retention removed 1 older version beyond the newest 50."
+    assert workspace_retention_notice(2, 0) is .Some(notice) &&
+        notice == "Retention removed 2 older versions beyond the newest 50."
+    assert workspace_retention_notice(0, 1) is .Some(notice) &&
+        notice == "Retention cleaned up 1 orphaned archive."
+    assert workspace_retention_notice(0, 2) is .Some(notice) &&
+        notice == "Retention cleaned up 2 orphaned archives."
+    assert workspace_retention_notice(1, 2) is .Some(notice) &&
+        notice == "Retention removed 1 older version beyond the newest 50 and cleaned up 2 orphaned archives."
+}
