@@ -70,3 +70,18 @@ test "ports file drag pending row snapshot acceptance gates" {
     assert file_drag_pending_row_snapshot_projection(false, true, true, false, true).is_none()
     assert file_drag_pending_row_snapshot_projection(true, false, true, false, true).is_none()
 }
+
+test "ports file drag preview match and notification gates" {
+    let matched = file_drag_preview_match_projection(true, true, true, true, false)
+    assert matched.matched && matched.last_hit_updated && matched.notify_file_tree
+    let wrong_project = file_drag_preview_match_projection(true, false, true, true, false)
+    assert !wrong_project.matched && !wrong_project.last_hit_updated && !wrong_project.notify_file_tree
+    let wrong_source = file_drag_preview_match_projection(true, true, true, false, false)
+    assert !wrong_source.matched && !wrong_source.last_hit_updated && !wrong_source.notify_file_tree
+    let submitted = file_drag_preview_match_projection(true, true, true, true, true)
+    assert !submitted.matched && !submitted.last_hit_updated && !submitted.notify_file_tree
+    let no_motion = file_drag_preview_match_projection(true, true, false, true, false)
+    assert !no_motion.matched && !no_motion.last_hit_updated && !no_motion.notify_file_tree
+    let no_selection = file_drag_preview_match_projection(false, true, true, true, false)
+    assert !no_selection.matched && !no_selection.last_hit_updated && !no_selection.notify_file_tree
+}

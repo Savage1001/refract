@@ -157,3 +157,28 @@ priv fn file_drag_pending_row_snapshot_projection(
         last_hit_cleared: snapshot_accepted,
     })
 }
+
+// Pure projection of native/src/file_move_view.rs preview_file_drop selection and motion
+// match gates. Caller-supplied pointer, target, update, and notification data keep GPUI
+// hit-testing, painting, window, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragPreviewMatchProjection {
+    matched: bool,
+    last_hit_updated: bool,
+    notify_file_tree: bool,
+}
+
+priv fn file_drag_preview_match_projection(
+    selection_present: bool,
+    project_match: bool,
+    motion_present: bool,
+    source_match: bool,
+    submitted: bool
+) -> FileDragPreviewMatchProjection {
+    let matched = selection_present && project_match && motion_present && source_match && !submitted
+    return FileDragPreviewMatchProjection {
+        matched: matched,
+        last_hit_updated: matched,
+        notify_file_tree: matched,
+    }
+}
