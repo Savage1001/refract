@@ -117,3 +117,14 @@ test "ports account status refresh readiness gate" {
     assert !account_refresh_gate(false, true)
     assert !account_refresh_gate(true, true)
 }
+
+test "ports shared account busy claim and release transitions" {
+    let first = account_try_claim_busy_projection(false)
+    assert first.busy && first.claimed && !first.released
+    let duplicate = account_try_claim_busy_projection(true)
+    assert duplicate.busy && !duplicate.claimed && !duplicate.released
+    let released = account_release_busy_projection()
+    assert !released.busy && !released.claimed && released.released
+    let second = account_try_claim_busy_projection(released.busy)
+    assert second.busy && second.claimed && !second.released
+}

@@ -253,3 +253,27 @@ priv fn account_completion_projection(preparing_exit: bool) -> AccountCompletion
 priv fn account_refresh_gate(refresh_present: bool, work_present: bool) -> bool {
     !refresh_present && !work_present
 }
+
+// Pure shared-busy transitions; atomic operations and guard drops are not implied.
+@derive(Copy, std.Eq)
+priv struct AccountBusyTransitionProjection {
+    busy: bool,
+    claimed: bool,
+    released: bool,
+}
+
+priv fn account_try_claim_busy_projection(busy: bool) -> AccountBusyTransitionProjection {
+    AccountBusyTransitionProjection {
+        busy: true,
+        claimed: !busy,
+        released: false,
+    }
+}
+
+priv fn account_release_busy_projection() -> AccountBusyTransitionProjection {
+    AccountBusyTransitionProjection {
+        busy: false,
+        claimed: false,
+        released: true,
+    }
+}
