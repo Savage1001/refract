@@ -1,0 +1,73 @@
+namespace refract
+
+priv fn test_comment(quote: str, anchor: Option<CommentAnchor>) -> Comment {
+    Comment {
+        id: "one",
+        file: "main.tex",
+        quote: quote.clone(),
+        text: "Clarify this",
+        created: .None,
+        resolved: false,
+        replies: [],
+        anchor: anchor.clone(),
+    }
+}
+
+priv fn position_is(comment: Comment, source: str, line: u32, column: u32) -> bool {
+    let actual = comment_source_position(comment, source)
+    if actual is .Some(actual) { return actual.line == line && actual.column == column }
+    false
+}
+
+test "resolves legacy quotes with native columns and normalized newlines" {
+    let comment = test_comment("item", .None)
+    assert position_is(comment, "First\r\n😀item", 1, 1)
+    assert position_is(comment, "First\r😀item", 1, 1)
+    assert comment_source_position(comment, "item item").is_none()
+}
+
+test "counts positions across CRLF CR and LF line endings" {
+    let comment = test_comment("target", .None)
+    assert position_is(comment, "target", 0, 0)
+    assert position_is(comment, "a\ntarget", 1, 0)
+    assert position_is(comment, "a\rtarget", 1, 0)
+    assert position_is(comment, "a\r\ntarget", 1, 0)
+    assert position_is(comment, "one\r\ntwo\rthree\nfour\rfive target", 4, 5)
+}
+
+test "uses exact anchors and relocates only unambiguous matches" {
+    let text = "Start context: item and rest"
+    let hash = sha256_hex(std.bytes.of_str(text))
+    let anchor = CommentAnchor {
+        start: 15,
+        end: 19,
+        prefix: comment_utf16("Start context: "),
+        suffix: comment_utf16(" and rest"),
+        source_hash: hash,
+        status: "attached",
+    }
+    let comment = test_comment("item", .Some(anchor))
+    assert position_is(comment, text, 0, 15)
+    let relocated = std.text.concat("An item elsewhere\n", text)
+    assert position_is(comment, relocated, 1, 15)
+    let duplicated = std.text.concat(std.text.concat(text, "\n"), text)
+    assert comment_source_position(comment, duplicated).is_none()
+}
+
+test "relocates a full file anchor after the file gains text" {
+    let text = "item"
+    let hash = sha256_hex(std.bytes.of_str(text))
+    let anchor = CommentAnchor {
+        start: 0,
+        end: 4,
+        prefix: comment_utf16(""),
+        suffix: comment_utf16(""),
+        source_hash: hash,
+        status: "attached",
+    }
+    let comment = test_comment("item", .Some(anchor))
+    assert position_is(comment, "item\n", 0, 0)
+    assert position_is(comment, "item and more", 0, 0)
+    assert position_is(comment, "\nitem", 1, 0)
+    assert comment_source_position(comment, "item item").is_none()
+}
