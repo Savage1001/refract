@@ -1,0 +1,188 @@
+namespace refract
+
+// Pure in-memory projections of native/src/conversation_view/model_menu.rs and models.rs.
+// GPUI painting, catalog/provider loading, and model-menu mutation are not implied.
+@derive(Copy, std.Eq)
+priv enum ConversationModelScope {
+    All,
+    Favorites,
+    Provider(ConversationProvider),
+}
+
+@derive(std.Eq)
+priv struct ConversationModelFilterProjection {
+    scope: ConversationModelScope,
+    id: str,
+    label: str,
+    accessible_label: str,
+}
+
+@derive(std.Eq)
+priv struct ConversationModelNotice {
+    title: str,
+    detail: str,
+    clear_search: bool,
+    clear_id: str,
+    clear_label: str,
+}
+
+@derive(Copy)
+priv struct ConversationModelPopupGeometry {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    overlay: bool,
+    place_above: bool,
+}
+
+priv fn conversation_model_provider_label(provider: ConversationProvider) -> str {
+    if provider is .Codex { return "Codex" }
+    if provider is .OpenCode { return "OpenCode" }
+    "Antigravity"
+}
+
+priv fn conversation_model_filter_rail() -> Vec<ConversationModelFilterProjection> {
+    let filters: Vec<ConversationModelFilterProjection> = []
+    filters.push(ConversationModelFilterProjection {
+        scope: .Favorites,
+        id: "filter-favorites",
+        label: "Favorites",
+        accessible_label: "Favorite models",
+    })
+    filters.push(ConversationModelFilterProjection {
+        scope: .Provider(.Codex),
+        id: "filter-codex",
+        label: "Codex",
+        accessible_label: "Codex models",
+    })
+    filters.push(ConversationModelFilterProjection {
+        scope: .Provider(.OpenCode),
+        id: "filter-opencode",
+        label: "OpenCode",
+        accessible_label: "OpenCode models",
+    })
+    filters.push(ConversationModelFilterProjection {
+        scope: .Provider(.Antigravity),
+        id: "filter-antigravity",
+        label: "Antigravity",
+        accessible_label: "Antigravity models",
+    })
+    filters
+}
+
+priv fn conversation_model_opening_scope(
+    active: Option<ConversationProvider>,
+    model_favorited: bool
+) -> ConversationModelScope {
+    if active is .Some(provider) {
+        if model_favorited { return .Favorites }
+        return .Provider(provider)
+    }
+    .All
+}
+
+priv fn conversation_model_search_scope(
+    current: ConversationModelScope,
+    terms_empty: bool
+) -> ConversationModelScope {
+    if terms_empty { current } else { .All }
+}
+
+priv fn conversation_model_popup_geometry(
+    anchor_top: f32,
+    anchor_bottom: f32,
+    anchor_right: f32,
+    viewport_width: f32,
+    viewport_height: f32
+) -> ConversationModelPopupGeometry {
+    let margin: f32 = 10.0
+    let gap: f32 = 8.0
+    let width: f32 = std.f32.clamp(viewport_width - margin * 2.0, 0.0, 554.0)
+    let above: f32 = anchor_top - margin - gap
+    let below: f32 = viewport_height - anchor_bottom - margin - gap
+    let overlay: bool = std.f32.max(above, below) < 310.0
+    let place_above: bool = above >= 450.0 || above >= below
+    let available: f32 = if overlay {
+        viewport_height - margin * 2.0
+    } else if place_above {
+        above
+    } else {
+        below
+    }
+    let height: f32 = std.f32.clamp(available, 0.0, 392.0)
+    let x: f32 = std.f32.max(
+        std.f32.min(anchor_right - width, viewport_width - width - margin),
+        margin
+    )
+    let y: f32 = if overlay {
+        margin
+    } else if place_above {
+        anchor_top - gap - height
+    } else {
+        anchor_bottom + gap
+    }
+    ConversationModelPopupGeometry {
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+        overlay: overlay,
+        place_above: place_above,
+    }
+}
+
+priv fn conversation_model_unavailable_notice(provider: ConversationProvider) -> ConversationModelNotice {
+    let title: str = conversation_model_provider_label(provider)
+    title.push(" unavailable")
+    let detail: str = if provider is .Antigravity {
+        "In Home Settings, choose Sign in with Google under Antigravity connection."
+    } else {
+        "Install and authenticate this provider to use it."
+    }
+    ConversationModelNotice {
+        title: title,
+        detail: detail,
+        clear_search: false,
+        clear_id: "",
+        clear_label: "",
+    }
+}
+
+priv fn conversation_model_empty_notice(
+    scope: ConversationModelScope,
+    count: u64,
+    groups: u64,
+    terms_empty: bool
+) -> Option<ConversationModelNotice> {
+    if count == 0 && !terms_empty {
+        return .Some(ConversationModelNotice {
+            title: "No matching models",
+            detail: "Try another name or provider.",
+            clear_search: true,
+            clear_id: "clear-model-search",
+            clear_label: "Clear search",
+        })
+    }
+    if groups == 0 {
+        if scope is .Favorites {
+            return .Some(ConversationModelNotice {
+                title: "No favorites yet",
+                detail: "Use the star beside a model to find it here.",
+                clear_search: false,
+                clear_id: "",
+                clear_label: "",
+            })
+        }
+        if scope is .All {
+            return .Some(ConversationModelNotice {
+                title: "No providers found",
+                detail: "Install and authenticate an assistant provider to use it.",
+                clear_search: false,
+                clear_id: "",
+                clear_label: "",
+            })
+        }
+    }
+    .None
+}
