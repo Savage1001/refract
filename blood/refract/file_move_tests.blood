@@ -733,3 +733,19 @@ test "ports file move open-tab editor invalidation and autosave data" {
     let no_editor = file_move_open_tab_editor_projection(true, false, false, false)
     assert !no_editor.editor_cleared && !no_editor.autosave_watch
 }
+
+test "ports file move finish refresh gates" {
+    let all = file_move_finish_refresh_gates_projection(true, true, true)
+    assert all.reload_comments_gate && all.landing_expiry_gate && all.tree_notify_gate
+    let no_comments = file_move_finish_refresh_gates_projection(false, true, true)
+    assert !no_comments.reload_comments_gate && no_comments.landing_expiry_gate
+        && no_comments.tree_notify_gate
+    let no_landing = file_move_finish_refresh_gates_projection(true, false, true)
+    assert no_landing.reload_comments_gate && !no_landing.landing_expiry_gate
+        && no_landing.tree_notify_gate
+    let no_selection = file_move_finish_refresh_gates_projection(true, true, false)
+    assert no_selection.reload_comments_gate && no_selection.landing_expiry_gate
+        && !no_selection.tree_notify_gate
+    let none = file_move_finish_refresh_gates_projection(false, false, false)
+    assert !none.reload_comments_gate && !none.landing_expiry_gate && !none.tree_notify_gate
+}

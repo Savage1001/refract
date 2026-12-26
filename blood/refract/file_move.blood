@@ -1143,3 +1143,26 @@ priv fn file_move_open_tab_editor_projection(
         autosave_watch: watch,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move post-move refresh
+// gates. Caller-supplied comments-tool, landed, and selection gates keep load_comments,
+// refresh_file_search, schedule_landing_expiry, refresh_file_thumbnails, toast delivery,
+// notify_file_tree, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileFinishRefreshGatesProjection {
+    reload_comments_gate: bool,
+    landing_expiry_gate: bool,
+    tree_notify_gate: bool,
+}
+
+priv fn file_move_finish_refresh_gates_projection(
+    comments_tool: bool,
+    landed: bool,
+    selection_present: bool
+) -> FileFinishRefreshGatesProjection {
+    return FileFinishRefreshGatesProjection {
+        reload_comments_gate: comments_tool,
+        landing_expiry_gate: landed,
+        tree_notify_gate: selection_present,
+    }
+}
