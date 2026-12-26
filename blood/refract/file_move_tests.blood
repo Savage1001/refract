@@ -106,3 +106,26 @@ test "ports file drag finish-drop decision gates" {
     let no_selection = file_drag_finish_drop_projection(false, true, true, true, false, true, true)
     assert !no_selection.sync_pending_gate && !no_selection.motion_matched && !no_selection.drop_dispatched
 }
+
+test "ports file drag return data decisions" {
+    let active = file_drag_return_projection(true, true, false, false, true, true, true)
+    assert active.drag_taken && active.landing_candidate
+        && active.reorder_data_present && active.expiry_gate
+    let reduced = file_drag_return_projection(true, true, false, true, true, true, true)
+    assert reduced.drag_taken && !reduced.landing_candidate
+        && !reduced.reorder_data_present && !reduced.expiry_gate
+    let hidden = file_drag_return_projection(true, true, false, false, false, true, true)
+    assert hidden.drag_taken && !hidden.landing_candidate && !hidden.reorder_data_present
+    let no_geometry = file_drag_return_projection(true, true, false, false, true, false, true)
+    assert no_geometry.drag_taken && !no_geometry.landing_candidate
+        && no_geometry.reorder_data_present && no_geometry.expiry_gate
+    let no_intersection = file_drag_return_projection(true, true, false, false, true, true, false)
+    assert no_intersection.drag_taken && !no_intersection.landing_candidate
+        && no_intersection.reorder_data_present
+    let no_selection = file_drag_return_projection(false, true, false, false, true, true, true)
+    assert !no_selection.drag_taken && !no_selection.landing_candidate && !no_selection.reorder_data_present
+    let no_motion = file_drag_return_projection(true, false, false, false, true, true, true)
+    assert !no_motion.drag_taken && !no_motion.landing_candidate && !no_motion.reorder_data_present
+    let submitted = file_drag_return_projection(true, true, true, false, true, true, true)
+    assert !submitted.drag_taken && !submitted.landing_candidate && !submitted.reorder_data_present
+}

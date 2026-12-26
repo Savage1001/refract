@@ -218,3 +218,36 @@ priv fn file_drag_finish_drop_projection(
         reorder_drop_dispatched: drop_dispatched && !zone_into,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs return_file_drag data decisions.
+// Caller-supplied motion, visibility, geometry, and intersection data keep DragLanding
+// creation, expiry scheduling, notification, window defer, painting, and App effects
+// out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragReturnProjection {
+    drag_taken: bool,
+    landing_candidate: bool,
+    reorder_data_present: bool,
+    expiry_gate: bool,
+}
+
+priv fn file_drag_return_projection(
+    selection_present: bool,
+    motion_present: bool,
+    submitted: bool,
+    reduce_motion: bool,
+    window_visible: bool,
+    source_geometry_present: bool,
+    scroll_intersects: bool
+) -> FileDragReturnProjection {
+    let drag_taken = selection_present && motion_present && !submitted
+    let active_motion = !reduce_motion && window_visible
+    let landing_candidate = drag_taken && active_motion && source_geometry_present && scroll_intersects
+    let reorder_data_present = drag_taken && active_motion
+    return FileDragReturnProjection {
+        drag_taken: drag_taken,
+        landing_candidate: landing_candidate,
+        reorder_data_present: reorder_data_present,
+        expiry_gate: reorder_data_present,
+    }
+}
