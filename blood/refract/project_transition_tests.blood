@@ -1,0 +1,33 @@
+namespace refract
+
+test "ports project view slide fraction and card easing" {
+    assert project_view_slide_target(true) == 1.0
+    assert project_view_slide_target(false) == 0.0
+    assert project_view_cards_fraction(0.0, true, 0.0) == 0.0
+    assert project_view_cards_fraction(0.0, true, 0.1) == 0.5
+    assert project_view_cards_fraction(0.0, true, 0.2) == 1.0
+    assert project_view_cards_fraction(1.0, false, 0.1) == 0.5
+    assert project_view_cards_fraction(1.0, false, -1.0) == 1.0
+    let start = project_card_morph_at(0.0)
+    assert start.horizontal == 0.0 && start.vertical == 0.0
+    let middle = project_card_morph_at(0.5)
+    assert middle.horizontal == 1.0 && middle.vertical == 0.0
+    let end = project_card_morph_at(1.0)
+    assert end.horizontal == 1.0 && end.vertical == 1.0
+}
+
+test "ports project card morph proportion and content sizing" {
+    let between = project_card_morph_between(0.0, 0.5, 1.0)
+    assert between.0.horizontal == 1.0 && between.0.vertical == 0.0
+    assert between.1.horizontal == 1.0 && between.1.vertical == 0.0
+    let start = project_card_morph_at(0.0)
+    assert project_card_date_width(start) == 140.0
+    let end = project_card_morph_at(1.0)
+    assert project_card_date_width(end) == 76.0
+    let content = project_card_content_projection(start, true, false)
+    assert content.right_padding == 14.0 && content.footer_width == 188.0
+    let folder = project_card_content_projection(end, true, true)
+    assert folder.right_padding == 20.0 && folder.footer_width == 124.0
+    assert project_card_footer_spread(start) == 0.0
+    assert project_card_footer_spread(end) == 1.0
+}

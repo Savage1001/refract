@@ -1,0 +1,82 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_view_transition.rs.
+// GPUI elements, bounds, painting, windows, and deferred drawing are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectCardMorphProjection {
+    horizontal: f32,
+    vertical: f32,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectCardContentProjection {
+    right_padding: f32,
+    footer_width: f32,
+}
+
+priv const PROJECT_CARD_DATE_WIDTH: f32 = 140.0
+priv const PROJECT_CARD_ACTIONS_GAP: f32 = 16.0
+priv const PROJECT_CARD_ACTIONS_SIZE: f32 = 32.0
+
+priv fn project_view_slide_target(grid: bool) -> f32 {
+    if grid { 1.0 } else { 0.0 }
+}
+
+priv fn project_view_cards_fraction(cards_from: f32, grid: bool, elapsed_seconds: f32) -> f32 {
+    let elapsed = std.f32.min(std.f32.max(elapsed_seconds, 0.0), WORKSPACE_LAYOUT_DURATION)
+    let progress = elapsed / WORKSPACE_LAYOUT_DURATION
+    let target = project_view_slide_target(grid)
+    cards_from + (target - cards_from) * progress
+}
+
+priv fn project_card_ease(value: f32) -> f32 {
+    let clamped = std.f32.clamp(value, 0.0, 1.0)
+    clamped * clamped * (3.0 - 2.0 * clamped)
+}
+
+priv fn project_card_morph_at(grid_mix: f32) -> ProjectCardMorphProjection {
+    ProjectCardMorphProjection {
+        horizontal: project_card_ease(grid_mix * 2.0),
+        vertical: project_card_ease(grid_mix * 2.0 - 1.0),
+    }
+}
+
+priv fn project_card_proportion(from: f32, current: f32, to: f32) -> f32 {
+    if from == to { return 1.0 }
+    (current - from) / (to - from)
+}
+
+priv fn project_card_morph_between(from: f32, mix: f32, to: f32) -> (ProjectCardMorphProjection, ProjectCardMorphProjection) {
+    let start = project_card_morph_at(from)
+    let current = project_card_morph_at(mix)
+    let end = project_card_morph_at(to)
+    let progress = ProjectCardMorphProjection {
+        horizontal: project_card_proportion(start.horizontal, current.horizontal, end.horizontal),
+        vertical: project_card_proportion(start.vertical, current.vertical, end.vertical),
+    }
+    (progress, current)
+}
+
+priv fn project_card_date_width(morph: ProjectCardMorphProjection) -> f32 {
+    PROJECT_CARD_DATE_WIDTH + (76.0 - PROJECT_CARD_DATE_WIDTH) * morph.horizontal
+}
+
+priv fn project_card_content_projection(
+    morph: ProjectCardMorphProjection,
+    show_date: bool,
+    in_folder: bool
+) -> ProjectCardContentProjection {
+    let list_right: f32 = if in_folder { 13.0 } else { 14.0 }
+    let footer_width = PROJECT_CARD_ACTIONS_SIZE
+    if show_date {
+        footer_width += project_card_date_width(morph) + PROJECT_CARD_ACTIONS_GAP
+    }
+    ProjectCardContentProjection {
+        right_padding: list_right + (20.0 - list_right) * morph.vertical,
+        footer_width: footer_width,
+    }
+}
+
+priv fn project_card_footer_spread(morph: ProjectCardMorphProjection) -> f32 {
+    std.f32.max(morph.vertical * 2.0 - 1.0, 0.0)
+}
