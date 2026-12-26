@@ -19,6 +19,14 @@ priv enum FilePreviewKind {
     Binary,
 }
 
+@derive(std.Eq)
+priv enum FilePreviewProjection {
+    Text(str),
+    Image(FilePreviewImageKind),
+    Pdf,
+    Unsupported(str),
+}
+
 priv fn file_preview_ascii_lower(value: str) -> str {
     let result: str = ""
     for c: u32 in value.chars() {
@@ -114,4 +122,25 @@ priv fn file_preview_not_text_message() -> str {
 
 priv fn file_preview_too_large_message() -> str {
     "This file is too large to preview."
+}
+
+priv fn file_preview_utf8(bytes: [u8]) -> Option<str> {
+    let decoded: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch { std.Malformed { .. } => .None }
+    decoded
+}
+
+priv fn file_preview_inspect_projection(name: str, bytes: [u8], too_large: bool) -> FilePreviewProjection {
+    if too_large { return .Unsupported(file_preview_too_large_message()) }
+    let kind = file_preview_kind(name, bytes)
+    match kind {
+        .Text => {
+            if file_preview_utf8(bytes) is .Some(text) { return .Text(text) }
+            return .Unsupported(file_preview_not_text_message())
+        }
+        .Image(image) => .Image(image),
+        .Pdf => .Pdf,
+        .Binary => .Unsupported(file_preview_not_text_message()),
+    }
 }

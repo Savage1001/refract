@@ -58,3 +58,16 @@ test "file preview binary signatures and messages match native" {
     assert file_preview_not_text_message() == "This file cannot be previewed as text."
     assert file_preview_too_large_message() == "This file is too large to preview."
 }
+
+test "file preview inspect projections preserve UTF-8 and unsupported messages" {
+    assert file_preview_inspect_projection("note.txt", std.bytes.of_str("\u{feff}Plain UTF-8 ✓"), false) is .Text(text) && text == "\u{feff}Plain UTF-8 ✓"
+    assert file_preview_inspect_projection("bad.tex", [255, 128], false) is .Unsupported(message) && message == "This file cannot be previewed as text."
+    assert file_preview_inspect_projection("binary.txt", [65, 0, 66], false) is .Unsupported(message) && message == "This file cannot be previewed as text."
+    assert file_preview_inspect_projection("paper.dat", std.bytes.of_str("%PDF-1.7\n"), false) is .Pdf
+    assert file_preview_inspect_projection("diagram.SVG", std.bytes.of_str("<svg/>"), false) is .Image(kind) && kind == .Svg
+}
+
+test "file preview inspect projection maps the supplied too-large result" {
+    assert file_preview_inspect_projection("large.txt", [], true) is .Unsupported(message) && message == "This file is too large to preview."
+    assert file_preview_inspect_projection("large.pdf", [], true) is .Unsupported(message) && message == "This file is too large to preview."
+}
