@@ -22,3 +22,28 @@ priv fn is_project_id(id: str) -> bool {
     }
     true
 }
+
+priv fn read_project_metadata(path: str) -> Option<Project> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536)?? std.bytes.Bytes.new()
+    let decoded: Option<Project> = try {
+        .Some(std.json.decode_bytes<Project>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    decoded
+}
+
+priv fn list_projects(projects_dir: str) -> Vec<Project> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(projects_dir)?? false) { return [] }
+    let entries = std.sys.Fs.list(projects_dir)?? []
+    let projects = []
+    for entry in entries {
+        if is_project_id(entry.name) && entry.kind == .Dir {
+            let folder = std.path.join(projects_dir, entry.name)
+            let metadata_path = std.path.join(folder, ".refract.json")
+            let project = read_project_metadata(metadata_path)
+            if project is .Some(p) && p.id == entry.name && !p.tab_draft {
+                projects.push(p)
+            }
+        }
+    }
+    projects
+}

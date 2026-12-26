@@ -32,3 +32,33 @@ test "rejects malformed project metadata" {
     } catch { std.json.Bad { .. } => true }
     assert refused
 }
+
+test "lists valid projects and skips invalid entries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("projects/b3b9ffb5-13c0-4d22-b427-54520347684a")?
+        std.sys.write_text("projects/b3b9ffb5-13c0-4d22-b427-54520347684a/.refract.json", r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+        std.sys.Fs.make_dir_all("projects/cd220285-8dd2-57d7-b847-aec2740c249a")?
+        std.sys.write_text("projects/cd220285-8dd2-57d7-b847-aec2740c249a/.refract.json", r#"{"id":"cd220285-8dd2-57d7-b847-aec2740c249a","name":"B paper","rootFile":"paper\\draft.TeX","engine":"xelatex"}"#)?
+        std.sys.Fs.make_dir_all("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?
+        std.sys.write_text("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/.refract.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Draft","tabDraft":true}"#)?
+        std.sys.Fs.make_dir_all("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?
+        std.sys.write_text("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/.refract.json", "not json")?
+        std.sys.Fs.make_dir_all("projects/not-a-uuid")?
+        std.sys.write_text("projects/not-a-uuid/.refract.json", r#"{"id":"not-a-uuid","name":"Invalid"}"#)?
+        std.sys.write_text("projects/not-a-directory", "file")?
+        let projects = list_projects("projects")
+        assert projects.len() == 2
+        for project in projects {
+            assert project.id == "b3b9ffb5-13c0-4d22-b427-54520347684a" || project.id == "cd220285-8dd2-57d7-b847-aec2740c249a"
+            assert project.name == "A paper" || project.name == "B paper"
+        }
+    }
+}
+
+test "returns empty list for absent projects directory" {
+    provide { std.sys.MemFs } {
+        let projects = list_projects("absent")
+        assert projects.len() == 0
+        assert !(std.sys.Fs.exists("absent")?? false)
+    }
+}
