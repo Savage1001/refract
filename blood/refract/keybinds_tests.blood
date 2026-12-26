@@ -51,3 +51,22 @@ test "keybind filtering searches titles descriptions sections and key chords" {
     assert chord.len() == 1 && chord[0].entries.len() == 1 && chord[0].entries[0].id == "find.close"
     assert keybind_filter_catalog(sections, "not present").len() == 0
 }
+
+test "keybind typed aliases cover names symbols and hyphen ranges" {
+    let control = keybind_token_aliases(.Control)
+    assert control.len() == 3 && control[0] == "ctrl" && control[1] == "control" && control[2] == "⌃"
+    let range = keybind_token_aliases(.Text("1–8"))
+    assert range.len() == 2 && range[0] == "1–8" && range[1] == "1-8"
+    let letter = keybind_token_aliases(.Text("A"))
+    assert letter.len() == 1 && letter[0] == "a"
+    let combinations = keybind_alias_combinations([["cmd", "command", "⌘"], ["alt", "opt", "option", "⌥"]], "+")
+    assert combinations.len() == 12 && combinations.contains("cmd+option") && combinations.contains("⌘+⌥")
+}
+
+test "keybind alias text matches native primary ctrl and combination ordering" {
+    let aliases = keybind_bindings_alias_text([[.Command, .Text("W")]])
+    assert aliases == "cmd+w cmd w ctrl+w ctrl w cmd command ⌘ w cmd+w command+w ⌘+w cmd w command w ⌘ w ctrl+w control+w ⌃+w ctrl w control w ⌃ w "
+    let control = keybind_bindings_alias_text([[.Control, .Shift, .Text("O")]])
+    assert control.contains("ctrl+shift+o") && control.contains("control+shift+o")
+    assert control.contains("ctrl shift o") && control.contains("control shift o")
+}

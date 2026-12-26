@@ -92,3 +92,129 @@ priv fn keybind_filter_catalog(sections: Vec<KeybindSection>, query: str) -> Vec
     }
     filtered
 }
+
+priv fn keybind_text_aliases(text: str) -> Vec<str> {
+    let lowered = text.lower()
+    let hyphenated = lowered.replace("–", "-")
+    let changed = hyphenated != lowered
+    let aliases: Vec<str> = [lowered]
+    if changed { aliases.push(hyphenated) }
+    aliases
+}
+
+priv fn keybind_token_aliases(token: KeyToken) -> Vec<str> {
+    match token {
+        .Control => ["ctrl", "control", "⌃"],
+        .Command => ["cmd", "command", "⌘"],
+        .Shift => ["shift", "⇧"],
+        .Alt => ["alt", "opt", "option", "⌥"],
+        .Tab => ["tab"],
+        .Enter => ["enter", "return", "↵"],
+        .Space => ["space"],
+        .Escape => ["esc", "escape"],
+        .F3 => ["f3"],
+        .PageUp => ["pgup", "pageup", "page up"],
+        .PageDown => ["pgdn", "pagedown", "page down"],
+        .ArrowLeft => ["left", "arrowleft", "arrow left", "←"],
+        .ArrowRight => ["right", "arrowright", "arrow right", "→"],
+        .Text(text) => keybind_text_aliases(text),
+    }
+}
+
+priv fn keybind_alias_combinations(per_token: Vec<Vec<str>>, separator: str) -> Vec<str> {
+    let combinations: Vec<str> = [""]
+    for aliases in per_token {
+        let next: Vec<str> = []
+        for prefix in combinations {
+            for alias in aliases {
+                if prefix.is_empty() {
+                    next.push(alias.clone())
+                } else {
+                    let combined: str = prefix.clone()
+                    combined.push(separator)
+                    combined.push(alias)
+                    next.push(combined)
+                }
+            }
+        }
+        combinations = next
+    }
+    combinations
+}
+
+priv fn keybind_chord_has_command(chord: Vec<KeyToken>) -> bool {
+    for token in chord {
+        if token is .Command { return true }
+    }
+    false
+}
+
+priv fn keybind_primaries(per_token: Vec<Vec<str>>) -> Vec<str> {
+    let primaries: Vec<str> = []
+    for aliases in per_token {
+        primaries.push(aliases[0].clone())
+    }
+    primaries
+}
+
+priv fn keybind_ctrl_primaries(primaries: Vec<str>) -> Vec<str> {
+    let ctrl: Vec<str> = []
+    for primary in primaries {
+        if primary == "cmd" { ctrl.push("ctrl") } else { ctrl.push(primary.clone()) }
+    }
+    ctrl
+}
+
+priv fn keybind_ctrl_aliases(chord: Vec<KeyToken>) -> Vec<Vec<str>> {
+    let aliases: Vec<Vec<str>> = []
+    for token in chord {
+        if token is .Command {
+            aliases.push(keybind_token_aliases(.Control))
+        } else {
+            aliases.push(keybind_token_aliases(token))
+        }
+    }
+    aliases
+}
+
+priv fn keybind_bindings_alias_text(bindings: Vec<Vec<KeyToken>>) -> str {
+    let text: str = ""
+    for chord in bindings {
+        let per_token: Vec<Vec<str>> = []
+        for token in chord {
+            per_token.push(keybind_token_aliases(token))
+        }
+        let primaries = keybind_primaries(per_token)
+        text.push(std.text.join(primaries, "+"))
+        text.push(" ")
+        text.push(std.text.join(primaries, " "))
+        text.push(" ")
+        if keybind_chord_has_command(chord) {
+            let ctrl = keybind_ctrl_primaries(primaries)
+            text.push(std.text.join(ctrl, "+"))
+            text.push(" ")
+            text.push(std.text.join(ctrl, " "))
+            text.push(" ")
+        }
+        for aliases in per_token {
+            text.push(std.text.join(aliases, " "))
+            text.push(" ")
+        }
+        for separator in ["+", " "] {
+            for combination in keybind_alias_combinations(per_token, separator) {
+                text.push(combination)
+                text.push(" ")
+            }
+        }
+        if keybind_chord_has_command(chord) {
+            let ctrl_per_token = keybind_ctrl_aliases(chord)
+            for separator in ["+", " "] {
+                for combination in keybind_alias_combinations(ctrl_per_token, separator) {
+                    text.push(combination)
+                    text.push(" ")
+                }
+            }
+        }
+    }
+    text
+}
