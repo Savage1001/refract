@@ -643,3 +643,24 @@ test "ports pure navigation CloseFile editor remember and focus target projectio
     let no_focus = write_lane_close_file_effects_projection(true, false, true, tabs, .Some("main.tex"), false, "project-id", "main.tex")
     assert no_focus.remember_editor && !no_focus.focus_needed && no_focus.focus_target is .None
 }
+
+test "ports pure navigation CloseFile empty-tab cleanup projections" {
+    let single: Vec<str> = ["only.tex"]
+    let empty = write_lane_close_file_selection_projection(.CloseFile("only.tex"), true, single, .Some("only.tex"), false)
+    let cleaned = write_lane_close_file_empty_cleanup_projection(empty, true)
+    assert cleaned.cleanup && cleaned.preview_cleared && cleaned.editor_find_hidden
+    assert cleaned.commands_closed && cleaned.outline_cleared && cleaned.asset_released
+    assert cleaned.active_file_cleared && cleaned.pending_comment_cleared && cleaned.comment_status_cleared
+    let no_asset = write_lane_close_file_empty_cleanup_projection(empty, false)
+    assert no_asset.cleanup && !no_asset.asset_released && no_asset.preview_cleared
+    assert no_asset.active_file_cleared && no_asset.pending_comment_cleared && no_asset.comment_status_cleared
+    let tabs: Vec<str> = ["main.tex", "last.tex"]
+    let nonempty = write_lane_close_file_selection_projection(.CloseFile("main.tex"), true, tabs, .Some("main.tex"), false)
+    let unchanged = write_lane_close_file_empty_cleanup_projection(nonempty, true)
+    assert !unchanged.cleanup && !unchanged.preview_cleared && !unchanged.editor_find_hidden
+    assert !unchanged.commands_closed && !unchanged.outline_cleared && !unchanged.asset_released
+    assert !unchanged.active_file_cleared && !unchanged.pending_comment_cleared && !unchanged.comment_status_cleared
+    let missing = write_lane_close_file_selection_projection(.CloseFile("missing.tex"), true, tabs, .Some("main.tex"), false)
+    let absent = write_lane_close_file_empty_cleanup_projection(missing, true)
+    assert !absent.cleanup && !absent.asset_released && !absent.active_file_cleared
+}

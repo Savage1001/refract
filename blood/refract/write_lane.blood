@@ -639,6 +639,39 @@ priv fn write_lane_close_file_effects_projection(
     }
 }
 
+// Pure projection of native/src/main.rs close_file empty-active-tab cleanup branches.
+// These are data-only flags; hide, close, clear, release, and field resets are not performed.
+@derive(Copy, std.Eq)
+priv struct WriteLaneCloseFileEmptyCleanupProjection {
+    cleanup: bool,
+    preview_cleared: bool,
+    editor_find_hidden: bool,
+    commands_closed: bool,
+    outline_cleared: bool,
+    asset_released: bool,
+    active_file_cleared: bool,
+    pending_comment_cleared: bool,
+    comment_status_cleared: bool,
+}
+
+priv fn write_lane_close_file_empty_cleanup_projection(
+    selection: WriteLaneCloseFileSelectionProjection,
+    asset_present: bool
+) -> WriteLaneCloseFileEmptyCleanupProjection {
+    let cleanup: bool = selection.clear_active_file
+    return WriteLaneCloseFileEmptyCleanupProjection {
+        cleanup: cleanup,
+        preview_cleared: cleanup,
+        editor_find_hidden: cleanup,
+        commands_closed: cleanup,
+        outline_cleared: cleanup,
+        asset_released: cleanup && asset_present,
+        active_file_cleared: cleanup,
+        pending_comment_cleared: cleanup,
+        comment_status_cleared: cleanup,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
