@@ -411,3 +411,37 @@ priv fn file_order_remap(
     if remapped != siblings { file_order_save(projects, id, remapped)? }
     remapped
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move order retry and
+// pending-file-order decisions. Caller-supplied remap/retry outcomes keep window/toast,
+// notification, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileOrderRetryDecisionProjection {
+    retry_attempted: bool,
+    order_error: bool,
+    pending_insert: bool,
+    pending_remove: bool,
+}
+
+priv fn file_order_retry_decision(
+    remap_succeeded: bool,
+    pending_present: bool,
+    retry_succeeded: bool
+) -> FileOrderRetryDecisionProjection {
+    let retry_attempted = remap_succeeded && pending_present
+    let order_error = !remap_succeeded || (retry_attempted && !retry_succeeded)
+    return FileOrderRetryDecisionProjection {
+        retry_attempted: retry_attempted,
+        order_error: order_error,
+        pending_insert: order_error,
+        pending_remove: !order_error,
+    }
+}
+
+priv fn file_order_retry(
+    projects: str,
+    id: str,
+    siblings: std.Map<str, Vec<str>>
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file_order_save(projects, id, siblings)?
+}

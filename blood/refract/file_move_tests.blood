@@ -249,3 +249,30 @@ test "file order remap saves root order atomically" {
         assert saved is .Some(order) && order.len() == 2 && order[0] == "root.tex" && order[1] == "other.tex"
     }
 }
+
+test "ports file order remap retry and pending-order decisions" {
+    let remap_failed = file_order_retry_decision(false, true, true)
+    assert !remap_failed.retry_attempted && remap_failed.order_error
+        && remap_failed.pending_insert && !remap_failed.pending_remove
+    let retry_failed = file_order_retry_decision(true, true, false)
+    assert retry_failed.retry_attempted && retry_failed.order_error
+        && retry_failed.pending_insert && !retry_failed.pending_remove
+    let retry_succeeded = file_order_retry_decision(true, true, true)
+    assert retry_succeeded.retry_attempted && !retry_succeeded.order_error
+        && !retry_succeeded.pending_insert && retry_succeeded.pending_remove
+    let no_pending = file_order_retry_decision(true, false, false)
+    assert !no_pending.retry_attempted && !no_pending.order_error
+        && !no_pending.pending_insert && no_pending.pending_remove
+}
+
+test "file order retry saves pending siblings atomically" {
+    provide { std.sys.MemFs } {
+        let siblings = std.Map<str, Vec<str>>.new()
+        siblings.insert("", ["b.tex", "a.tex"])
+        file_order_retry("projects", "paper", siblings)?
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 1
+        let root = loaded.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+    }
+}
