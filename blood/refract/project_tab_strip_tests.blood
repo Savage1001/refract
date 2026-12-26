@@ -12,3 +12,30 @@ test "ports project tab reveal, roving id, and close labels" {
     assert project_tab_roving_id([], .None).is_none()
     assert project_tab_close_label("Paper") == "Close Paper"
 }
+
+test "ports project tab keyboard and vertical scroll routing" {
+    assert project_tab_can_switch(false, false, false)
+    assert !project_tab_can_switch(true, false, false)
+    assert !project_tab_can_switch(false, true, false)
+    assert !project_tab_can_switch(false, false, true)
+    let right = project_tab_key_projection(true, false, false, false, "right")
+    assert right.routed && right.direction == .Some(.Forward)
+    let left = project_tab_key_projection(true, false, false, false, "left")
+    assert left.routed && left.direction == .Some(.Back)
+    let blocked = project_tab_key_projection(false, false, false, false, "right")
+    assert !blocked.routed && blocked.direction == .Some(.Forward)
+    let modified = project_tab_key_projection(true, true, false, false, "right")
+    assert !modified.routed && modified.direction.is_none()
+    let unknown = project_tab_key_projection(true, false, false, false, "down")
+    assert !unknown.routed && unknown.direction.is_none()
+    let horizontal = project_tab_scroll_projection(4.0, 8.0, -10.0, 100.0)
+    assert !horizontal.handled && !horizontal.changed && horizontal.offset_x == -10.0
+    let zero = project_tab_scroll_projection(0.0, 0.0, -10.0, 100.0)
+    assert !zero.handled && !zero.changed && zero.offset_x == -10.0
+    let vertical = project_tab_scroll_projection(0.0, 8.0, -10.0, 100.0)
+    assert vertical.handled && vertical.changed && vertical.offset_x == -2.0
+    let clamped = project_tab_scroll_projection(0.0, -200.0, -10.0, 100.0)
+    assert clamped.handled && clamped.changed && clamped.offset_x == -100.0
+    let at_edge = project_tab_scroll_projection(0.0, 8.0, 0.0, 100.0)
+    assert at_edge.handled && !at_edge.changed && at_edge.offset_x == 0.0
+}

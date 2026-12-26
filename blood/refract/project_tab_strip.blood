@@ -32,3 +32,64 @@ priv fn project_tab_close_label(name: str) -> str {
     label.push(name)
     label
 }
+
+priv fn project_tab_can_switch(closing: bool, exit: bool, moving_projects_dir: bool) -> bool {
+    !closing && !exit && !moving_projects_dir
+}
+
+@derive(Copy, std.Eq)
+priv enum ProjectTabCycleDirection {
+    Back,
+    Forward,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabKeyProjection {
+    direction: Option<ProjectTabCycleDirection>,
+    routed: bool,
+}
+
+// Pure tab-strip key routing; window/default/prevent and focus side effects are not implied.
+priv fn project_tab_key_projection(
+    can_switch: bool,
+    control: bool,
+    alt: bool,
+    platform: bool,
+    key: str
+) -> ProjectTabKeyProjection {
+    if control || alt || platform {
+        return ProjectTabKeyProjection { direction: .None, routed: false }
+    }
+    if key == "right" {
+        return ProjectTabKeyProjection { direction: .Some(.Forward), routed: can_switch }
+    }
+    if key == "left" {
+        return ProjectTabKeyProjection { direction: .Some(.Back), routed: can_switch }
+    }
+    ProjectTabKeyProjection { direction: .None, routed: false }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabScrollProjection {
+    handled: bool,
+    changed: bool,
+    offset_x: f32,
+}
+
+// Pure vertical-to-horizontal scroll mapping; scroll handles and window events are not implied.
+priv fn project_tab_scroll_projection(
+    delta_x: f32,
+    delta_y: f32,
+    offset_x: f32,
+    max_offset_x: f32
+) -> ProjectTabScrollProjection {
+    if delta_x != 0.0 || delta_y == 0.0 {
+        return ProjectTabScrollProjection { handled: false, changed: false, offset_x: offset_x }
+    }
+    let x = std.f32.clamp(offset_x + delta_y, 0.0 - max_offset_x, 0.0)
+    ProjectTabScrollProjection {
+        handled: true,
+        changed: x != offset_x,
+        offset_x: x,
+    }
+}
