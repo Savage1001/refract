@@ -1,0 +1,134 @@
+namespace refract
+
+priv const PAGE_INSET: f32 = 24.0
+priv const PAGE_GAP: f32 = 18.0
+
+@derive(Copy) priv struct PageSlot {
+    size: PageSize,
+    width: f32,
+    height: f32,
+    top: f32,
+}
+
+priv struct PageStack {
+    pages: Vec<PageSlot>,
+    width: f32,
+    height: f32,
+    shortest_page: f32,
+}
+
+@derive(Copy) priv struct PageRange {
+    first: u64,
+    end: u64,
+}
+
+priv fn page_stack_new(sizes: Vec<PageSize>, width: f32, request: PageRequest) -> Option<PageStack> {
+    if sizes.len() > MAX_PDF_PAGES { return .None }
+    let top: f32 = PAGE_INSET
+    let longest: f32 = width
+    let shortest_page: f32 = std.f32.INFINITY
+    let pages: Vec<PageSlot> = Vec.with_capacity<PageSlot>(sizes.len())
+    for size in sizes {
+        let .Some(layout) = page_layout(size.width, size.height, request) else { return .None }
+        shortest_page = std.f32.min(shortest_page, layout.height)
+        longest = std.f32.max(longest, layout.width + 2.0 * PAGE_INSET)
+        pages.push(PageSlot {
+            size: size,
+            width: layout.width,
+            height: layout.height,
+            top: top,
+        })
+        top += layout.height + PAGE_GAP
+        if !std.f32.is_finite(top) { return .None }
+    }
+    .Some(PageStack {
+        pages: pages,
+        width: longest,
+        height: top - PAGE_GAP + PAGE_INSET,
+        shortest_page: shortest_page,
+    })
+}
+
+priv fn page_stack_partition_bottom(stack: PageStack, scroll_top: f32) -> u64 {
+    let first: u64 = 0
+    let last: u64 = stack.pages.len()
+    while first < last {
+        let middle: u64 = first + (last - first) / 2
+        let page: PageSlot = stack.pages[middle]
+        if page.top + page.height <= scroll_top {
+            first = middle + 1
+        } else {
+            last = middle
+        }
+    }
+    first
+}
+
+priv fn page_stack_partition_top(stack: PageStack, scroll_top: f32, height: f32) -> u64 {
+    let first: u64 = 0
+    let last: u64 = stack.pages.len()
+    while first < last {
+        let middle: u64 = first + (last - first) / 2
+        let page: PageSlot = stack.pages[middle]
+        if page.top < scroll_top + height {
+            first = middle + 1
+        } else {
+            last = middle
+        }
+    }
+    first
+}
+
+priv fn page_stack_partition_nearest(stack: PageStack, y: f32) -> u64 {
+    let first: u64 = 0
+    let last: u64 = stack.pages.len()
+    while first < last {
+        let middle: u64 = first + (last - first) / 2
+        let page: PageSlot = stack.pages[middle]
+        if page.top <= y {
+            first = middle + 1
+        } else {
+            last = middle
+        }
+    }
+    first
+}
+
+priv fn page_stack_visible(stack: PageStack, scroll_top: f32, height: f32) -> PageRange {
+    if height <= 0.0 { return PageRange { first: 0, end: 0 } }
+    let first = page_stack_partition_bottom(stack, scroll_top)
+    let end = page_stack_partition_top(stack, scroll_top, height)
+    PageRange {
+        first: first,
+        end: if end < first { first } else { end },
+    }
+}
+
+priv fn page_stack_visible_page_limit(stack: PageStack, height: f32) -> u64 {
+    let ratio = height / (stack.shortest_page + PAGE_GAP)
+    let ceiled = std.f32.ceil(ratio)
+    let count: u64 = if !std.f32.is_finite(ceiled) {
+        if std.f32.is_infinite(ceiled) && ceiled > 0.0 { std.u64.MAX } else { 0 }
+    } else if ceiled <= 0.0 {
+        0
+    } else {
+        let wide = ceiled.to_f64()
+        if wide >= std.u64.MAX.to_f64() { std.u64.MAX } else { wide.to_u64() }
+    }
+    let count = std.u64.saturating_add(count, 1)
+    if count < stack.pages.len() { count } else { stack.pages.len() }
+}
+
+priv fn page_stack_nearest(stack: PageStack, y: f32) -> Option<u64> {
+    let next = page_stack_partition_nearest(stack, y)
+    if next > 0 && next < stack.pages.len() {
+        let previous: PageSlot = stack.pages[next - 1]
+        let after: PageSlot = stack.pages[next]
+        let previous_distance = std.f32.max(y - (previous.top + previous.height), 0.0)
+        if previous_distance > after.top - y { return .Some(next) }
+        return .Some(next - 1)
+    }
+    if next > 0 { return .Some(next - 1) }
+    if next < stack.pages.len() { return .Some(next) }
+    .None
+}
