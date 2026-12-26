@@ -549,3 +549,27 @@ test "ports pure project folder slide retention and animation sampling" {
     assert !project_folder_slide_animation_request(paused, 1.0)
     assert !project_folder_slide_animation_request(expired, WORKSPACE_LAYOUT_DURATION)
 }
+
+test "ports pure project folder slide creation" {
+    let previous: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 1.0, expanded: false, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let expanded: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let expired: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: false, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let created = project_folder_slide_create_projection(.Some("alpha"), "", false, true, .None, 0.1)
+    assert created is .Some(slide) && slide.start == 0.1 && slide.from == 0.0 && slide.expanded && slide.preview && slide.frame_time == 0.1 && slide.paused_at.is_none()
+    let expected = project_folder_slide_state_sample(previous, 0.1)
+    let with_previous = project_folder_slide_create_projection(.Some("alpha"), "", false, true, .Some(previous), 0.1)
+    assert with_previous is .Some(slide) && expected is .Some(value) && slide.from == value && slide.start == 0.1 && slide.expanded && slide.preview
+    assert project_folder_slide_create_projection(.Some("alpha"), "", false, true, .Some(expanded), 0.1).is_none()
+    assert project_folder_slide_create_projection(.Some("alpha"), "search", false, true, .None, 0.1).is_none()
+    assert project_folder_slide_create_projection(.Some("alpha"), "", true, true, .None, 0.1).is_none()
+    assert project_folder_slide_create_projection(.Some("alpha"), "", false, false, .None, 0.1).is_none()
+    assert project_folder_slide_create_projection(.None, "", false, true, .None, 0.1).is_none()
+    let fallback = project_folder_slide_create_projection(.Some("alpha"), "", false, true, .Some(expired), WORKSPACE_LAYOUT_DURATION)
+    assert fallback is .Some(slide) && slide.from == 0.0 && slide.start == WORKSPACE_LAYOUT_DURATION && slide.expanded && slide.preview
+}

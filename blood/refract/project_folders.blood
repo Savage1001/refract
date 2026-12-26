@@ -894,3 +894,41 @@ priv fn project_folder_slide_animation_request(
 ) -> bool {
     slide.paused_at.is_none() && project_folder_slide_state_sample(slide, now).is_some()
 }
+
+// Pure project_folder_rows slide creation data with caller-supplied previous slide;
+// extent transfer, mutable catalog/window state, GPUI painting, and persistence are not implied.
+priv fn project_folder_slide_create_projection(
+    preview_folder: Option<str>,
+    query: str,
+    reduce_motion: bool,
+    visible: bool,
+    previous: Option<ProjectFolderSlideStateProjection>,
+    now: f32
+) -> Option<ProjectFolderSlideStateProjection> {
+    let previous_present = previous.is_some()
+    let previous_expanded = false
+    if previous is .Some(slide) { previous_expanded = slide.expanded }
+    if !project_folder_slide_create_gate_projection(
+        preview_folder,
+        query,
+        reduce_motion,
+        visible,
+        previous_present,
+        previous_expanded
+    ) {
+        return .None
+    }
+    let from = 0.0
+    if previous is .Some(slide) {
+        let sample = project_folder_slide_state_sample(slide, now)
+        if sample is .Some(value) { from = value }
+    }
+    .Some(ProjectFolderSlideStateProjection {
+        start: now,
+        from: from,
+        expanded: true,
+        preview: true,
+        frame_time: now,
+        paused_at: .None,
+    })
+}
