@@ -460,6 +460,43 @@ priv fn write_lane_exit_drain_critical_projection(
     }
 }
 
+// Pure projection of native/src/main.rs immediate-exit and navigation action match.
+// Window, file, project, and update effects are not implied.
+@derive(Copy, std.Eq)
+priv enum WriteLaneNavigateAction {
+    CloseFile,
+    ReturnToProjects,
+    RemoveWindow,
+    LaunchUpdate,
+    Unreachable,
+}
+
+@derive(Copy, std.Eq)
+priv struct WriteLaneImmediateExitProjection {
+    discard_warm_assistant: bool,
+    action: WriteLaneNavigateAction,
+}
+
+priv fn write_lane_immediate_exit_projection(
+    navigation: WriteLaneNavigation
+) -> WriteLaneImmediateExitProjection {
+    let exits = write_lane_navigation_exits(navigation)
+    let action: WriteLaneNavigateAction = .Unreachable
+    if navigation is .CloseFile {
+        action = .CloseFile
+    } else if navigation is .Projects {
+        action = .ReturnToProjects
+    } else if navigation is .CloseWindow {
+        action = .RemoveWindow
+    } else if navigation is .RestartForUpdate {
+        action = .LaunchUpdate
+    }
+    return WriteLaneImmediateExitProjection {
+        discard_warm_assistant: exits,
+        action: action,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

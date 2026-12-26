@@ -568,3 +568,16 @@ test "ports pure navigation exit drain critical-error projections" {
     let both = write_lane_exit_drain_critical_projection(true, true, true, true)
     assert both.active_tab_branch && !both.tab_defer_branch && both.drain_errors && both.abort_exit
 }
+
+test "ports pure navigation immediate exit projections" {
+    let file = write_lane_immediate_exit_projection(.CloseFile)
+    assert !file.discard_warm_assistant && file.action is .CloseFile
+    let projects = write_lane_immediate_exit_projection(.Projects)
+    assert !projects.discard_warm_assistant && projects.action is .ReturnToProjects
+    let close = write_lane_immediate_exit_projection(.CloseWindow)
+    assert close.discard_warm_assistant && close.action is .RemoveWindow
+    let restart = write_lane_immediate_exit_projection(.RestartForUpdate)
+    assert restart.discard_warm_assistant && restart.action is .LaunchUpdate
+    let tab = write_lane_immediate_exit_projection(.CloseProjectTab)
+    assert !tab.discard_warm_assistant && tab.action is .Unreachable
+}
