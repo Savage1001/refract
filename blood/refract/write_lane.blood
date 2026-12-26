@@ -578,6 +578,67 @@ priv fn write_lane_close_file_selection_projection(
     }
 }
 
+// Pure projection of native/src/main.rs close_file editor remember and focus target branches.
+// Caller-supplied post-close state keeps editor storage and window focus effects out of this projection.
+@derive(std.Eq)
+priv enum WriteLaneCloseFileFocusTarget {
+    OpenTab(str),
+    SidebarCollapse,
+    Home,
+    None,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneCloseFileEffectsProjection {
+    remember_editor: bool,
+    remember_project: Option<str>,
+    remember_path: Option<str>,
+    focus_needed: bool,
+    focus_target: WriteLaneCloseFileFocusTarget,
+}
+
+priv fn write_lane_close_file_effects_projection(
+    editor_ok: bool,
+    had_focus: bool,
+    selection_present: bool,
+    tabs: Vec<str>,
+    active_file: Option<str>,
+    sidebar_collapsed: bool,
+    project_id: str,
+    removed_path: str
+) -> WriteLaneCloseFileEffectsProjection {
+    let remember_project: Option<str> = .None
+    let remember_path: Option<str> = .None
+    if editor_ok {
+        remember_project = .Some(project_id.clone())
+        remember_path = .Some(removed_path.clone())
+    }
+    let target: WriteLaneCloseFileFocusTarget = .None
+    if had_focus {
+        let open_tab: Option<str> = .None
+        if selection_present && active_file is .Some(current) {
+            let index = write_lane_close_file_tab_index(tabs, current)
+            if index is .Some(index) {
+                open_tab = .Some(tabs[index].clone())
+            }
+        }
+        if open_tab is .Some(path) {
+            target = .OpenTab(path)
+        } else if sidebar_collapsed {
+            target = .SidebarCollapse
+        } else {
+            target = .Home
+        }
+    }
+    return WriteLaneCloseFileEffectsProjection {
+        remember_editor: editor_ok,
+        remember_project: remember_project,
+        remember_path: remember_path,
+        focus_needed: had_focus,
+        focus_target: target,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

@@ -624,3 +624,22 @@ test "ports pure navigation CloseFile tab matching and active-file fallback proj
     let inactive = write_lane_close_file_selection_projection(.CloseFile("sections/other.tex"), true, tabs, .Some("main.tex"), false)
     assert inactive.found && !inactive.active_file_matches && inactive.fallback_path.is_none() && !inactive.clear_active_file
 }
+
+test "ports pure navigation CloseFile editor remember and focus target projections" {
+    let tabs: Vec<str> = ["main.tex", "last.tex"]
+    let open = write_lane_close_file_effects_projection(true, true, true, tabs, .Some("main.tex"), false, "project-id", "main.tex")
+    assert open.remember_editor && open.remember_project is .Some(id) && id == "project-id"
+    assert open.remember_path is .Some(path) && path == "main.tex"
+    assert open.focus_needed && open.focus_target is .OpenTab(path) && path == "main.tex"
+    let sidebar = write_lane_close_file_effects_projection(false, true, false, tabs, .None, true, "project-id", "main.tex")
+    assert !sidebar.remember_editor && sidebar.remember_project.is_none() && sidebar.remember_path.is_none()
+    assert sidebar.focus_needed && sidebar.focus_target is .SidebarCollapse
+    let home = write_lane_close_file_effects_projection(false, true, true, tabs, .None, false, "project-id", "main.tex")
+    assert home.focus_target is .Home && !home.remember_editor
+    let missing = write_lane_close_file_effects_projection(false, true, true, tabs, .Some("missing.tex"), true, "project-id", "main.tex")
+    assert missing.focus_target is .SidebarCollapse
+    let last = write_lane_close_file_effects_projection(false, true, true, tabs, .Some("last.tex"), false, "project-id", "main.tex")
+    assert last.focus_target is .OpenTab(path) && path == "last.tex"
+    let no_focus = write_lane_close_file_effects_projection(true, false, true, tabs, .Some("main.tex"), false, "project-id", "main.tex")
+    assert no_focus.remember_editor && !no_focus.focus_needed && no_focus.focus_target is .None
+}
