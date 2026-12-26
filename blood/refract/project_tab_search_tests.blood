@@ -103,3 +103,41 @@ test "project tab search list position counts header rows" {
     assert project_tab_search_list_position(rows, true, 2) == 4
     assert project_tab_search_list_position(rows, false, 2) == 2
 }
+
+test "project tab search wrap selection wraps and clamps" {
+    assert project_tab_search_wrap_selection(0, 3, true) is .Some(selected) && selected == 1
+    assert project_tab_search_wrap_selection(2, 3, true) is .Some(selected) && selected == 0
+    assert project_tab_search_wrap_selection(0, 3, false) is .Some(selected) && selected == 2
+    assert project_tab_search_wrap_selection(9, 3, true) is .Some(selected) && selected == 0
+    assert project_tab_search_wrap_selection(9, 3, false) is .Some(selected) && selected == 1
+    assert project_tab_search_wrap_selection(0, 0, true).is_none()
+}
+
+test "project tab search selection tracks ids and clamps missing rows" {
+    let rows: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "b", name: "b", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(2, .Some("c"), rows) == 1
+    let inserted: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "a", name: "a", open: true },
+        ProjectTabSearchRowProjection { id: "b", name: "b", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(0, .Some("c"), inserted) == 2
+    let removed: Vec<ProjectTabSearchRowProjection> = [ProjectTabSearchRowProjection { id: "b", name: "b", open: true }]
+    assert project_tab_search_selection_for_rows(2, .Some("c"), removed) == 0
+    let missing: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "a", name: "a", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(1, .Some("b"), missing) == 1
+    let numeric: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "a", name: "a", open: true },
+        ProjectTabSearchRowProjection { id: "b", name: "b", open: true },
+        ProjectTabSearchRowProjection { id: "c", name: "c", open: true },
+    ]
+    assert project_tab_search_selection_for_rows(9, .None, numeric) == 2
+    let empty: Vec<ProjectTabSearchRowProjection> = []
+    assert project_tab_search_selection_for_rows(5, .Some("gone"), empty) == 0
+}

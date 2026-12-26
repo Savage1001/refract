@@ -195,3 +195,31 @@ priv fn project_tab_search_list_position(
     if headers.closed && flat >= open_count { position += 1 }
     position
 }
+
+priv fn project_tab_search_selection_for_rows(
+    selected: u64,
+    selected_id: Option<str>,
+    rows: Vec<ProjectTabSearchRowProjection>,
+) -> u64 {
+    if rows.is_empty() { return 0 }
+    if selected_id is .Some(id) {
+        let index: u64 = 0
+        while index < rows.len() {
+            if rows[index].id == id { return index }
+            index += 1
+        }
+    }
+    if selected < rows.len() { return selected }
+    rows.len() - 1
+}
+
+priv fn project_tab_search_wrap_selection(current: u64, len: u64, forward: bool) -> Option<u64> {
+    if len == 0 { return .None }
+    let clamped = if current < len { current } else { len - 1 }
+    let next = if forward {
+        if clamped + 1 == len { 0 } else { clamped + 1 }
+    } else {
+        if clamped == 0 { len - 1 } else { clamped - 1 }
+    }
+    .Some(next)
+}
