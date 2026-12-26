@@ -1,0 +1,36 @@
+namespace refract
+
+test "file transfer names operations and result messages match native" {
+    assert file_transfer_suggested_name(.File("sections/main.tex")) == "main.tex"
+    assert file_transfer_suggested_name(.File("")) == ""
+    assert file_transfer_suggested_name(.Zip) == "project.zip"
+    assert file_transfer_suggested_name(.Pdf("build/main.pdf")) == "main.pdf"
+    assert file_transfer_operation(.File("main.tex")) == "download file"
+    assert file_transfer_operation(.Zip) == "export project"
+    assert file_transfer_operation(.Pdf("build/main.pdf")) == "download PDF"
+    assert file_transfer_success_message(.File("main.tex")) == "File downloaded"
+    assert file_transfer_success_message(.Zip) == "Project exported"
+    assert file_transfer_success_message(.Pdf("build/main.pdf")) == "PDF downloaded"
+    assert file_transfer_pending_message(.File("main.tex")) == "Couldn’t download file. Save pending changes and try again."
+    assert file_transfer_pending_message(.Zip) == "Couldn’t export project. Save pending changes and try again."
+    assert file_transfer_pending_message(.Pdf("build/main.pdf")) == "Couldn’t download PDF. Save pending changes and try again."
+    assert file_transfer_error_message(.File("main.tex"), "disk failed") == "Couldn’t download file. disk failed"
+    assert file_transfer_error_message(.Zip, "disk failed") == "Couldn’t export project. disk failed"
+    assert file_transfer_error_message(.Pdf("build/main.pdf"), "disk failed") == "Couldn’t download PDF. disk failed"
+}
+
+test "file transfer scopes and readiness gate match native" {
+    assert file_transfer_scope(.File("sections/main.tex")) is .CloseFile(path) && path == "sections/main.tex"
+    assert file_transfer_scope(.Zip) is .Projects
+    assert file_transfer_scope(.Pdf("build/main.pdf")) is .Projects
+    let ready = file_transfer_gate(.Zip, false, true, true, false)
+    assert ready.proceed && ready.toast.is_none()
+    let busy = file_transfer_gate(.File("main.tex"), false, true, false, false)
+    assert !busy.proceed && busy.toast is .Some(message) && message == "Couldn’t download file. Save pending changes and try again."
+    let edits = file_transfer_gate(.Pdf("build/main.pdf"), false, true, true, true)
+    assert !edits.proceed && edits.toast is .Some(message) && message == "Couldn’t download PDF. Save pending changes and try again."
+    let dialog = file_transfer_gate(.Zip, true, true, true, false)
+    assert !dialog.proceed && dialog.toast.is_none()
+    let unselected = file_transfer_gate(.Zip, false, false, false, true)
+    assert !unselected.proceed && unselected.toast.is_none()
+}
