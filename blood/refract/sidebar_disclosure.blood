@@ -198,3 +198,25 @@ priv fn sidebar_disclosure_resume_projection(
         start: resumed_start,
     }
 }
+
+// Pure projection of native/src/sidebar_disclosure.rs tree_changed folder-key retention.
+// Folder path keys are caller-supplied data; focus handles, motion, window visibility,
+// notification, painting, filesystem operations, and App/window effects are not implied.
+@derive(std.Eq)
+priv struct SidebarDisclosureTreeChangedProjection {
+    retained_folders: Vec<str>,
+}
+
+priv fn sidebar_disclosure_tree_changed_projection(
+    folders: Vec<str>,
+    entries: Vec<ProjectTreeNode>
+) -> SidebarDisclosureTreeChangedProjection {
+    let retained = folders.clone()
+    if !retained.is_empty() {
+        let expanded = file_tree_collect_expanded(entries)
+        retained.retain({ (path: str) -> bool => expanded.contains_str(path) })
+    }
+    return SidebarDisclosureTreeChangedProjection {
+        retained_folders: retained,
+    }
+}

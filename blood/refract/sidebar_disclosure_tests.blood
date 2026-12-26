@@ -126,3 +126,21 @@ test "ports disclosure settle and resume selection gates" {
     let resume_absent = sidebar_disclosure_resume_projection(false, true, .Some(0.1), 1.0, 0.15)
     assert !resume_absent.resumed && !resume_absent.notify_file_tree && resume_absent.start.is_none()
 }
+
+test "ports disclosure tree-change folder retention" {
+    let retained = sidebar_disclosure_tree_changed_projection(
+        ["sections", "sections/drafts", "main.tex", "missing"], file_tree_test_tree()
+    )
+    assert retained.retained_folders.len() == 2
+    assert retained.retained_folders[0] == "sections" && retained.retained_folders[1] == "sections/drafts"
+    let empty = sidebar_disclosure_tree_changed_projection([], file_tree_test_tree())
+    assert empty.retained_folders.is_empty()
+    let files_only: Vec<ProjectTreeNode> = [file_tree_test_file("main.tex", "main.tex", false)]
+    let removed = sidebar_disclosure_tree_changed_projection(["sections", "main.tex"], files_only)
+    assert removed.retained_folders.is_empty()
+    let cleared = sidebar_disclosure_tree_changed_projection(["sections", "main.tex"], [])
+    assert cleared.retained_folders.is_empty()
+    let empty_folder = file_tree_test_folder("empty", "empty", [])
+    let retained_empty = sidebar_disclosure_tree_changed_projection(["empty", "main.tex"], [empty_folder])
+    assert retained_empty.retained_folders.len() == 1 && retained_empty.retained_folders[0] == "empty"
+}
