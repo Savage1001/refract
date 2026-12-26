@@ -152,3 +152,49 @@ priv fn sidebar_disclosure_resume_start(
     }
     .None
 }
+
+// Pure projection of native/src/main.rs settle_sidebar_disclosure selection and notification gates.
+@derive(Copy, std.Eq)
+priv struct SidebarDisclosureSettleProjection {
+    settled: bool,
+    notify_file_tree: bool,
+}
+
+priv fn sidebar_disclosure_settle_projection(
+    selection_present: bool,
+    active: bool
+) -> SidebarDisclosureSettleProjection {
+    let settled: bool = selection_present && active
+    return SidebarDisclosureSettleProjection {
+        settled: settled,
+        notify_file_tree: settled,
+    }
+}
+
+// Pure projection of native/src/main.rs resume_sidebar_disclosure selection and notification gates.
+// The App clock and file-tree update are caller-supplied inputs, not effects of this projection.
+@derive(Copy, std.Eq)
+priv struct SidebarDisclosureResumeProjection {
+    resumed: bool,
+    notify_file_tree: bool,
+    start: Option<f32>,
+}
+
+priv fn sidebar_disclosure_resume_projection(
+    selection_present: bool,
+    active: bool,
+    paused_at: Option<f32>,
+    start: f32,
+    now: f32
+) -> SidebarDisclosureResumeProjection {
+    let resumed_start: Option<f32> = .None
+    if selection_present {
+        resumed_start = sidebar_disclosure_resume_start(active, paused_at, start, now)
+    }
+    let resumed: bool = resumed_start.is_some()
+    return SidebarDisclosureResumeProjection {
+        resumed: resumed,
+        notify_file_tree: resumed,
+        start: resumed_start,
+    }
+}

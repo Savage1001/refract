@@ -106,3 +106,23 @@ test "ports disclosure hold and resume calculations" {
     assert sidebar_disclosure_resume_start(false, .Some(0.1), 1.0, 0.15).is_none()
     assert sidebar_disclosure_resume_start(true, .None, 1.0, 0.15).is_none()
 }
+
+test "ports disclosure settle and resume selection gates" {
+    let settled = sidebar_disclosure_settle_projection(true, true)
+    assert settled.settled && settled.notify_file_tree
+    let settle_absent = sidebar_disclosure_settle_projection(false, true)
+    assert !settle_absent.settled && !settle_absent.notify_file_tree
+    let idle = sidebar_disclosure_settle_projection(true, false)
+    assert !idle.settled && !idle.notify_file_tree
+    let resumed = sidebar_disclosure_resume_projection(true, true, .Some(0.1), 1.0, 0.15)
+    assert resumed.resumed && resumed.notify_file_tree
+    assert resumed.start is .Some(start) && start > 1.0 && start < 1.1
+    let clamped = sidebar_disclosure_resume_projection(true, true, .Some(0.1), 1.0, 0.05)
+    assert clamped.resumed && clamped.start is .Some(start) && start == 1.0
+    let no_pause = sidebar_disclosure_resume_projection(true, true, .None, 1.0, 0.15)
+    assert !no_pause.resumed && !no_pause.notify_file_tree && no_pause.start.is_none()
+    let inactive = sidebar_disclosure_resume_projection(true, false, .Some(0.1), 1.0, 0.15)
+    assert !inactive.resumed && !inactive.notify_file_tree && inactive.start.is_none()
+    let resume_absent = sidebar_disclosure_resume_projection(false, true, .Some(0.1), 1.0, 0.15)
+    assert !resume_absent.resumed && !resume_absent.notify_file_tree && resume_absent.start.is_none()
+}
