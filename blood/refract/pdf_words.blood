@@ -61,7 +61,7 @@ priv fn pdf_word_at_index(page: PdfTextPage, index: u64) -> Option<PdfTextHit> {
         && !pdf_text_ends_whitespace(prefix)
         && !pdf_text_starts_whitespace(piece?? "")
     let offset = prefix.len() + if add_separator { 1 } else { 0 }
-    let words = pdf_ascii_words(row)
+    let words = pdf_unicode_words(row)
     let clicked: Option<u64> = .None
     let word_index: u64 = 0
     while word_index < words.len() {
