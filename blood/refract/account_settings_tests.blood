@@ -136,3 +136,14 @@ test "ports account runtime progress messages" {
     let installing = account_runtime_progress_projection(.Installing)
     assert installing.message == "Installing the Codex runtime…" && installing.percent.is_none()
 }
+
+test "ports account sign-in browser and sign-out messages" {
+    assert account_sign_in_status_message() == "Finish signing in in your browser."
+    let browser = account_browser_event_projection("https://example.test/auth", true, false)
+    assert browser.allowed && browser.url == "https://example.test/auth"
+    let blocked = account_browser_event_projection("https://example.test/auth", true, true)
+    assert !blocked.allowed && blocked.url == "https://example.test/auth"
+    let notice = account_sign_out_notice(false)
+    assert notice is .Some(message) && message == "Signed out on this device. You can also disconnect Refract in ChatGPT Settings."
+    assert account_sign_out_notice(true).is_none()
+}

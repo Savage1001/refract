@@ -304,3 +304,29 @@ priv fn account_runtime_progress_projection(
         percent: .None,
     }
 }
+
+priv fn account_sign_in_status_message() -> str {
+    "Finish signing in in your browser."
+}
+
+@derive(std.Eq)
+priv struct AccountBrowserEventProjection {
+    url: str,
+    allowed: bool,
+}
+
+priv fn account_browser_event_projection(
+    url: str,
+    work_present: bool,
+    cancelled: bool
+) -> AccountBrowserEventProjection {
+    AccountBrowserEventProjection {
+        url: url.clone(),
+        allowed: account_browser_gate(work_present, cancelled),
+    }
+}
+
+priv fn account_sign_out_notice(disconnected: bool) -> Option<str> {
+    if disconnected { return .None }
+    .Some("Signed out on this device. You can also disconnect Refract in ChatGPT Settings.")
+}
