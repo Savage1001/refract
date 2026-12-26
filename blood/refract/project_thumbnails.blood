@@ -1,0 +1,31 @@
+namespace refract
+
+// Pure in-memory projection of native/src/project_thumbnails.rs scan ordering.
+// Worker scheduling, rasterization, thumbnail loading, and cache I/O are not implied.
+priv fn project_thumbnail_id_present(projects: Vec<str>, id: str) -> bool {
+    for project in projects {
+        if project == id { return true }
+    }
+    false
+}
+
+priv fn project_thumbnail_scan_queue(
+    projects: Vec<str>,
+    visible: Vec<str>,
+    rendered_order: Vec<str>
+) -> Vec<str> {
+    let seen = std.Set<str>.new()
+    let queue: Vec<str> = []
+    for id in rendered_order {
+        if project_thumbnail_id_present(projects, id) && seen.insert_str_view(id) {
+            queue.push(id.clone())
+        }
+    }
+    for id in visible {
+        if seen.insert_str_view(id) { queue.push(id.clone()) }
+    }
+    for id in projects {
+        if seen.insert_str_view(id) { queue.push(id.clone()) }
+    }
+    queue
+}

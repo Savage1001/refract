@@ -1,0 +1,10 @@
+namespace refract
+
+test "ports project thumbnail scan queue ordering and deduplication" {
+    let queue = project_thumbnail_scan_queue(["a", "b", "c"], ["b", "c"], ["c", "missing", "a", "c"])
+    assert queue.len() == 3 && queue[0] == "c" && queue[1] == "a" && queue[2] == "b"
+    let visible_first = project_thumbnail_scan_queue(["a", "b", "c"], ["b", "a", "b"], [])
+    assert visible_first.len() == 3 && visible_first[0] == "b" && visible_first[1] == "a" && visible_first[2] == "c"
+    let empty = project_thumbnail_scan_queue([], [], [])
+    assert empty.is_empty()
+}
