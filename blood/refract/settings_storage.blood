@@ -103,6 +103,25 @@ priv fn storage_progress_from_move(progress: MoveProgress, display_file: Option<
     }
 }
 
+// Pure projection of native/src/settings_view.rs move-progress burst coalescing.
+// Channel receiving, display-file resolution, window updates, and notifications are not implied.
+priv fn storage_coalesce_move_progress(
+    current: MoveProgress,
+    queued: Vec<MoveProgress>
+) -> MoveProgress {
+    if queued.is_empty() { return current.clone() }
+    queued[queued.len() - 1].clone()
+}
+
+priv fn storage_coalesced_progress_projection(
+    current: MoveProgress,
+    queued: Vec<MoveProgress>,
+    display_file: Option<str>
+) -> StorageProgress {
+    let progress = storage_coalesce_move_progress(current, queued)
+    storage_progress_from_move(progress, display_file)
+}
+
 priv fn storage_completed_new(destination: str, stats: ProjectsDirStats, cleanup_warning: Option<str>) -> StorageCompleted {
     StorageCompleted {
         destination: destination.clone(),

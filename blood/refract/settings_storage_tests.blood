@@ -68,6 +68,27 @@ test "storage move progress projects display file and counters" {
     assert projected.bytes_done == 5700000 && projected.bytes_total == 12400000
 }
 
+test "storage move progress coalescing selects the latest queued burst" {
+    let stats = ProjectsDirStats { project_count: 1, file_count: 2, total_bytes: 11 }
+    let current = migration_updating(stats, 40)
+    let latest = storage_coalesce_move_progress(
+        current,
+        [migration_verifying(stats, 1, 5), migration_updating(stats, 75)]
+    )
+    assert latest.phase is .UpdatingSettings && latest.percent == 75
+    assert latest.files_done == 2 && latest.bytes_done == 11
+    let none = storage_coalesce_move_progress(current, [])
+    assert none.phase is .UpdatingSettings && none.percent == 40
+    let projected = storage_coalesced_progress_projection(
+        current,
+        [migration_updating(stats, 80)],
+        .Some("folder/file.tex")
+    )
+    assert projected.phase is .UpdatingSettings && projected.percent == 80
+    assert projected.display_file is .Some(file) && file == "folder/file.tex"
+    assert projected.files_done == 2 && projected.bytes_done == 11
+}
+
 test "storage completed state retains destination stats and cleanup warning" {
     let stats = ProjectsDirStats { project_count: 3, file_count: 42, total_bytes: 12400000 }
     let completed = storage_completed_new("papers-moved", stats, .None)
