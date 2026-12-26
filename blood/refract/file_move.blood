@@ -92,3 +92,35 @@ priv fn file_tree_can_move_into(
     }
     true
 }
+
+// Pure projection of native/src/file_move_view.rs EntryDragMotion::rearm_rows and
+// native/src/main.rs set_tree measured-row clearing. Caller-supplied drag presence
+// keeps drag geometry, GPUI painting, filesystem operations, and App/window effects
+// out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragSetTreeRowsProjection {
+    rows_rearmed: bool,
+    rows_pending: bool,
+    target_cleared: bool,
+    last_hit_cleared: bool,
+    gap_cleared: bool,
+    before_cleared: bool,
+    after_cleared: bool,
+    measured_rows_cleared: bool,
+}
+
+priv fn file_drag_set_tree_rows_projection(
+    drag_present: bool
+) -> Option<FileDragSetTreeRowsProjection> {
+    if !drag_present { return .None }
+    return .Some(FileDragSetTreeRowsProjection {
+        rows_rearmed: true,
+        rows_pending: true,
+        target_cleared: true,
+        last_hit_cleared: true,
+        gap_cleared: true,
+        before_cleared: true,
+        after_cleared: true,
+        measured_rows_cleared: true,
+    })
+}

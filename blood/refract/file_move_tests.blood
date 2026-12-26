@@ -44,3 +44,11 @@ test "drop collision decisions use exact names then folded names and explicit me
     assert file_tree_can_move_into("drafts", "sections", ["other"], false)
     assert !file_tree_can_move_into("sections/drafts", "sections", [], true)
 }
+
+test "ports file drag set-tree row rearm and measured-row clearing gates" {
+    let active = file_drag_set_tree_rows_projection(true)
+    assert active is .Some(projection) && projection.rows_rearmed && projection.rows_pending
+        && projection.target_cleared && projection.last_hit_cleared && projection.gap_cleared
+        && projection.before_cleared && projection.after_cleared && projection.measured_rows_cleared
+    assert file_drag_set_tree_rows_projection(false).is_none()
+}
