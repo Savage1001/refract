@@ -187,3 +187,39 @@ test "ports pure project drop target membership changes" {
     assert project_folder_target_changes_membership(.Some("beta"), .Folder("alpha"))
     assert project_folder_target_changes_membership(.Some("alpha"), .Folder("beta"))
 }
+
+test "ports pure project drop path visibility and bounds gates" {
+    let root_bounds = ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 }
+    let sub_bounds = ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 }
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    assert project_folder_bounds_contains(root_bounds, pointer)
+    assert project_folder_bounds_contains(sub_bounds, pointer)
+    let outside = ProjectFolderPointProjection { x: 20.0, y: 25.0 }
+    assert !project_folder_bounds_contains(root_bounds, outside)
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", root_bounds)
+    bounds.insert_str_view("sub", sub_bounds)
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    expanded.insert_str_view("sub")
+    let path: Vec<str> = []
+    path.push("root")
+    path.push("sub")
+    path.push("leaf")
+    assert project_folder_drop_path_visible("search", path, expanded, pointer, bounds)
+    assert project_folder_drop_path_visible("", path, expanded, pointer, bounds)
+    let collapsed: std.Set<str> = std.Set<str>.new()
+    collapsed.insert_str_view("root")
+    assert !project_folder_drop_path_visible("", path, collapsed, pointer, bounds)
+    let missing_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    missing_bounds.insert_str_view("root", root_bounds)
+    assert !project_folder_drop_path_visible("", path, expanded, pointer, missing_bounds)
+    assert !project_folder_drop_path_visible("", path, expanded, outside, bounds)
+    let single: Vec<str> = []
+    single.push("leaf")
+    let no_expanded: std.Set<str> = std.Set<str>.new()
+    let no_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    assert project_folder_drop_path_visible("", single, no_expanded, pointer, no_bounds)
+    let no_path: Vec<str> = []
+    assert project_folder_drop_path_visible("", no_path, no_expanded, pointer, no_bounds)
+}
