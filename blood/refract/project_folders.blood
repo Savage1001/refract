@@ -1508,3 +1508,26 @@ priv fn project_folder_menu_visibility_projection(
         move_out_of_folder: member_present,
     }
 }
+
+// Pure project_folder_actions menu data with caller-supplied folder id/live state;
+// GPUI menu construction, clicks, dismissal, dialogs, folder edits, and persistence
+// are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderActionMenuProjection {
+    enabled: bool,
+    dismiss_on_open: bool,
+    actions: Vec<ProjectFolderActionProjection>,
+}
+
+priv fn project_folder_action_menu_projection(id: str, live: bool) -> ProjectFolderActionMenuProjection {
+    let actions: Vec<ProjectFolderActionProjection> = [
+        .Rename(id.clone()),
+        .Delete(id.clone()),
+        .NewSubfolder(id.clone()),
+    ]
+    ProjectFolderActionMenuProjection {
+        enabled: live,
+        dismiss_on_open: true,
+        actions: actions,
+    }
+}

@@ -835,3 +835,13 @@ test "ports pure project folder menu visibility" {
     let only_member = project_folder_menu_visibility_projection(0, true)
     assert !only_member.move_to_folder && only_member.move_out_of_folder
 }
+
+test "ports pure project folder action menu data" {
+    let menu = project_folder_action_menu_projection("alpha", true)
+    assert menu.enabled && menu.dismiss_on_open && menu.actions.len() == 3
+    assert menu.actions[0] is .Rename(id) && id == "alpha"
+    assert menu.actions[1] is .Delete(id) && id == "alpha"
+    assert menu.actions[2] is .NewSubfolder(parent) && parent == "alpha"
+    let disabled = project_folder_action_menu_projection("beta", false)
+    assert !disabled.enabled && disabled.dismiss_on_open && disabled.actions.len() == 3
+}
