@@ -423,3 +423,16 @@ test "ports pure navigation dispatch queue/snapshot defer projections" {
     let priority = write_lane_dispatch_queue_snapshot_projection(saving, .Projects, true, false, true)
     assert priority.queue_defer && priority.snapshot_defer && !priority.start_snapshot && priority.defer_navigation
 }
+
+test "ports pure navigation dispatch CloseFile active-turn projections" {
+    let close = write_lane_dispatch_close_file_projection(.CloseFile, true, false)
+    assert close.close_file && close.done
+    let no_turn = write_lane_dispatch_close_file_projection(.CloseFile, false, false)
+    assert !no_turn.close_file && !no_turn.done
+    let unsaved = write_lane_dispatch_close_file_projection(.CloseFile, true, true)
+    assert !unsaved.close_file && !unsaved.done
+    let projects = write_lane_dispatch_close_file_projection(.Projects, true, false)
+    assert !projects.close_file && !projects.done
+    let close_tab = write_lane_dispatch_close_file_projection(.CloseProjectTab, true, false)
+    assert !close_tab.close_file && !close_tab.done
+}

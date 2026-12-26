@@ -198,6 +198,23 @@ priv fn write_lane_dispatch_queue_snapshot_projection(
     }
 }
 
+// Pure projection of native/src/main.rs dispatch_navigation CloseFile active-turn branch.
+// Caller-supplied turn/unsaved state keeps close_file and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchCloseFileProjection {
+    close_file: bool,
+    done: bool,
+}
+
+priv fn write_lane_dispatch_close_file_projection(
+    navigation: WriteLaneNavigation,
+    active_turn: bool,
+    has_unsaved_changes: bool
+) -> WriteLaneDispatchCloseFileProjection {
+    let close: bool = navigation is .CloseFile && active_turn && !has_unsaved_changes
+    return WriteLaneDispatchCloseFileProjection { close_file: close, done: close }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
