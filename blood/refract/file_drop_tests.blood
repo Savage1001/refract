@@ -1,0 +1,37 @@
+namespace refract
+
+test "project drop extension scanning matches supported types and dotfile boundaries" {
+    for name in ["paper.tex", "style.bib", "style.bst", "class.cls", "package.sty", "common.def", "font.fd", "letter.ltx", "driver.dtx", "install.ins", "paper.PDF", "figure.png", "photo.JPG", "image.jpeg", "art.webp", "plot.svg", "curve.eps", "data.csv", "more.tsv", "notes.md", "readme.txt", "meta.json", "config.yaml", "settings.yml"] {
+        assert project_drop_supported_extension(name).is_some()
+    }
+    assert (project_drop_supported_extension("paper.PDF")?? "missing") == "pdf"
+    assert project_drop_supported_extension("installer.dmg").is_none()
+    assert project_drop_supported_extension("LICENSE").is_none()
+    assert (project_drop_raw_extension("archive.tar.gz")?? "missing") == "gz"
+    assert (project_drop_raw_extension("Zotero.app")?? "missing") == "app"
+    assert project_drop_raw_extension(".gitignore").is_none()
+    assert (project_drop_raw_extension("foo.")?? "missing") == ""
+    assert project_drop_raw_extension("..").is_none()
+    assert project_drop_is_app_bundle("Zotero.APP")
+    assert !project_drop_is_app_bundle("paper.tex")
+}
+
+test "project drop rejection messages preserve native cause precedence" {
+    assert project_drop_rejection_message("chapters", true, true, false) == "Cannot add “chapters” to Project Files: folders can’t be dropped. Use Add to project to upload a folder."
+    assert project_drop_rejection_message("Zotero.app", true, true, false) == "Cannot add “Zotero.app” to Project Files: unsupported file type (.app)."
+    assert project_drop_rejection_message(".hidden.tex", false, true, false) == "Cannot add “.hidden.tex” to Project Files: file name is not allowed."
+    assert project_drop_rejection_message(".refract-settings", false, true, false) == "Cannot add “.refract-settings” to Project Files: file name is not allowed."
+    assert project_drop_rejection_message("installer.dmg", false, true, false) == "Cannot add “installer.dmg” to Project Files: unsupported file type (.dmg)."
+    assert project_drop_rejection_message("LICENSE", false, true, false) == "Cannot add “LICENSE” to Project Files: unsupported file type (no extension)."
+    assert project_drop_rejection_message("missing.tex", false, false, false) == "Cannot add “missing.tex” to Project Files: the file could not be read."
+    assert project_drop_rejection_message("link.tex", false, true, true) == "Cannot add “link.tex” to Project Files: symbolic links can’t be dropped."
+    assert project_drop_rejection_message("real.tex", false, true, false) == "Cannot add “real.tex” to Project Files: unsupported file type."
+}
+
+test "project drop preview labels cover folder file and plural cases" {
+    assert project_drop_preview_label(0, true) == "Folders can’t be dropped here"
+    assert project_drop_preview_label(0, false) == "File type not allowed"
+    assert project_drop_preview_label(1, false) == "Drop into Project Files"
+    assert project_drop_preview_label(2, false) == "Drop 2 files into Project Files"
+    assert project_drop_preview_label(3, true) == "Drop 3 files into Project Files"
+}
