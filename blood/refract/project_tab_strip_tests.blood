@@ -203,3 +203,12 @@ test "ports project tab drag move routing" {
     let same = project_tab_drag_move_projection(true, true, .Some(5.0), 0.0, 5.0)
     assert !same.cancel && same.drag_x == .Some(5.0) && !same.notify
 }
+
+test "ports project tab drag cancel decisions" {
+    let active = project_tab_cancel_drag_projection(true, true)
+    assert active.dragging && !active.clear_landing
+    let pressed_only = project_tab_cancel_drag_projection(true, false)
+    assert !pressed_only.dragging && !pressed_only.clear_landing
+    let no_press = project_tab_cancel_drag_projection(false, false)
+    assert !no_press.dragging && no_press.clear_landing
+}

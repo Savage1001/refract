@@ -359,3 +359,20 @@ priv fn project_tab_drag_move_projection(
     }
     ProjectTabDragMoveProjection { cancel: false, drag_x: current_drag_x, notify: false }
 }
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragCancelProjection {
+    dragging: bool,
+    clear_landing: bool,
+}
+
+// Pure cancel_tab_drag state decisions; window, context, and finish effects are not implied.
+priv fn project_tab_cancel_drag_projection(
+    has_press: bool,
+    drag_x_present: bool
+) -> ProjectTabDragCancelProjection {
+    ProjectTabDragCancelProjection {
+        dragging: has_press && drag_x_present,
+        clear_landing: !has_press,
+    }
+}
