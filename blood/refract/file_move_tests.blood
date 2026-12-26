@@ -641,3 +641,20 @@ test "ports file move conflicting-tab decisions" {
     )
     assert any
 }
+
+test "ports file move deferred-focus decisions" {
+    let inactive = file_move_deferred_focus_decision_projection(false, true, true, true)
+    assert inactive.return_early && !inactive.clear && !inactive.focus_newer
+        && !inactive.reveal_destination && !inactive.focus_destination
+    let changed = file_move_deferred_focus_decision_projection(true, false, true, true)
+    assert changed.return_early && !changed.clear && !changed.reveal_destination
+    let newer = file_move_deferred_focus_decision_projection(true, true, true, true)
+    assert !newer.return_early && newer.clear && newer.focus_newer
+        && !newer.reveal_destination && !newer.focus_destination
+    let not_contained = file_move_deferred_focus_decision_projection(true, true, true, false)
+    assert !not_contained.return_early && not_contained.clear && !not_contained.focus_newer
+        && not_contained.reveal_destination && not_contained.focus_destination
+    let no_newer = file_move_deferred_focus_decision_projection(true, true, false, false)
+    assert !no_newer.return_early && no_newer.clear && !no_newer.focus_newer
+        && no_newer.reveal_destination && no_newer.focus_destination
+}

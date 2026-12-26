@@ -985,3 +985,49 @@ priv fn file_move_start_conflicting_projection(
     }
     return false
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move deferred-focus
+// decisions. Caller-supplied active-tab, focus, and containment gates keep App reads,
+// pane updates, drawing, focusing, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDeferredFocusDecisionProjection {
+    return_early: bool,
+    clear: bool,
+    focus_newer: bool,
+    reveal_destination: bool,
+    focus_destination: bool,
+}
+
+priv fn file_move_deferred_focus_decision_projection(
+    active_tab: bool,
+    focus_matches_restored: bool,
+    newer_focus_present: bool,
+    workspace_contains_newer: bool
+) -> FileDeferredFocusDecisionProjection {
+    let return_early = !active_tab || !focus_matches_restored
+    if return_early {
+        return FileDeferredFocusDecisionProjection {
+            return_early: true,
+            clear: false,
+            focus_newer: false,
+            reveal_destination: false,
+            focus_destination: false,
+        }
+    }
+    if newer_focus_present && workspace_contains_newer {
+        return FileDeferredFocusDecisionProjection {
+            return_early: false,
+            clear: true,
+            focus_newer: true,
+            reveal_destination: false,
+            focus_destination: false,
+        }
+    }
+    return FileDeferredFocusDecisionProjection {
+        return_early: false,
+        clear: true,
+        focus_newer: false,
+        reveal_destination: true,
+        focus_destination: true,
+    }
+}
