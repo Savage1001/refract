@@ -1,0 +1,105 @@
+namespace refract
+
+priv struct CommentsEditUpdate {
+    anchor: CommentRecordAnchor,
+    quote: str,
+}
+
+priv fn comments_normalize_source(source: str) -> str {
+    source.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn comments_add_delta(value: u64, delta: i64) -> Option<u64> {
+    let result = value.to_i64() + delta
+    if result < 0 { .None } else { .Some(result.to_u64()) }
+}
+
+priv fn comments_units_match(left: Vec<u16>, units: Vec<u16>, start: u64) -> bool {
+    if start > units.len() || left.len() != units.len() - start { return false }
+    let index: u64 = 0
+    while index < left.len() {
+        if left[index] != units[start + index] { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn comments_relocate_after_separate_edits(comment: Comment, before: str, after: str, after_units: Vec<u16>) -> Option<CommentRange> {
+    let before_count = comments_quote_count(before, comment.quote)
+    if before_count == 0 || before_count > 10000 || comments_quote_count(after, comment.quote) != before_count { return .None }
+    let .Some(range) = comment_locate(comment, after, after_units) else { return .None }
+    let .Some(anchor) = comment.anchor else { return .None }
+    let prefix_start = if anchor.prefix.len() > 8 { anchor.prefix.len() - 8 } else { 0 }
+    let prefix_len = anchor.prefix.len() - prefix_start
+    let suffix_len = if anchor.suffix.len() < 8 { anchor.suffix.len() } else { 8 }
+    if range.start > after_units.len() || range.end > after_units.len() { return .None }
+    let left_start = if range.start > prefix_len { range.start - prefix_len } else { 0 }
+    let left: Vec<u16> = []
+    let left_index = left_start
+    while left_index < range.start {
+        left.push(after_units[left_index])
+        left_index += 1
+    }
+    if suffix_len > after_units.len() - range.end { return .None }
+    let right: Vec<u16> = []
+    let right_index = range.end
+    while right_index < range.end + suffix_len {
+        right.push(after_units[right_index])
+        right_index += 1
+    }
+    if comments_units_match(left, anchor.prefix, prefix_start) && comments_units_match(right, anchor.suffix, 0) {
+        .Some(range)
+    } else {
+        .None
+    }
+}
+
+priv fn comments_plan_comment_edit(comment: Comment, before: str, after: str) -> Option<CommentsEditUpdate> {
+    if before == after { return .None }
+    let before_text = comments_normalize_source(before)
+    let after_text = comments_normalize_source(after)
+    if before_text == after_text { return .None }
+    let before_units = comment_utf16(before_text)
+    let after_units = comment_utf16(after_text)
+    let prefix_len: u64 = 0
+    while prefix_len < before_units.len() && prefix_len < after_units.len() && before_units[prefix_len] == after_units[prefix_len] {
+        prefix_len += 1
+    }
+    let suffix_len: u64 = 0
+    while suffix_len < before_units.len() - prefix_len && suffix_len < after_units.len() - prefix_len {
+        if before_units[before_units.len() - suffix_len - 1] != after_units[after_units.len() - suffix_len - 1] { break }
+        suffix_len += 1
+    }
+    let old_end = before_units.len() - suffix_len
+    let delta: i64 = after_units.len().to_i64() - before_units.len().to_i64()
+    let .Some(selection) = comment_locate(comment, before_text, before_units) else { return .None }
+    let mapped: Option<CommentRange> = .None
+    if selection.end <= prefix_len {
+        mapped = .Some(selection)
+    } else if selection.start >= old_end {
+        let start = comments_add_delta(selection.start, delta)
+        let end = comments_add_delta(selection.end, delta)
+        if start is .Some(start) && end is .Some(end) {
+            mapped = .Some(CommentRange { start: start, end: end })
+        }
+    } else if prefix_len >= selection.start && old_end <= selection.end {
+        let end = comments_add_delta(selection.end, delta)
+        if end is .Some(end) {
+            mapped = .Some(CommentRange { start: selection.start, end: end })
+        }
+    } else {
+        mapped = comments_relocate_after_separate_edits(comment, before_text, after_text, after_units)
+    }
+    let .Some(range) = mapped else { return .None }
+    if range.start == range.end { return .None }
+    let quote_units: Vec<u16> = []
+    let quote_index = range.start
+    while quote_index < range.end {
+        quote_units.push(after_units[quote_index])
+        quote_index += 1
+    }
+    let .Some(quote) = comments_utf16_to_str(quote_units) else { return .None }
+    let hash = sha256_hex(std.bytes.of_str(after_text))
+    let .Some(anchor) = comments_make_anchor(after_units, range, hash) else { return .None }
+    .Some(CommentsEditUpdate { anchor: anchor, quote: quote })
+}
