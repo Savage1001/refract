@@ -153,3 +153,16 @@ priv fn project_tab_cycle_projection(
         id: .Some(ids[selected].clone()),
     }
 }
+
+// Pure drag-edge direction; pointer capture, auto-scroll timing, and drop slots are not implied.
+priv fn project_tab_drag_edge_direction(
+    viewport_left: f32,
+    viewport_right: f32,
+    x: f32
+) -> f32 {
+    let edge = std.f32.min(24.0, (viewport_right - viewport_left) / 3.0)
+    if edge == 0.0 { return 0.0 }
+    let left = std.f32.clamp((viewport_left + edge - x) / edge, 0.0, 1.0)
+    let right = std.f32.clamp((x - viewport_right + edge) / edge, 0.0, 1.0)
+    left - right
+}

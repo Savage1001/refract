@@ -67,3 +67,13 @@ test "ports project tab active index and cycle selection" {
     let home_backward = project_tab_cycle_projection(["a", "b", "c"], .None, .None, false, true, false, false)
     assert home_backward.index == .Some(2) && home_backward.id == .Some("c")
 }
+
+test "ports project tab drag edge direction" {
+    assert project_tab_drag_edge_direction(0.0, 300.0, -24.0) == 1.0
+    assert project_tab_drag_edge_direction(0.0, 300.0, 324.0) == -1.0
+    assert project_tab_drag_edge_direction(0.0, 300.0, 150.0) == 0.0
+    assert project_tab_drag_edge_direction(0.0, 300.0, 12.0) == 0.5
+    assert project_tab_drag_edge_direction(0.0, 300.0, 288.0) == -0.5
+    assert project_tab_drag_edge_direction(0.0, 0.0, 0.0) == 0.0
+    assert project_tab_drag_edge_direction(10.0, 40.0, 10.0) == 1.0
+}
