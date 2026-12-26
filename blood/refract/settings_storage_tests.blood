@@ -27,6 +27,30 @@ test "storage move confirmation gates preserve native priority" {
     assert start is .Start
 }
 
+test "storage move failure and cancellation cleanup clear transient state" {
+    let active = StorageMoveCleanupState {
+        move_task_present: true,
+        move_cancel_present: true,
+        progress_present: true,
+        error: .Some("old error"),
+    }
+    let failed = storage_move_failed_cleanup(active, "disk failed")
+    assert !failed.move_task_present && !failed.move_cancel_present && !failed.progress_present
+    assert failed.error is .Some(message) && message == "disk failed"
+    let cancelled = storage_move_cancelled_cleanup(active)
+    assert !cancelled.move_task_present && !cancelled.move_cancel_present && !cancelled.progress_present
+    assert cancelled.error is .Some(message) && message == "Move cancelled. Your projects directory is unchanged."
+    let idle = StorageMoveCleanupState {
+        move_task_present: false,
+        move_cancel_present: false,
+        progress_present: false,
+        error: .None,
+    }
+    let idle_failed = storage_move_failed_cleanup(idle, "idle error")
+    assert !idle_failed.move_task_present && !idle_failed.move_cancel_present && !idle_failed.progress_present
+    assert idle_failed.error is .Some(message) && message == "idle error"
+}
+
 test "storage move progress projects display file and counters" {
     let progress = MoveProgress {
         phase: .Moving,

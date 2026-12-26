@@ -63,6 +63,34 @@ priv fn storage_confirm_move_decision(
     .Start
 }
 
+// Pure projections of native/src/settings_view.rs move failure/cancellation cleanup.
+// Tab aborts, navigation resumes, background tasks, and notifications are not implied.
+@derive(std.Eq)
+priv struct StorageMoveCleanupState {
+    move_task_present: bool,
+    move_cancel_present: bool,
+    progress_present: bool,
+    error: Option<str>,
+}
+
+priv fn storage_move_failed_cleanup(
+    state: StorageMoveCleanupState,
+    error: str
+) -> StorageMoveCleanupState {
+    StorageMoveCleanupState {
+        move_task_present: false,
+        move_cancel_present: false,
+        progress_present: false,
+        error: .Some(error.clone()),
+    }
+}
+
+priv fn storage_move_cancelled_cleanup(
+    state: StorageMoveCleanupState
+) -> StorageMoveCleanupState {
+    storage_move_failed_cleanup(state, "Move cancelled. Your projects directory is unchanged.")
+}
+
 priv fn storage_progress_from_move(progress: MoveProgress, display_file: Option<str>) -> StorageProgress {
     StorageProgress {
         phase: progress.phase,
