@@ -69,3 +69,21 @@ test "storage stats text preserves pluralization and native priority" {
     assert storage_stats_text(.None, false) == "Loading directory details…"
     assert storage_stats_text(.Some(many), true) == "Checking destination folder…"
 }
+
+test "storage row labels preserve native pill copy and action text" {
+    let custom = storage_row_projection(true, true, true, false, false)
+    assert custom.busy && custom.reset_visible
+    assert custom.pill_label == "Custom" && custom.pill_selector == "settings-projects-dir-custom"
+    assert custom.copy_tooltip == "Copied"
+    assert custom.open_label == "Open directory folder" && custom.open_accessibility_label == "Open projects directory folder"
+    assert custom.move_label == "Move directory folder" && custom.move_accessibility_label == "Move projects directory folder"
+    assert custom.reset_label == "Reset to default" && custom.reset_accessibility_label == "Reset projects directory to the default folder"
+    let default = storage_row_projection(false, false, false, false, false)
+    assert !default.busy && !default.reset_visible
+    assert default.pill_label == "Default" && default.pill_selector == "settings-projects-dir-default"
+    assert default.copy_tooltip == "Copy path"
+    let validating = storage_row_projection(false, false, false, false, true)
+    assert validating.busy
+    let picking = storage_row_projection(false, false, false, true, false)
+    assert picking.busy
+}

@@ -130,3 +130,38 @@ priv fn storage_stats_text(stats: Option<ProjectsDirStats>, validating: bool) ->
     }
     "Loading directory details…"
 }
+
+@derive(std.Eq)
+priv struct StorageRowProjection {
+    busy: bool,
+    pill_label: str,
+    pill_selector: str,
+    copy_tooltip: str,
+    reset_visible: bool,
+    open_label: str,
+    open_accessibility_label: str,
+    move_label: str,
+    move_accessibility_label: str,
+    reset_label: str,
+    reset_accessibility_label: str,
+}
+
+priv fn storage_row_projection(is_custom: bool, copied: bool, move_active: bool, pick_active: bool, validating: bool) -> StorageRowProjection {
+    let busy = move_active || pick_active || validating
+    let pill_label = if is_custom { "Custom" } else { "Default" }
+    let pill_selector = if is_custom { "settings-projects-dir-custom" } else { "settings-projects-dir-default" }
+    let copy_tooltip = if copied { "Copied" } else { "Copy path" }
+    StorageRowProjection {
+        busy: busy,
+        pill_label: pill_label,
+        pill_selector: pill_selector,
+        copy_tooltip: copy_tooltip,
+        reset_visible: is_custom,
+        open_label: "Open directory folder",
+        open_accessibility_label: "Open projects directory folder",
+        move_label: "Move directory folder",
+        move_accessibility_label: "Move projects directory folder",
+        reset_label: "Reset to default",
+        reset_accessibility_label: "Reset projects directory to the default folder",
+    }
+}
