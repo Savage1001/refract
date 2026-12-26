@@ -340,3 +340,74 @@ priv fn file_order_save(
     bytes.push_str(std.json.encode<std.Map<str, Vec<str>>>(siblings))
     std.sys.Fs.write_atomic(path, bytes.view_of())?
 }
+
+@derive(std.Eq)
+priv struct FileOrderRemapParentProjection {
+    destination: str,
+    order: Vec<str>,
+}
+
+priv fn file_order_remap_parent(
+    entry: ProjectEntryMoveProjection,
+    parent: str,
+    order: Vec<str>
+) -> Option<FileOrderRemapParentProjection> {
+    if parent == entry.destination { return .None }
+    let suffix = project_path_strip_prefix(parent, entry.destination)
+    if suffix is .Some(tail) && !tail.is_empty() { return .None }
+    let remapped_parent = file_move_remap_path(entry, parent)
+    let destination = if remapped_parent is .Some(path) { path } else { parent.clone() }
+    let mapped: Vec<str> = []
+    let index: u64 = 0
+    while index < order.len() {
+        let name = order[index].clone()
+        let child = project_path_join_component(parent, name)
+        let child_path = if child is .Some(path) { path } else { name.clone() }
+        let remapped = file_move_remap_path(entry, child_path)
+        if remapped is .Some(path) {
+            if project_path_parent_str(path) == destination { mapped.push(project_path_name(path)) }
+        } else {
+            mapped.push(name.clone())
+        }
+        index += 1
+    }
+    return .Some(FileOrderRemapParentProjection {
+        destination: destination,
+        order: mapped,
+    })
+}
+
+priv fn file_order_remap_siblings(
+    entry: ProjectEntryMoveProjection,
+    siblings: std.Map<str, Vec<str>>,
+    root_order: Option<Vec<str>>
+) -> std.Map<str, Vec<str>> {
+    let remapped = std.Map<str, Vec<str>>.new()
+    let keys = siblings.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let parent = keys[index].clone()
+        let found = siblings.lookup_str(parent)
+        if found is .Some(order) {
+            let projected = file_order_remap_parent(entry, parent, order)
+            if projected is .Some(value) {
+                remapped.insert_str_view(value.destination, value.order)
+            }
+        }
+        index += 1
+    }
+    if root_order is .Some(order) { remapped.insert("", order.clone()) }
+    return remapped
+}
+
+priv fn file_order_remap(
+    projects: str,
+    id: str,
+    entry: ProjectEntryMoveProjection,
+    siblings: std.Map<str, Vec<str>>,
+    root_order: Option<Vec<str>>
+) -> std.Map<str, Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let remapped = file_order_remap_siblings(entry, siblings, root_order)
+    if remapped != siblings { file_order_save(projects, id, remapped)? }
+    remapped
+}

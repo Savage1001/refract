@@ -220,3 +220,32 @@ test "file order load defaults for missing damaged and oversized records" {
         assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
     }
 }
+
+test "file order remap keeps moved subtree order over deleted destination records" {
+    let entry = ProjectEntryMoveProjection { source: "draft", destination: "archive/draft", kind: .Folder }
+    let siblings = std.Map<str, Vec<str>>.new()
+    siblings.insert("draft", ["b.tex", "a.tex"])
+    siblings.insert("archive/draft", ["a.tex", "b.tex"])
+    siblings.insert("archive/draft/old", ["stale.tex"])
+    let remapped = file_order_remap_siblings(entry, siblings, .None)
+    assert remapped.len() == 1
+    let saved = remapped.lookup_str("archive/draft")
+    assert saved is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
+    assert remapped.lookup_str("draft").is_none()
+    assert remapped.lookup_str("archive/draft/old").is_none()
+}
+
+test "file order remap saves root order atomically" {
+    provide { std.sys.MemFs } {
+        let entry = ProjectEntryMoveProjection { source: "draft", destination: "archive/draft", kind: .Folder }
+        let siblings = std.Map<str, Vec<str>>.new()
+        let remapped = file_order_remap("projects", "paper", entry, siblings, .Some(["root.tex", "other.tex"]))?
+        assert remapped.len() == 1
+        let root = remapped.lookup_str("")
+        assert root is .Some(order) && order.len() == 2 && order[0] == "root.tex" && order[1] == "other.tex"
+        let loaded = file_order_load("projects", "paper")
+        assert loaded.len() == 1
+        let saved = loaded.lookup_str("")
+        assert saved is .Some(order) && order.len() == 2 && order[0] == "root.tex" && order[1] == "other.tex"
+    }
+}
