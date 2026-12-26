@@ -1,0 +1,20 @@
+namespace refract
+
+test "opencode row statuses match native projection" {
+    let installed = opencode_projection(OpenCodeState { installed: true, supported: false, busy: false })
+    assert installed.status == "Installed" && installed.subtitle == "CLI detected on this device"
+    assert installed.connected && installed.active && !installed.install_visible
+    let missing = opencode_projection(OpenCodeState { installed: false, supported: true, busy: false })
+    assert missing.status == "Not installed" && missing.subtitle == "Install the OpenCode CLI to enable models"
+    assert !missing.connected && !missing.active && missing.install_visible
+    assert missing.install_label == "Install" && missing.accessibility_label == "Install OpenCode" && !missing.disabled
+    let unavailable = opencode_projection(OpenCodeState { installed: false, supported: false, busy: false })
+    assert unavailable.status == "Unavailable" && unavailable.subtitle == "Automatic installation is unavailable on this platform."
+    assert !unavailable.connected && !unavailable.active && !unavailable.install_visible
+}
+
+test "opencode busy install labels match native" {
+    let busy = opencode_projection(OpenCodeState { installed: false, supported: true, busy: true })
+    assert busy.install_visible && busy.disabled
+    assert busy.install_label == "Installing…" && busy.accessibility_label == "Installing OpenCode…"
+}
