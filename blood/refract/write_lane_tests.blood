@@ -664,3 +664,26 @@ test "ports pure navigation CloseFile empty-tab cleanup projections" {
     let absent = write_lane_close_file_empty_cleanup_projection(missing, true)
     assert !absent.cleanup && !absent.asset_released && !absent.active_file_cleared
 }
+
+test "ports pure navigation release-project cleanup projections" {
+    let tabs: Vec<WriteLaneReleaseTabProjection> = [
+        WriteLaneReleaseTabProjection { path: "main.tex", editor_ok: true },
+        WriteLaneReleaseTabProjection { path: "other.tex", editor_ok: false },
+        WriteLaneReleaseTabProjection { path: "last.tex", editor_ok: true },
+    ]
+    let absent = write_lane_release_project_projection(false, true, true, tabs, "project-id")
+    assert absent.discard_warm_assistant && absent.clear_tree_task && absent.clear_divider_drag
+    assert absent.clear_entry_menu && absent.clear_preview_task && absent.hide_editor_find
+    assert absent.close_commands && absent.clear_outline && absent.clear_comments_task
+    assert !absent.selection_taken && absent.remembered_paths.is_empty() && absent.returned_project_id.is_none()
+    assert !absent.clear_file_thumbnails && !absent.clear_conversation_thumbnails
+    assert !absent.release_build_preview && !absent.forget_cached_pdf && !absent.release_asset
+    let released = write_lane_release_project_projection(true, true, true, tabs, "project-id")
+    assert released.selection_taken && released.clear_file_thumbnails && released.clear_conversation_thumbnails
+    assert released.remembered_paths.len() == 2 && released.remembered_paths[0] == "main.tex" && released.remembered_paths[1] == "last.tex"
+    assert released.release_build_preview && released.forget_cached_pdf && released.release_asset
+    assert released.returned_project_id is .Some(id) && id == "project-id"
+    let inactive = write_lane_release_project_projection(true, false, false, tabs, "project-id")
+    assert inactive.selection_taken && !inactive.forget_cached_pdf && !inactive.release_asset
+    assert inactive.returned_project_id is .Some(id) && id == "project-id"
+}

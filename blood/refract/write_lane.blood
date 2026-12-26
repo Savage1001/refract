@@ -672,6 +672,85 @@ priv fn write_lane_close_file_empty_cleanup_projection(
     }
 }
 
+// Pure projection of native/src/main.rs release_project cleanup and selection branches.
+// Project and editor payloads are in-memory data; window, cache, and storage effects are not performed.
+@derive(std.Eq)
+priv struct WriteLaneReleaseTabProjection {
+    path: str,
+    editor_ok: bool,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneReleaseProjectProjection {
+    discard_warm_assistant: bool,
+    clear_tree_task: bool,
+    clear_divider_drag: bool,
+    clear_entry_menu: bool,
+    clear_preview_task: bool,
+    hide_editor_find: bool,
+    close_commands: bool,
+    clear_outline: bool,
+    clear_comments_task: bool,
+    selection_taken: bool,
+    clear_file_thumbnails: bool,
+    clear_conversation_thumbnails: bool,
+    remembered_paths: Vec<str>,
+    release_build_preview: bool,
+    forget_cached_pdf: bool,
+    release_asset: bool,
+    returned_project_id: Option<str>,
+}
+
+priv fn write_lane_release_project_projection(
+    selection_present: bool,
+    active_tab: bool,
+    asset_present: bool,
+    tabs: Vec<WriteLaneReleaseTabProjection>,
+    project_id: str
+) -> WriteLaneReleaseProjectProjection {
+    let selection_taken: bool = false
+    let clear_file_thumbnails: bool = false
+    let clear_conversation_thumbnails: bool = false
+    let remembered_paths: Vec<str> = []
+    let release_build_preview: bool = false
+    let forget_cached_pdf: bool = false
+    let release_asset: bool = false
+    let returned_project_id: Option<str> = .None
+    if selection_present {
+        selection_taken = true
+        clear_file_thumbnails = true
+        clear_conversation_thumbnails = true
+        for tab in tabs {
+            if tab.editor_ok {
+                remembered_paths.push(tab.path.clone())
+            }
+        }
+        release_build_preview = true
+        forget_cached_pdf = active_tab
+        release_asset = asset_present
+        returned_project_id = .Some(project_id.clone())
+    }
+    return WriteLaneReleaseProjectProjection {
+        discard_warm_assistant: true,
+        clear_tree_task: true,
+        clear_divider_drag: true,
+        clear_entry_menu: true,
+        clear_preview_task: true,
+        hide_editor_find: true,
+        close_commands: true,
+        clear_outline: true,
+        clear_comments_task: true,
+        selection_taken: selection_taken,
+        clear_file_thumbnails: clear_file_thumbnails,
+        clear_conversation_thumbnails: clear_conversation_thumbnails,
+        remembered_paths: remembered_paths,
+        release_build_preview: release_build_preview,
+        forget_cached_pdf: forget_cached_pdf,
+        release_asset: release_asset,
+        returned_project_id: returned_project_id,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
