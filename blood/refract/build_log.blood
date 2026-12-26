@@ -160,3 +160,15 @@ priv fn build_log_filter_placeholder() -> str {
 priv fn build_log_filter_aria_label() -> str {
     "Filter build output"
 }
+
+priv fn tree_has_file(entries: Vec<ProjectTreeNode>, file: str) -> bool {
+    for entry in entries {
+        let children = entry.children.clone()
+        if children is .Some(child_nodes) {
+            if tree_has_file(child_nodes, file) { return true }
+        } else if entry.path == file {
+            return true
+        }
+    }
+    false
+}

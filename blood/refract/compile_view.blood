@@ -59,3 +59,123 @@ priv fn compile_view_projection(compiling: bool, has_pdf: bool, has_outcome: boo
         download_enabled: compile_download_enabled(has_pdf, entry_write),
     }
 }
+
+@derive(std.Eq)
+priv struct CompilePreviewErrorProjection {
+    title: str,
+    summary: str,
+    guidance: str,
+    source_label: Option<str>,
+    output_label: str,
+    show_output: bool,
+}
+
+priv fn compile_diagnostic_line(log: str) -> Option<str> {
+    for line in log.lines() {
+        if diagnostic_source(line).is_some() { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_diagnostic_position(log: str) -> Option<SourcePosition> {
+    for line in log.lines() {
+        if diagnostic_source(line) is .Some(position) { return .Some(position) }
+    }
+    .None
+}
+
+priv fn compile_cause_from_line(line: str) -> Option<str> {
+    let first = line.find(":")?? line.len()
+    if first == line.len() { return .None }
+    let second = line.find_from(":", first + 1)?? line.len()
+    if second == line.len() { return .None }
+    .Some(std.text.trim(line[second + 1..]))
+}
+
+priv fn compile_bang_cause(log: str) -> Option<str> {
+    for line in log.lines() {
+        if line.starts_with("! ") { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_first_nonempty_cause(log: str) -> Option<str> {
+    for line in log.lines() {
+        if !std.text.trim(line).is_empty() { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_log_cause(log: str) -> str {
+    let cause: Option<str> = .None
+    if compile_diagnostic_line(log) is .Some(line) { cause = compile_cause_from_line(line) }
+    if cause.is_none() { cause = compile_bang_cause(log) }
+    if cause.is_none() { cause = compile_first_nonempty_cause(log) }
+    cause?? "Check the build output for details, then compile again."
+}
+
+priv fn compile_location_line(line: str) -> bool {
+    if line.len() < 3 || line.byte(0) != 108 || line.byte(1) != 46 { return false }
+    let digit = line.byte(2)
+    digit >= 48 && digit <= 57
+}
+
+priv fn compile_log_location(log: str) -> Option<str> {
+    for line in log.lines() {
+        if compile_location_line(line) { return .Some(line.clone()) }
+    }
+    .None
+}
+
+priv fn compile_preview_summary(log: str) -> str {
+    let cause = compile_log_cause(log)
+    if compile_log_location(log) is .Some(location) {
+        let summary = cause
+        summary.push(" - ")
+        summary.push(location)
+        summary
+    } else {
+        cause
+    }
+}
+
+priv fn compile_preview_position(log: str, tree: Option<Vec<ProjectTreeNode>>) -> Option<SourcePosition> {
+    let .Some(entries) = tree else { return .None }
+    let .Some(position) = compile_diagnostic_position(log) else { return .None }
+    if tree_has_file(entries, position.file) { .Some(position) } else { .None }
+}
+
+priv fn compile_preview_source_label(position: SourcePosition) -> str {
+    let label: str = "Go to line "
+    std.text.push_u64(mut label, position.line)
+    label.push(" in ")
+    label.push(position.file)
+    label
+}
+
+priv fn compile_preview_title() -> str {
+    "Could not compile"
+}
+
+priv fn compile_preview_guidance(retained: bool) -> str {
+    if retained { return "Showing the last successful PDF. Fix the issue and compile again." }
+    "Resolve the issue, then compile again."
+}
+
+priv fn compile_preview_output_label() -> str {
+    "View build output"
+}
+
+priv fn compile_preview_error_projection(log: str, tree: Option<Vec<ProjectTreeNode>>, retained: bool, show_error_log: bool) -> CompilePreviewErrorProjection {
+    let position = compile_preview_position(log, tree)
+    let source_label: Option<str> = .None
+    if position is .Some(found) { source_label = .Some(compile_preview_source_label(found)) }
+    CompilePreviewErrorProjection {
+        title: compile_preview_title(),
+        summary: compile_preview_summary(log),
+        guidance: compile_preview_guidance(retained),
+        source_label: source_label,
+        output_label: compile_preview_output_label(),
+        show_output: show_error_log,
+    }
+}
