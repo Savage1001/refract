@@ -515,3 +515,109 @@ priv fn version_comparison_setting(
     selection.comparisons.insert_str_view(version_id, comparison)
     projection
 }
+
+// Pure projections of native/src/version_view.rs line_column and its row
+// closure. No GPUI ListState, list rendering, scrolling, or window behavior is
+// implied by these content, text, and style values.
+@derive(Copy, std.Eq)
+priv enum VersionLineColumn {
+    Version,
+    Current,
+}
+
+@derive(Copy, std.Eq)
+priv enum VersionLineContent {
+    Unavailable,
+    NoDifferingLines,
+    Rows,
+}
+
+@derive(std.Eq)
+priv struct VersionLineRowProjection {
+    text: str,
+    changed: bool,
+    nowrap: bool,
+    changed_surface: u32,
+    changed_border: u32,
+}
+
+priv fn version_line_column_label(column: VersionLineColumn) -> str {
+    match column {
+        .Version => "Version",
+        .Current => "Current",
+    }
+}
+
+priv fn version_line_unavailable_message() -> str {
+    "Not present, binary, or too large to display"
+}
+
+priv fn version_line_no_differing_message() -> str {
+    "No differing lines"
+}
+
+priv fn version_line_content_kind(
+    side: Option<VersionLineListProjection>,
+    changed_only: bool
+) -> VersionLineContent {
+    if side is .None { return .Unavailable }
+    let .Some(projection) = side else { return .Unavailable }
+    if changed_only && projection.changed_count == 0 { return .NoDifferingLines }
+    .Rows
+}
+
+priv fn version_line_row_at(
+    side: ComparisonSide,
+    index: u64,
+    changed_only: bool
+) -> Option<ComparisonLine> {
+    let selected = if changed_only {
+        if index >= side.changed_indices.len() { return .None }
+        side.changed_indices[index]
+    } else {
+        if index >= side.lines.len() { return .None }
+        index
+    }
+    if selected >= side.lines.len() { return .None }
+    Option.Some(side.lines[selected].clone())
+}
+
+priv fn version_line_row_text(line: ComparisonLine) -> str {
+    let text = try {
+        line.text.strip_suffix("\r")?
+    } catch {
+        std.NotFound { .. } => line.text.clone()
+    }
+    let replaced = text.replace("\t", "    ")
+    if replaced.is_empty() { return " " }
+    replaced
+}
+
+priv fn version_line_changed_colors(
+    column: VersionLineColumn,
+    canvas: u32,
+    error: u32,
+    error_surface: u32
+) -> (u32, u32) {
+    if column is .Version { return (error_surface, error) }
+    if canvas == 0x0a0a0a { return (0x28483a, 0xb7e9ca) }
+    (0xe4f2e9, 0x28674a)
+}
+
+priv fn version_line_row_projection(
+    line: ComparisonLine,
+    wrap_lines: bool,
+    column: VersionLineColumn,
+    canvas: u32,
+    error: u32,
+    error_surface: u32
+) -> VersionLineRowProjection {
+    let colors = version_line_changed_colors(column, canvas, error, error_surface)
+    VersionLineRowProjection {
+        text: version_line_row_text(line),
+        changed: line.changed,
+        nowrap: !wrap_lines,
+        changed_surface: colors.0,
+        changed_border: colors.1,
+    }
+}

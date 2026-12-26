@@ -347,3 +347,48 @@ test "ports compared-file settings and line-list resets" {
     let projection = version_compared_file_setting(mut without_lines, .Wrap)
     assert !projection.wrap_lines && projection.previous_reset.is_none() && projection.current_reset.is_none()
 }
+
+test "ports compared-line content gates and row selection" {
+    assert version_line_column_label(.Version) == "Version"
+    assert version_line_column_label(.Current) == "Current"
+    assert version_line_unavailable_message() == "Not present, binary, or too large to display"
+    assert version_line_no_differing_message() == "No differing lines"
+    assert version_line_content_kind(.None, true) == .Unavailable
+    let no_changes = version_line_list_projection(version_test_side([
+        version_test_line("same", false),
+    ], []))
+    assert version_line_content_kind(.Some(no_changes), true) == .NoDifferingLines
+    assert version_line_content_kind(.Some(no_changes), false) == .Rows
+    let side = version_test_side([
+        version_test_line("zero", false),
+        version_test_line("one", true),
+        version_test_line("two", true),
+    ], [1, 2])
+    let projection = version_line_list_projection(side)
+    assert version_line_content_kind(.Some(projection), true) == .Rows
+    assert version_line_row_at(side, 0, true) is .Some(line) && line.text == "one" && line.changed
+    assert version_line_row_at(side, 1, true) is .Some(line) && line.text == "two"
+    assert version_line_row_at(side, 1, false) is .Some(line) && line.text == "one"
+    assert version_line_row_at(side, 9, false).is_none()
+    assert version_line_row_at(side, 9, true).is_none()
+}
+
+test "ports compared-line text normalization and style projections" {
+    assert version_line_row_text(version_test_line("abc\r", false)) == "abc"
+    assert version_line_row_text(version_test_line("a\tb\r", false)) == "a    b"
+    assert version_line_row_text(version_test_line("\r", false)) == " "
+    assert version_line_row_text(version_test_line("", false)) == " "
+    assert version_line_row_text(version_test_line("\t", false)) == "    "
+    let version_colors = version_line_changed_colors(.Version, 0x0a0a0a, 0x123456, 0x654321)
+    assert version_colors.0 == 0x654321 && version_colors.1 == 0x123456
+    let dark_colors = version_line_changed_colors(.Current, 0x0a0a0a, 0, 0)
+    assert dark_colors.0 == 0x28483a && dark_colors.1 == 0xb7e9ca
+    let light_colors = version_line_changed_colors(.Current, 0xfcfcfc, 0, 0)
+    assert light_colors.0 == 0xe4f2e9 && light_colors.1 == 0x28674a
+    let row = version_line_row_projection(version_test_line("a\tb\r", true), false, .Current, 0x0a0a0a, 0, 0)
+    assert row.text == "a    b" && row.changed && row.nowrap
+    assert row.changed_surface == 0x28483a && row.changed_border == 0xb7e9ca
+    let wrapped = version_line_row_projection(version_test_line("plain", false), true, .Version, 0, 0x123456, 0x654321)
+    assert wrapped.text == "plain" && !wrapped.changed && !wrapped.nowrap
+    assert wrapped.changed_surface == 0x654321 && wrapped.changed_border == 0x123456
+}
