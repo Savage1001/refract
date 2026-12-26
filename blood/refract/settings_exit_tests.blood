@@ -13,3 +13,16 @@ test "ports settings dialog open and exit readiness gates" {
     assert !settings_ready_to_exit_projection(false, false, false, false, false, false, true, false)
     assert !settings_ready_to_exit_projection(false, false, false, false, false, false, false, true)
 }
+
+test "ports settings prepare-exit cancellation projections" {
+    let all = settings_prepare_exit_projection(true, true, true, true, true, true, true)
+    assert all.account_cancel && all.opencode_cancel && all.antigravity_work_cancel
+    assert all.antigravity_refresh_cancel && all.work_cancel && all.storage_move_cancel
+    let none = settings_prepare_exit_projection(false, false, false, false, false, false, false)
+    assert !none.account_cancel && !none.opencode_cancel && !none.antigravity_work_cancel
+    assert !none.antigravity_refresh_cancel && !none.work_cancel && !none.storage_move_cancel
+    let account_blocked = settings_prepare_exit_projection(false, true, false, false, false, true, false)
+    assert !account_blocked.account_cancel && account_blocked.work_cancel
+    assert !account_blocked.opencode_cancel && !account_blocked.antigravity_work_cancel
+    assert !account_blocked.antigravity_refresh_cancel && !account_blocked.storage_move_cancel
+}

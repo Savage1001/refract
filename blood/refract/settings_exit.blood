@@ -25,3 +25,32 @@ priv fn settings_ready_to_exit_projection(
         !storage_move_task_present &&
         !storage_open_task_present
 }
+
+@derive(Copy, std.Eq)
+priv struct SettingsPrepareExitProjection {
+    account_cancel: bool,
+    opencode_cancel: bool,
+    antigravity_work_cancel: bool,
+    antigravity_refresh_cancel: bool,
+    work_cancel: bool,
+    storage_move_cancel: bool,
+}
+
+priv fn settings_prepare_exit_projection(
+    account_can_cancel: bool,
+    account_work_present: bool,
+    opencode_work_present: bool,
+    antigravity_work_present: bool,
+    antigravity_refresh_present: bool,
+    work_present: bool,
+    storage_move_cancel_present: bool
+) -> SettingsPrepareExitProjection {
+    SettingsPrepareExitProjection {
+        account_cancel: account_cancel_requested(account_can_cancel, account_work_present),
+        opencode_cancel: opencode_work_present,
+        antigravity_work_cancel: antigravity_work_present,
+        antigravity_refresh_cancel: antigravity_refresh_present,
+        work_cancel: work_present,
+        storage_move_cancel: storage_move_cancel_present,
+    }
+}
