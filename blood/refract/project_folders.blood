@@ -220,3 +220,56 @@ priv fn project_folder_rendered_order_from_catalog(
     let ordered = project_folder_ordered_ids(names, order)
     project_folder_rendered_order_projection(ordered, parents, members, visible, expanded, searching)
 }
+
+// Pure ProjectFolders::read_from_path catalog recovery; file reads and persistence are not implied.
+priv struct ProjectFolderCatalogRecovery {
+    members: std.Map<str, str>,
+    parents: std.Map<str, str>,
+}
+
+priv fn project_folder_id_compare(left: str, right: str) -> std.Ordering {
+    std.text.cmp(left, right)
+}
+
+priv fn project_folder_sorted_ids(names: std.Map<str, str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in names.entries() {
+        ids.push(entry.0.clone())
+    }
+    ids.sort_by({ (left: str, right: str) -> std.Ordering => project_folder_id_compare(left, right) })
+    ids
+}
+
+priv fn project_folder_catalog_recovery(
+    names: std.Map<str, str>,
+    members: std.Map<str, str>,
+    parents: std.Map<str, str>
+) -> ProjectFolderCatalogRecovery {
+    let recovered_members = std.Map<str, str>.new()
+    for entry in members.entries() {
+        let project_id = entry.0.clone()
+        let folder = entry.1.clone()
+        if names.contains_str(folder) {
+            recovered_members.insert_str_view(project_id, folder)
+        }
+    }
+    let recovered_parents = std.Map<str, str>.new()
+    for entry in parents.entries() {
+        let child = entry.0.clone()
+        let parent = entry.1.clone()
+        if names.contains_str(child) && names.contains_str(parent) {
+            recovered_parents.insert_str_view(child, parent)
+        }
+    }
+    // BTreeMap key order is the native cycle-repair traversal order.
+    for id in project_folder_sorted_ids(names) {
+        let path = project_folder_path(names, recovered_parents, id)
+        if path.len() > 0 {
+            let first = path[0].clone()
+            if recovered_parents.contains_str(first) {
+                let _removed = recovered_parents.remove(first)
+            }
+        }
+    }
+    ProjectFolderCatalogRecovery { members: recovered_members, parents: recovered_parents }
+}

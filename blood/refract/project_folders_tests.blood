@@ -149,3 +149,32 @@ test "ports project folder rendered order catalog integration" {
     let searching = project_folder_rendered_order_from_catalog(names, saved_order, parents, members, visible, expanded, true)
     assert searching.len() == 5 && searching[0] == "collapsed" && searching[1] == "root" && searching[2] == "collapsed-sub" && searching[3] == "sub" && searching[4] == "expanded"
 }
+
+test "ports pure project folder catalog recovery and cycle repair" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("a", "Alpha")
+    names.insert_str_view("b", "Beta")
+    names.insert_str_view("c", "Child")
+    names.insert_str_view("d", "Detached")
+    let members = std.Map<str, str>.new()
+    members.insert_str_view("visible", "c")
+    members.insert_str_view("orphan", "missing")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("a", "b")
+    parents.insert_str_view("b", "a")
+    parents.insert_str_view("c", "a")
+    parents.insert_str_view("d", "missing")
+    parents.insert_str_view("missing", "a")
+    let recovered = project_folder_catalog_recovery(names, members, parents)
+    assert recovered.members.len() == 1 && recovered.members.contains_str("visible") && !recovered.members.contains_str("orphan")
+    assert recovered.parents.len() == 2
+    assert recovered.parents.lookup_str("a") is .Some(parent) && parent == "b"
+    assert recovered.parents.lookup_str("c") is .Some(parent) && parent == "a"
+    assert recovered.parents.lookup_str("b").is_none()
+    assert recovered.parents.lookup_str("d").is_none()
+    assert recovered.parents.lookup_str("missing").is_none()
+    let displayed = project_folder_display_path(names, recovered.parents, "c")
+    assert displayed is .Some(text) && text == "Beta / Alpha / Child"
+    let detached = project_folder_display_path(names, recovered.parents, "d")
+    assert detached is .Some(text) && text == "Detached"
+}
