@@ -1,0 +1,40 @@
+namespace refract
+
+priv fn build_cache_test_key(windir: str) -> BuildCacheProjectKey {
+    BuildCacheProjectKey {
+        executable: "pdflatex",
+        root_file: "main.tex",
+        engine: "pdflatex",
+        draft_mode: false,
+        environment: [BuildEnvironment { name: "WINDIR", value: windir.clone() }],
+        files: [],
+    }
+}
+
+test "encodes the project fingerprint tuple in memory" {
+    let key = build_cache_test_key("windows")
+    assert build_cache_project_json(key) == r#"["pdflatex","main.tex","pdflatex",false,[["WINDIR","windows"]],{}]"#
+}
+
+test "a windir change changes the cache fingerprint" {
+    let before = build_cache_project_fingerprint(build_cache_test_key("C:\\Windows"))
+    let same = build_cache_project_fingerprint(build_cache_test_key("C:\\Windows"))
+    let changed = build_cache_project_fingerprint(build_cache_test_key("D:\\WinNT"))
+    assert before == same
+    assert before != changed
+    assert before.len() == 64
+}
+
+test "sorts source map entries with stamps and hash arrays" {
+    let stamp = sample_stamp(3, 116_444_736_010_000_000)
+    let sources: Vec<BuildCacheSource> = [
+        BuildCacheSource { name: "c.tex", stamp: stamp, hash: std.hash.blake3("beta") },
+        BuildCacheSource { name: "a.tex", stamp: stamp, hash: std.hash.blake3("alpha") },
+    ]
+    let json = build_cache_files_json(mut sources)
+    assert json.starts_with("{\"a.tex\":")
+    let first = json.find("\"a.tex\"")?? 0
+    let second = json.find("\"c.tex\"")?? 0
+    assert first < second
+    assert json.contains("\"size\":3") && json.contains("\"identity\":[7,") && json.contains("\"times\":[")
+}
