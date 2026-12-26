@@ -621,3 +621,20 @@ test "ports pure project folder landing render data" {
     let no_fallback = project_folder_landing_render_projection("alpha", "beta", false, false, 0.0, 0.1, 20.0, false)
     assert !no_fallback.active && !no_fallback.fallback_motion
 }
+
+test "ports pure project folder body data" {
+    let expanded = project_folder_body_projection(true, .None, false, .None)
+    assert expanded.visible && expanded.openness == 1.0 && expanded.height.is_none()
+    let measured = project_folder_body_projection(false, .Some(0.25), false, .Some(40.0))
+    assert measured.visible && measured.openness == 0.25 && measured.height is .Some(height) && project_folder_test_close(height, 10.0)
+    let expanded_frame = project_folder_body_projection(true, .Some(0.25), false, .None)
+    assert expanded_frame.visible && expanded_frame.height is .Some(height) && height == 0.0
+    let hovered_frame = project_folder_body_projection(false, .Some(0.25), true, .None)
+    assert hovered_frame.visible && hovered_frame.height is .Some(height) && height == 0.0
+    let no_extent = project_folder_body_projection(false, .Some(0.25), false, .None)
+    assert no_extent.visible && no_extent.openness == 0.25 && no_extent.height.is_none()
+    let hovered = project_folder_body_projection(false, .None, true, .Some(40.0))
+    assert hovered.visible && hovered.openness == 1.0 && hovered.height.is_none()
+    let hidden = project_folder_body_projection(false, .None, false, .None)
+    assert !hidden.visible && hidden.openness == 0.0 && hidden.height.is_none()
+}

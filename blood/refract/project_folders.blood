@@ -1057,3 +1057,36 @@ priv fn project_folder_landing_render_projection(
         fallback_motion: !active && fallback_motion_present,
     }
 }
+
+// Pure project_folder_level body visibility/openness/height data with caller-supplied
+// expanded/frame/hover/extent values; slide storage, Cell extent mutation, and GPUI
+// painting are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderBodyProjection {
+    visible: bool,
+    openness: f32,
+    height: Option<f32>,
+}
+
+priv fn project_folder_body_projection(
+    expanded: bool,
+    frame: Option<f32>,
+    project_hovered: bool,
+    extent: Option<f32>
+) -> ProjectFolderBodyProjection {
+    let visible = expanded || frame.is_some() || project_hovered
+    let openness = 0.0
+    if frame is .Some(value) {
+        openness = value
+    } else if expanded || project_hovered {
+        openness = 1.0
+    }
+    let height: Option<f32> = .None
+    if frame.is_some() {
+        let measured: Option<f32> = .None
+        if extent is .Some(value) { measured = .Some(value * openness) }
+        if measured.is_none() && (expanded || project_hovered) { measured = .Some(0.0) }
+        height = measured
+    }
+    ProjectFolderBodyProjection { visible: visible, openness: openness, height: height }
+}
