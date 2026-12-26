@@ -468,3 +468,27 @@ priv fn project_folder_drop_target_projection(
     }
     .Some(project_folder_drop_target_from_bounds(names, parents, expanded, query, pointer, bounds))
 }
+
+// Pure project_drop_preview selection; presence booleans represent landing/lift/target, with GPUI app/window state not implied.
+priv fn project_folder_drop_preview_projection(
+    landing_present: bool,
+    landing_preview: ProjectDropPreviewProjection,
+    lift_present: bool,
+    active_drag: bool,
+    target_present: bool,
+    id: str,
+    current_folder: Option<str>,
+    target: ProjectFolderDropTarget
+) -> Option<ProjectDropPreviewProjection> {
+    if landing_present { return .Some(landing_preview.clone()) }
+    if !lift_present || !active_drag || !target_present { return .None }
+    if !project_folder_target_changes_membership(current_folder, target) { return .None }
+    let projected_target = match target {
+        .Library => ProjectDropTargetProjection { folder: .None },
+        .Folder(folder) => ProjectDropTargetProjection { folder: .Some(folder.clone()) },
+    }
+    .Some(ProjectDropPreviewProjection {
+        id: id.clone(),
+        target: projected_target,
+    })
+}

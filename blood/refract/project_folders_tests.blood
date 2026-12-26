@@ -350,3 +350,20 @@ test "ports pure project drop target decision" {
     let library = project_folder_drop_target_projection(names, parents, expanded, "", pointer, empty_bounds, area, 600.0, false, pointer, previous_entry, .None, .None)
     assert library is .Some(.Library)
 }
+
+test "ports pure project drop preview selection" {
+    let landing = project_drop_preview_projection("landed", true, "sections")
+    let landed = project_folder_drop_preview_projection(true, landing, false, false, false, "id", .None, .Library)
+    assert landed is .Some(preview) && preview.id == "landed" && preview.target.folder is .Some(folder) && folder == "sections"
+    assert project_folder_drop_preview_projection(false, landing, false, true, true, "id", .None, .Library).is_none()
+    assert project_folder_drop_preview_projection(false, landing, true, false, true, "id", .None, .Library).is_none()
+    assert project_folder_drop_preview_projection(false, landing, true, true, false, "id", .None, .Library).is_none()
+    let library = project_folder_drop_preview_projection(false, landing, true, true, true, "id", .Some("alpha"), .Library)
+    assert library is .Some(preview) && preview.id == "id" && preview.target.folder.is_none()
+    assert project_folder_drop_preview_projection(false, landing, true, true, true, "id", .None, .Library).is_none()
+    let folder = project_folder_drop_preview_projection(false, landing, true, true, true, "id", .Some("alpha"), .Folder("beta"))
+    assert folder is .Some(preview) && preview.id == "id" && preview.target.folder is .Some(target) && target == "beta"
+    assert project_folder_drop_preview_projection(false, landing, true, true, true, "id", .Some("beta"), .Folder("beta")).is_none()
+    let inserted = project_folder_drop_preview_projection(false, landing, true, true, true, "id", .None, .Folder("beta"))
+    assert inserted is .Some(preview) && preview.id == "id" && preview.target.folder is .Some(target) && target == "beta"
+}
