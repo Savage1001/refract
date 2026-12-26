@@ -35,3 +35,18 @@ test "storage completed state retains destination stats and cleanup warning" {
     let warned = storage_completed_new("papers-moved", stats, .Some("cleanup failed"))
     assert warned.cleanup_warning is .Some("cleanup failed")
 }
+
+test "storage display file prefers loaded names and renders Windows remainders" {
+    let loaded: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Loaded paper"}"#)?]
+    let open: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Open paper"}"#)?]
+    assert storage_display_file(r#"b3b9ffb5-13c0-4d22-b427-54520347684a\sections\figures.tex"#, loaded, open) == r#"Loaded paper/sections\figures.tex"#
+    assert storage_display_file(r#"b3b9ffb5-13c0-4d22-b427-54520347684a/./sections/../figures.tex"#, loaded, open) == r#"Loaded paper/sections\..\figures.tex"#
+    assert storage_display_file("b3b9ffb5-13c0-4d22-b427-54520347684a", loaded, open) == "Loaded paper"
+    assert storage_display_file(r#"missing\main.tex"#, loaded, open) == r#"missing\main.tex"#
+}
+
+test "storage display file falls back to open project names" {
+    let open: Vec<Project> = [std.json.decode<Project>(r#"{"id":"cd220285-8dd2-57d7-b847-aec2740c249a","name":"Open paper"}"#)?]
+    assert storage_display_file(r#"cd220285-8dd2-57d7-b847-aec2740c249a\main.tex"#, [], open) == r#"Open paper/main.tex"#
+    assert storage_display_file(r#"\cd220285-8dd2-57d7-b847-aec2740c249a\main.tex"#, [], open) == r#"\cd220285-8dd2-57d7-b847-aec2740c249a\main.tex"#
+}

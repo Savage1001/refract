@@ -59,3 +59,35 @@ priv fn storage_completed_new(destination: str, stats: ProjectsDirStats, cleanup
         cleanup_warning: cleanup_warning.clone(),
     }
 }
+
+priv fn storage_display_file(relative: str, projects: Vec<Project>, open_projects: Vec<Project>) -> str {
+    let components = profile_path_parse(relative)
+    if components.len() == 0 { return relative.clone() }
+    let id = components[0].text.clone()
+    let found: Option<str> = .None
+    for project in projects {
+        if found is .None && project.id == id { found = .Some(project.name.clone()) }
+    }
+    if found is .None {
+        for project in open_projects {
+            if found is .None && project.id == id { found = .Some(project.name.clone()) }
+        }
+    }
+    if found is .Some(name) {
+        let rest: str = ""
+        let index: u64 = 1
+        while index < components.len() {
+            if !(components[index].kind is .Cur) {
+                if !rest.is_empty() { rest.push("\\") }
+                rest.push(components[index].text)
+            }
+            index += 1
+        }
+        if rest.is_empty() { return name.clone() }
+        let result: str = name.clone()
+        result.push("/")
+        result.push(rest)
+        return result
+    }
+    relative.clone()
+}
