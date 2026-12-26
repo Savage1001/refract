@@ -134,3 +134,44 @@ priv fn project_drag_render_projection(
         request_animation: frame.moving,
     }
 }
+
+@derive(Copy, std.Eq)
+priv enum ProjectDragContent {
+    Thumbnail,
+    Icon,
+    Tex,
+}
+
+@derive(std.Eq)
+priv struct ProjectDragCardProjection {
+    id: str,
+    name: str,
+    icon: Option<str>,
+    has_thumbnail: bool,
+}
+
+// Pure ProjectDrag/DragCard data; thumbnail images, SVG rendering, and painting are not implied.
+priv fn project_drag_card_from_project(id: str, name: str, has_thumbnail: bool) -> ProjectDragCardProjection {
+    ProjectDragCardProjection {
+        id: id.clone(),
+        name: name.clone(),
+        icon: .None,
+        has_thumbnail: has_thumbnail,
+    }
+}
+
+priv fn project_drag_card_from_entry(path: str, name: str, folder: bool, has_thumbnail: bool) -> ProjectDragCardProjection {
+    let icon: Option<str> = if folder { .Some("refract/folder.svg") } else { .Some("refract/preview.svg") }
+    ProjectDragCardProjection {
+        id: path.clone(),
+        name: name.clone(),
+        icon: icon,
+        has_thumbnail: has_thumbnail,
+    }
+}
+
+priv fn project_drag_content(has_thumbnail: bool, has_icon: bool) -> ProjectDragContent {
+    if has_thumbnail { return .Thumbnail }
+    if has_icon { return .Icon }
+    .Tex
+}

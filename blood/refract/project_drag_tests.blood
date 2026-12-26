@@ -70,3 +70,18 @@ test "ports project drag render state and motion cancellation" {
     let immediate = project_drag_render_projection(false, true, false, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
     assert !immediate.animate && !immediate.frame.moving && !immediate.request_animation && immediate.frame.scale == 1.0
 }
+
+test "ports project drag card construction and content fallback" {
+    let project = project_drag_card_from_project("id", "Project", false)
+    assert project.id == "id" && project.name == "Project" && project.icon.is_none() && !project.has_thumbnail
+    let folder = project_drag_card_from_entry("sections", "Sections", true, true)
+    assert folder.id == "sections" && folder.name == "Sections" && folder.has_thumbnail
+    assert folder.icon is .Some(icon) && icon == "refract/folder.svg"
+    let file = project_drag_card_from_entry("main.tex", "Main", false, false)
+    assert file.id == "main.tex" && file.name == "Main" && !file.has_thumbnail
+    assert file.icon is .Some(icon) && icon == "refract/preview.svg"
+    assert project_drag_content(true, true) is .Thumbnail
+    assert project_drag_content(true, false) is .Thumbnail
+    assert project_drag_content(false, true) is .Icon
+    assert project_drag_content(false, false) is .Tex
+}
