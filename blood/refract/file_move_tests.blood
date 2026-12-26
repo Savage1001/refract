@@ -530,3 +530,23 @@ test "ports file move expanded-folder remap data" {
     let projected = file_move_expanded_folder_remap_projection(entry, expanded)
     assert projected.len() == 2 && projected.contains_str("paper.tex") && projected.contains_str("other")
 }
+
+test "ports file move animated-destination data and gates" {
+    let projected = file_move_animated_destination_data_projection(
+        true, true, "sections", false, true, 10.0, 35.5, 200.0, 5.0
+    )
+    assert projected is .Some(value) && value.bottom == 50.5 && value.parent == "sections"
+    let fallback = file_move_animated_destination_data_projection(
+        true, true, "sections", false, false, 10.0, 35.5, 200.0, 5.0
+    )
+    assert fallback is .Some(value) && value.bottom == 200.0 && value.parent == "sections"
+    assert file_move_animated_destination_data_projection(
+        true, true, "sections", true, true, 10.0, 35.5, 200.0, 5.0
+    ).is_none()
+    assert file_move_animated_destination_data_projection(
+        false, true, "sections", false, true, 10.0, 35.5, 200.0, 5.0
+    ).is_none()
+    assert file_move_animated_destination_data_projection(
+        true, false, "sections", false, true, 10.0, 35.5, 200.0, 5.0
+    ).is_none()
+}

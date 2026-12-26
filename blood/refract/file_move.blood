@@ -843,3 +843,35 @@ priv fn file_move_expanded_folder_remap_projection(
     }
     return projected
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move animated destination
+// data. Caller-supplied geometry and presence gates keep GPUI bounds, window, painting,
+// and App effects out of this projection.
+@derive(std.Eq)
+priv struct FileAnimatedDestinationDataProjection {
+    bottom: f32,
+    parent: str,
+}
+
+priv fn file_move_animated_destination_data_projection(
+    drop_present: bool,
+    parent_present: bool,
+    parent_path: str,
+    parent_expanded: bool,
+    geometry_present: bool,
+    geometry_top: f32,
+    geometry_height: f32,
+    drop_bottom: f32,
+    row_top: f32
+) -> Option<FileAnimatedDestinationDataProjection> {
+    if !drop_present || !parent_present || parent_expanded { return .None }
+    let bottom = if geometry_present {
+        row_top + geometry_top + geometry_height
+    } else {
+        drop_bottom
+    }
+    return .Some(FileAnimatedDestinationDataProjection {
+        bottom: bottom,
+        parent: parent_path.clone(),
+    })
+}
