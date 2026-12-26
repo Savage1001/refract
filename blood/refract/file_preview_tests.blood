@@ -1,0 +1,60 @@
+namespace refract
+
+priv fn file_preview_test_pe(offset: u8) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(128, 32)
+    bytes[0] = 77
+    bytes[1] = 90
+    bytes[60] = offset
+    bytes[61] = 0
+    bytes[62] = 0
+    bytes[63] = 0
+    bytes[64] = 80
+    bytes[65] = 69
+    bytes[66] = 0
+    bytes[67] = 0
+    bytes
+}
+
+priv fn file_preview_test_dos() -> Vec<u8> {
+    let bytes = Vec.filled<u8>(64, 0)
+    bytes[0] = 77
+    bytes[1] = 90
+    bytes
+}
+
+test "file preview extension and asset kinds match native" {
+    assert file_preview_extension("folder.name/diagram.SVG") == "svg"
+    assert file_preview_extension("plain") == ""
+    assert file_preview_kind("note.txt", std.bytes.of_str("\u{feff}Plain UTF-8 ✓")) is .Text
+    assert file_preview_is_text_asset("note.txt", std.bytes.of_str("Plain UTF-8 ✓"))
+    assert file_preview_kind("binary.txt", [65, 0, 66]) is .Binary
+    assert !file_preview_is_text_asset("binary.txt", [65, 0, 66])
+    assert file_preview_kind("program.EXE", std.bytes.of_str("printable bytes")) is .Binary
+    assert file_preview_kind("empty-archive.txt", [80, 75, 5, 6]) is .Binary
+    assert file_preview_kind("paper.dat", std.bytes.of_str("%PDF-1.7\n")) is .Pdf
+    assert file_preview_kind("document.pdf", std.bytes.of_str("plain")) is .Pdf
+    assert file_preview_kind("diagram.SVG", std.bytes.of_str("<svg/>")) is .Image(kind) && kind == .Svg
+    assert file_preview_kind("image.bmp", []) is .Image(kind) && kind == .Bmp
+    assert file_preview_kind("image.png", []) is .Image(kind) && kind == .Png
+    assert file_preview_kind("image.jpg", []) is .Image(kind) && kind == .Jpeg
+    assert file_preview_kind("image.jpeg", []) is .Image(kind) && kind == .Jpeg
+    assert file_preview_kind("image.gif", []) is .Image(kind) && kind == .Gif
+    assert file_preview_kind("image.webp", []) is .Image(kind) && kind == .WebP
+    assert file_preview_kind("mz.tex", std.bytes.of_str("MZ theorem: every non-empty set of natural numbers has a least element.\n")) is .Text
+    assert file_preview_is_text_asset("mz.csv", std.bytes.of_str("MZ,value\nfirst,1\nsecond,2\nthird,3\n"))
+}
+
+test "file preview binary signatures and messages match native" {
+    assert file_preview_pe_executable(file_preview_test_pe(64))
+    assert file_preview_kind("program", file_preview_test_pe(64)) is .Binary
+    assert !file_preview_is_text_asset("program", file_preview_test_pe(64))
+    assert !file_preview_pe_executable(file_preview_test_pe(16))
+    assert file_preview_kind("short.tex", [77, 90]) is .Text
+    assert file_preview_kind("dos.com", file_preview_test_dos()) is .Binary
+    assert file_preview_kind("control.txt", [77, 90, 1, 116, 101, 120, 116]) is .Binary
+    assert file_preview_kind("program", [127, 69, 76, 70]) is .Binary
+    assert file_preview_kind("archive", [80, 75, 3, 4]) is .Binary
+    assert file_preview_kind("archive", [80, 75, 7, 8]) is .Binary
+    assert file_preview_not_text_message() == "This file cannot be previewed as text."
+    assert file_preview_too_large_message() == "This file is too large to preview."
+}

@@ -1,0 +1,117 @@
+namespace refract
+
+// Pure in-memory projections of native/src/file_preview.rs; no file reads or decoded preview effects.
+@derive(Copy, std.Eq)
+priv enum FilePreviewImageKind {
+    Bmp,
+    Gif,
+    Jpeg,
+    Png,
+    Svg,
+    WebP,
+}
+
+@derive(Copy, std.Eq)
+priv enum FilePreviewKind {
+    Text,
+    Image(FilePreviewImageKind),
+    Pdf,
+    Binary,
+}
+
+priv fn file_preview_ascii_lower(value: str) -> str {
+    let result: str = ""
+    for c: u32 in value.chars() {
+        if c >= 65 && c <= 90 {
+            std.text.push_scalar(mut result, c + 32)
+        } else {
+            std.text.push_scalar(mut result, c)
+        }
+    }
+    result
+}
+
+priv fn file_preview_extension(name: str) -> str {
+    let file = project_path_name(name)
+    let index: u64 = file.len()
+    while index > 0 {
+        index = index - 1
+        if file.byte(index) == 46 {
+            return file_preview_ascii_lower(file[index + 1..].clone())
+        }
+    }
+    ""
+}
+
+priv fn file_preview_bytes_start(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    let index: u64 = 0
+    while index < prefix.len() {
+        if bytes[index] != prefix[index] { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn file_preview_has_control(bytes: [u8]) -> bool {
+    let index: u64 = 0
+    while index < bytes.len() {
+        let b = bytes[index]
+        if b <= 8 || b == 11 || (b >= 14 && b <= 31) || b == 127 { return true }
+        index += 1
+    }
+    false
+}
+
+priv fn file_preview_pe_executable(bytes: [u8]) -> bool {
+    if bytes.len() < 64 { return false }
+    let offset: u64 = bytes[60].to_u64()
+        + bytes[61].to_u64() * 256
+        + bytes[62].to_u64() * 65536
+        + bytes[63].to_u64() * 16777216
+    if offset + 4 > bytes.len() { return false }
+    if bytes[offset] != 80 || bytes[offset + 1] != 69 || bytes[offset + 2] != 0 || bytes[offset + 3] != 0 { return false }
+    true
+}
+
+priv fn file_preview_binary_extension(extension: str) -> bool {
+    extension == "bin" || extension == "sqlite" || extension == "sqlite3" || extension == "db"
+        || extension == "class" || extension == "wasm" || extension == "npy" || extension == "pkl"
+        || extension == "rds" || extension == "zip" || extension == "gz" || extension == "tar"
+        || extension == "7z" || extension == "rar" || extension == "exe" || extension == "dll"
+        || extension == "so" || extension == "dylib" || extension == "woff" || extension == "woff2"
+        || extension == "ttf" || extension == "otf" || extension == "eot" || extension == "docx"
+        || extension == "xlsx" || extension == "pptx" || extension == "mp3" || extension == "mp4"
+        || extension == "mov" || extension == "avi" || extension == "eps"
+}
+
+priv fn file_preview_kind(name: str, bytes: [u8]) -> FilePreviewKind {
+    let extension = file_preview_extension(name)
+    if extension == "pdf" || file_preview_bytes_start(bytes, [37, 80, 68, 70, 45]) { return .Pdf }
+    if extension == "bmp" { return .Image(.Bmp) }
+    if extension == "png" { return .Image(.Png) }
+    if extension == "jpg" || extension == "jpeg" { return .Image(.Jpeg) }
+    if extension == "gif" { return .Image(.Gif) }
+    if extension == "webp" { return .Image(.WebP) }
+    if extension == "svg" { return .Image(.Svg) }
+    if file_preview_binary_extension(extension) { return .Binary }
+    if file_preview_bytes_start(bytes, [127, 69, 76, 70]) { return .Binary }
+    if file_preview_bytes_start(bytes, [77, 90]) && file_preview_pe_executable(bytes) { return .Binary }
+    if file_preview_bytes_start(bytes, [80, 75, 3, 4])
+        || file_preview_bytes_start(bytes, [80, 75, 5, 6])
+        || file_preview_bytes_start(bytes, [80, 75, 7, 8]) { return .Binary }
+    if file_preview_has_control(bytes) { return .Binary }
+    .Text
+}
+
+priv fn file_preview_is_text_asset(name: str, bytes: [u8]) -> bool {
+    file_preview_kind(name, bytes) is .Text
+}
+
+priv fn file_preview_not_text_message() -> str {
+    "This file cannot be previewed as text."
+}
+
+priv fn file_preview_too_large_message() -> str {
+    "This file is too large to preview."
+}
