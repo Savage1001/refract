@@ -1,0 +1,59 @@
+namespace refract
+
+test "finds visible pages without materializing earlier pages" {
+    let request = PageRequest {
+        index: 0,
+        width: .Some(200.0),
+        height: .None,
+        display_scale: 1.0,
+        pixel_budget: MAX_RASTER_PIXELS,
+    }
+    let sizes: Vec<PageSize> = Vec.filled<PageSize>(5000, PageSize {
+        width: 200.0,
+        height: 300.0,
+    })
+    let stack = page_stack_new(sizes, 248.0, request)
+    if stack is .Some(stack) {
+        let top: f32 = stack.pages[2500].top
+        let visible = page_stack_visible(stack, top - 4.0, 400.0)
+        assert visible.first == 2500 && visible.end == 2502
+        let nearest = page_stack_nearest(stack, top + 150.0)
+        if nearest is .Some(index) {
+            assert index == 2500
+        } else {
+            assert false
+        }
+        let nearest = page_stack_nearest(stack, top + 311.0)
+        if nearest is .Some(index) {
+            assert index == 2501
+        } else {
+            assert false
+        }
+        let empty = page_stack_visible(stack, top, 0.0)
+        assert empty.first == 0 && empty.end == 0
+        assert stack.width == 248.0
+        assert page_stack_visible_page_limit(stack, 400.0) == 3
+    } else {
+        assert false
+    }
+}
+
+test "refuses page counts and layouts beyond the caps" {
+    let request = PageRequest {
+        index: 0,
+        width: .Some(200.0),
+        height: .None,
+        display_scale: 1.0,
+        pixel_budget: MAX_RASTER_PIXELS,
+    }
+    let too_many: Vec<PageSize> = Vec.filled<PageSize>(MAX_PDF_PAGES + 1, PageSize {
+        width: 200.0,
+        height: 300.0,
+    })
+    assert page_stack_new(too_many, 248.0, request).is_none()
+    let huge: Vec<PageSize> = Vec.filled<PageSize>(20, PageSize {
+        width: 1.0,
+        height: 1e35,
+    })
+    assert page_stack_new(huge, 248.0, request).is_none()
+}

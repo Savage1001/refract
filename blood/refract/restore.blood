@@ -1,0 +1,120 @@
+namespace refract
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RestoreStage {
+    id: str,
+    owner: str,
+    target_id: str,
+    before_id: str,
+    files: Vec<str>,
+    blockers: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SingleFileRestore {
+    file: str,
+    target_id: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct JournaledComments {
+    original: str,
+    staged: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RestoreRecord {
+    recovery_id: str,
+    stages: Option<Vec<RestoreStage>> = .None,
+    comments: Option<JournaledComments> = .None,
+    single_file: Option<SingleFileRestore> = .None,
+    rollback_comment_paths: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CleanupRecord {
+    stages: Vec<RestoreStage>,
+}
+
+priv fn valid_version_path(name: str) -> bool {
+    let normalized = name.replace("\\", "/")
+    let parts = normalized.split("/")
+    for part in parts {
+        if !is_valid_project_component(part, true) { return false }
+    }
+    true
+}
+
+priv fn record_id(name: str, prefix: str, suffix: str) -> Option<str> {
+    if !name.starts_with(prefix) || !name.ends_with(suffix) { return .None }
+    if name.len() < prefix.len() + suffix.len() { return .None }
+    let id = name[prefix.len()..name.len() - suffix.len()].clone()
+    if is_project_id(id) { .Some(id) } else { .None }
+}
+
+priv fn valid_sidecar_name(name: str, prefix: str) -> bool {
+    record_id(name, prefix, ".json").is_some()
+}
+
+priv fn stage_index(name: str) -> Option<u64> {
+    if name.is_empty() || (name.len() > 1 && name.byte(0) == 48) { return .None }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 48 || b > 57 { return .None }
+        i += 1
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.text.parse_u64(name)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    parsed
+}
+
+priv fn restore_record_valid(record: RestoreRecord) -> bool {
+    if !is_project_id(record.recovery_id) { return false }
+    if record.single_file is .Some(single) {
+        if !valid_version_path(single.file) || !is_project_id(single.target_id) { return false }
+    }
+    for file in record.rollback_comment_paths {
+        if !valid_version_path(file) { return false }
+    }
+    if record.comments is .Some(comments) {
+        if !valid_sidecar_name(comments.original, ".refract-restore-comments-original-") { return false }
+        if !valid_sidecar_name(comments.staged, ".refract-restore-comments-staged-") { return false }
+    }
+    true
+}
+
+priv fn referenced_version_ids(record: RestoreRecord) -> Option<std.Set<str>> {
+    if !restore_record_valid(record) { return .None }
+    let ids = std.Set<str>.new()
+    ids.insert_str_view(record.recovery_id)
+    if record.single_file is .Some(single) {
+        ids.insert_str_view(single.target_id)
+    }
+    if record.stages is .Some(stages) {
+        for stage in stages {
+            if !is_project_id(stage.target_id) || !is_project_id(stage.before_id) { return .None }
+            ids.insert_str_view(stage.target_id)
+            ids.insert_str_view(stage.before_id)
+        }
+    }
+    .Some(ids)
+}
+
+priv fn cleanup_referenced_version_ids(record: CleanupRecord) -> Option<std.Set<str>> {
+    let ids = std.Set<str>.new()
+    for stage in record.stages {
+        if !is_project_id(stage.target_id) || !is_project_id(stage.before_id) { return .None }
+        ids.insert_str_view(stage.target_id)
+        ids.insert_str_view(stage.before_id)
+    }
+    .Some(ids)
+}

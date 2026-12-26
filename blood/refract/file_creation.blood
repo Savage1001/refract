@@ -1,0 +1,90 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum FileCreationKind {
+    File,
+    Folder,
+}
+
+@derive(std.Eq)
+priv struct FileCreationProjection {
+    title: str,
+    destination_label: str,
+    create_new_label: str,
+    name_label: str,
+    create_label: str,
+    upload_existing_label: str,
+    file_mode_id: str,
+    file_mode_label: str,
+    folder_mode_id: str,
+    folder_mode_label: str,
+    upload_files_id: str,
+    upload_files_label: str,
+    upload_folder_id: str,
+    upload_folder_label: str,
+}
+
+priv fn file_creation_projection(kind: FileCreationKind) -> FileCreationProjection {
+    let name_label: str = if kind is .File { "File name" } else { "Folder name" }
+    let create_label: str = if kind is .File { "Create file" } else { "Create folder" }
+    FileCreationProjection {
+        title: "Add to project",
+        destination_label: "Destination",
+        create_new_label: "Create new",
+        name_label: name_label,
+        create_label: create_label,
+        upload_existing_label: "Upload existing",
+        file_mode_id: "create-file-mode",
+        file_mode_label: "File",
+        folder_mode_id: "create-folder-mode",
+        folder_mode_label: "Folder",
+        upload_files_id: "upload-files",
+        upload_files_label: "Upload file",
+        upload_folder_id: "upload-folder",
+        upload_folder_label: "Upload folder",
+    }
+}
+
+priv fn file_creation_folder_title(path: str) -> str {
+    if path.is_empty() { return "Project root" }
+    path.clone()
+}
+
+priv fn file_creation_name_error(value: str) -> Option<str> {
+    let name = value.trim()
+    if name.is_empty() { return .Some("Enter a file or folder name.") }
+    if name.contains("/") || name.contains("\\") {
+        return .Some("Enter a file or folder name without a slash.")
+    }
+    if !is_valid_project_component(name, true) {
+        if name.starts_with(".") {
+            return .Some("Choose a name that begins with a character other than a dot.")
+        }
+        return .Some("Choose a valid file or folder name.")
+    }
+    .None
+}
+
+priv fn file_creation_submit_path(destination: str, value: str) -> Option<str> {
+    let name = value.trim()
+    if file_creation_name_error(name).is_some() { return .None }
+    project_path_join_component(destination, name)
+}
+
+priv fn file_creation_create_error(kind: FileCreationKind, error: str) -> str {
+    let item: str = if kind is .File { "file" } else { "folder" }
+    let message: str = "Couldn’t create "
+    message.push(item)
+    message.push(". ")
+    message.push(error)
+    message
+}
+
+priv fn file_creation_upload_error(files: bool, error: str) -> str {
+    let action: str = if files { "upload files" } else { "upload folder" }
+    let message: str = "Couldn’t "
+    message.push(action)
+    message.push(". ")
+    message.push(error)
+    message
+}

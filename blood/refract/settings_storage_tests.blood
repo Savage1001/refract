@@ -1,0 +1,127 @@
+namespace refract
+
+test "storage confirmation and started progress preserve native totals" {
+    let stats = ProjectsDirStats { project_count: 3, file_count: 42, total_bytes: 12400000 }
+    let confirmation = storage_confirmation_new("papers-moved", stats)
+    assert confirmation.destination == "papers-moved" && confirmation.stats.file_count == 42
+    let started = storage_started(confirmation)
+    assert started.phase is .Preparing && started.percent == 0 && started.display_file is .None
+    assert started.files_done == 0 && started.files_total == 42
+    assert started.bytes_done == 0 && started.bytes_total == 12400000
+}
+
+test "storage move progress projects display file and counters" {
+    let progress = MoveProgress {
+        phase: .Moving,
+        percent: 46,
+        current_file: .Some("project-id/sections/figures.tex"),
+        files_done: 19,
+        files_total: 42,
+        bytes_done: 5700000,
+        bytes_total: 12400000,
+    }
+    let projected = storage_progress_from_move(progress, .Some("Conference paper - autumn notes/sections/figures.tex"))
+    assert projected.phase is .Moving && projected.percent == 46
+    assert projected.display_file is .Some("Conference paper - autumn notes/sections/figures.tex")
+    assert projected.files_done == 19 && projected.files_total == 42
+    assert projected.bytes_done == 5700000 && projected.bytes_total == 12400000
+}
+
+test "storage completed state retains destination stats and cleanup warning" {
+    let stats = ProjectsDirStats { project_count: 3, file_count: 42, total_bytes: 12400000 }
+    let completed = storage_completed_new("papers-moved", stats, .None)
+    assert completed.destination == "papers-moved" && completed.stats.total_bytes == 12400000
+    assert completed.cleanup_warning is .None
+    let warned = storage_completed_new("papers-moved", stats, .Some("cleanup failed"))
+    assert warned.cleanup_warning is .Some("cleanup failed")
+}
+
+test "storage display file prefers loaded names and renders Windows remainders" {
+    let loaded: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Loaded paper"}"#)?]
+    let open: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Open paper"}"#)?]
+    assert storage_display_file(r#"b3b9ffb5-13c0-4d22-b427-54520347684a\sections\figures.tex"#, loaded, open) == r#"Loaded paper/sections\figures.tex"#
+    assert storage_display_file(r#"b3b9ffb5-13c0-4d22-b427-54520347684a/./sections/../figures.tex"#, loaded, open) == r#"Loaded paper/sections\..\figures.tex"#
+    assert storage_display_file("b3b9ffb5-13c0-4d22-b427-54520347684a", loaded, open) == "Loaded paper"
+    assert storage_display_file(r#"missing\main.tex"#, loaded, open) == r#"missing\main.tex"#
+}
+
+test "storage display file falls back to open project names" {
+    let open: Vec<Project> = [std.json.decode<Project>(r#"{"id":"cd220285-8dd2-57d7-b847-aec2740c249a","name":"Open paper"}"#)?]
+    assert storage_display_file(r#"cd220285-8dd2-57d7-b847-aec2740c249a\main.tex"#, [], open) == r#"Open paper/main.tex"#
+    assert storage_display_file(r#"\cd220285-8dd2-57d7-b847-aec2740c249a\main.tex"#, [], open) == r#"\cd220285-8dd2-57d7-b847-aec2740c249a\main.tex"#
+}
+
+test "storage byte formatting matches native MB KB and byte suffixes" {
+    assert storage_format_bytes(0) == "0 B"
+    assert storage_format_bytes(1023) == "1023 B"
+    assert storage_format_bytes(1024) == "1.0 KB"
+    assert storage_format_bytes(1536) == "1.5 KB"
+    assert storage_format_bytes(1048576) == "1.0 MB"
+    assert storage_format_bytes(1572864) == "1.5 MB"
+    assert storage_format_bytes(12400000) == "11.8 MB"
+}
+
+test "storage stats text preserves pluralization and native priority" {
+    let one = ProjectsDirStats { project_count: 1, file_count: 1, total_bytes: 1536 }
+    assert storage_stats_text(.Some(one), false) == "1 project · 1 file · 1.5 KB"
+    let many = ProjectsDirStats { project_count: 2, file_count: 42, total_bytes: 12400000 }
+    assert storage_stats_text(.Some(many), false) == "2 projects · 42 files · 11.8 MB"
+    assert storage_stats_text(.None, false) == "Loading directory details…"
+    assert storage_stats_text(.Some(many), true) == "Checking destination folder…"
+}
+
+test "storage row labels preserve native pill copy and action text" {
+    let custom = storage_row_projection(true, true, true, false, false)
+    assert custom.busy && custom.reset_visible
+    assert custom.pill_label == "Custom" && custom.pill_selector == "settings-projects-dir-custom"
+    assert custom.copy_tooltip == "Copied"
+    assert custom.open_label == "Open directory folder" && custom.open_accessibility_label == "Open projects directory folder"
+    assert custom.move_label == "Move directory folder" && custom.move_accessibility_label == "Move projects directory folder"
+    assert custom.reset_label == "Reset to default" && custom.reset_accessibility_label == "Reset projects directory to the default folder"
+    let default = storage_row_projection(false, false, false, false, false)
+    assert !default.busy && !default.reset_visible
+    assert default.pill_label == "Default" && default.pill_selector == "settings-projects-dir-default"
+    assert default.copy_tooltip == "Copy path"
+    let validating = storage_row_projection(false, false, false, false, true)
+    assert validating.busy
+    let picking = storage_row_projection(false, false, false, true, false)
+    assert picking.busy
+}
+
+test "storage panel summaries and metrics match native" {
+    let one = ProjectsDirStats { project_count: 1, file_count: 1, total_bytes: 1536 }
+    let confirmation = storage_confirmation_new("destination", one)
+    assert storage_confirmation_summary(confirmation) == "1 project · 1 file · 1.5 KB will be moved."
+    let completed = storage_completed_new("destination", one, .None)
+    assert storage_completed_summary(completed) == "Moved 1 project · 1 file · 1.5 KB"
+    let many = ProjectsDirStats { project_count: 2, file_count: 42, total_bytes: 12400000 }
+    let completed_many = storage_completed_new("destination", many, .None)
+    assert storage_completed_summary(completed_many) == "Moved 2 projects · 42 files · 11.8 MB"
+    let progress = StorageProgress {
+        phase: .Moving,
+        percent: 46,
+        display_file: .None,
+        files_done: 19,
+        files_total: 42,
+        bytes_done: 5700000,
+        bytes_total: 12400000,
+    }
+    assert storage_progress_metrics(progress) == "19 / 42 files · 5.4 MB / 11.8 MB"
+}
+
+test "storage panel labels and progress cap match native" {
+    assert storage_progress_percent(64) == 64
+    assert storage_progress_percent(150) == 100
+    let labels = storage_panel_labels()
+    assert labels.confirmation_title == "Move projects directory?"
+    assert labels.current_label == "Current directory" && labels.new_label == "New directory"
+    assert labels.confirmation_note == "Open editors will be saved first, files will be copied and verified before switching, and nothing is removed from the old folder until verification succeeds."
+    assert labels.choose_another_label == "Choose another…" && labels.choose_another_accessibility == "Choose another projects directory"
+    assert labels.confirm_cancel_label == "Cancel" && labels.confirm_cancel_accessibility == "Cancel moving projects directory"
+    assert labels.confirm_move_label == "Move" && labels.confirm_move_accessibility == "Move projects directory"
+    assert labels.progress_cancel_label == "Cancel" && labels.progress_cancel_accessibility == "Cancel moving projects directory"
+    assert labels.completed_title == "Directory moved successfully"
+    assert labels.open_new_label == "Open new folder" && labels.open_new_accessibility == "Open new projects directory folder"
+    assert labels.done_label == "Done" && labels.done_accessibility == "Dismiss projects directory moved confirmation"
+    assert labels.error_dismiss_label == "Dismiss" && labels.error_dismiss_accessibility == "Dismiss projects directory message"
+}

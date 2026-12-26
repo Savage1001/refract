@@ -1,0 +1,132 @@
+namespace refract
+
+priv struct BuildCacheSource {
+    name: str,
+    stamp: FileStamp,
+    hash: [u8; 32],
+}
+
+priv struct BuildCacheProjectKey {
+    executable: str,
+    root_file: str,
+    engine: str,
+    draft_mode: bool,
+    environment: Vec<BuildEnvironment>,
+    files: Vec<BuildCacheSource>,
+}
+
+priv fn compare_build_cache_source(left: BuildCacheSource, right: BuildCacheSource) -> std.Ordering {
+    std.text.cmp(left.name, right.name)
+}
+
+priv fn build_cache_json_u8_array(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let index: u64 = 0
+    while index < data.len() {
+        if index > 0 { out.push_str(",") }
+        out.push_str(std.json.encode<u64>(data[index].to_u64()))
+        index += 1
+    }
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_json_i64_array(data: [i64]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let index: u64 = 0
+    while index < data.len() {
+        if index > 0 { out.push_str(",") }
+        out.push_str(std.json.encode<i64>(data[index]))
+        index += 1
+    }
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_stamp_json(stamp: FileStamp) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"size\":")
+    out.push_str(std.json.encode<u64>(stamp.size))
+    out.push_str(",\"identity\":[")
+    out.push_str(std.json.encode<u64>(stamp.identity.0))
+    out.push_str(",")
+    out.push_str(build_cache_json_u8_array(stamp.identity.1))
+    out.push_str(",")
+    out.push_str(std.json.encode<u32>(stamp.identity.2))
+    out.push_str("],")
+    out.push_str("\"times\":")
+    out.push_str(build_cache_json_i64_array(stamp.times))
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_environment_json(mut variables: Vec<BuildEnvironment>) -> str {
+    variables.sort_by({ (left: BuildEnvironment, right: BuildEnvironment) -> std.Ordering => compare_build_environment(left, right) })
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let index: u64 = 0
+    while index < variables.len() {
+        if index > 0 { out.push_str(",") }
+        let variable = variables[index]
+        out.push_str("[")
+        out.push_str(std.json.encode<str>(variable.name.clone()))
+        out.push_str(",")
+        out.push_str(std.json.encode<str>(variable.value.clone()))
+        out.push_str("]")
+        index += 1
+    }
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_files_json(mut sources: Vec<BuildCacheSource>) -> str {
+    sources.sort_by({ (left: BuildCacheSource, right: BuildCacheSource) -> std.Ordering => compare_build_cache_source(left, right) })
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let index: u64 = 0
+    while index < sources.len() {
+        if index > 0 { out.push_str(",") }
+        let source = sources[index]
+        out.push_str(std.json.encode<str>(source.name.clone()))
+        out.push_str(":[")
+        out.push_str(build_cache_stamp_json(source.stamp))
+        out.push_str(",")
+        out.push_str(build_cache_json_u8_array(source.hash))
+        out.push_str("]")
+        index += 1
+    }
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_project_json(key: BuildCacheProjectKey) -> str {
+    let environment = build_cache_environment_json(mut key.environment.clone())
+    let files = build_cache_files_json(mut key.files.clone())
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    out.push_str(std.json.encode<str>(key.executable.clone()))
+    out.push_str(",")
+    out.push_str(std.json.encode<str>(key.root_file.clone()))
+    out.push_str(",")
+    out.push_str(std.json.encode<str>(key.engine.clone()))
+    out.push_str(",")
+    out.push_str(std.json.encode<bool>(key.draft_mode))
+    out.push_str(",")
+    out.push_str(environment)
+    out.push_str(",")
+    out.push_str(files)
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_fingerprint_json(json: str) -> str {
+    let hash = std.hash.Blake3.new()
+    std.hash.Blake3.update(mut hash, std.bytes.of_str(json))
+    hex_digest(hash.finish())
+}
+
+priv fn build_cache_project_fingerprint(key: BuildCacheProjectKey) -> str {
+    build_cache_fingerprint_json(build_cache_project_json(key))
+}

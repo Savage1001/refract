@@ -1,0 +1,88 @@
+namespace refract
+
+priv fn pdf_ascii_word_char(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+priv fn pdf_ascii_words(text: str) -> Vec<PdfWord> {
+    let words: Vec<PdfWord> = []
+    let index: u64 = 0
+    while index < text.len() {
+        let c = std.text.scalar_at(text, index)
+        let width = pdf_text_char_bytes(c)
+        if pdf_ascii_word_char(c) {
+            let start = index
+            index += width
+            while index < text.len() {
+                let next = std.text.scalar_at(text, index)
+                if !pdf_ascii_word_char(next) { break }
+                index += pdf_text_char_bytes(next)
+            }
+            let view = std.text.get_view(text, start, index)
+            if view is .Some(view) {
+                words.push(PdfWord { text: view.to_owned(), start: start, end: index })
+            }
+        } else {
+            index += width
+        }
+    }
+    words
+}
+
+priv fn pdf_word_at_index(page: PdfTextPage, index: u64) -> Option<PdfTextHit> {
+    if index >= page.glyphs.len() { return .None }
+    let start: u64 = 0
+    let backward = index + 1
+    while backward > 0 {
+        let cursor = backward - 1
+        if page.glyphs[cursor].separator is .Some(separator) && separator == 10 {
+            start = cursor
+            break
+        }
+        backward = cursor
+    }
+    let end = page.glyphs.len()
+    let forward = index + 1
+    while forward < page.glyphs.len() {
+        if page.glyphs[forward].separator is .Some(separator) && separator == 10 {
+            end = forward
+            break
+        }
+        forward += 1
+    }
+    let row = pdf_text_page_text(page, PdfTextRange { start: start, end: end })
+    let prefix = pdf_text_page_text(page, PdfTextRange { start: start, end: index })
+    let glyph = page.glyphs[index]
+    let piece = pdf_glyph_text(page, glyph)
+    if piece is .None { return .None }
+    let add_separator = glyph.separator is .Some(separator)
+        && separator == 32
+        && !prefix.is_empty()
+        && !pdf_text_ends_whitespace(prefix)
+        && !pdf_text_starts_whitespace(piece?? "")
+    let offset = prefix.len() + if add_separator { 1 } else { 0 }
+    let words = pdf_unicode_words(row)
+    let clicked: Option<u64> = .None
+    let word_index: u64 = 0
+    while word_index < words.len() {
+        let word = words[word_index]
+        if word.start <= offset && offset < word.end {
+            clicked = .Some(word_index)
+            break
+        }
+        word_index += 1
+    }
+    if clicked is .Some(clicked_index) {
+        let first = if clicked_index > 4 { clicked_index - 4 } else { 0 }
+        let last = if clicked_index + 5 < words.len() { clicked_index + 5 } else { words.len() }
+        let hit_words: Vec<str> = []
+        let current = first
+        while current < last {
+            hit_words.push(words[current].text.clone())
+            current += 1
+        }
+        .Some(PdfTextHit { words: hit_words, clicked: clicked_index - first })
+    } else {
+        .None
+    }
+}

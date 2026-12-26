@@ -1,0 +1,153 @@
+namespace refract
+
+priv fn settings_appearance_label() -> str {
+    "Theme"
+}
+
+priv fn settings_appearance_selector() -> str {
+    "settings-theme"
+}
+
+priv fn settings_top_bar_label() -> str {
+    "Auto-hide top bar"
+}
+
+priv fn settings_top_bar_subtitle() -> str {
+    "Move the pointer to the top of the window to show tabs and window controls."
+}
+
+priv fn settings_top_bar_selector() -> str {
+    "settings-auto-hide-top-bar"
+}
+
+priv fn settings_top_bar_accessibility() -> str {
+    "Auto-hide top bar"
+}
+
+priv fn settings_startup_label() -> str {
+    "On startup"
+}
+
+priv fn settings_startup_subtitle() -> str {
+    "Reopen the previous session, or start fresh with no tabs open."
+}
+
+priv fn settings_startup_selector() -> str {
+    "settings-startup-behavior"
+}
+
+priv fn settings_startup_accessibility() -> str {
+    "On startup"
+}
+
+@derive(Copy, std.Eq)
+priv enum SettingsSection {
+    Appearance,
+    Startup,
+    Storage,
+    AiProviders,
+    Assistant,
+    Updates,
+}
+
+priv fn settings_section_label(section: SettingsSection) -> str {
+    match section {
+        .Appearance => "APPEARANCE",
+        .Startup => "STARTUP",
+        .Storage => "STORAGE",
+        .AiProviders => "AI PROVIDERS",
+        .Assistant => "ASSISTANT",
+        .Updates => "UPDATES",
+    }
+}
+
+priv fn settings_general_sections(has_assistant_titles: bool) -> Vec<SettingsSection> {
+    let sections: Vec<SettingsSection> = [.Appearance, .Startup, .Storage, .AiProviders]
+    if has_assistant_titles { sections.push(.Assistant) }
+    sections.push(.Updates)
+    sections
+}
+
+@derive(std.Eq)
+priv struct SettingsHeaderProjection {
+    title: str,
+    header_selector: str,
+    close_selector: str,
+    close_accessibility: str,
+    close_tooltip: Option<str>,
+    close_available: bool,
+}
+
+priv fn settings_header_projection(storage_move_active: bool) -> SettingsHeaderProjection {
+    let tooltip: Option<str> = .None
+    if storage_move_active { tooltip = .Some("Finish or cancel the move to close Settings") }
+    SettingsHeaderProjection {
+        title: "Settings",
+        header_selector: "settings-header",
+        close_selector: "close-settings",
+        close_accessibility: "Close settings",
+        close_tooltip: tooltip,
+        close_available: !storage_move_active,
+    }
+}
+
+@derive(std.Eq)
+priv struct UpdateTrackRowProjection {
+    title: str,
+    subtitle: str,
+    selector: str,
+    accessibility: str,
+    disabled: bool,
+    selected_label: str,
+}
+
+priv fn settings_update_track_row_projection(track: UpdateTrack, saving: bool) -> UpdateTrackRowProjection {
+    UpdateTrackRowProjection {
+        title: "Update track",
+        subtitle: settings_update_track_description(),
+        selector: "settings-update-track",
+        accessibility: "Update track",
+        disabled: saving,
+        selected_label: update_track_label(track),
+    }
+}
+
+@derive(std.Eq)
+priv struct TopBarRowProjection {
+    title: str,
+    subtitle: str,
+    selector: str,
+    accessibility: str,
+    checked: bool,
+}
+
+priv fn settings_top_bar_row_projection(enabled: bool) -> TopBarRowProjection {
+    TopBarRowProjection {
+        title: settings_top_bar_label(),
+        subtitle: settings_top_bar_subtitle(),
+        selector: settings_top_bar_selector(),
+        accessibility: settings_top_bar_accessibility(),
+        checked: enabled,
+    }
+}
+
+@derive(std.Eq)
+priv struct StartupRowProjection {
+    title: str,
+    subtitle: str,
+    selector: str,
+    accessibility: str,
+    selected_label: str,
+    disabled: bool,
+}
+
+priv fn settings_startup_row_projection(restore_tabs: bool) -> StartupRowProjection {
+    StartupRowProjection {
+        title: settings_startup_label(),
+        subtitle: settings_startup_subtitle(),
+        selector: settings_startup_selector(),
+        accessibility: settings_startup_accessibility(),
+        selected_label: startup_choice_label(restore_tabs),
+        disabled: false,
+    }
+}

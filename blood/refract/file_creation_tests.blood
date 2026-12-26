@@ -1,0 +1,32 @@
+namespace refract
+
+test "file creation labels and folder titles match native" {
+    let file = file_creation_projection(.File)
+    assert file.title == "Add to project" && file.destination_label == "Destination"
+    assert file.create_new_label == "Create new" && file.name_label == "File name" && file.create_label == "Create file"
+    assert file.upload_existing_label == "Upload existing"
+    assert file.file_mode_id == "create-file-mode" && file.file_mode_label == "File"
+    assert file.folder_mode_id == "create-folder-mode" && file.folder_mode_label == "Folder"
+    assert file.upload_files_id == "upload-files" && file.upload_files_label == "Upload file"
+    assert file.upload_folder_id == "upload-folder" && file.upload_folder_label == "Upload folder"
+    let folder = file_creation_projection(.Folder)
+    assert folder.name_label == "Folder name" && folder.create_label == "Create folder"
+    assert file_creation_folder_title("") == "Project root"
+    assert file_creation_folder_title("sections/drafts") == "sections/drafts"
+}
+
+test "file creation name validation and destination joins match native" {
+    assert file_creation_name_error("   ") is .Some(message) && message == "Enter a file or folder name."
+    assert file_creation_name_error("a/b") is .Some(message) && message == "Enter a file or folder name without a slash."
+    assert file_creation_name_error("a\\b") is .Some(message) && message == "Enter a file or folder name without a slash."
+    assert file_creation_name_error(".hidden") is .Some(message) && message == "Choose a name that begins with a character other than a dot."
+    assert file_creation_name_error("bad?") is .Some(message) && message == "Choose a valid file or folder name."
+    assert file_creation_name_error("paper.tex").is_none()
+    assert (file_creation_submit_path("sections", " paper.tex ")?? "missing") == "sections/paper.tex"
+    assert file_creation_submit_path("sections", "").is_none()
+    assert file_creation_submit_path("sections", "a/b").is_none()
+    assert file_creation_create_error(.File, "disk failed") == "Couldn’t create file. disk failed"
+    assert file_creation_create_error(.Folder, "disk failed") == "Couldn’t create folder. disk failed"
+    assert file_creation_upload_error(true, "disk failed") == "Couldn’t upload files. disk failed"
+    assert file_creation_upload_error(false, "disk failed") == "Couldn’t upload folder. disk failed"
+}

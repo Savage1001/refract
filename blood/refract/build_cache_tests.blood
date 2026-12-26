@@ -1,0 +1,29 @@
+namespace refract
+
+priv fn environment_name_at(environment: Vec<BuildEnvironment>, index: u64) -> Option<str> {
+    let item = environment.get_cloned(index)
+    if item is .Some(item) { return .Some(item.name.clone()) }
+    .None
+}
+
+test "tracks Windir home and locale variables in sorted order" {
+    let variables: Vec<BuildEnvironment> = [
+        BuildEnvironment { name: "PATH", value: "/bin" },
+        BuildEnvironment { name: "WINDIR", value: "C:\\Windows" },
+        BuildEnvironment { name: "HOME", value: "/home/paper" },
+        BuildEnvironment { name: "USERPROFILE", value: "C:\\Users\\paper" },
+        BuildEnvironment { name: "LANG", value: "en_US.UTF-8" },
+        BuildEnvironment { name: "LC_TIME", value: "de_DE.UTF-8" },
+        BuildEnvironment { name: "LANGUAGE", value: "de" },
+        BuildEnvironment { name: "UNRELATED", value: "ignored" },
+    ]
+    let tracked = tracked_environment(variables)
+    let expected: Vec<str> = ["HOME", "LANG", "LANGUAGE", "LC_TIME", "PATH", "USERPROFILE", "WINDIR"]
+    assert tracked.len() == expected.len()
+    let i: u64 = 0
+    while i < expected.len() {
+        assert (environment_name_at(tracked, i)?? "") == (expected.get(i)?? "")
+        i += 1
+    }
+    assert (environment_name_at(tracked, 0)?? "") != "UNRELATED"
+}

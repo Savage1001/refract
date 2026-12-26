@@ -1,0 +1,59 @@
+namespace refract
+
+test "filters commands and replaces the entire token at a Unicode offset" {
+    let text = r#"λ \TeX rest"#
+    let caret = r#"λ \Te"#.len()
+    let results = suggest_latex(text, caret, false)
+    if results is .Some(suggestions) {
+        assert text[suggestions.range.0..suggestions.range.1] == r#"\TeX"#
+        assert suggestions.items.len() == 3
+        assert suggestions.items[0].name == "textbf"
+        assert suggestions.items[1].name == "textit"
+        assert suggestions.items[2].name == "texttt"
+        assert suggestions.items[1].snippet == r#"\textit{}"#
+        assert suggestions.items[1].caret == 8
+    } else {
+        assert false
+    }
+}
+
+test "opens the complete list only on request" {
+    let all = suggest_latex("plain", 4, true)
+    if all is .Some(suggestions) {
+        assert suggestions.range.0 == 4 && suggestions.range.1 == 4
+        assert suggestions.items.len() == 42
+        assert suggestions.items[0].name == "begin"
+        assert suggestions.items[41].name == "right"
+    } else {
+        assert false
+    }
+    assert suggest_latex("plain", 4, false).is_none()
+    assert suggest_latex(r#"\unknown"#, 8, true).is_none()
+    assert suggest_latex("λ", 1, true).is_none()
+}
+
+test "ignores commands after an even run of backslashes" {
+    assert suggest_latex(r#"\\sec"#, 5, false).is_none()
+    assert suggest_latex(r#"\\\\sec"#, 7, false).is_none()
+    let text = r#"\\\sec"#
+    let results = suggest_latex(text, text.len(), false)
+    if results is .Some(suggestions) {
+        assert text[suggestions.range.0..suggestions.range.1] == r#"\sec"#
+        assert suggestions.items[0].name == "section"
+    } else {
+        assert false
+    }
+}
+
+test "skips automatic completion inside comments and accepts escaped percent" {
+    assert suggest_latex(r#"% \sec"#, 6, false).is_none()
+    assert suggest_latex(r#"% \sec"#, 6, true).is_some()
+    let text = r#"\% \sec"#
+    let results = suggest_latex(text, text.len(), false)
+    if results is .Some(suggestions) {
+        assert text[suggestions.range.0..suggestions.range.1] == r#"\sec"#
+        assert suggestions.items[0].name == "section"
+    } else {
+        assert false
+    }
+}

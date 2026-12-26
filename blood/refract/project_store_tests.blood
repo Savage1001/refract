@@ -1,0 +1,96 @@
+namespace refract
+
+test "accepts legacy and imported project ids" {
+    assert is_project_id("b3b9ffb5-13c0-4d22-b427-54520347684a")
+    assert is_project_id("CD220285-8DD2-57D7-B847-AEC2740C249A")
+    assert !is_project_id("")
+    assert !is_project_id("not-a-uuid")
+    assert !is_project_id(std.text.repeat("x", 36))
+}
+
+test "decodes and encodes camelCase project metadata" {
+    let text = r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","created":"2026-12-25T00:00:00Z","rootFile":"paper\\draft.TeX","engine":"xelatex","draftMode":true}"#
+    let project = std.json.decode<Project>(text)?
+    let encoded = std.json.encode<Project>(project)
+    assert encoded == r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","created":"2026-12-25T00:00:00Z","rootFile":"paper\\draft.TeX","engine":"xelatex","draftMode":true,"tabDraft":false}"#
+    assert std.json.decode<Project>(encoded)? == project
+}
+
+test "fills missing optional project metadata fields" {
+    let project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+    assert project.created is .None
+    assert project.root_file is .None
+    assert project.engine is .Null
+    assert project.draft_mode is .Null
+    assert !project.tab_draft
+}
+
+test "rejects malformed project metadata" {
+    let refused: bool = try {
+        let _ = std.json.decode<Project>("{}")?
+        false
+    } catch { std.json.Bad { .. } => true }
+    assert refused
+}
+
+test "lists valid projects and skips invalid entries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("projects/b3b9ffb5-13c0-4d22-b427-54520347684a")?
+        std.sys.write_text("projects/b3b9ffb5-13c0-4d22-b427-54520347684a/.refract.json", r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+        std.sys.Fs.make_dir_all("projects/cd220285-8dd2-57d7-b847-aec2740c249a")?
+        std.sys.write_text("projects/cd220285-8dd2-57d7-b847-aec2740c249a/.refract.json", r#"{"id":"cd220285-8dd2-57d7-b847-aec2740c249a","name":"B paper","rootFile":"paper\\draft.TeX","engine":"xelatex"}"#)?
+        std.sys.Fs.make_dir_all("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?
+        std.sys.write_text("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/.refract.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Draft","tabDraft":true}"#)?
+        std.sys.Fs.make_dir_all("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?
+        std.sys.write_text("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/.refract.json", "not json")?
+        std.sys.Fs.make_dir_all("projects/not-a-uuid")?
+        std.sys.write_text("projects/not-a-uuid/.refract.json", r#"{"id":"not-a-uuid","name":"Invalid"}"#)?
+        std.sys.write_text("projects/not-a-directory", "file")?
+        let projects = list_projects("projects")
+        assert projects.len() == 2
+        for project in projects {
+            assert project.id == "b3b9ffb5-13c0-4d22-b427-54520347684a" || project.id == "cd220285-8dd2-57d7-b847-aec2740c249a"
+            assert project.name == "A paper" || project.name == "B paper"
+        }
+    }
+}
+
+test "returns empty list for absent projects directory" {
+    provide { std.sys.MemFs } {
+        let projects = list_projects("absent")
+        assert projects.len() == 0
+        assert !(std.sys.Fs.exists("absent")?? false)
+    }
+}
+
+test "sorts projects newest first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?
+        std.sys.write_text("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/.refract.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Z older","created":"2026-01-01T00:00:00Z"}"#)?
+        std.sys.Fs.make_dir_all("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?
+        std.sys.write_text("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/.refract.json", r#"{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"A newer","created":"2026-12-25T00:00:00Z"}"#)?
+        std.sys.Fs.make_dir_all("projects/cccccccc-cccc-4ccc-8ccc-cccccccccccc")?
+        std.sys.write_text("projects/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.refract.json", r#"{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"B invalid","created":"not-a-date"}"#)?
+        std.sys.Fs.make_dir_all("projects/dddddddd-dddd-4ddd-8ddd-dddddddddddd")?
+        std.sys.write_text("projects/dddddddd-dddd-4ddd-8ddd-dddddddddddd/.refract.json", r#"{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","name":"C missing"}"#)?
+        let projects = list_projects("projects")
+        assert projects.len() == 4
+        assert projects[0].id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        assert projects[1].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        assert projects[2].id == "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        assert projects[3].id == "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    }
+}
+
+test "uses default and validated root document paths" {
+    let missing = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+    assert project_root_file(missing) == "main.tex"
+    assert (project_root_path(missing)?? "") == "main.tex"
+    let empty = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":""}"#)?
+    assert project_root_file(empty) == "main.tex"
+    let nested = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"sections\\draft.TeX"}"#)?
+    assert project_root_file(nested) == "sections\\draft.TeX"
+    assert (project_root_path(nested)?? "") == "sections/draft.TeX"
+    let invalid = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","rootFile":"../evil.tex"}"#)?
+    assert project_root_path(invalid).is_none()
+}

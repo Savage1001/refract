@@ -1,0 +1,252 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct StorageConfirmation {
+    destination: str,
+    stats: ProjectsDirStats,
+}
+
+@derive(std.Eq)
+priv struct StorageProgress {
+    phase: MovePhase,
+    percent: u8,
+    display_file: Option<str>,
+    files_done: u64,
+    files_total: u64,
+    bytes_done: u64,
+    bytes_total: u64,
+}
+
+@derive(std.Eq)
+priv struct StorageCompleted {
+    destination: str,
+    stats: ProjectsDirStats,
+    cleanup_warning: Option<str>,
+}
+
+priv fn storage_confirmation_new(destination: str, stats: ProjectsDirStats) -> StorageConfirmation {
+    StorageConfirmation { destination: destination.clone(), stats: stats }
+}
+
+priv fn storage_started(confirmation: StorageConfirmation) -> StorageProgress {
+    StorageProgress {
+        phase: .Preparing,
+        percent: 0,
+        display_file: .None,
+        files_done: 0,
+        files_total: confirmation.stats.file_count,
+        bytes_done: 0,
+        bytes_total: confirmation.stats.total_bytes,
+    }
+}
+
+priv fn storage_progress_from_move(progress: MoveProgress, display_file: Option<str>) -> StorageProgress {
+    StorageProgress {
+        phase: progress.phase,
+        percent: progress.percent,
+        display_file: display_file.clone(),
+        files_done: progress.files_done,
+        files_total: progress.files_total,
+        bytes_done: progress.bytes_done,
+        bytes_total: progress.bytes_total,
+    }
+}
+
+priv fn storage_completed_new(destination: str, stats: ProjectsDirStats, cleanup_warning: Option<str>) -> StorageCompleted {
+    StorageCompleted {
+        destination: destination.clone(),
+        stats: stats,
+        cleanup_warning: cleanup_warning.clone(),
+    }
+}
+
+priv fn storage_display_file(relative: str, projects: Vec<Project>, open_projects: Vec<Project>) -> str {
+    let components = profile_path_parse(relative)
+    if components.len() == 0 { return relative.clone() }
+    let id = components[0].text.clone()
+    let found: Option<str> = .None
+    for project in projects {
+        if found is .None && project.id == id { found = .Some(project.name.clone()) }
+    }
+    if found is .None {
+        for project in open_projects {
+            if found is .None && project.id == id { found = .Some(project.name.clone()) }
+        }
+    }
+    if found is .Some(name) {
+        let rest: str = ""
+        let index: u64 = 1
+        while index < components.len() {
+            if !(components[index].kind is .Cur) {
+                if !rest.is_empty() { rest.push("\\") }
+                rest.push(components[index].text)
+            }
+            index += 1
+        }
+        if rest.is_empty() { return name.clone() }
+        let result: str = name.clone()
+        result.push("/")
+        result.push(rest)
+        return result
+    }
+    relative.clone()
+}
+
+priv fn storage_format_tenths(value: f64) -> u64 {
+    std.f64.floor(value * 10.0 + 0.5).to_u64()
+}
+
+priv fn storage_format_scaled(bytes: u64, denominator: f64, suffix: str) -> str {
+    let tenths = storage_format_tenths(bytes.to_f64() / denominator)
+    let result: str = ""
+    std.text.push_u64(mut result, tenths / 10)
+    result.push(".")
+    std.text.push_u64(mut result, tenths % 10)
+    result.push(suffix)
+    result
+}
+
+priv fn storage_format_bytes(bytes: u64) -> str {
+    if bytes >= 1048576 { return storage_format_scaled(bytes, 1048576.0, " MB") }
+    if bytes >= 1024 { return storage_format_scaled(bytes, 1024.0, " KB") }
+    let result: str = ""
+    std.text.push_u64(mut result, bytes)
+    result.push(" B")
+    result
+}
+
+priv fn storage_stats_text(stats: Option<ProjectsDirStats>, validating: bool) -> str {
+    if validating { return "Checking destination folder…" }
+    if stats is .Some(found) {
+        let result: str = ""
+        std.text.push_u64(mut result, found.project_count)
+        if found.project_count == 1 { result.push(" project") } else { result.push(" projects") }
+        result.push(" · ")
+        std.text.push_u64(mut result, found.file_count)
+        if found.file_count == 1 { result.push(" file") } else { result.push(" files") }
+        result.push(" · ")
+        result.push(storage_format_bytes(found.total_bytes))
+        return result
+    }
+    "Loading directory details…"
+}
+
+@derive(std.Eq)
+priv struct StorageRowProjection {
+    busy: bool,
+    pill_label: str,
+    pill_selector: str,
+    copy_tooltip: str,
+    reset_visible: bool,
+    open_label: str,
+    open_accessibility_label: str,
+    move_label: str,
+    move_accessibility_label: str,
+    reset_label: str,
+    reset_accessibility_label: str,
+}
+
+priv fn storage_row_projection(is_custom: bool, copied: bool, move_active: bool, pick_active: bool, validating: bool) -> StorageRowProjection {
+    let busy = move_active || pick_active || validating
+    let pill_label = if is_custom { "Custom" } else { "Default" }
+    let pill_selector = if is_custom { "settings-projects-dir-custom" } else { "settings-projects-dir-default" }
+    let copy_tooltip = if copied { "Copied" } else { "Copy path" }
+    StorageRowProjection {
+        busy: busy,
+        pill_label: pill_label,
+        pill_selector: pill_selector,
+        copy_tooltip: copy_tooltip,
+        reset_visible: is_custom,
+        open_label: "Open directory folder",
+        open_accessibility_label: "Open projects directory folder",
+        move_label: "Move directory folder",
+        move_accessibility_label: "Move projects directory folder",
+        reset_label: "Reset to default",
+        reset_accessibility_label: "Reset projects directory to the default folder",
+    }
+}
+
+priv fn storage_stats_summary(stats: ProjectsDirStats, prefix: str, suffix: str) -> str {
+    let result: str = ""
+    result.push(prefix)
+    std.text.push_u64(mut result, stats.project_count)
+    if stats.project_count == 1 { result.push(" project") } else { result.push(" projects") }
+    result.push(" · ")
+    std.text.push_u64(mut result, stats.file_count)
+    if stats.file_count == 1 { result.push(" file") } else { result.push(" files") }
+    result.push(" · ")
+    result.push(storage_format_bytes(stats.total_bytes))
+    result.push(suffix)
+    result
+}
+
+priv fn storage_confirmation_summary(confirmation: StorageConfirmation) -> str {
+    storage_stats_summary(confirmation.stats, "", " will be moved.")
+}
+
+priv fn storage_completed_summary(completed: StorageCompleted) -> str {
+    storage_stats_summary(completed.stats, "Moved ", "")
+}
+
+priv fn storage_progress_metrics(progress: StorageProgress) -> str {
+    let result: str = ""
+    std.text.push_u64(mut result, progress.files_done)
+    result.push(" / ")
+    std.text.push_u64(mut result, progress.files_total)
+    result.push(" files · ")
+    result.push(storage_format_bytes(progress.bytes_done))
+    result.push(" / ")
+    result.push(storage_format_bytes(progress.bytes_total))
+    result
+}
+
+priv fn storage_progress_percent(percent: u8) -> u8 {
+    if percent > 100 { 100 } else { percent }
+}
+
+@derive(std.Eq)
+priv struct StoragePanelLabels {
+    confirmation_title: str,
+    current_label: str,
+    new_label: str,
+    confirmation_note: str,
+    choose_another_label: str,
+    choose_another_accessibility: str,
+    confirm_cancel_label: str,
+    confirm_cancel_accessibility: str,
+    confirm_move_label: str,
+    confirm_move_accessibility: str,
+    progress_cancel_label: str,
+    progress_cancel_accessibility: str,
+    completed_title: str,
+    open_new_label: str,
+    open_new_accessibility: str,
+    done_label: str,
+    done_accessibility: str,
+    error_dismiss_label: str,
+    error_dismiss_accessibility: str,
+}
+
+priv fn storage_panel_labels() -> StoragePanelLabels {
+    StoragePanelLabels {
+        confirmation_title: "Move projects directory?",
+        current_label: "Current directory",
+        new_label: "New directory",
+        confirmation_note: "Open editors will be saved first, files will be copied and verified before switching, and nothing is removed from the old folder until verification succeeds.",
+        choose_another_label: "Choose another…",
+        choose_another_accessibility: "Choose another projects directory",
+        confirm_cancel_label: "Cancel",
+        confirm_cancel_accessibility: "Cancel moving projects directory",
+        confirm_move_label: "Move",
+        confirm_move_accessibility: "Move projects directory",
+        progress_cancel_label: "Cancel",
+        progress_cancel_accessibility: "Cancel moving projects directory",
+        completed_title: "Directory moved successfully",
+        open_new_label: "Open new folder",
+        open_new_accessibility: "Open new projects directory folder",
+        done_label: "Done",
+        done_accessibility: "Dismiss projects directory moved confirmation",
+        error_dismiss_label: "Dismiss",
+        error_dismiss_accessibility: "Dismiss projects directory message",
+    }
+}

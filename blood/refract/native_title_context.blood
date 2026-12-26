@@ -1,0 +1,113 @@
+namespace refract
+
+priv const NATIVE_TITLE_CONTEXT_LIMIT: u64 = 8000
+priv const NATIVE_CONTENT_TRUNCATED: str = "\n[Content truncated]\n"
+
+@derive(Copy, std.Eq)
+priv enum NativeRole {
+    User,
+    Assistant,
+    Other,
+}
+
+priv struct NativeMessage {
+    role: NativeRole,
+    text: str,
+    attachments: Vec<str>,
+}
+
+@derive(Copy)
+priv struct NativeCharSpan {
+    c: u32,
+    start: u64,
+    end: u64,
+}
+
+priv struct NativeTitleSection {
+    role: NativeRole,
+    contents: str,
+}
+
+priv fn native_char_spans(text: str) -> Vec<NativeCharSpan> {
+    let spans: Vec<NativeCharSpan> = []
+    let offset: u64 = 0
+    for c: u32 in text.chars() {
+        let width = comment_char_bytes(c)
+        spans.push(NativeCharSpan { c: c, start: offset, end: offset + width })
+        offset += width
+    }
+    spans
+}
+
+priv fn native_limit_title_message(text: str, limit: u64) -> str {
+    if utf16_len(text) <= limit { return text.clone() }
+    let marker_len = utf16_len(NATIVE_CONTENT_TRUNCATED)
+    let available = if limit > marker_len { limit - marker_len } else { 0 }
+    let head = (available + 1) / 2
+    let tail = available / 2
+    let spans = native_char_spans(text)
+    let prefix: str = ""
+    let head_remaining = head
+    for span in spans {
+        let width = if span.c <= 65535 { 1 } else { 2 }
+        if head_remaining >= width {
+            head_remaining -= width
+            prefix.push(std.text.from_scalar(span.c))
+        } else {
+            break
+        }
+    }
+    let suffix_start = text.len()
+    let tail_remaining = tail
+    let cursor = spans.len()
+    while cursor > 0 {
+        let index = cursor - 1
+        let span = spans[index]
+        let width = if span.c <= 65535 { 1 } else { 2 }
+        if tail_remaining >= width {
+            tail_remaining -= width
+            suffix_start = span.start
+            cursor = index
+        } else {
+            break
+        }
+    }
+    let result = prefix
+    result.push(NATIVE_CONTENT_TRUNCATED)
+    result.push(text[suffix_start..].clone())
+    result
+}
+
+priv fn native_attachment_names(attachments: Vec<str>) -> str {
+    std.text.join(attachments, ", ")
+}
+
+priv fn native_title_sections(messages: Vec<NativeMessage>) -> Vec<NativeTitleSection> {
+    let sections: Vec<NativeTitleSection> = []
+    for message in messages {
+        let contents = message.text.trim()
+        if message.role is .User {
+            let names = native_attachment_names(message.attachments)
+            if !names.is_empty() {
+                if !contents.is_empty() { contents.push("\n") }
+                contents.push("[Attachments: ")
+                contents.push(names)
+                contents.push("]")
+            }
+            if !contents.is_empty() {
+                sections.push(NativeTitleSection { role: .User, contents: contents })
+            }
+        } else if message.role is .Assistant && !contents.is_empty() {
+            sections.push(NativeTitleSection { role: .Assistant, contents: contents })
+        }
+    }
+    sections
+}
+
+priv fn native_title_context_automatic(messages: Vec<NativeMessage>) -> str {
+    let sections = native_title_sections(messages)
+    for section in sections {
+        if section.role is .User { return native_limit_title_message(section.contents, NATIVE_TITLE_CONTEXT_LIMIT) }
+    }
+    ""
+}

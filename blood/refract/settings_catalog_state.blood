@@ -1,0 +1,110 @@
+namespace refract
+
+priv struct CatalogNormalization {
+    preferences: AssistantPreferences,
+    affects_selection: bool,
+}
+
+priv fn catalog_entry_has_legacy(model: CatalogEntry, id: str) -> bool {
+    for legacy in model.legacy_ids {
+        if legacy == id { return true }
+    }
+    false
+}
+
+priv fn catalog_resolve_entry(models: Vec<CatalogEntry>, id: str) -> Option<CatalogEntry> {
+    for model in models {
+        if model.id == id { return .Some(model.clone()) }
+    }
+    let found: Option<CatalogEntry> = .None
+    let aliases: u64 = 0
+    for model in models {
+        if catalog_entry_has_legacy(model, id) {
+            aliases += 1
+            if aliases > 1 { return .None }
+            found = .Some(model.clone())
+        }
+    }
+    found
+}
+
+priv fn catalog_default_entry(models: Vec<CatalogEntry>) -> Option<CatalogEntry> {
+    if models.len() == 0 { return .None }
+    for model in models {
+        if model.is_default { return .Some(model.clone()) }
+    }
+    .Some(models[0].clone())
+}
+
+priv fn catalog_selected_entry(models: Vec<CatalogEntry>, preferences: AssistantPreferences) -> Option<CatalogEntry> {
+    if preferences.model is .Some(id) {
+        catalog_resolve_entry(models, id)
+    } else {
+        .None
+    }
+}
+
+priv fn catalog_effort_supported(model: CatalogEntry, effort: str) -> bool {
+    for candidate in model.efforts {
+        if candidate == effort { return true }
+    }
+    false
+}
+
+priv fn catalog_preferences_equal(left: AssistantPreferences, right: AssistantPreferences) -> bool {
+    if left.model != right.model || left.reasoning_effort != right.reasoning_effort || left.fast_mode != right.fast_mode {
+        return false
+    }
+    if left.favorites.len() != right.favorites.len() { return false }
+    let index: u64 = 0
+    while index < left.favorites.len() {
+        if left.favorites[index] != right.favorites[index] { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn catalog_has_legacy(models: Vec<CatalogEntry>) -> bool {
+    for model in models {
+        if model.legacy_ids.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn catalog_normalize_preferences(models: Vec<CatalogEntry>, preferences: AssistantPreferences) -> Option<CatalogNormalization> {
+    if models.len() == 0 { return .None }
+    let selected: Option<CatalogEntry> = .None
+    if preferences.model is .Some(id) {
+        selected = catalog_resolve_entry(models, id)
+    } else {
+        selected = catalog_default_entry(models)
+    }
+    let normalized = AssistantPreferences {
+        model: preferences.model.clone(),
+        reasoning_effort: preferences.reasoning_effort.clone(),
+        favorites: preferences.favorites.clone(),
+        fast_mode: preferences.fast_mode,
+    }
+    if selected is .Some(model) {
+        normalized.model = .Some(model.id.clone())
+        if normalized.reasoning_effort is .None {
+            normalized.reasoning_effort = model.default_effort.clone()
+        } else if normalized.reasoning_effort is .Some(effort) && !catalog_effort_supported(model, effort) {
+            normalized.reasoning_effort = model.default_effort.clone()
+        }
+    }
+    let affects_selection = normalized.model != preferences.model
+        || normalized.reasoning_effort != preferences.reasoning_effort
+    let has_legacy = catalog_has_legacy(models)
+    if has_legacy {
+        normalized.favorites = []
+        for id in preferences.favorites {
+            let canonical = id.clone()
+            let resolved = catalog_resolve_entry(models, id)
+            if resolved is .Some(model) { canonical = model.id.clone() }
+            if !normalized.favorites.contains(canonical) { normalized.favorites.push(canonical) }
+        }
+    }
+    if catalog_preferences_equal(normalized, preferences) { .None }
+    else { .Some(CatalogNormalization { preferences: normalized, affects_selection: affects_selection }) }
+}

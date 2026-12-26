@@ -1,0 +1,68 @@
+namespace refract
+
+@derive(Copy, std.Json, std.Eq)
+priv struct PaneSettings {
+    agent: bool = true,
+    editor: bool = true,
+    preview: bool = true,
+    compact_preview: bool = false,
+}
+
+priv fn workspace_pane_settings_default() -> PaneSettings {
+    PaneSettings { agent: true, editor: true, preview: true, compact_preview: false }
+}
+
+priv fn workspace_pane_settings_from_panes(panes: PaneVisibility, compact_preview: bool) -> PaneSettings {
+    PaneSettings {
+        agent: panes.agent,
+        editor: panes.editor,
+        preview: panes.preview,
+        compact_preview: compact_preview,
+    }
+}
+
+priv fn workspace_pane_settings_panes(settings: PaneSettings) -> PaneVisibility {
+    PaneVisibility { agent: settings.agent, editor: settings.editor, preview: settings.preview }
+}
+
+priv fn workspace_pane_settings_restore_editor_if_empty(mut settings: PaneSettings) {
+    if !settings.agent && !settings.editor && !settings.preview { settings.editor = true }
+}
+
+priv fn workspace_pane_settings_parse(contents: str) -> PaneSettings {
+    if contents.len() > 1024 { return workspace_pane_settings_default() }
+    let decoded: Option<PaneSettings> = try {
+        .Some(std.json.decode<PaneSettings>(contents)?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .None { return workspace_pane_settings_default() }
+    let settings = decoded?? workspace_pane_settings_default()
+    workspace_pane_settings_restore_editor_if_empty(mut settings)
+    settings
+}
+
+priv fn workspace_pane_settings_encode(settings: PaneSettings) -> str {
+    std.json.encode<PaneSettings>(settings)
+}
+
+priv fn workspace_pane_visibility_parse(contents: str) -> PaneVisibility {
+    workspace_pane_settings_panes(workspace_pane_settings_parse(contents))
+}
+
+priv fn workspace_pane_visibility_save_json(panes: PaneVisibility) -> str {
+    workspace_pane_settings_encode(workspace_pane_settings_from_panes(panes, false))
+}
+
+priv fn workspace_layout_from_settings(settings: PaneSettings) -> WorkspaceLayout {
+    WorkspaceLayout {
+        panes: workspace_pane_settings_panes(settings),
+        sidebar_collapsed: false,
+        compact_preview: settings.compact_preview,
+        sidebar_width: .None,
+        editor_width: .None,
+        chat_height: .None,
+    }
+}
+
+priv fn workspace_layout_settings(layout: WorkspaceLayout) -> PaneSettings {
+    workspace_pane_settings_from_panes(layout.panes, layout.compact_preview)
+}

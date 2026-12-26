@@ -1,0 +1,90 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum CodexMode {
+    Account,
+    Cli,
+}
+
+@derive(std.Eq)
+priv struct AccountDisplay {
+    mode: CodexMode,
+    installed: bool,
+    signed_in: bool,
+    email: Option<str>,
+    has_registration: bool,
+    remembered: Option<str>,
+}
+
+@derive(Copy, std.Eq)
+priv struct AccountBusyState {
+    local: bool,
+    shared: bool,
+}
+
+@derive(std.Eq)
+priv struct AccountConnectionStatus {
+    status: str,
+    subtitle: str,
+    connected: bool,
+}
+
+priv fn account_mode_title(mode: CodexMode) -> str {
+    match mode {
+        .Account => "ChatGPT account",
+        .Cli => "Codex CLI",
+    }
+}
+
+priv fn account_display_empty(mode: CodexMode) -> AccountDisplay {
+    AccountDisplay {
+        mode: mode,
+        installed: false,
+        signed_in: false,
+        email: .None,
+        has_registration: false,
+        remembered: .None,
+    }
+}
+
+priv fn account_busy_displayed(state: AccountBusyState) -> bool {
+    state.local || state.shared
+}
+
+priv fn account_busy_blocks_exit(state: AccountBusyState) -> bool {
+    state.local
+}
+
+priv fn account_connection_status(display: AccountDisplay) -> AccountConnectionStatus {
+    if display.mode is .Cli {
+        return AccountConnectionStatus {
+            status: "CLI",
+            subtitle: "Using local Codex CLI",
+            connected: true,
+        }
+    }
+    if !display.installed {
+        return AccountConnectionStatus {
+            status: "Setup needed",
+            subtitle: "Download the Codex runtime to continue.",
+            connected: false,
+        }
+    }
+    if display.signed_in {
+        let subtitle: str = "Signed in to ChatGPT."
+        if display.email is .Some(email) {
+            subtitle = "Signed in as "
+            subtitle.push(email)
+        }
+        return AccountConnectionStatus {
+            status: "Connected",
+            subtitle: subtitle,
+            connected: true,
+        }
+    }
+    AccountConnectionStatus {
+        status: "Not signed in",
+        subtitle: "Connect your ChatGPT account to use Codex.",
+        connected: false,
+    }
+}

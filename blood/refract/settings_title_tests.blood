@@ -1,0 +1,82 @@
+namespace refract
+
+priv fn title_test_preferences(model: Option<str>, effort: Option<str>) -> AssistantPreferences {
+    AssistantPreferences {
+        model: model.clone(),
+        reasoning_effort: effort.clone(),
+        favorites: [],
+        fast_mode: .None,
+    }
+}
+
+priv fn title_test_model(selected: Option<TitleModel>) -> TitleModel {
+    if selected is .Some(model) { return model.clone() }
+    TitleModel {
+        provider: .Codex,
+        selection: TitleModelSelection {
+            model: "",
+            effort: .None,
+            fast_mode: .None,
+        },
+    }
+}
+
+priv fn title_test_effort(model: TitleModel) -> str {
+    if model.selection.effort is .Some(effort) { return effort.clone() }
+    ""
+}
+
+priv fn title_test_fast(model: TitleModel) -> bool {
+    if model.selection.fast_mode is .Some(fast) { return fast }
+    false
+}
+
+test "decodes title settings and round-trips JSON" {
+    let settings = std.json.decode<TitleSettings>(r#"{"provider":"codex","model":"gpt-5","effort":"low"}"#)?
+    assert settings.provider == "codex" && settings.model == "gpt-5"
+    assert settings.effort is .Some(effort) && effort == "low"
+    assert std.json.decode<TitleSettings>(std.json.encode<TitleSettings>(settings))? == settings
+    let legacy = std.json.decode<TitleSettings>(r#"{"provider":"opencode","model":"example"}"#)?
+    assert legacy.effort is .None
+}
+
+test "selects configured, chat, and preference models in memory" {
+    let providers: Vec<TitleProvider> = [.Codex, .OpenCode]
+    let configured = TitleSettings {
+        provider: "codex",
+        model: "gpt-5",
+        effort: .Some("low"),
+    }
+    let selected = title_select(.Some(configured), .None, providers, .None, title_test_preferences(.None, .None))
+    assert selected.is_some()
+    let model = title_test_model(selected)
+    assert model.provider == .Codex && model.selection.model == "gpt-5"
+    assert title_test_effort(model) == "low"
+    assert model.selection.fast_mode.is_none()
+
+    let chat = TitleModelSelection {
+        model: "chat-model",
+        effort: .Some("high"),
+        fast_mode: .Some(true),
+    }
+    let fallback = title_select(.None, .Some(.OpenCode), providers, .Some(chat), title_test_preferences(.None, .None))
+    assert fallback.is_some()
+    let fallback_model = title_test_model(fallback)
+    assert fallback_model.provider == .OpenCode && fallback_model.selection.model == "chat-model"
+    assert title_test_fast(fallback_model)
+
+    let preference = title_select(.None, .Some(.Codex), providers, .None, title_test_preferences(.Some("pref-model"), .Some("medium")))
+    assert preference.is_some()
+    let preference_model = title_test_model(preference)
+    assert preference_model.selection.model == "pref-model"
+    assert title_test_effort(preference_model) == "medium"
+}
+
+test "rejects unavailable or malformed title selections" {
+    let providers: Vec<TitleProvider> = [.Codex]
+    let bad_provider = TitleSettings { provider: "unknown", model: "model", effort: .None }
+    assert title_select(.Some(bad_provider), .Some(.Codex), providers, .None, title_test_preferences(.None, .None)).is_none()
+    let unavailable = TitleSettings { provider: "opencode", model: "model", effort: .None }
+    assert title_select(.Some(unavailable), .Some(.Codex), providers, .None, title_test_preferences(.None, .None)).is_none()
+    assert title_select(.None, .None, providers, .None, title_test_preferences(.Some("model"), .None)).is_none()
+}

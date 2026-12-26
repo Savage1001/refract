@@ -1,0 +1,142 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+priv struct Version {
+    id: str,
+    created: str,
+    sequence: u64 = 0,
+    digest: str = "",
+    files: Vec<str>,
+    directories: Option<Vec<str>>,
+    root_file: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SnapshotLayout {
+    directories: Vec<str>,
+    root_file: str,
+}
+
+@derive(std.Eq)
+priv struct SnapshotFile {
+    name: str,
+    size: u64,
+    fingerprint: str,
+}
+
+priv fn version_id_from_name(name: str) -> Option<str> {
+    let id = name.strip_suffix(".json")?? ""
+    if !is_project_id(id) { return .None }
+    .Some(id.clone())
+}
+
+priv fn compare_versions(left: Version, right: Version) -> std.Ordering {
+    let sequence_order = std.Ord.cmp(right.sequence, left.sequence)
+    if sequence_order != .Equal { return sequence_order }
+    let created_order = std.text.cmp(right.created, left.created)
+    if created_order != .Equal { return created_order }
+    std.text.cmp(left.id, right.id)
+}
+
+priv fn read_version_manifest(versions_dir: str, id: str) -> Version needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let path = std.path.join(versions_dir, std.text.concat(id, ".json"))
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File {
+        fail std.sys.IoError { kind: .Invalid, path: path }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 4194304)?
+    let version = std.json.decode_bytes<Version>(bytes.view_of())?
+    if version.id != id {
+        fail std.sys.IoError { kind: .Invalid, path: path }
+    }
+    version
+}
+
+priv fn list_project_versions(folder: str) -> Vec<Version> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let versions_dir = std.path.join(folder, ".refract-versions")
+    if !(std.sys.Fs.exists(versions_dir)?) { return [] }
+    let info = std.sys.Fs.lstat(versions_dir)?
+    if info.kind != .Dir {
+        fail std.sys.IoError { kind: .Invalid, path: versions_dir }
+    }
+    let entries = std.sys.Fs.list(versions_dir)?
+    let versions = []
+    for entry in entries {
+        if version_id_from_name(entry.name) is .Some(id) {
+            versions.push(read_version_manifest(versions_dir, id)?)
+        }
+    }
+    versions.sort_by({ (left: Version, right: Version) -> std.Ordering => compare_versions(left, right) })
+    versions
+}
+
+priv fn snapshot_layout_json(layout: SnapshotLayout) -> str {
+    std.json.encode<SnapshotLayout>(layout)
+}
+
+priv fn snapshot_file_json(file: SnapshotFile) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    out.push_str(std.json.encode<str>(file.name.clone()))
+    out.push_str(",")
+    out.push_str(std.json.encode<u64>(file.size))
+    out.push_str(",")
+    out.push_str(std.json.encode<str>(file.fingerprint.clone()))
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn hex_digest(digest: [u8; 32]) -> str {
+    let hex = std.bytes.Bytes.with_capacity(64)
+    for byte in digest {
+        hex.push_hex(byte.to_u64(), 2, .Lower)
+    }
+    hex.into_str_lossy()
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    hex_digest(std.crypto.sha256(data))
+}
+
+priv fn snapshot_digest_v2(layout_json: str, files: Vec<SnapshotFile>) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("refract-snapshot-v2:")
+    data.push_str(layout_json)
+    for file in files {
+        data.push_str(snapshot_file_json(file))
+    }
+    hex_digest(std.crypto.sha256(data.view_of()))
+}
+
+priv fn snapshot_fingerprint(path: str) -> (u64, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?
+    let size = bytes.len()
+    (size, sha256_hex(bytes))
+}
+
+priv fn retention_prune_list(versions: Vec<Version>, referenced: std.Set<str>, limit: u64) -> Vec<Version> {
+    let keep = if limit < 1 { 1 } else { limit }
+    let pruned = []
+    let index: u64 = 0
+    for version in versions {
+        if index >= keep && !referenced.contains_str(version.id) {
+            pruned.push(version.clone())
+        }
+        index += 1
+    }
+    pruned
+}
+
+priv fn next_version_sequence(latest_sequence: Option<u64>) -> Option<u64> {
+    if latest_sequence is .Some(sequence) {
+        if sequence == 18446744073709551615 { return .None }
+        return .Some(sequence + 1)
+    }
+    .Some(1)
+}

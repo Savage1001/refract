@@ -1,0 +1,43 @@
+namespace refract
+
+priv fn comments_quote_count(text: str, quote: str) -> u64 {
+    if quote.is_empty() { return 0 }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    while bytes < text.len() {
+        let at = text.find_from(quote, bytes)?? text.len()
+        if at == text.len() { break }
+        count += 1
+        if count > 10000 { break }
+        let first = comment_char_at(text, at)
+        bytes = at + comment_char_bytes(first)
+    }
+    count
+}
+
+priv fn comments_make_anchor(units: Vec<u16>, range: CommentRange, hash: str) -> Option<CommentRecordAnchor> {
+    if range.start > range.end || range.end > units.len() { return .None }
+    let prefix_start = if range.start > 48 { range.start - 48 } else { 0 }
+    let prefix_units: Vec<u16> = []
+    let prefix_index = prefix_start
+    while prefix_index < range.start {
+        prefix_units.push(units[prefix_index])
+        prefix_index += 1
+    }
+    let remaining = units.len() - range.end
+    let suffix_end = if remaining > 48 { range.end + 48 } else { units.len() }
+    let suffix_units: Vec<u16> = []
+    let suffix_index = range.end
+    while suffix_index < suffix_end {
+        suffix_units.push(units[suffix_index])
+        suffix_index += 1
+    }
+    .Some(CommentRecordAnchor {
+        start: range.start,
+        end: range.end,
+        prefix: comments_encode_context(prefix_units),
+        suffix: comments_encode_context(suffix_units),
+        source_hash: hash.clone(),
+        status: "attached",
+    })
+}

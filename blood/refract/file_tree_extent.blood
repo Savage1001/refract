@@ -1,0 +1,34 @@
+namespace refract
+
+priv fn file_tree_collect_expanded_into(entries: Vec<ProjectTreeNode>, mut expanded: std.Set<str>) {
+    for entry in entries {
+        let children = entry.children.clone()
+        if children is .Some(child_nodes) {
+            expanded.insert_str_view(entry.path)
+            file_tree_collect_expanded_into(child_nodes, mut expanded)
+        }
+    }
+}
+
+priv fn file_tree_collect_expanded(entries: Vec<ProjectTreeNode>) -> std.Set<str> {
+    let expanded = std.Set<str>.new()
+    file_tree_collect_expanded_into(entries, mut expanded)
+    expanded
+}
+
+priv fn file_tree_visible_folder_extent(
+    entries: Vec<ProjectTreeNode>,
+    expanded: std.Set<str>,
+    limit: f32,
+) -> f32 {
+    let extent: f32 = 0.0
+    for entry in entries {
+        extent += file_tree_row_height(entry.children.is_some(), entry.has_thumbnail)
+        if extent >= limit { return limit }
+        let children = entry.children.clone()
+        if children is .Some(child_nodes) && expanded.contains_str(entry.path) {
+            extent += file_tree_visible_folder_extent(child_nodes, expanded, limit - extent)
+        }
+    }
+    std.f32.min(extent, limit)
+}

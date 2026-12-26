@@ -1,0 +1,75 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum BuildCacheDependencyKind {
+    File,
+    Content,
+}
+
+priv struct BuildCacheDependency {
+    kind: BuildCacheDependencyKind,
+    resolved: str,
+    stamp: FileStamp,
+    hash: [u8; 32],
+}
+
+priv struct BuildCacheDependencyEntry {
+    path: str,
+    dependency: BuildCacheDependency,
+}
+
+priv fn compare_build_cache_dependency(left: BuildCacheDependencyEntry, right: BuildCacheDependencyEntry) -> std.Ordering {
+    std.text.cmp(left.path, right.path)
+}
+
+priv fn build_cache_dependency_json(dependency: BuildCacheDependency) -> str {
+    let out = std.bytes.Bytes.new()
+    if dependency.kind is .File {
+        out.push_str("{\"File\":{")
+        out.push_str("\"resolved\":")
+        out.push_str(std.json.encode<str>(dependency.resolved.clone()))
+        out.push_str(",\"stamp\":")
+        out.push_str(build_cache_stamp_json(dependency.stamp))
+        out.push_str("}}")
+    } else {
+        out.push_str("{\"Content\":{")
+        out.push_str("\"resolved\":")
+        out.push_str(std.json.encode<str>(dependency.resolved.clone()))
+        out.push_str(",\"hash\":")
+        out.push_str(build_cache_json_u8_array(dependency.hash))
+        out.push_str("}}")
+    }
+    out.into_str_lossy()
+}
+
+priv fn build_cache_dependencies_json(mut entries: Vec<BuildCacheDependencyEntry>) -> str {
+    entries.sort_by({ (left: BuildCacheDependencyEntry, right: BuildCacheDependencyEntry) -> std.Ordering => compare_build_cache_dependency(left, right) })
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let index: u64 = 0
+    while index < entries.len() {
+        if index > 0 { out.push_str(",") }
+        let entry = entries[index]
+        out.push_str(std.json.encode<str>(entry.path.clone()))
+        out.push_str(":")
+        out.push_str(build_cache_dependency_json(entry.dependency))
+        index += 1
+    }
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_inputs_json(project: str, mut entries: Vec<BuildCacheDependencyEntry>) -> str {
+    let dependencies = build_cache_dependencies_json(mut entries)
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    out.push_str(std.json.encode<str>(project.clone()))
+    out.push_str(",")
+    out.push_str(dependencies)
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn build_cache_inputs_fingerprint(project: str, mut entries: Vec<BuildCacheDependencyEntry>) -> str {
+    build_cache_fingerprint_json(build_cache_inputs_json(project, mut entries))
+}

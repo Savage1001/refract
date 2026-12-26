@@ -1,0 +1,41 @@
+namespace refract
+
+priv fn build_test_source(name: str, contents: Vec<u8>, size: u64, bibliography: bool, figure: bool) -> BuildSource {
+    BuildSource {
+        name: name.clone(),
+        contents: contents.clone(),
+        size: size,
+        bibliography: bibliography,
+        figure: figure,
+    }
+}
+
+test "hashes sorted non-bibliography sources with name delimiters" {
+    let sources: Vec<BuildSource> = [
+        build_test_source("c.tex", std.bytes.of_str("beta"), 4, false, false),
+        build_test_source("b.bib", std.bytes.of_str("ignored"), 7, true, false),
+        build_test_source("a.tex", std.bytes.of_str("alpha"), 5, false, false),
+    ]
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("a.tex")
+    expected.push_byte(0)
+    expected.push_str("alpha")
+    expected.push_str("c.tex")
+    expected.push_byte(0)
+    expected.push_str("beta")
+    assert build_other_sources(mut sources) == std.hash.blake3(expected.view_of())
+}
+
+test "large figures use only figure sizes at the eight MiB threshold" {
+    let sources: Vec<BuildSource> = [
+        build_test_source("a.png", std.bytes.of_str(""), 4 * 1024 * 1024, false, true),
+        build_test_source("b.tex", std.bytes.of_str(""), 8 * 1024 * 1024, false, false),
+        build_test_source("c.jpg", std.bytes.of_str(""), 4 * 1024 * 1024, false, true),
+    ]
+    assert build_has_large_figures(sources)
+    let below: Vec<BuildSource> = [
+        build_test_source("a.png", std.bytes.of_str(""), 4 * 1024 * 1024, false, true),
+        build_test_source("b.jpg", std.bytes.of_str(""), 4 * 1024 * 1024 - 1, false, true),
+    ]
+    assert !build_has_large_figures(below)
+}

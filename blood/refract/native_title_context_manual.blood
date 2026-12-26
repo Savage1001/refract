@@ -1,0 +1,100 @@
+namespace refract
+
+priv const NATIVE_EARLIER_CONTENT_TRUNCATED: str = "[Earlier content truncated]\n\n"
+priv const NATIVE_TITLE_MESSAGE_LIMIT: u64 = 2000
+
+priv fn native_role_prefix(role: NativeRole) -> str {
+    match role {
+        .User => "USER:\n",
+        .Assistant => "ASSISTANT:\n",
+        .Other => "",
+    }
+}
+
+priv fn native_saturating_sub(value: u64, amount: u64) -> u64 {
+    if value >= amount { value - amount } else { 0 }
+}
+
+priv fn native_first_user(sections: Vec<NativeTitleSection>) -> Option<u64> {
+    let index: u64 = 0
+    while index < sections.len() {
+        if sections[index].role is .User { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn native_title_add(
+    mut selected: Vec<Option<str>>,
+    sections: Vec<NativeTitleSection>,
+    index: u64,
+    reserve: u64,
+    mut remaining: u64,
+) {
+    let section = sections[index]
+    let role_len = native_role_prefix(section.role).len()
+    let available = native_saturating_sub(remaining, reserve)
+    let limited = if available < NATIVE_TITLE_MESSAGE_LIMIT { available } else { NATIVE_TITLE_MESSAGE_LIMIT }
+    let limit = native_saturating_sub(limited, role_len + 2)
+    if selected[index] is .None && limit > utf16_len(NATIVE_CONTENT_TRUNCATED) {
+        let excerpt = native_limit_title_message(section.contents, limit)
+        remaining = native_saturating_sub(remaining, role_len + utf16_len(excerpt) + 2)
+        selected[index] = .Some(excerpt)
+    }
+}
+
+priv fn native_title_context_manual(messages: Vec<NativeMessage>) -> str {
+    let sections = native_title_sections(messages)
+    let selected: Vec<Option<str>> = []
+    for section in sections { selected.push(.None) }
+    let remaining = NATIVE_TITLE_CONTEXT_LIMIT - utf16_len(NATIVE_EARLIER_CONTENT_TRUNCATED)
+    let first_user = native_first_user(sections)
+    if first_user is .Some(index) {
+        native_title_add(mut selected, sections, index, 0, mut remaining)
+    }
+    let roles: Vec<NativeRole> = [.User, .Assistant]
+    for role in roles {
+        let reserve = if role is .User { NATIVE_TITLE_MESSAGE_LIMIT } else { 0 }
+        let cursor = sections.len()
+        while cursor > 0 {
+            let index = cursor - 1
+            if sections[index].role == role {
+                native_title_add(mut selected, sections, index, reserve, mut remaining)
+            }
+            cursor = index
+        }
+    }
+    for role in roles {
+        let cursor = sections.len()
+        while cursor > 0 {
+            let index = cursor - 1
+            if sections[index].role == role && selected[index] is .Some(excerpt) {
+                let budget = utf16_len(excerpt) + remaining
+                let limited = native_limit_title_message(sections[index].contents, budget)
+                remaining = native_saturating_sub(budget, utf16_len(limited))
+                selected[index] = .Some(limited)
+            }
+            cursor = index
+        }
+    }
+    let omitted = false
+    let history: Vec<str> = []
+    let index: u64 = 0
+    while index < sections.len() {
+        let section = sections[index]
+        if selected[index] is .Some(excerpt) {
+            if excerpt != section.contents { omitted = true }
+            let line = native_role_prefix(section.role)
+            line.push(excerpt)
+            history.push(line)
+        } else {
+            omitted = true
+        }
+        index += 1
+    }
+    let marker = if omitted { NATIVE_EARLIER_CONTENT_TRUNCATED } else { "" }
+    let joined = std.text.join(history, "\n\n")
+    let result = marker
+    result.push(joined)
+    result
+}

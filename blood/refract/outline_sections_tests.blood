@@ -1,0 +1,95 @@
+namespace refract
+
+priv fn outline_test_title(rows: Vec<OutlineSection>, index: u64) -> str {
+    if index >= rows.len() { return "" }
+    rows[index].title.clone()
+}
+
+priv fn outline_test_offset(rows: Vec<OutlineSection>, index: u64) -> u64 {
+    if index >= rows.len() { return 0 }
+    rows[index].offset
+}
+
+priv fn outline_test_slice(source: str, start: u64, end: u64) -> str {
+    let view = std.text.get_view(source, start, end)
+    if view is .Some(view) { return view.to_owned() }
+    ""
+}
+
+test "keeps balanced titles and original byte offsets" {
+    let source = "🙂 \\section{First {part} \\} \\section{nested}}\r\n\\subsection*{Second}\n\\section{}\n\\section{Unterminated \\subsubsection{Recovered}"
+    let rows = outline_sections(source)
+    assert rows.len() == 3
+    assert outline_test_title(rows, 0) == r#"First {part} \} \section{nested}"#
+    assert outline_test_title(rows, 1) == "Second"
+    assert outline_test_title(rows, 2) == "Recovered"
+    assert outline_test_offset(rows, 0) == "🙂 ".len()
+    assert outline_test_slice(source, outline_test_offset(rows, 0), outline_test_offset(rows, 0) + 8) == r#"\section"#
+    let sub = outline_find_text(source, 0, r#"\subsubsection"#)
+    assert sub is .Some(index) && index == outline_test_offset(rows, 2)
+}
+
+test "ignores commented and escaped commands and reads optional short titles" {
+    let source = "% \\section{Commented out}\r\n\\\\section{Escaped}\\subsectiontitle{Different command}\n\\% \\section [Short]{Long title}\n\\subsection* {First part % } ignored\nsecond part}\n\\verb|%\\section{Literal}| \\section{After verb}\n\\verb*+%+ \\section{After starred verb}\n"
+    let rows = outline_sections(source)
+    assert rows.len() == 4
+    assert outline_test_title(rows, 0) == "Long title"
+    let short = outline_find_text(source, 0, r#"\section [Short]"#)
+    assert short is .Some(index) && index == outline_test_offset(rows, 0)
+    assert outline_test_title(rows, 1) == "First part % } ignored\nsecond part"
+    assert outline_test_title(rows, 2) == "After verb"
+    assert outline_test_title(rows, 3) == "After starred verb"
+}
+
+test "recognizes every sectioning command with and without a star" {
+    let source = "\\part{Part}\n\\part*{Starred part}\n\\chapter{Chapter}\n\\chapter*{Starred chapter}\n\\section{Section}\n\\section*{Starred section}\n\\subsection{Subsection}\n\\subsubsection*{Subsubsection}\n\\paragraph{Paragraph}\n\\paragraph*{Starred paragraph}\n\\subparagraph{Subparagraph}\n\\subparagraph*{Starred subparagraph}\n"
+    let rows = outline_sections(source)
+    assert rows.len() == 12
+    assert outline_test_title(rows, 0) == "Part"
+    assert outline_test_title(rows, 1) == "Starred part"
+    assert outline_test_title(rows, 2) == "Chapter"
+    assert outline_test_title(rows, 3) == "Starred chapter"
+    assert outline_test_title(rows, 4) == "Section"
+    assert outline_test_title(rows, 5) == "Starred section"
+    assert outline_test_title(rows, 6) == "Subsection"
+    assert outline_test_title(rows, 7) == "Subsubsection"
+    assert outline_test_title(rows, 8) == "Paragraph"
+    assert outline_test_title(rows, 9) == "Starred paragraph"
+    assert outline_test_title(rows, 10) == "Subparagraph"
+    assert outline_test_title(rows, 11) == "Starred subparagraph"
+    let chapter = outline_find_text(source, 0, r#"\chapter*"#)
+    assert chapter is .Some(index) && index == outline_test_offset(rows, 3)
+    let subparagraph = outline_find_text(source, 0, r#"\subparagraph*"#)
+    assert subparagraph is .Some(index) && index == outline_test_offset(rows, 11)
+}
+
+test "skips verbatim listing minted and comment environments" {
+    let source = "\\section{Before}\n\\begin{verbatim}\n\\section{Fake} unmatched { brace\n\\end{verbatim}\n\\begin{verbatim*}\n\\section{Fake starred}\n\\end{verbatim*}\n\\begin{lstlisting}[language=TeX]\n\\section{Fake listing}\n{ \\}\n\\end{lstlisting}\n\\begin{minted}{tex}\n\\section{Fake minted}\n\\end{minted}\n\\begin{comment}\n\\section{Fake comment}\n\\end{comment}\n\\section{Real}\n"
+    let rows = outline_sections(source)
+    assert rows.len() == 2
+    assert outline_test_title(rows, 0) == "Before"
+    assert outline_test_title(rows, 1) == "Real"
+    let real = outline_find_text(source, 0, r#"\section{Real}"#)
+    assert real is .Some(index) && index == outline_test_offset(rows, 1)
+    let unclosed = "\\section{Before}\n\\begin{verbatim}\n\\section{Fake}\n"
+    let recovered = outline_sections(unclosed)
+    assert recovered.len() == 1
+    assert outline_test_title(recovered, 0) == "Before"
+}
+
+test "scans balanced optional short titles" {
+    let source = "\\section[Short \\cite[p. 1]{k}]{Full Title}\n\\chapter*[Multi\nline % ] ignored\nshort]{Chapter title}\n\\paragraph[Escaped \\[bracket\\]]{Paragraph title}\n"
+    let rows = outline_sections(source)
+    assert rows.len() == 3
+    assert outline_test_title(rows, 0) == "Full Title"
+    assert outline_test_title(rows, 1) == "Chapter title"
+    assert outline_test_title(rows, 2) == "Paragraph title"
+}
+
+test "ignores brackets inside braces in short titles" {
+    let source = "\\section[Interval {[0, 1)}]{Full Title}\n\\section[Protected {unmatched ] brace}]{Other Title}\n"
+    let rows = outline_sections(source)
+    assert rows.len() == 2
+    assert outline_test_title(rows, 0) == "Full Title"
+    assert outline_test_title(rows, 1) == "Other Title"
+}

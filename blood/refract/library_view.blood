@@ -1,0 +1,98 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct LibraryActionProjection {
+    label: str,
+    selector: str,
+}
+
+@derive(std.Eq)
+priv struct LibraryStateProjection {
+    title: str,
+    message: str,
+    action: LibraryActionProjection,
+}
+
+@derive(std.Eq)
+priv struct LibrarySearchProjection {
+    selector: str,
+    placeholder: str,
+    accessibility: str,
+}
+
+@derive(std.Eq)
+priv struct LibraryViewToggleProjection {
+    label: str,
+    icon: str,
+    accessibility: str,
+    selected: bool,
+    position: u8,
+    offset: u64,
+}
+
+priv fn library_header_title() -> str {
+    "Your projects"
+}
+
+priv fn library_header_action() -> LibraryActionProjection {
+    LibraryActionProjection {
+        label: "New project",
+        selector: "new-project",
+    }
+}
+
+priv fn library_empty_projection() -> LibraryStateProjection {
+    LibraryStateProjection {
+        title: "Make space for your ideas",
+        message: "Create your first project to start writing and compiling LaTeX.",
+        action: LibraryActionProjection {
+            label: "Start from Scratch",
+            selector: "start-project",
+        },
+    }
+}
+
+priv fn library_no_matches_projection() -> LibraryStateProjection {
+    LibraryStateProjection {
+        title: "No projects found",
+        message: "Try a different search or clear your filter.",
+        action: LibraryActionProjection {
+            label: "Clear search",
+            selector: "clear-project-search",
+        },
+    }
+}
+
+priv fn library_search_projection() -> LibrarySearchProjection {
+    LibrarySearchProjection {
+        selector: "project-search",
+        placeholder: "Search",
+        accessibility: "Search projects",
+    }
+}
+
+priv fn library_loading_message() -> str {
+    "Loading projects…"
+}
+
+priv fn library_error_message(error: str) -> str {
+    let message: str = "Couldn’t read projects: "
+    message.push(error)
+    message
+}
+
+priv fn library_view_toggle_projection(preferences_grid: bool, toggle_grid: bool) -> LibraryViewToggleProjection {
+    let position: u8 = if preferences_grid { 1 } else { 0 }
+    let offset: u64 = if preferences_grid { 44 } else { 0 }
+    let label: str = if toggle_grid { "Grid" } else { "List" }
+    let icon: str = if toggle_grid { "refract/grid.svg" } else { "refract/list.svg" }
+    let accessibility: str = if toggle_grid { "Grid view" } else { "List view" }
+    LibraryViewToggleProjection {
+        label: label,
+        icon: icon,
+        accessibility: accessibility,
+        selected: preferences_grid == toggle_grid,
+        position: position,
+        offset: offset,
+    }
+}

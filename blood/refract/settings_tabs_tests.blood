@@ -1,0 +1,23 @@
+namespace refract
+
+test "settings tab labels selectors and default match native" {
+    assert settings_tab_default() is .General
+    assert settings_tab_label(.General) == "General"
+    assert settings_tab_label(.Keybinds) == "Keybinds"
+    assert settings_tab_selector(.General) == "settings-tab-general"
+    assert settings_tab_selector(.Keybinds) == "settings-tab-keybinds"
+}
+
+test "settings tab adjacent targets toggle in both directions" {
+    assert settings_tab_adjacent(.General) is .Keybinds
+    assert settings_tab_adjacent(.Keybinds) is .General
+}
+
+test "settings tab switcher and button projections match native" {
+    assert settings_tab_switcher_selector() == "settings-tabs"
+    assert settings_tab_switcher_accessibility() == "Settings pages"
+    let general = settings_tab_button_projection(.General, true)
+    assert general.label == "General" && general.selector == "settings-tab-general" && general.selected
+    let keybinds = settings_tab_button_projection(.Keybinds, false)
+    assert keybinds.label == "Keybinds" && keybinds.selector == "settings-tab-keybinds" && !keybinds.selected
+}

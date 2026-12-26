@@ -1,0 +1,137 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum ProfilePathComponentKind {
+    Prefix,
+    Root,
+    Normal,
+    Parent,
+    Cur,
+}
+
+@derive(std.Eq)
+priv struct ProfilePathComponent {
+    kind: ProfilePathComponentKind,
+    text: str,
+}
+
+priv fn profile_path_separator(b: u8) -> bool {
+    b == 92 || b == 47
+}
+
+priv fn profile_path_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn profile_path_text(path: str, start: u64, end: u64) -> str {
+    let view = std.text.get_view(path, start, end)
+    if view is .Some(view) { return view.to_owned() }
+    ""
+}
+
+priv fn profile_path_parse(path: str) -> Vec<ProfilePathComponent> {
+    let components: Vec<ProfilePathComponent> = []
+    let index: u64 = 0
+    if path.len() >= 2 && path.byte(1) == 58 && profile_path_ascii_alpha(path.byte(0)) {
+        components.push(ProfilePathComponent { kind: .Prefix, text: profile_path_text(path, 0, 2) })
+        index = 2
+        if index < path.len() && profile_path_separator(path.byte(index)) {
+            components.push(ProfilePathComponent { kind: .Root, text: profile_path_text(path, index, index + 1) })
+            index += 1
+            while index < path.len() && profile_path_separator(path.byte(index)) { index += 1 }
+        }
+    } else if path.len() >= 2 && profile_path_separator(path.byte(0)) && profile_path_separator(path.byte(1)) {
+        index = 2
+        while index < path.len() && !profile_path_separator(path.byte(index)) { index += 1 }
+        let server_end = index
+        if index < path.len() {
+            index += 1
+            while index < path.len() && !profile_path_separator(path.byte(index)) { index += 1 }
+            components.push(ProfilePathComponent { kind: .Prefix, text: profile_path_text(path, 0, index) })
+            if index < path.len() && profile_path_separator(path.byte(index)) {
+                components.push(ProfilePathComponent { kind: .Root, text: profile_path_text(path, index, index + 1) })
+                index += 1
+                while index < path.len() && profile_path_separator(path.byte(index)) { index += 1 }
+            }
+        } else {
+            components.push(ProfilePathComponent { kind: .Prefix, text: profile_path_text(path, 0, server_end) })
+        }
+    } else if path.len() > 0 && profile_path_separator(path.byte(0)) {
+        components.push(ProfilePathComponent { kind: .Root, text: profile_path_text(path, 0, 1) })
+        index = 1
+        while index < path.len() && profile_path_separator(path.byte(index)) { index += 1 }
+    }
+    while index < path.len() {
+        while index < path.len() && profile_path_separator(path.byte(index)) { index += 1 }
+        if index >= path.len() { break }
+        let start = index
+        while index < path.len() && !profile_path_separator(path.byte(index)) { index += 1 }
+        let text = profile_path_text(path, start, index)
+        let kind: ProfilePathComponentKind = .Normal
+        if text == "." { kind = .Cur }
+        else if text == ".." { kind = .Parent }
+        components.push(ProfilePathComponent { kind: kind, text: text })
+    }
+    components
+}
+
+priv fn profile_lexical_components(path: str) -> Vec<ProfilePathComponent> {
+    let parsed = profile_path_parse(path)
+    let normalized: Vec<ProfilePathComponent> = []
+    for component in parsed {
+        if component.kind is .Cur { continue }
+        if component.kind is .Parent {
+            if normalized.len() > 0 && normalized[normalized.len() - 1].kind is .Normal {
+                normalized = normalized.slice(0, normalized.len() - 1)
+            }
+        } else {
+            normalized.push(component.clone())
+        }
+    }
+    normalized
+}
+
+priv fn profile_lexical_normalize(path: str) -> str {
+    let components = profile_lexical_components(path)
+    let result: str = ""
+    for component in components {
+        if component.kind is .Normal {
+            if !result.is_empty() && !result.ends_with("\\") && !result.ends_with("/") {
+                result.push("\\")
+            }
+        }
+        result.push(component.text)
+    }
+    if result.is_empty() { return "." }
+    result
+}
+
+priv fn profile_ascii_fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn profile_ascii_equal(left: str, right: str) -> bool {
+    if left.len() != right.len() { return false }
+    let index: u64 = 0
+    while index < left.len() {
+        if profile_ascii_fold_byte(left.byte(index)) != profile_ascii_fold_byte(right.byte(index)) { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn profile_lexical_paths_equal_windows(left: str, right: str) -> bool {
+    profile_ascii_equal(profile_lexical_normalize(left), profile_lexical_normalize(right))
+}
+
+priv fn profile_lexical_path_starts_with_windows(path: str, base: str) -> bool {
+    let path_components = profile_lexical_components(path)
+    let base_components = profile_lexical_components(base)
+    if base_components.len() > path_components.len() { return false }
+    let index: u64 = 0
+    while index < base_components.len() {
+        if path_components[index].kind != base_components[index].kind || !profile_ascii_equal(path_components[index].text, base_components[index].text) { return false }
+        index += 1
+    }
+    true
+}

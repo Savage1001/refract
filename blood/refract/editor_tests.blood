@@ -1,0 +1,39 @@
+namespace refract
+
+test "computes the reference BLAKE3 source digest" {
+    let digest = source_digest("abc")
+    assert digest.1 == 3
+    assert hex_digest(digest.0) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+}
+
+test "tracks clean and dirty editor documents" {
+    let clean = EditorDocument {
+        saved: "original\n",
+        current: "original\n",
+        saved_hash: std.hash.blake3("original\n"),
+        saved_len: 9,
+        dirty: false,
+        save_error: .None,
+        revision: 7,
+        saved_revision: 6,
+    }
+    assert editor_matches_saved(clean)
+    let marked = editor_mark_saved(clean)
+    assert !marked.dirty
+    assert marked.saved_revision == 7
+    assert marked.current == marked.saved
+
+    let dirty = EditorDocument {
+        saved: "original\n",
+        current: "changed\n",
+        saved_hash: std.hash.blake3("original\n"),
+        saved_len: 9,
+        dirty: true,
+        save_error: .Some("write failed"),
+        revision: 8,
+        saved_revision: 6,
+    }
+    assert !editor_matches_saved(dirty)
+    assert dirty.dirty
+    assert dirty.save_error is .Some(message) && message == "write failed"
+}

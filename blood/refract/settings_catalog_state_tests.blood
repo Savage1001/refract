@@ -1,0 +1,107 @@
+namespace refract
+
+priv fn catalog_state_preferences(model: Option<str>, effort: Option<str>, favorites: Vec<str>, fast: Option<bool>) -> AssistantPreferences {
+    AssistantPreferences {
+        model: model.clone(),
+        reasoning_effort: effort.clone(),
+        favorites: favorites.clone(),
+        fast_mode: fast,
+    }
+}
+
+priv fn catalog_state_opt_str(value: Option<str>) -> str {
+    if value is .Some(found) { return found.clone() }
+    ""
+}
+
+priv fn catalog_state_entry(actual: Option<CatalogEntry>) -> CatalogEntry {
+    if actual is .Some(found) { return found.clone() }
+    CatalogEntry {
+        id: "",
+        name: "",
+        source: .None,
+        disambiguator: .None,
+        legacy_ids: [],
+        description: "",
+        efforts: [],
+        effort_labels: [],
+        default_effort: .None,
+        is_default: false,
+    }
+}
+
+priv fn catalog_state_normalized(actual: Option<CatalogNormalization>) -> CatalogNormalization {
+    if actual is .Some(found) { return found.clone() }
+    CatalogNormalization {
+        preferences: catalog_state_preferences(.None, .None, [], .None),
+        affects_selection: false,
+    }
+}
+
+priv fn catalog_state_make_entry(id: str, legacy: Vec<str>, default: bool) -> CatalogEntry {
+    CatalogEntry {
+        id: id.clone(),
+        name: id.clone(),
+        source: .None,
+        disambiguator: .None,
+        legacy_ids: legacy.clone(),
+        description: "",
+        efforts: ["low", "high"],
+        effort_labels: [],
+        default_effort: .Some("low"),
+        is_default: default,
+    }
+}
+
+test "resolves exact and unique legacy model ids" {
+    let models: Vec<CatalogEntry> = [
+        catalog_state_make_entry("gpt-example", ["listing-1", "listing-2"], true),
+        catalog_state_make_entry("other-model", ["old-model"], false),
+    ]
+    assert catalog_state_entry(catalog_resolve_entry(models, "gpt-example")).id == "gpt-example"
+    assert catalog_state_entry(catalog_resolve_entry(models, "listing-1")).id == "gpt-example"
+    assert catalog_resolve_entry(models, "missing").is_none()
+    let ambiguous: Vec<CatalogEntry> = [
+        catalog_state_make_entry("one", ["shared"], false),
+        catalog_state_make_entry("two", ["shared"], false),
+    ]
+    assert catalog_resolve_entry(ambiguous, "shared").is_none()
+}
+
+test "normalizes an unset selection and detects a second pass as unchanged" {
+    let models: Vec<CatalogEntry> = [catalog_state_make_entry("gpt-example", [], true)]
+    let preferences = catalog_state_preferences(.None, .Some("medium"), [], .None)
+    let actual = catalog_normalize_preferences(models, preferences)
+    assert actual.is_some()
+    let normalized = catalog_state_normalized(actual)
+    assert catalog_state_opt_str(normalized.preferences.model) == "gpt-example"
+    assert catalog_state_opt_str(normalized.preferences.reasoning_effort) == "low"
+    assert normalized.affects_selection
+    assert catalog_normalize_preferences(models, normalized.preferences).is_none()
+}
+
+test "canonicalizes and deduplicates favorites without changing selection on the second pass" {
+    let catalog: Vec<CatalogModel> = [
+        catalog_test_model("listing-1", "gpt-example", "GPT Example", ["high"], .Some("high"), false),
+        catalog_test_model("listing-2", "gpt-example", "GPT Example", ["high"], .Some("high"), true),
+        catalog_test_model("gpt-example", "other-model", "Other", ["high"], .Some("high"), false),
+    ]
+    let models = catalog_codex_models(catalog)
+    let preferences = catalog_state_preferences(.Some("listing-2"), .Some("high"), ["retired", "listing-1", "gpt-example", "listing-2"], .None)
+    let actual = catalog_normalize_preferences(models, preferences)
+    assert actual.is_some()
+    let normalized = catalog_state_normalized(actual)
+    assert catalog_state_opt_str(normalized.preferences.model) == "gpt-example"
+    assert catalog_state_opt_str(normalized.preferences.reasoning_effort) == "high"
+    assert normalized.preferences.favorites.len() == 2
+    assert normalized.preferences.favorites[0] == "retired" && normalized.preferences.favorites[1] == "gpt-example"
+    assert normalized.affects_selection
+
+    let second = catalog_state_preferences(normalized.preferences.model, .Some("high"), ["retired", "listing-1", "gpt-example", "listing-2"], .None)
+    let favorites_only = catalog_normalize_preferences(models, second)
+    assert favorites_only.is_some()
+    let favorites_result = catalog_state_normalized(favorites_only)
+    assert !favorites_result.affects_selection
+    assert favorites_result.preferences.favorites.len() == 2
+    assert favorites_result.preferences.favorites[0] == "retired" && favorites_result.preferences.favorites[1] == "gpt-example"
+}

@@ -1,0 +1,30 @@
+namespace refract
+
+test "file search input labels and clear visibility match native" {
+    let empty = file_search_input_projection("")
+    assert empty.placeholder == "Search files" && empty.aria_label == "Search project" && empty.clean_on_escape && !empty.clear_visible
+    assert empty.clear_id == "clear-file-search"
+    let query = file_search_input_projection("needle")
+    assert query.clear_visible
+}
+
+test "file search result error and location labels match native" {
+    assert file_search_result_summary(1) == "1 result"
+    assert file_search_result_summary(0) == "0 results"
+    assert file_search_result_summary(2) == "2 results"
+    assert file_search_empty_message() == "No matches. Try another search."
+    assert file_search_error_message("disk failed") == "Couldn’t search project files: disk failed"
+    assert file_search_hit_location("sections/paper.tex", 2) == "sections/paper.tex:2"
+}
+
+test "file search UTF16 columns convert to editor scalar positions" {
+    assert file_search_character_column("hello needle world", 6) == 6
+    assert file_search_character_column("hello needle world", 12) == 12
+    assert file_search_character_column("éA.b", 1) == 1
+    assert file_search_character_column("éA.b", 2) == 2
+    let unicode = std.text.concat(std.text.from_scalar(0x10400), " A.b axb")
+    assert file_search_character_column(unicode, 1) == 0
+    assert file_search_character_column(unicode, 2) == 1
+    assert file_search_character_column(unicode, 3) == 2
+    assert file_search_character_column(unicode, 6) == 5
+}

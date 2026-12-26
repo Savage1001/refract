@@ -1,0 +1,44 @@
+namespace refract
+
+test "deleted retention constants and day and expiry arithmetic match native" {
+    assert VERSION_HISTORY_LIMIT == 50
+    assert DELETED_RETENTION_DAYS == 30
+    assert ORPHAN_ARCHIVE_MIN_AGE_SECONDS == 60
+    assert deleted_projects_days_remaining(0) == 30
+    assert deleted_projects_days_remaining(DAY_MILLISECONDS) == 29
+    assert deleted_projects_days_remaining(DELETED_RETENTION_MILLISECONDS - 1) == 1
+    assert deleted_projects_days_remaining(DELETED_RETENTION_MILLISECONDS) == 0
+    assert deleted_projects_days_remaining(DELETED_RETENTION_MILLISECONDS + 1) == 0
+    assert !deleted_projects_expired(DELETED_RETENTION_MILLISECONDS - 1)
+    assert deleted_projects_expired(DELETED_RETENTION_MILLISECONDS)
+}
+
+test "deleted project date details and recovery buttons match native" {
+    let date = DeletedProjectDate { month: 3, day: 7, year: 2026, hour12: 9, minute: 5, pm: false }
+    assert deleted_project_date_text(date) == "Deleted 3/7/2026, 9:05 AM"
+    let details = deleted_projects_details_projection("Atlas", .Some(date), .Some(30), false)
+    assert details.name == "Atlas" && details.date == "Deleted 3/7/2026, 9:05 AM"
+    assert details.remaining is .Some(text) && text == "30 days remaining"
+    assert details.restore.id == "restore" && details.restore.label == "Restore" && details.restore.enabled
+    assert details.restore.icon is .Some(icon) && icon == "refract/restore.svg"
+    let unavailable = deleted_projects_details_projection("Beta", .None, .None, true)
+    assert unavailable.date == "Deletion date unavailable" && unavailable.remaining.is_none()
+    assert !unavailable.restore.enabled
+    let close = recovery_button_projection("close", "Close", true)
+    assert close.id == "close" && close.label == "Close" && close.enabled && close.icon.is_none()
+}
+
+test "deleted projects dialog labels and notices match native" {
+    let button = deleted_projects_button_projection()
+    assert button.selector == "deleted-projects" && button.accessibility == "Deleted projects"
+    assert button.tooltip == "Deleted projects" && button.icon == "refract/trash.svg"
+    let empty = deleted_projects_empty_projection()
+    assert empty.title == "No deleted projects"
+    assert empty.description == "Projects you delete appear here for up to 30 days."
+    assert deleted_projects_loading_message() == "Loading deleted projects…"
+    assert deleted_projects_load_error_message("disk failed") == "Couldn’t load deleted projects. disk failed"
+    assert deleted_projects_list_selector() == "deleted-projects-list"
+    assert deleted_projects_title() == "Deleted projects"
+    assert deleted_projects_restored_message("Atlas") == "Restored Atlas."
+    assert deleted_projects_restore_error_message("disk failed") == "Couldn’t restore project. disk failed"
+}

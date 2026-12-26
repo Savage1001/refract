@@ -1,0 +1,53 @@
+namespace refract
+
+priv fn sample_stamp(size: u64, filetime: i64) -> FileStamp {
+    FileStamp {
+        size: size,
+        identity: (7, b"0123456789abcdef", 0),
+        times: [filetime, filetime, filetime],
+    }
+}
+
+test "converts Windows FILETIME stamps to Unix timestamps" {
+    let stamp = sample_stamp(3, 116_444_736_010_000_000)
+    let latest = file_stamp_latest(stamp)
+    assert latest.ns == 1_000_000_000
+    assert STABLE_STAMP_AGE.ns == 2_000_000_000
+}
+
+test "reuse requires a settled read and matching stamp" {
+    let stamp = sample_stamp(3, 116_444_736_010_000_000)
+    let latest = file_stamp_latest(stamp)
+    let settled = std.time.Timestamp { ns: latest.ns + STABLE_STAMP_AGE.ns }
+    let early = std.time.Timestamp { ns: settled.ns - 1_000_000 }
+    let memo = hash_memo_with_capacity(2)
+    hash_memo_insert(mut memo, "figure", stamp, std.hash.blake3("one"), early)
+    assert hash_memo_get(memo, "figure", stamp).is_none()
+    hash_memo_insert(mut memo, "figure", stamp, std.hash.blake3("two"), settled)
+    let reused = hash_memo_get(memo, "figure", stamp)
+    assert reused is .Some(hash) && hash == std.hash.blake3("two")
+    let changed = FileStamp {
+        size: stamp.size + 1,
+        ..stamp
+    }
+    assert hash_memo_get(memo, "figure", changed).is_none()
+}
+
+test "reads and updates do not change eviction order or consume slots" {
+    let stamp = sample_stamp(3, 116_444_736_010_000_000)
+    let latest = file_stamp_latest(stamp)
+    let settled = std.time.Timestamp { ns: latest.ns + STABLE_STAMP_AGE.ns }
+    let memo = hash_memo_with_capacity(2)
+    hash_memo_insert(mut memo, "0", stamp, std.hash.blake3("one"), settled)
+    hash_memo_insert(mut memo, "1", stamp, std.hash.blake3("one"), settled)
+    hash_memo_insert(mut memo, "0", stamp, std.hash.blake3("two"), settled)
+    let first = hash_memo_get(memo, "0", stamp)
+    assert first is .Some(hash) && hash == std.hash.blake3("two")
+    hash_memo_insert(mut memo, "next", stamp, std.hash.blake3("three"), settled)
+    assert hash_memo_get(memo, "0", stamp).is_none()
+    let second = hash_memo_get(memo, "1", stamp)
+    assert second is .Some(hash) && hash == std.hash.blake3("one")
+    let next = hash_memo_get(memo, "next", stamp)
+    assert next is .Some(hash) && hash == std.hash.blake3("three")
+    assert memo.order.len() == 2
+}

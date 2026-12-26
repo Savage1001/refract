@@ -1,0 +1,36 @@
+namespace refract
+
+test "classifies Unicode letters marks and numbers with an explicit range table" {
+    assert pdf_unicode_word_char(233)
+    assert pdf_unicode_word_char(769)
+    assert pdf_unicode_word_char(945)
+    assert pdf_unicode_word_char(20013)
+    assert pdf_unicode_word_char(1633)
+    assert !pdf_unicode_word_char(95)
+    assert !pdf_unicode_word_char(32)
+    assert !pdf_unicode_word_char(128512)
+}
+
+test "tokenizes Unicode words with UTF8 byte spans" {
+    let words = pdf_unicode_words("Aé́α 12中")
+    assert words.len() == 2
+    assert words[0].text == "Aé́α" && words[0].start == 0 && words[0].end == 7
+    assert words[1].text == "12中" && words[1].start == 8 && words[1].end == 13
+    let separated = pdf_unicode_words("foo_bar")
+    assert separated.len() == 2 && separated[0].text == "foo" && separated[1].text == "bar"
+    assert pdf_unicode_words("...").is_empty()
+}
+
+test "builds Unicode clicked hit windows from glyph text" {
+    let page = pdf_text_page_new()
+    pdf_test_add_glyph(mut page, "Café", 0.10, 0.10, .None)
+    pdf_test_add_glyph(mut page, "αβ", 0.14, 0.10, .Some(32))
+    let first = pdf_word_at_index(page, 0)
+    assert first.is_some()
+    let first_hit = pdf_word_test_hit(first)
+    assert first_hit.words.len() == 2 && first_hit.words[0] == "Café" && first_hit.clicked == 0
+    let second = pdf_word_at_index(page, 1)
+    assert second.is_some()
+    let second_hit = pdf_word_test_hit(second)
+    assert second_hit.words.len() == 2 && second_hit.words[1] == "αβ" && second_hit.clicked == 1
+}

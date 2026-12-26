@@ -1,0 +1,68 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+priv struct StartupTabs {
+    restore_tabs_on_startup: bool = false,
+    auto_hide_top_bar: bool = false,
+    open_tab_ids: Vec<str> = [],
+    active_tab_id: Option<str> = .None,
+}
+
+@derive(std.Eq)
+priv struct RestoredTabs {
+    open: Vec<str>,
+    active: Option<str>,
+}
+
+priv fn startup_tabs_default() -> StartupTabs {
+    StartupTabs {
+        restore_tabs_on_startup: false,
+        auto_hide_top_bar: false,
+        open_tab_ids: [],
+        active_tab_id: .None,
+    }
+}
+
+priv fn startup_tabs_parse(contents: str) -> StartupTabs {
+    if contents.len() > 65536 { return startup_tabs_default() }
+    let decoded: Option<StartupTabs> = try {
+        .Some(std.json.decode<StartupTabs>(contents)?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(tabs) { return tabs.clone() }
+    startup_tabs_default()
+}
+
+priv fn startup_tabs_snapshot(tabs: StartupTabs) -> StartupTabs {
+    if tabs.restore_tabs_on_startup { return tabs.clone() }
+    StartupTabs {
+        restore_tabs_on_startup: false,
+        auto_hide_top_bar: tabs.auto_hide_top_bar,
+        open_tab_ids: [],
+        active_tab_id: .None,
+    }
+}
+
+priv fn startup_tabs_save_json(tabs: StartupTabs) -> str {
+    std.json.encode<StartupTabs>(startup_tabs_snapshot(tabs))
+}
+
+priv fn startup_tabs_plan(tabs: StartupTabs, available: Vec<str>) -> RestoredTabs {
+    if !tabs.restore_tabs_on_startup {
+        return RestoredTabs { open: [], active: .None }
+    }
+    let available_ids = std.Set<str>.new()
+    for id in available { available_ids.insert_str_view(id) }
+    let seen = std.Set<str>.new()
+    let open: Vec<str> = []
+    for id in tabs.open_tab_ids {
+        if !is_project_id(id) || !available_ids.contains_str(id) { continue }
+        if seen.insert_str_view(id) { open.push(id.clone()) }
+    }
+    let active: Option<str> = .None
+    if tabs.active_tab_id is .Some(selected) {
+        for id in open {
+            if id == selected { active = .Some(selected.clone()) }
+        }
+    }
+    RestoredTabs { open: open, active: active }
+}

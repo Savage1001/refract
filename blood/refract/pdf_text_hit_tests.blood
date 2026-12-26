@@ -1,0 +1,54 @@
+namespace refract
+
+priv fn pdf_test_word(text: str, start: u64, end: u64) -> PdfWord {
+    PdfWord { text: text.clone(), start: start, end: end }
+}
+
+priv fn pdf_test_hit(words: Vec<str>, clicked: u64) -> PdfTextHit {
+    PdfTextHit { words: words.clone(), clicked: clicked }
+}
+
+priv fn pdf_test_range_is(actual: Option<PdfTextSourceRange>, start: u64, end: u64) -> bool {
+    if actual is .Some(found) { return found.start == start && found.end == end }
+    false
+}
+
+test "matches source words with context scores and breaks ties" {
+    let hit = pdf_test_hit(["Text", "selection"], 0)
+    let line = "Text elsewhere, then Text selection"
+    let words: Vec<PdfWord> = [
+        pdf_test_word("Text", 0, 4),
+        pdf_test_word("elsewhere", 5, 14),
+        pdf_test_word("then", 16, 20),
+        pdf_test_word("Text", 21, 25),
+        pdf_test_word("selection", 26, 35),
+    ]
+    assert pdf_test_range_is(pdf_text_hit_source_range(hit, line, words), 21, 25)
+    let tied_line = "Text selection, Text selection"
+    let tied_words: Vec<PdfWord> = [
+        pdf_test_word("Text", 0, 4),
+        pdf_test_word("selection", 5, 14),
+        pdf_test_word("Text", 16, 20),
+        pdf_test_word("selection", 21, 30),
+    ]
+    assert pdf_text_hit_source_range(hit, tied_line, tied_words).is_none()
+}
+
+test "honors comment truncation and escaped percent tokens" {
+    assert pdf_text_comment_start("Text % selection") == 5
+    assert pdf_text_comment_start("\\% Text") == 7
+    let hit = pdf_test_hit(["Text", "selection"], 0)
+    let command = "\\emph{Text} % Text selection"
+    let command_words: Vec<PdfWord> = [
+        pdf_test_word("Text", 6, 10),
+        pdf_test_word("Text", 14, 18),
+        pdf_test_word("selection", 19, 28),
+    ]
+    assert pdf_test_range_is(pdf_text_hit_source_range(hit, command, command_words), 6, 10)
+    let escaped = "\\% Text selection"
+    let escaped_words: Vec<PdfWord> = [
+        pdf_test_word("Text", 3, 7),
+        pdf_test_word("selection", 8, 17),
+    ]
+    assert pdf_test_range_is(pdf_text_hit_source_range(hit, escaped, escaped_words), 3, 7)
+}

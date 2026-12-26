@@ -1,0 +1,80 @@
+namespace refract
+
+@derive(Copy) priv struct PdfTextSourceRange {
+    start: u64,
+    end: u64,
+}
+
+priv struct PdfWord {
+    text: str,
+    start: u64,
+    end: u64,
+}
+
+priv struct PdfTextHit {
+    words: Vec<str>,
+    clicked: u64,
+}
+
+priv fn pdf_text_char_bytes(c: u32) -> u64 {
+    if c <= 127 { 1 } else if c <= 2047 { 2 } else if c <= 65535 { 3 } else { 4 }
+}
+
+priv fn pdf_text_comment_start(line: str) -> u64 {
+    let byte: u64 = 0
+    while byte < line.len() {
+        let current = std.text.byte(line, byte)
+        if current == 92 {
+            byte += 1
+            if byte < line.len() {
+                let escaped = std.text.scalar_at(line, byte)
+                byte += pdf_text_char_bytes(escaped)
+            }
+        } else if current == 37 {
+            return byte
+        } else {
+            let c = std.text.scalar_at(line, byte)
+            byte += pdf_text_char_bytes(c)
+        }
+    }
+    line.len()
+}
+
+priv fn pdf_text_hit_source_range(hit: PdfTextHit, line: str, words: Vec<PdfWord>) -> Option<PdfTextSourceRange> {
+    if hit.clicked >= hit.words.len() { return .None }
+    let line_end = pdf_text_comment_start(line)
+    let target = hit.words[hit.clicked]
+    let best: Option<PdfTextSourceRange> = .None
+    let best_score: u64 = 0
+    let word_index: u64 = 0
+    while word_index < words.len() {
+        let word = words[word_index]
+        if word.end <= line_end {
+            let prefix = std.text.get_view(line, 0, word.start)
+            let escaped = if prefix is .Some(prefix) { prefix.ends_with("\\") } else { true }
+            if word.text == target && !escaped {
+                let left_count: u64 = 0
+                while left_count < word_index && left_count < hit.clicked {
+                    let source_index = word_index - left_count - 1
+                    let pdf_index = hit.clicked - left_count - 1
+                    if words[source_index].text != hit.words[pdf_index] { break }
+                    left_count += 1
+                }
+                let right_count: u64 = 0
+                while right_count < words.len() - word_index - 1 && right_count < hit.words.len() - hit.clicked - 1 {
+                    if words[word_index + 1 + right_count].text != hit.words[hit.clicked + 1 + right_count] { break }
+                    right_count += 1
+                }
+                let score = 1 + left_count + right_count
+                if score > best_score {
+                    best = .Some(PdfTextSourceRange { start: word.start, end: word.end })
+                    best_score = score
+                } else if score == best_score {
+                    best = .None
+                }
+            }
+        }
+        word_index += 1
+    }
+    best
+}

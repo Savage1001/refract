@@ -1,0 +1,130 @@
+namespace refract
+
+priv struct LatexCommand {
+    name: str,
+    snippet: str,
+    caret: u64,
+}
+
+priv struct LatexSuggestions {
+    range: (u64, u64),
+    items: Vec<LatexCommand>,
+}
+
+priv fn latex_command(name: str, suffix: str, into_suffix: u64) -> LatexCommand {
+    LatexCommand {
+        name: name.clone(),
+        snippet: std.text.concat(std.text.concat("\\", name), suffix),
+        caret: 1 + name.len() + into_suffix,
+    }
+}
+
+priv fn latex_commands() -> Vec<LatexCommand> {
+    [
+        latex_command("begin", "{}", 1),
+        latex_command("end", "{}", 1),
+        latex_command("section", "{}", 1),
+        latex_command("subsection", "{}", 1),
+        latex_command("textbf", "{}", 1),
+        latex_command("textit", "{}", 1),
+        latex_command("emph", "{}", 1),
+        latex_command("cite", "{}", 1),
+        latex_command("ref", "{}", 1),
+        latex_command("label", "{}", 1),
+        latex_command("includegraphics", "{}", 1),
+        latex_command("frac", "{}{}", 1),
+        latex_command("sqrt", "{}", 1),
+        latex_command("item", " ", 1),
+        latex_command("usepackage", "{}", 1),
+        latex_command("documentclass", "{}", 1),
+        latex_command("subsubsection", "{}", 1),
+        latex_command("paragraph", "{}", 1),
+        latex_command("chapter", "{}", 1),
+        latex_command("caption", "{}", 1),
+        latex_command("footnote", "{}", 1),
+        latex_command("url", "{}", 1),
+        latex_command("href", "{}{}", 1),
+        latex_command("input", "{}", 1),
+        latex_command("include", "{}", 1),
+        latex_command("bibliography", "{}", 1),
+        latex_command("texttt", "{}", 1),
+        latex_command("underline", "{}", 1),
+        latex_command("mathrm", "{}", 1),
+        latex_command("mathbf", "{}", 1),
+        latex_command("mathit", "{}", 1),
+        latex_command("sum", "", 0),
+        latex_command("int", "", 0),
+        latex_command("alpha", "", 0),
+        latex_command("beta", "", 0),
+        latex_command("gamma", "", 0),
+        latex_command("delta", "", 0),
+        latex_command("infty", "", 0),
+        latex_command("times", "", 0),
+        latex_command("cdot", "", 0),
+        latex_command("left", "", 0),
+        latex_command("right", "", 0),
+    ]
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn opens_comment(text: str) -> bool {
+    let escaped = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 37 {
+            if !escaped { return true }
+            escaped = false
+        } else if b == 92 {
+            escaped = !escaped
+        } else {
+            escaped = false
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn suggest_latex(line: str, caret: u64, allow_empty: bool) -> Option<LatexSuggestions> {
+    if caret > line.len() || !std.text.is_char_boundary(line, caret) { return .None }
+    let letters: u64 = 0
+    while letters < caret {
+        let b = line.byte(caret - letters - 1)
+        if !is_ascii_alpha(b) { break }
+        letters += 1
+    }
+    let prefix_start = caret - letters
+    if !allow_empty && opens_comment(line[..prefix_start]) { return .None }
+    let backslashes: u64 = 0
+    while backslashes < prefix_start {
+        if line.byte(prefix_start - backslashes - 1) != 92 { break }
+        backslashes += 1
+    }
+    let prefix: str = ""
+    let range: (u64, u64) = (caret, caret)
+    if backslashes % 2 == 1 {
+        let suffix: u64 = 0
+        while caret + suffix < line.len() {
+            let b = line.byte(caret + suffix)
+            if !is_ascii_alpha(b) { break }
+            suffix += 1
+        }
+        prefix = line[prefix_start..caret].lower()
+        range = (prefix_start - 1, caret + suffix)
+    } else if !allow_empty {
+        return .None
+    }
+    let commands = latex_commands()
+    let items = []
+    for command in commands {
+        if command.name.starts_with(prefix) { items.push(command.clone()) }
+    }
+    if items.is_empty() { return .None }
+    .Some(LatexSuggestions {
+        range: range,
+        items: items,
+    })
+}

@@ -1,0 +1,88 @@
+namespace refract
+
+test "accepts valid nested and backslash paths" {
+    let nested = normalize_project_path("sections/abstract.tex")
+    assert nested.is_some()
+    assert (nested?? "") == "sections/abstract.tex"
+    assert (normalize_project_path("sections\\abstract.tex")?? "") == "sections/abstract.tex"
+    assert normalize_project_path("").is_some()
+    assert (normalize_project_path("name with spaces.tex")?? "") == "name with spaces.tex"
+    assert normalize_project_path("com10.txt").is_some()
+    assert normalize_project_path("auxiliary.tex").is_some()
+    assert normalize_project_path("concert.tex").is_some()
+    assert is_valid_project_component("notes.tex", true)
+}
+
+test "rejects device trailing and reserved components" {
+    for bad in ["CON", "con.tex", "COM1", "com9.txt", "LPT1", "lpt9.txt", "aux", "AUX.tex", "nul", "NUL.txt", "file.", "file ", "dir./file.tex", "dir /file.tex", ".REFRACT.json", ".Refract-Cache/x.tex", "a/.refract.json", ".hidden", ".gitignore"] {
+        assert normalize_project_path(bad).is_none()
+        assert !is_valid_project_component(bad, true)
+    }
+    for bad_component in ["CON", "con.tex", "COM1", "lpt9.txt", "aux", "NUL.txt", "file.", "file ", ".REFRACT.json", ".refract-cache", ".hidden"] {
+        assert !is_valid_project_component(bad_component, true)
+    }
+}
+
+test "rejects traversal absolute and forbidden characters" {
+    for bad in ["../outside.tex", "..\\outside.tex", "a/../b.tex", "a/./b.tex", "./a.tex", "/absolute.tex", "C:\\outside.tex", "a//b.tex", "a/", "main.tex:stream", "a<b.tex", "a>b.tex", "a\"b.tex", "a|b.tex", "a?b.tex", "a*b.tex"] {
+        assert normalize_project_path(bad).is_none()
+    }
+    for bad_component in ["", ".", "..", "a/b", "a\\b", " name?", "x:"] {
+        assert !is_valid_project_component(bad_component, true)
+    }
+    let control = std.text.concat("a", std.text.from_scalar(1))
+    assert normalize_project_path(std.text.concat(control, "b.tex")).is_none()
+    let delete = std.text.concat("a", std.text.from_scalar(127))
+    assert normalize_project_path(std.text.concat(delete, "b.tex")).is_none()
+}
+
+test "rejects overlong components and excessive depth" {
+    let longest_ok = std.text.repeat("a", 255)
+    assert normalize_project_path(longest_ok).is_some()
+    let too_long = std.text.repeat("a", 256)
+    assert normalize_project_path(too_long).is_none()
+    assert !is_valid_project_component(too_long, true)
+    let thousand_bytes_multibyte = std.text.repeat("é", 200)
+    assert normalize_project_path(thousand_bytes_multibyte).is_none()
+    let deep_ok = std.text.concat(std.text.repeat("a/", 127), "a")
+    assert normalize_project_path(deep_ok).is_some()
+    let too_deep = std.text.concat(std.text.repeat("a/", 128), "a")
+    assert normalize_project_path(too_deep).is_none()
+}
+
+test "archive components allow dotfiles but not refract or devices" {
+    assert is_valid_archive_component(".gitignore")
+    assert is_valid_archive_component(".DS_Store")
+    assert !is_valid_archive_component(".REFRACT.json")
+    assert !is_valid_archive_component("CON.dat")
+    assert !is_valid_archive_component("file.")
+    assert is_refract_reserved(".ReFrAcT-settings")
+    assert !is_refract_reserved(".gitignore")
+}
+
+test "project path decomposition joins and prefix stripping match native" {
+    let path = "sections/drafts/paper.tex"
+    let components = project_path_components(path)
+    assert components.len() == 3 && components[0] == "sections" && components[1] == "drafts" && components[2] == "paper.tex"
+    assert project_path_name(path) == "paper.tex"
+    assert (project_path_parent(path)?? "missing") == "sections/drafts"
+    assert project_path_parent_str(path) == "sections/drafts"
+    let ancestors = project_path_ancestors(path)
+    assert ancestors.len() == 2 && ancestors[0] == "sections" && ancestors[1] == "sections/drafts"
+    assert (project_path_parent("paper.tex")?? "missing").is_empty()
+    assert project_path_parent_str("paper.tex").is_empty()
+    assert project_path_parent("").is_none()
+    assert project_path_name("").is_empty()
+    assert project_path_depth("") == 0 && project_path_depth(path) == 3
+    assert (project_path_join_component("sections", "paper.tex")?? "missing") == "sections/paper.tex"
+    assert project_path_join_component("sections", "").is_none()
+    assert project_path_join_component("sections", "..").is_none()
+    assert (project_path_join("sections", "drafts/paper.tex")?? "missing") == path
+    assert (project_path_strip_prefix(path, "sections")?? "missing") == "drafts/paper.tex"
+    assert (project_path_strip_prefix(path, path)?? "missing").is_empty()
+    assert project_path_strip_prefix(path, "sections/drafts/paper.tex.bak").is_none()
+    assert project_path_strip_prefix(path, "other").is_none()
+    assert project_path_starts_with_path(path, "sections")
+    assert !project_path_starts_with_path("sections-old", "sections")
+    assert (project_path_strip_prefix("sections-old", "")?? "missing") == "sections-old"
+}

@@ -1,0 +1,44 @@
+namespace refract
+
+priv struct ProjectTreeNode {
+    name: str,
+    path: str,
+    children: Option<Vec<ProjectTreeNode>>,
+    has_thumbnail: bool,
+}
+
+priv fn file_tree_flatten_into(
+    entries: Vec<ProjectTreeNode>,
+    depth: u64,
+    live: bool,
+    expanded: std.Set<str>,
+    disclosed: Option<str>,
+    mut out: Vec<ProjectTreeRowProjection>,
+) {
+    for entry in entries {
+        let is_folder = entry.children.is_some()
+        let is_expanded = expanded.contains_str(entry.path)
+        let is_disclosed = disclosed is .Some(target) && target == entry.path
+        let projection = ProjectTreeEntryProjection {
+            name: entry.name.clone(),
+            path: entry.path.clone(),
+            is_folder: is_folder,
+            has_thumbnail: entry.has_thumbnail,
+        }
+        out.push(file_tree_row_projection(projection, depth, is_expanded, live))
+        let children = entry.children.clone()
+        if children is .Some(child_nodes) && (is_expanded || is_disclosed) {
+            file_tree_flatten_into(child_nodes.clone(), depth + 1, live && is_expanded, expanded, disclosed, mut out)
+        }
+    }
+}
+
+priv fn file_tree_flatten(
+    entries: Vec<ProjectTreeNode>,
+    expanded: std.Set<str>,
+    disclosed: Option<str>,
+) -> Vec<ProjectTreeRowProjection> {
+    let out: Vec<ProjectTreeRowProjection> = []
+    file_tree_flatten_into(entries, 0, true, expanded, disclosed, mut out)
+    out
+}

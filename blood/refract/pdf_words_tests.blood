@@ -1,0 +1,46 @@
+namespace refract
+
+priv fn pdf_word_test_hit(hit: Option<PdfTextHit>) -> PdfTextHit {
+    if hit is .Some(found) { return found.clone() }
+    PdfTextHit { words: [], clicked: 0 }
+}
+
+test "tokenizes ASCII words with byte spans" {
+    let words = pdf_ascii_words("Text selection, 123")
+    assert words.len() == 3
+    assert words[0].text == "Text" && words[0].start == 0 && words[0].end == 4
+    assert words[1].text == "selection" && words[1].start == 5 && words[1].end == 14
+    assert words[2].text == "123" && words[2].start == 16 && words[2].end == 19
+    let separated = pdf_ascii_words("foo_bar")
+    assert separated.len() == 2 && separated[0].text == "foo" && separated[1].text == "bar"
+    assert pdf_ascii_words("...").is_empty()
+}
+
+test "builds clicked hit windows from glyph text" {
+    let page = pdf_text_page_new()
+    pdf_test_add_glyph(mut page, "Text", 0.10, 0.10, .None)
+    pdf_test_add_glyph(mut page, "selection", 0.14, 0.10, .Some(32))
+    let first = pdf_word_at_index(page, 0)
+    assert first.is_some()
+    let first_hit = pdf_word_test_hit(first)
+    assert first_hit.words.len() == 2 && first_hit.words[0] == "Text" && first_hit.clicked == 0
+    let second = pdf_word_at_index(page, 1)
+    assert second.is_some()
+    let second_hit = pdf_word_test_hit(second)
+    assert second_hit.words.len() == 2 && second_hit.words[1] == "selection" && second_hit.clicked == 1
+
+    let source_words: Vec<PdfWord> = [
+        pdf_test_word("Text", 0, 4),
+        pdf_test_word("elsewhere", 5, 14),
+        pdf_test_word("then", 16, 20),
+        pdf_test_word("Text", 21, 25),
+        pdf_test_word("selection", 26, 35),
+    ]
+    assert pdf_test_range_is(pdf_text_hit_source_range(first_hit, "Text elsewhere, then Text selection", source_words), 21, 25)
+    assert pdf_word_at_index(page, 99).is_none()
+    let empty = pdf_text_page_new()
+    assert pdf_word_at_index(empty, 0).is_none()
+    let blank = pdf_text_page_new()
+    pdf_test_add_glyph(mut blank, " ", 0.10, 0.10, .None)
+    assert pdf_word_at_index(blank, 0).is_none()
+}

@@ -1,0 +1,162 @@
+namespace refract
+
+priv fn sample_version(id: str, created: str, sequence: u64) -> Version {
+    Version {
+        id: id.clone(),
+        created: created.clone(),
+        sequence: sequence,
+        digest: "",
+        files: ["main.tex"],
+        directories: .None,
+        root_file: .None,
+    }
+}
+
+test "decodes legacy version manifests with default sequence and digest" {
+    let version = std.json.decode<Version>(r#"{"id":"cd220285-8dd2-57d7-b847-aec2740c249a","created":"2025-08-29T00:00:00.000Z","files":["main.tex"]}"#)?
+    assert version.sequence == 0
+    assert version.digest == ""
+    assert version.files.len() == 1
+    assert version.files[0] == "main.tex"
+    assert version.directories is .None
+    assert version.root_file is .None
+    assert std.json.decode<Version>(std.json.encode<Version>(version))? == version
+}
+
+test "decodes current version manifest layout fields" {
+    let version = std.json.decode<Version>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","created":"2026-12-25T00:00:00.000Z","sequence":7,"digest":"abc","files":["main.tex","sections/a.tex"],"directories":["sections"],"rootFile":"sections/a.tex"}"#)?
+    assert version.sequence == 7
+    assert version.digest == "abc"
+    assert version.files.len() == 2
+    assert version.files[1] == "sections/a.tex"
+    assert version.directories is .Some(d) && d.len() == 1 && d[0] == "sections"
+    assert version.root_file is .Some(path) && path == "sections/a.tex"
+    assert std.json.decode<Version>(std.json.encode<Version>(version))? == version
+}
+
+test "accepts only UUID manifest filenames" {
+    assert (version_id_from_name("cd220285-8dd2-57d7-b847-aec2740c249a.json")?? "") == "cd220285-8dd2-57d7-b847-aec2740c249a"
+    assert version_id_from_name("not-a-uuid.json").is_none()
+    assert version_id_from_name("cd220285-8dd2-57d7-b847-aec2740c249a.zip").is_none()
+    assert version_id_from_name(".json").is_none()
+}
+
+test "sorts versions by sequence creation and id" {
+    let older = sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-01-01T00:00:00Z", 1)
+    let newer = sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-12-25T00:00:00Z", 2)
+    let same_sequence = sample_version("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "2026-12-25T00:00:00Z", 2)
+    assert compare_versions(newer, older) == .Less
+    assert compare_versions(older, newer) == .Greater
+    assert compare_versions(same_sequence, newer) == .Greater
+    assert compare_versions(newer, same_sequence) == .Less
+}
+
+test "lists and sorts version manifests from MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("project/.refract-versions")?
+        std.sys.write_text("project/.refract-versions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","created":"2026-01-01T00:00:00Z","sequence":1,"files":["main.tex"]}"#)?
+        std.sys.write_text("project/.refract-versions/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.json", r#"{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","created":"2026-12-25T00:00:00Z","sequence":2,"files":["main.tex"]}"#)?
+        std.sys.write_text("project/.refract-versions/not-a-uuid.json", "ignored")?
+        std.sys.write_text("project/.refract-versions/notes.txt", "ignored")?
+        let versions = list_project_versions("project")?
+        assert versions.len() == 2
+        assert versions[0].id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        assert versions[0].sequence == 2
+        assert versions[1].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        assert versions[1].sequence == 1
+    }
+}
+
+test "returns empty version history only for an absent folder" {
+    provide { std.sys.MemFs } {
+        let versions = list_project_versions("absent")?
+        assert versions.len() == 0
+    }
+}
+
+test "surfaces malformed and mismatched version manifests" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("project/.refract-versions")?
+        std.sys.write_text("project/.refract-versions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json", "not json")?
+        let malformed: bool = try {
+            let _ = list_project_versions("project")?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            std.sys.IoError { .. } => true
+        }
+        assert malformed
+        std.sys.write_text("project/.refract-versions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json", r#"{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","created":"2026-01-01T00:00:00Z","files":["main.tex"]}"#)?
+        let mismatch: bool = try {
+            let _ = list_project_versions("project")?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            std.sys.IoError { .. } => true
+        }
+        assert mismatch
+    }
+}
+
+test "encodes snapshot layout and file fingerprints" {
+    let layout = SnapshotLayout { directories: ["sections"], root_file: "main.tex" }
+    assert snapshot_layout_json(layout) == r#"{"directories":["sections"],"rootFile":"main.tex"}"#
+    let file = SnapshotFile { name: "main.tex", size: 3, fingerprint: std.text.repeat("1", 64) }
+    let expected = std.text.concat("[\"main.tex\",3,\"", std.text.concat(std.text.repeat("1", 64), "\"]"))
+    assert snapshot_file_json(file) == expected
+}
+
+test "computes the reference v2 snapshot digest" {
+    let layout = SnapshotLayout { directories: ["sections"], root_file: "main.tex" }
+    let file = SnapshotFile { name: "main.tex", size: 3, fingerprint: std.text.repeat("1", 64) }
+    let files: Vec<SnapshotFile> = [file]
+    assert snapshot_digest_v2(snapshot_layout_json(layout), files) == "d690beaf2f07012b0e311148d5550d90bd8784bd1b150a520f92c7931c863578"
+}
+
+test "checks the next snapshot sequence" {
+    assert (next_version_sequence(.None)?? 0) == 1
+    assert (next_version_sequence(.Some(7))?? 0) == 8
+    assert next_version_sequence(.Some(18446744073709551615)).is_none()
+}
+
+test "hashes text and binary project file fingerprints" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("project")?
+        std.sys.write_text("project/main.tex", "abc")?
+        let text = snapshot_fingerprint("project/main.tex")?
+        assert text.0 == 3
+        assert text.1 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        std.sys.Fs.write_atomic("project/binary.bin", [0, 1, 2, 3, 255])?
+        let binary = snapshot_fingerprint("project/binary.bin")?
+        assert binary.0 == 5
+        assert binary.1 == "ff5d8507b6a72bee2debce2c0054798deaccdc5d8a1b945b6280ce8aa9cba52e"
+    }
+}
+
+test "plans retention pruning with referenced versions exempt" {
+    let versions: Vec<Version> = [
+        sample_version("ffffffff-ffff-4fff-8fff-ffffffffffff", "2026-01-01T00:00:00Z", 6),
+        sample_version("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", "2026-01-01T00:00:00Z", 5),
+        sample_version("dddddddd-dddd-4ddd-8ddd-dddddddddddd", "2026-01-01T00:00:00Z", 4),
+        sample_version("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "2026-01-01T00:00:00Z", 3),
+        sample_version("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "2026-01-01T00:00:00Z", 2),
+        sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-01-01T00:00:00Z", 1),
+    ]
+    let referenced = std.Set<str>.new()
+    referenced.insert_str_view("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    referenced.insert_str_view("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    let pruned = retention_prune_list(versions, referenced, 3)
+    assert pruned.len() == 1
+    assert pruned[0].id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+}
+
+test "retention always keeps at least the newest version" {
+    let versions: Vec<Version> = [
+        sample_version("ffffffff-ffff-4fff-8fff-ffffffffffff", "2026-01-01T00:00:00Z", 2),
+        sample_version("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "2026-01-01T00:00:00Z", 1),
+    ]
+    let referenced = std.Set<str>.new()
+    let pruned = retention_prune_list(versions, referenced, 0)
+    assert pruned.len() == 1
+    assert pruned[0].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+}
