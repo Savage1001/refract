@@ -463,3 +463,38 @@ test "ports file move open-tab retention and path rewriting data" {
     )
     assert projected.len() == 2 && projected[0] == "a.tex" && projected[1] == "b.tex"
 }
+
+test "ports file row geometry traversal data" {
+    let descendant = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "sections/drafts/paper.tex"
+    )
+    assert descendant is .Some(projection) && projection.top == 98.5 && projection.height == 35.5
+    let folder = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "sections/drafts"
+    )
+    assert folder is .Some(projection) && projection.top == 67.0 && projection.height == 31.5
+    let intro = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "sections/intro.tex"
+    )
+    assert intro is .Some(projection) && projection.top == 31.5 && projection.height == 35.5
+    let collapsed = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "main.tex"
+    )
+    assert collapsed is .Some(projection) && projection.top == 31.5 && projection.height == 35.5
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("sections")
+    let one_level = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), expanded, "main.tex"
+    )
+    assert one_level is .Some(projection) && projection.top == 98.5 && projection.height == 35.5
+    let both = std.Set<str>.new()
+    both.insert_str_view("sections")
+    both.insert_str_view("sections/drafts")
+    let all = file_move_row_geometry_data_projection(
+        file_tree_test_tree(), both, "main.tex"
+    )
+    assert all is .Some(projection) && projection.top == 134.0 && projection.height == 35.5
+    assert file_move_row_geometry_data_projection(
+        file_tree_test_tree(), std.Set<str>.new(), "missing.tex"
+    ).is_none()
+}

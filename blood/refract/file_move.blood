@@ -745,3 +745,61 @@ priv fn file_move_open_tab_paths_projection(
     }
     return projected
 }
+
+// Pure projection of native/src/file_move_view.rs file_row_geometry numeric data.
+// Caller-supplied tree rows and expanded folders keep GPUI bounds, pixel snapping,
+// window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileRowGeometryDataProjection {
+    top: f32,
+    height: f32,
+}
+
+priv fn file_move_row_geometry_index(
+    rows: Vec<ProjectTreeNode>,
+    path: str
+) -> Option<u64> {
+    for index in 0..rows.len() {
+        let row_path = rows[index].path.clone()
+        if path == row_path { return .Some(index) }
+        let rest = project_path_strip_prefix(path, row_path)
+        if rest is .Some(tail) && !project_path_is_root(tail) { return .Some(index) }
+    }
+    .None
+}
+
+priv fn file_move_row_geometry_data_into(
+    rows: Vec<ProjectTreeNode>,
+    expanded: std.Set<str>,
+    path: str,
+    mut top: f32
+) -> Option<FileRowGeometryDataProjection> {
+    let index = file_move_row_geometry_index(rows, path)
+    if index is .Some(current) {
+        let preceding: Vec<ProjectTreeNode> = rows.slice(0, current)
+        top += file_tree_visible_folder_extent(preceding, expanded, 1e35)
+        let row = rows[current].clone()
+        let height = file_tree_row_height(row.children.is_some(), row.has_thumbnail)
+        if path == row.path {
+            return .Some(FileRowGeometryDataProjection {
+                top: top,
+                height: height,
+            })
+        }
+        top += height
+        let children = row.children.clone()
+        if children is .Some(child_nodes) {
+            return file_move_row_geometry_data_into(child_nodes, expanded, path, mut top)
+        }
+    }
+    .None
+}
+
+priv fn file_move_row_geometry_data_projection(
+    rows: Vec<ProjectTreeNode>,
+    expanded: std.Set<str>,
+    path: str
+) -> Option<FileRowGeometryDataProjection> {
+    let top: f32 = 0.0
+    return file_move_row_geometry_data_into(rows, expanded, path, mut top)
+}
