@@ -445,3 +445,27 @@ priv fn file_order_retry(
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     file_order_save(projects, id, siblings)?
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move root_order construction.
+// Caller-supplied drop, tree, and destination data keep tree loading, filesystem order saving,
+// notification, painting, and App/window effects out of this projection.
+priv fn file_order_root_order_projection(
+    drop_present: bool,
+    destination_parent_root: bool,
+    tree_ok: bool,
+    entries: Vec<ProjectTreeNode>,
+    destination_path: str,
+    destination_name: str
+) -> Option<Vec<str>> {
+    if !drop_present || !destination_parent_root || !tree_ok { return .None }
+    let order: Vec<str> = []
+    let index: u64 = 0
+    while index < entries.len() {
+        if entries[index].path != destination_path {
+            order.push(entries[index].name.clone())
+        }
+        index += 1
+    }
+    order.push(destination_name.clone())
+    return .Some(order)
+}

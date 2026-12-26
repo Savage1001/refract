@@ -276,3 +276,23 @@ test "file order retry saves pending siblings atomically" {
         assert root is .Some(order) && order.len() == 2 && order[0] == "b.tex" && order[1] == "a.tex"
     }
 }
+
+test "ports file order root-order construction gates and destination placement" {
+    let entries: Vec<ProjectTreeNode> = [
+        file_tree_test_file("main.tex", "main.tex", false),
+        file_tree_test_file("draft", "draft", false),
+        file_tree_test_file("other.tex", "other.tex", false),
+    ]
+    let constructed = file_order_root_order_projection(true, true, true, entries, "draft", "draft")
+    assert constructed is .Some(order) && order.len() == 3
+        && order[0] == "main.tex" && order[1] == "other.tex" && order[2] == "draft"
+    assert file_order_root_order_projection(
+        false, true, true, file_tree_test_tree(), "draft", "draft"
+    ).is_none()
+    assert file_order_root_order_projection(
+        true, false, true, file_tree_test_tree(), "draft", "draft"
+    ).is_none()
+    assert file_order_root_order_projection(
+        true, true, false, file_tree_test_tree(), "draft", "draft"
+    ).is_none()
+}
