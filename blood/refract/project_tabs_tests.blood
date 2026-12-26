@@ -215,3 +215,18 @@ test "ports project tab top bar slide timing" {
     assert idle.state.progress == 0.25 && idle.state.next_tick_ms.is_none()
     assert !idle.request_animation
 }
+
+test "ports project tab creation eligibility gates" {
+    assert project_tab_can_create(true, false, false, true)
+    assert project_tab_create_gate(true, false, false, true, false)
+    assert !project_tab_can_create(false, false, false, true)
+    assert !project_tab_can_create(true, true, false, true)
+    assert !project_tab_can_create(true, false, true, true)
+    assert !project_tab_can_create(true, false, false, false)
+    assert project_tab_can_create(true, false, false, true)
+    assert !project_tab_create_gate(true, false, false, true, true)
+    assert !project_tab_create_gate(false, false, false, true, false)
+    assert !project_tab_create_gate(true, true, false, true, false)
+    assert !project_tab_create_gate(true, false, true, true, false)
+    assert !project_tab_create_gate(true, false, false, false, false)
+}
