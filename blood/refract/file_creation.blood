@@ -88,3 +88,22 @@ priv fn file_creation_upload_error(files: bool, error: str) -> str {
     message.push(error)
     message
 }
+
+// Pure dialog projections; GPUI dialogs, focus, prompts, and project I/O are not implied.
+priv fn file_creation_dialog_open_gate(
+    busy: bool,
+    active_dialog: bool,
+    selection_present: bool,
+    tree_ready: bool
+) -> bool {
+    !busy && !active_dialog && selection_present && tree_ready
+}
+
+priv fn file_creation_destination_folder(
+    folder: str,
+    folder_valid: bool,
+    folder_in_choices: bool
+) -> str {
+    if folder_valid && folder_in_choices { return folder.clone() }
+    ""
+}

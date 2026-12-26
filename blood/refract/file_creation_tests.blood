@@ -30,3 +30,15 @@ test "file creation name validation and destination joins match native" {
     assert file_creation_upload_error(true, "disk failed") == "Couldn’t upload files. disk failed"
     assert file_creation_upload_error(false, "disk failed") == "Couldn’t upload folder. disk failed"
 }
+
+test "ports file creation dialog gates and destination fallback" {
+    assert file_creation_dialog_open_gate(false, false, true, true)
+    assert !file_creation_dialog_open_gate(true, false, true, true)
+    assert !file_creation_dialog_open_gate(false, true, true, true)
+    assert !file_creation_dialog_open_gate(false, false, false, true)
+    assert !file_creation_dialog_open_gate(false, false, true, false)
+    assert file_creation_destination_folder("sections/drafts", true, true) == "sections/drafts"
+    assert file_creation_destination_folder("sections/drafts", false, true) == ""
+    assert file_creation_destination_folder("sections/drafts", true, false) == ""
+    assert file_creation_destination_folder("", true, true) == ""
+}
