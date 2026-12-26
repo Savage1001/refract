@@ -153,3 +153,26 @@ priv fn account_action_projection(
         percent_cleared: true,
     }
 }
+
+// Pure projections of account cancellation and event gates. Actual task
+// cancellation, browser opening, provider refreshes, and I/O are not implied.
+priv fn account_cancel_requested(can_cancel: bool, work_present: bool) -> bool {
+    can_cancel && work_present
+}
+
+@derive(std.Eq)
+priv struct AccountStatusEventProjection {
+    message: str,
+    percent: Option<u8>,
+}
+
+priv fn account_status_event(message: str, percent: Option<u8>) -> AccountStatusEventProjection {
+    AccountStatusEventProjection {
+        message: message.clone(),
+        percent: percent,
+    }
+}
+
+priv fn account_browser_gate(work_present: bool, cancelled: bool) -> bool {
+    work_present && !cancelled
+}

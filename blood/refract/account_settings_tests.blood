@@ -68,3 +68,16 @@ test "ports account action gates and initial projections" {
     assert sign_out.message == "Signing out of ChatGPT…"
     assert !sign_out.can_cancel && sign_out.work_pending && sign_out.percent_cleared
 }
+
+test "ports account cancellation, status events, and browser gates" {
+    assert account_cancel_requested(true, true)
+    assert !account_cancel_requested(false, true)
+    assert !account_cancel_requested(true, false)
+    let status = account_status_event("Downloading runtime", .Some(40))
+    assert status.message == "Downloading runtime" && status.percent is .Some(percent) && percent == 40
+    let complete = account_status_event("Done", .None)
+    assert complete.message == "Done" && complete.percent.is_none()
+    assert account_browser_gate(true, false)
+    assert !account_browser_gate(false, false)
+    assert !account_browser_gate(true, true)
+}
