@@ -1,0 +1,56 @@
+namespace refract
+
+@derive(std.Eq)
+priv enum UpdateCheck {
+    Current,
+    Unchanged { version: str },
+    Ready { version: str },
+    Error { error: str },
+}
+
+@derive(std.Eq)
+priv struct SettingsUpdateState {
+    prepared: Option<str>,
+    update_toast: Option<str>,
+    message: str,
+}
+
+priv fn settings_update_ready_message(version: str) -> str {
+    let message: str = version.clone()
+    message.push(" is ready to install.")
+    message
+}
+
+priv fn settings_update_finish(state: SettingsUpdateState, check: UpdateCheck) -> SettingsUpdateState {
+    match check {
+        .Ready { version } => {
+            let message = settings_update_ready_message(version)
+            SettingsUpdateState {
+                prepared: .Some(version.clone()),
+                update_toast: .Some(version.clone()),
+                message: message,
+            }
+        }
+        .Unchanged { version } => {
+            SettingsUpdateState {
+                prepared: state.prepared.clone(),
+                update_toast: state.update_toast.clone(),
+                message: settings_update_ready_message(version),
+            }
+        }
+        .Current => SettingsUpdateState {
+            prepared: .None,
+            update_toast: .None,
+            message: "Up to date · Checked automatically every 10 min",
+        },
+        .Error { error } => {
+            let message: str = error.clone()
+            message.push(". Updates will retry in 10 minutes.")
+            SettingsUpdateState {
+                prepared: state.prepared.clone(),
+                update_toast: state.update_toast.clone(),
+                message: message,
+            }
+        }
+    }
+}

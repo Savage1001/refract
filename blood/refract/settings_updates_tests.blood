@@ -1,0 +1,36 @@
+namespace refract
+
+priv fn settings_update_test_state() -> SettingsUpdateState {
+    SettingsUpdateState {
+        prepared: .Some("old-version"),
+        update_toast: .Some("old-toast"),
+        message: "old message",
+    }
+}
+
+test "update check ready sets prepared version and toast" {
+    let finished = settings_update_finish(settings_update_test_state(), .Ready { version: "1.2.3" })
+    assert finished.prepared is .Some(version) && version == "1.2.3"
+    assert finished.update_toast is .Some(toast) && toast == "1.2.3"
+    assert finished.message == "1.2.3 is ready to install."
+}
+
+test "update check unchanged preserves prior projection" {
+    let finished = settings_update_finish(settings_update_test_state(), .Unchanged { version: "1.2.3" })
+    assert finished.prepared is .Some(version) && version == "old-version"
+    assert finished.update_toast is .Some(toast) && toast == "old-toast"
+    assert finished.message == "1.2.3 is ready to install."
+}
+
+test "update check current clears prior projection" {
+    let finished = settings_update_finish(settings_update_test_state(), .Current)
+    assert finished.prepared.is_none() && finished.update_toast.is_none()
+    assert finished.message == "Up to date · Checked automatically every 10 min"
+}
+
+test "update check error preserves prior projection and retries" {
+    let finished = settings_update_finish(settings_update_test_state(), .Error { error: "disk failed" })
+    assert finished.prepared is .Some(version) && version == "old-version"
+    assert finished.update_toast is .Some(toast) && toast == "old-toast"
+    assert finished.message == "disk failed. Updates will retry in 10 minutes."
+}
