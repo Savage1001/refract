@@ -53,3 +53,21 @@ test "project tab search folds Greek sigma per character" {
     let final_sigma_open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "ΟΔΟΣ")]
     assert project_tab_search_rows("οδος", final_sigma_open, []).len() == 1
 }
+
+test "project tab search match ranges are case-insensitive and trimmed" {
+    assert project_tab_search_match_range("Alpha Paper", "paper") is .Some(range) && range.start == 6 && range.end == 11
+    assert project_tab_search_match_range("Alpha Paper", "ALP") is .Some(range) && range.start == 0 && range.end == 3
+    assert project_tab_search_match_range("Alpha Paper", "  pha  ") is .Some(range) && range.start == 2 && range.end == 5
+    assert project_tab_search_match_range("Alpha Paper", "").is_none()
+    assert project_tab_search_match_range("Alpha Paper", "zzz").is_none()
+}
+
+test "project tab search match ranges map lowercase expansions and sigma variants" {
+    let dotted_i = std.text.concat(std.text.concat("i", std.text.from_scalar(0x0307)), "stanbul")
+    assert project_tab_search_folded_lowercase("İstanbul") == dotted_i
+    assert project_tab_search_match_range("İstanbul", "tan") is .Some(range) && range.start == 3 && range.end == 6
+    assert project_tab_search_match_range("ΟΔΟΣ", "οδος") is .Some(range) && range.start == 0 && range.end == 8
+    assert project_tab_search_match_range("ΟΣΑ", "ΟΣ") is .Some(range) && range.start == 0 && range.end == 4
+    assert project_tab_search_match_range("ΟΔΟΣΑ", "οδος") is .Some(range) && range.start == 0 && range.end == 8
+    assert project_tab_search_match_range("ΣΣ", "σς") is .Some(range) && range.start == 0 && range.end == 4
+}

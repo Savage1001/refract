@@ -17,11 +17,21 @@ priv fn project_tab_search_pair(id: str, name: str) -> ProjectTabSearchPair {
     ProjectTabSearchPair { id: id.clone(), name: name.clone() }
 }
 
-priv fn project_tab_search_folded_scalar(c: u32) -> str {
-    let scalar = std.text.from_scalar(c)
-    let lowered = scalar.lower()
-    if lowered == "ς" { return "σ" }
-    lowered
+priv fn project_tab_search_folded_scalars(c: u32) -> Vec<u32> {
+    let scalars: Vec<u32> = []
+    if c == 0x0130 {
+        scalars.push(105)
+        scalars.push(775)
+        return scalars
+    }
+    let lowered = std.text.from_scalar(c).lower()
+    let index: u64 = 0
+    while index < lowered.len() {
+        let folded = std.text.scalar_at(lowered, index)
+        scalars.push(if folded == 0x03C2 { 0x03C3 } else { folded })
+        index += pdf_text_char_bytes(folded)
+    }
+    scalars
 }
 
 priv fn project_tab_search_folded_lowercase(text: str) -> str {
@@ -29,7 +39,9 @@ priv fn project_tab_search_folded_lowercase(text: str) -> str {
     let index: u64 = 0
     while index < text.len() {
         let c = std.text.scalar_at(text, index)
-        folded.push(project_tab_search_folded_scalar(c))
+        for scalar in project_tab_search_folded_scalars(c) {
+            folded.push(std.text.from_scalar(scalar))
+        }
         index += pdf_text_char_bytes(c)
     }
     folded
@@ -94,4 +106,55 @@ priv fn project_tab_search_rows(
         }
     }
     rows
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabSearchLoweredChar {
+    start: u64,
+    end: u64,
+    c: u32,
+}
+
+priv fn project_tab_search_match_range(name: str, query: str) -> Option<EditorFindRange> {
+    let folded_term = project_tab_search_folded_lowercase(query.trim())
+    let term: Vec<u32> = []
+    let term_index: u64 = 0
+    while term_index < folded_term.len() {
+        let c = std.text.scalar_at(folded_term, term_index)
+        term.push(c)
+        term_index += pdf_text_char_bytes(c)
+    }
+    if term.is_empty() { return .None }
+    let lowered: Vec<ProjectTabSearchLoweredChar> = []
+    let name_index: u64 = 0
+    while name_index < name.len() {
+        let c = std.text.scalar_at(name, name_index)
+        let end = name_index + pdf_text_char_bytes(c)
+        for scalar in project_tab_search_folded_scalars(c) {
+            lowered.push(ProjectTabSearchLoweredChar { start: name_index, end: end, c: scalar })
+        }
+        name_index = end
+    }
+    if lowered.len() < term.len() { return .None }
+    let last_start = lowered.len() - term.len()
+    let window: u64 = 0
+    while window <= last_start {
+        let matched = true
+        let offset: u64 = 0
+        while offset < term.len() {
+            if lowered[window + offset].c != term[offset] {
+                matched = false
+                break
+            }
+            offset += 1
+        }
+        if matched {
+            return .Some(EditorFindRange {
+                start: lowered[window].start,
+                end: lowered[window + term.len() - 1].end,
+            })
+        }
+        window += 1
+    }
+    .None
 }
