@@ -1,0 +1,27 @@
+namespace refract
+
+// Pure in-memory projections of native/src/settings_view.rs exit state.
+// GPUI focus, cancellation, background tasks, persistence, and notifications are not implied.
+priv fn settings_dialog_open_projection(dialog_is_open: bool) -> bool {
+    dialog_is_open
+}
+
+priv fn settings_ready_to_exit_projection(
+    work_present: bool,
+    save_present: bool,
+    account_local_work_pending: bool,
+    antigravity_work_present: bool,
+    antigravity_refresh_present: bool,
+    opencode_work_present: bool,
+    storage_move_task_present: bool,
+    storage_open_task_present: bool
+) -> bool {
+    !work_present &&
+        !save_present &&
+        !account_local_work_pending &&
+        !antigravity_work_present &&
+        !antigravity_refresh_present &&
+        !opencode_work_present &&
+        !storage_move_task_present &&
+        !storage_open_task_present
+}

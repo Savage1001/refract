@@ -1,0 +1,15 @@
+namespace refract
+
+test "ports settings dialog open and exit readiness gates" {
+    assert settings_dialog_open_projection(true)
+    assert !settings_dialog_open_projection(false)
+    assert settings_ready_to_exit_projection(false, false, false, false, false, false, false, false)
+    assert !settings_ready_to_exit_projection(true, false, false, false, false, false, false, false)
+    assert !settings_ready_to_exit_projection(false, true, false, false, false, false, false, false)
+    assert !settings_ready_to_exit_projection(false, false, true, false, false, false, false, false)
+    assert !settings_ready_to_exit_projection(false, false, false, true, false, false, false, false)
+    assert !settings_ready_to_exit_projection(false, false, false, false, true, false, false, false)
+    assert !settings_ready_to_exit_projection(false, false, false, false, false, true, false, false)
+    assert !settings_ready_to_exit_projection(false, false, false, false, false, false, true, false)
+    assert !settings_ready_to_exit_projection(false, false, false, false, false, false, false, true)
+}
