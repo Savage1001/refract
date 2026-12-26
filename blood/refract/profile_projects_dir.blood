@@ -1,0 +1,65 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+priv struct ProjectsDirPreference {
+    projects_dir: str,
+}
+
+priv fn profile_default_projects_dir(profile_dir: str) -> str {
+    std.path.join(profile_dir, "projects")
+}
+
+priv fn profile_projects_dir_preference_file(profile_dir: str) -> str {
+    std.path.join(profile_dir, ".refract-native-projects-dir.json")
+}
+
+priv fn profile_projects_dir_encode(projects_dir: str) -> str {
+    std.json.encode<ProjectsDirPreference>(ProjectsDirPreference { projects_dir: projects_dir.clone() })
+}
+
+priv fn profile_projects_dir_body(contents: str) -> Option<str> {
+    if contents.len() > 65536 { return .None }
+    if contents.len() >= 3 && contents.byte(0) == 239 && contents.byte(1) == 187 && contents.byte(2) == 191 {
+        let view = std.text.get_view(contents, 3, contents.len())
+        if view is .Some(view) { .Some(view.to_owned()) } else { .None }
+    } else {
+        .Some(contents.clone())
+    }
+}
+
+priv fn profile_path_absolute_windows(path: str) -> bool {
+    if path.starts_with("\\\\") || path.starts_with("//") { return true }
+    path.len() >= 3 && path.byte(1) == 58 && (path.byte(2) == 92 || path.byte(2) == 47)
+}
+
+priv fn profile_projects_dir_stored(profile_dir: str, contents: str) -> Option<str> {
+    let body = profile_projects_dir_body(contents)
+    if body is .None { return .None }
+    let decoded: Option<ProjectsDirPreference> = try {
+        .Some(std.json.decode<ProjectsDirPreference>(body?? "")?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .None { return .None }
+    let stored = decoded?? ProjectsDirPreference { projects_dir: "" }
+    let path = stored.projects_dir
+    if path.is_empty() || path.trim().is_empty() { return .None }
+    if profile_path_absolute_windows(path) { .Some(path.clone()) }
+    else { .Some(std.path.join(profile_dir, path)) }
+}
+
+priv fn profile_configured_projects_dir(profile_dir: str, contents: str) -> str {
+    let default = profile_default_projects_dir(profile_dir)
+    let stored = profile_projects_dir_stored(profile_dir, contents)
+    if stored is .Some(path) && path != default { return path.clone() }
+    default
+}
+
+priv fn profile_projects_dir_is_custom(profile_dir: str, contents: str) -> bool {
+    let default = profile_default_projects_dir(profile_dir)
+    let stored = profile_projects_dir_stored(profile_dir, contents)
+    if stored is .Some(path) { return path != default }
+    false
+}
+
+priv fn profile_projects_dir_destination_valid(path: str) -> bool {
+    !path.is_empty()
+}
