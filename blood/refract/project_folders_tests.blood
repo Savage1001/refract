@@ -845,3 +845,10 @@ test "ports pure project folder action menu data" {
     let disabled = project_folder_action_menu_projection("beta", false)
     assert !disabled.enabled && disabled.dismiss_on_open && disabled.actions.len() == 3
 }
+
+test "ports pure project folder remove update plans" {
+    let nested = project_folder_remove_update_projection(true)
+    assert nested.remove_name && nested.remove_order && nested.retarget_members && nested.retarget_parents && !nested.remove_members && !nested.remove_parents
+    let rooted = project_folder_remove_update_projection(false)
+    assert rooted.remove_name && rooted.remove_order && !rooted.retarget_members && !rooted.retarget_parents && rooted.remove_members && rooted.remove_parents
+}

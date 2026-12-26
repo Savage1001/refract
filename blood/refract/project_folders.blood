@@ -1531,3 +1531,27 @@ priv fn project_folder_action_menu_projection(id: str, live: bool) -> ProjectFol
         actions: actions,
     }
 }
+
+// Pure remove_project_folder in-memory edit-plan data with caller-supplied optional
+// parent state; actual catalog mutation, persistence, dialogs, window/GPUI, and reveal
+// are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRemoveUpdateProjection {
+    remove_name: bool,
+    remove_order: bool,
+    retarget_members: bool,
+    retarget_parents: bool,
+    remove_members: bool,
+    remove_parents: bool,
+}
+
+priv fn project_folder_remove_update_projection(parent_present: bool) -> ProjectFolderRemoveUpdateProjection {
+    ProjectFolderRemoveUpdateProjection {
+        remove_name: true,
+        remove_order: true,
+        retarget_members: parent_present,
+        retarget_parents: parent_present,
+        remove_members: !parent_present,
+        remove_parents: !parent_present,
+    }
+}
