@@ -1,0 +1,19 @@
+namespace refract
+
+test "library sort choices and labels match native" {
+    let choices = library_sort_choices()
+    assert choices.len() == 4
+    assert library_sort_label(choices[0]) == "Newest first"
+    assert library_sort_label(choices[1]) == "Oldest first"
+    assert library_sort_label(choices[2]) == "Name"
+    assert library_sort_label(choices[3]) == "Recently edited"
+}
+
+test "library preferences default and lowercase query matching match native" {
+    let defaults = library_preferences_default()
+    assert defaults.sort is .Newest && !defaults.grid
+    assert library_matches_query("atlas", "")
+    assert library_matches_query("atlas", "atlas")
+    assert library_matches_query("atlas", "las")
+    assert !library_matches_query("atlas", "zebra")
+}

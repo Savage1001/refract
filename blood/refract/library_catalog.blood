@@ -1,0 +1,39 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum ProjectSort {
+    Newest,
+    Oldest,
+    Name,
+    Edited,
+}
+
+@derive(Copy, std.Eq)
+priv struct LibraryPreferences {
+    sort: ProjectSort,
+    grid: bool,
+}
+
+priv fn library_sort_label(sort: ProjectSort) -> str {
+    match sort {
+        .Newest => "Newest first",
+        .Oldest => "Oldest first",
+        .Name => "Name",
+        .Edited => "Recently edited",
+    }
+}
+
+priv fn library_sort_choices() -> Vec<ProjectSort> {
+    [.Newest, .Oldest, .Name, .Edited]
+}
+
+priv fn library_preferences_default() -> LibraryPreferences {
+    LibraryPreferences {
+        sort: .Newest,
+        grid: false,
+    }
+}
+
+priv fn library_matches_query(name_lower: str, query: str) -> bool {
+    query.is_empty() || name_lower.contains(query)
+}
