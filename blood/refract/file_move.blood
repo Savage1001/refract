@@ -695,3 +695,53 @@ priv fn file_drag_gap_bounds_data_projection(
         root_adjustment: root_adjustment,
     })
 }
+
+// Pure projection of native/src/file_move_view.rs remap_open_tabs data.
+// Caller-supplied tab paths, active path, and remap map keep editor invalidation,
+// autosave watching, window, painting, and App effects out of this projection.
+priv fn file_move_open_tab_paths_projection(
+    tabs: Vec<str>,
+    active_present: bool,
+    active_path: str,
+    remapped: std.Map<str, str>
+) -> Vec<str> {
+    let destinations = std.Set<str>.new()
+    let keys = remapped.keys_view()
+    let key_index: u64 = 0
+    while key_index < keys.len() {
+        let source = keys[key_index].clone()
+        let found = remapped.lookup_str(source)
+        if found is .Some(destination) {
+            let _inserted = destinations.insert(destination.clone())
+        }
+        key_index += 1
+    }
+    let active_destination: Option<str> = .None
+    if active_present {
+        let found = remapped.lookup_str(active_path)
+        if found is .Some(destination) { active_destination = .Some(destination) }
+    }
+    let retained = std.Set<str>.new()
+    let projected: Vec<str> = []
+    let tab_index: u64 = 0
+    while tab_index < tabs.len() {
+        let path = tabs[tab_index].clone()
+        let found = remapped.lookup_str(path)
+        if found is .Some(destination) {
+            let destination_differs = if active_destination is .Some(active) {
+                destination != active
+            } else {
+                true
+            }
+            let active_tab = active_present && path == active_path
+            if destination_differs || active_tab {
+                let unique = retained.insert(destination.clone())
+                if unique { projected.push(destination) }
+            }
+        } else {
+            if !destinations.contains_str(path) { projected.push(path) }
+        }
+        tab_index += 1
+    }
+    return projected
+}

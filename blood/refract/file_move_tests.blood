@@ -430,3 +430,36 @@ test "ports file drag gap-bounds numeric data and gates" {
     assert file_drag_gap_bounds_data_projection(false, true, true, 10.0, 2.0, 30.0, 20.0, 0.5).is_none()
     assert file_drag_gap_bounds_data_projection(true, false, true, 10.0, 2.0, 30.0, 20.0, 0.5).is_none()
 }
+
+test "ports file move open-tab retention and path rewriting data" {
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/sections/paper.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/paper.tex", "notes.md"], true, "chapters/paper.tex", remapped
+    )
+    assert projected.len() == 2 && projected[0] == "draft/sections/paper.tex" && projected[1] == "notes.md"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/sections/paper.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/paper.tex", "draft/sections/paper.tex"], false, "", remapped
+    )
+    assert projected.len() == 1 && projected[0] == "draft/sections/paper.tex"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/a.tex", "draft/a.tex")
+    remapped.insert("chapters/b.tex", "draft/a.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/a.tex", "chapters/b.tex", "notes.md"], false, "", remapped
+    )
+    assert projected.len() == 2 && projected[0] == "draft/a.tex" && projected[1] == "notes.md"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/active.tex", "draft/shared.tex")
+    remapped.insert("chapters/alias.tex", "draft/shared.tex")
+    let projected = file_move_open_tab_paths_projection(
+        ["chapters/alias.tex", "chapters/active.tex"], true, "chapters/active.tex", remapped
+    )
+    assert projected.len() == 1 && projected[0] == "draft/shared.tex"
+    let projected = file_move_open_tab_paths_projection(
+        ["a.tex", "b.tex"], false, "", std.Map<str, str>.new()
+    )
+    assert projected.len() == 2 && projected[0] == "a.tex" && projected[1] == "b.tex"
+}
