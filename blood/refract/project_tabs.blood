@@ -1,0 +1,209 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_tabs.rs.
+// GPUI focus, painting, scrolling handles, dialogs, and persistence are not implied.
+@derive(std.Eq)
+priv struct ClosedProjectTab {
+    id: str,
+    index: u64,
+}
+
+@derive(std.Eq)
+priv struct ProjectTabState {
+    ids: Vec<str>,
+    active: Option<str>,
+    closed: Vec<ClosedProjectTab>,
+}
+
+priv fn project_tab_has_id(ids: Vec<str>, id: str) -> bool {
+    for tab_id in ids {
+        if tab_id == id { return true }
+    }
+    false
+}
+
+priv fn project_tab_closed_remove(closed: Vec<ClosedProjectTab>, id: str) -> Vec<ClosedProjectTab> {
+    let kept: Vec<ClosedProjectTab> = []
+    for entry in closed {
+        if entry.id != id { kept.push(entry.clone()) }
+    }
+    kept
+}
+
+priv fn project_tab_closed_push(closed: Vec<ClosedProjectTab>, entry: ClosedProjectTab) -> Vec<ClosedProjectTab> {
+    let out = closed.clone()
+    out.push(entry.clone())
+    if out.len() <= 32 { return out }
+    out.slice(out.len() - 32, out.len())
+}
+
+priv fn project_tab_state_attach(
+    state: ProjectTabState,
+    id: str,
+    insert_at: Option<u64>,
+    reveal: bool,
+    can_switch: bool,
+    dialog: bool
+) -> ProjectTabState {
+    let closed = project_tab_closed_remove(state.closed, id)
+    let should_reveal = reveal && can_switch && !dialog
+    if project_tab_has_id(state.ids, id) {
+        return ProjectTabState {
+            ids: state.ids.clone(),
+            active: if should_reveal { .Some(id.clone()) } else { state.active.clone() },
+            closed: closed,
+        }
+    }
+    let at = if insert_at is .Some(index) {
+        if index > state.ids.len() { state.ids.len() } else { index }
+    } else {
+        state.ids.len()
+    }
+    let ids: Vec<str> = []
+    let i: u64 = 0
+    while i < state.ids.len() {
+        if i == at { ids.push(id.clone()) }
+        ids.push(state.ids[i].clone())
+        i += 1
+    }
+    if at == state.ids.len() { ids.push(id.clone()) }
+    ProjectTabState {
+        ids: ids,
+        active: if should_reveal { .Some(id.clone()) } else { state.active.clone() },
+        closed: closed,
+    }
+}
+
+priv fn project_tab_state_close(
+    state: ProjectTabState,
+    index: u64,
+    is_draft: bool,
+    project_survives: bool
+) -> ProjectTabState {
+    if index >= state.ids.len() { return state.clone() }
+    let removed_id = state.ids[index].clone()
+    let remaining: Vec<str> = []
+    let i: u64 = 0
+    while i < state.ids.len() {
+        if i != index { remaining.push(state.ids[i].clone()) }
+        i += 1
+    }
+    let was_active = if state.active is .Some(active_id) { active_id == removed_id } else { false }
+    let active: Option<str> = .None
+    if was_active {
+        if index < remaining.len() {
+            let next: str = remaining[index].clone()
+            active = .Some(next)
+        } else if index > 0 && index - 1 < remaining.len() {
+            let previous: str = remaining[index - 1].clone()
+            active = .Some(previous)
+        }
+    } else {
+        active = state.active.clone()
+    }
+    let closed = if !is_draft && project_survives {
+        project_tab_closed_push(state.closed, ClosedProjectTab { id: removed_id, index: index })
+    } else {
+        state.closed.clone()
+    }
+    ProjectTabState { ids: remaining, active: active, closed: closed }
+}
+
+priv fn project_tab_state_move(
+    state: ProjectTabState,
+    right: bool,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || searching || dialog { return state.clone() }
+    let index = project_tab_active_index(state.ids, state.active)
+    if index is .Some(current) {
+        let target: u64 = if right {
+            current + 1
+        } else {
+            if current == 0 { return state.clone() }
+            current - 1
+        }
+        if target >= state.ids.len() { return state.clone() }
+        let reordered: Vec<str> = []
+        let i: u64 = 0
+        while i < state.ids.len() {
+            if i == current { reordered.push(state.ids[target].clone()) }
+            else if i == target { reordered.push(state.ids[current].clone()) }
+            else { reordered.push(state.ids[i].clone()) }
+            i += 1
+        }
+        return ProjectTabState {
+            ids: reordered,
+            active: state.active.clone(),
+            closed: state.closed.clone(),
+        }
+    }
+    state.clone()
+}
+
+priv fn project_tab_state_activate(
+    state: ProjectTabState,
+    selected: Option<str>,
+    can_switch: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || dialog { return state.clone() }
+    if selected is .Some(id) {
+        if !project_tab_has_id(state.ids, id) { return state.clone() }
+        return ProjectTabState {
+            ids: state.ids.clone(),
+            active: .Some(id.clone()),
+            closed: state.closed.clone(),
+        }
+    }
+    ProjectTabState {
+        ids: state.ids.clone(),
+        active: .None,
+        closed: state.closed.clone(),
+    }
+}
+
+priv fn project_tab_state_jump(
+    state: ProjectTabState,
+    index: u64,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || searching || dialog { return state.clone() }
+    if index >= state.ids.len() { return state.clone() }
+    ProjectTabState {
+        ids: state.ids.clone(),
+        active: .Some(state.ids[index].clone()),
+        closed: state.closed.clone(),
+    }
+}
+
+priv fn project_tab_state_cycle(
+    state: ProjectTabState,
+    forward: bool,
+    focused: Option<u64>,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    let projection = project_tab_cycle_projection(
+        state.ids,
+        focused,
+        state.active,
+        forward,
+        can_switch,
+        searching,
+        dialog
+    )
+    if projection.id is .Some(id) {
+        return ProjectTabState {
+            ids: state.ids.clone(),
+            active: .Some(id.clone()),
+            closed: state.closed.clone(),
+        }
+    }
+    state.clone()
+}

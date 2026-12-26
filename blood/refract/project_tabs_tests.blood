@@ -1,0 +1,129 @@
+namespace refract
+
+priv fn project_tab_test_closed(id: str, index: u64) -> ClosedProjectTab {
+    ClosedProjectTab { id: id.clone(), index: index }
+}
+
+priv fn project_tab_test_state(
+    ids: Vec<str>,
+    active: Option<str>,
+    closed: Vec<ClosedProjectTab>
+) -> ProjectTabState {
+    ProjectTabState {
+        ids: ids.clone(),
+        active: active.clone(),
+        closed: closed.clone(),
+    }
+}
+
+priv fn project_tab_test_closed_list(count: u64) -> Vec<ClosedProjectTab> {
+    let out: Vec<ClosedProjectTab> = []
+    let i: u64 = 0
+    while i < count {
+        out.push(project_tab_test_closed("x", i))
+        i += 1
+    }
+    out
+}
+
+test "ports project tab attach insertion, reveal, and closed replacement" {
+    let state = project_tab_test_state(
+        ["a"],
+        .None,
+        [project_tab_test_closed("a", 0), project_tab_test_closed("b", 1)]
+    )
+    let attached = project_tab_state_attach(state, "b", .Some(1), true, true, false)
+    assert attached.ids.len() == 2 && attached.ids[0] == "a" && attached.ids[1] == "b"
+    assert attached.active is .Some(id) && id == "b"
+    assert attached.closed.len() == 1 && attached.closed[0].id == "a"
+    let existing = project_tab_state_attach(attached, "a", .None, true, true, false)
+    assert existing.ids.len() == 2 && existing.active is .Some(id) && id == "a"
+    assert existing.closed.len() == 0
+    let clamped = project_tab_state_attach(existing, "c", .Some(99), false, true, false)
+    assert clamped.ids.len() == 3 && clamped.ids[2] == "c"
+    assert clamped.active is .Some(id) && id == "a"
+    let blocked = project_tab_state_attach(clamped, "d", .None, true, false, true)
+    assert blocked.ids.len() == 4 && blocked.ids[3] == "d"
+    assert blocked.active is .Some(id) && id == "a"
+}
+
+test "ports project tab close selection and closed history" {
+    let state = project_tab_test_state(["a", "b", "c"], .Some("b"), [])
+    let closed = project_tab_state_close(state, 1, false, true)
+    assert closed.ids.len() == 2 && closed.ids[0] == "a" && closed.ids[1] == "c"
+    assert closed.active is .Some(id) && id == "c"
+    assert closed.closed.len() == 1 && closed.closed[0].id == "b" && closed.closed[0].index == 1
+    let last = project_tab_state_close(closed, 1, true, false)
+    assert last.ids.len() == 1 && last.ids[0] == "a"
+    assert last.active is .Some(id) && id == "a" && last.closed.len() == 1
+    let single = project_tab_state_close(
+        project_tab_test_state(["a"], .Some("a"), []), 0, true, false
+    )
+    assert single.ids.len() == 0 && single.active.is_none() && single.closed.len() == 0
+    let inactive = project_tab_state_close(
+        project_tab_test_state(["a", "b", "c"], .Some("b"), []), 0, false, true
+    )
+    assert inactive.ids.len() == 2 && inactive.active is .Some(id) && id == "b"
+    assert inactive.closed.len() == 1
+    let invalid = project_tab_state_close(inactive, 99, false, true)
+    assert invalid.ids.len() == 2 && invalid.active is .Some(id) && id == "b"
+    let trimmed = project_tab_closed_push(
+        project_tab_test_closed_list(32), project_tab_test_closed("new", 99)
+    )
+    assert trimmed.len() == 32 && trimmed[0].index == 1 && trimmed[31].index == 99
+}
+
+test "ports project tab neighbour reorder and blocked moves" {
+    let state = project_tab_test_state(["a", "b", "c"], .Some("b"), [])
+    let right = project_tab_state_move(state, true, true, false, false)
+    assert right.ids.len() == 3 && right.ids[0] == "a" && right.ids[1] == "c" && right.ids[2] == "b"
+    assert right.active is .Some(id) && id == "b"
+    let left = project_tab_state_move(state, false, true, false, false)
+    assert left.ids[0] == "b" && left.ids[1] == "a" && left.ids[2] == "c"
+    let edge_right = project_tab_state_move(
+        project_tab_test_state(["a", "b", "c"], .Some("c"), []), true, true, false, false
+    )
+    assert edge_right.ids[0] == "a" && edge_right.ids[1] == "b" && edge_right.ids[2] == "c"
+    assert edge_right.active is .Some(id) && id == "c"
+    let edge_left = project_tab_state_move(
+        project_tab_test_state(["a", "b", "c"], .Some("a"), []), false, true, false, false
+    )
+    assert edge_left.ids[0] == "a" && edge_left.ids[1] == "b" && edge_left.ids[2] == "c"
+    let blocked = project_tab_state_move(state, true, false, false, false)
+    assert blocked.ids[0] == "a" && blocked.ids[1] == "b" && blocked.ids[2] == "c"
+    let searching = project_tab_state_move(state, true, true, true, false)
+    assert searching.ids[1] == "b"
+    let dialog = project_tab_state_move(state, true, true, false, true)
+    assert dialog.ids[1] == "b"
+    let missing = project_tab_state_move(
+        project_tab_test_state(["a", "b"], .Some("missing"), []), true, true, false, false
+    )
+    assert missing.ids[0] == "a" && missing.ids[1] == "b"
+    assert missing.active is .Some(id) && id == "missing"
+}
+
+test "ports project tab activation, jumps, and cycling" {
+    let state = project_tab_test_state(["a", "b", "c"], .None, [])
+    let activated = project_tab_state_activate(state, .Some("b"), true, false)
+    assert activated.active is .Some(id) && id == "b"
+    let home = project_tab_state_activate(activated, .None, true, false)
+    assert home.active.is_none()
+    let missing = project_tab_state_activate(home, .Some("missing"), true, false)
+    assert missing.active.is_none() && missing.ids.len() == 3
+    let blocked = project_tab_state_activate(home, .Some("b"), false, false)
+    assert blocked.active.is_none()
+    let dialog = project_tab_state_activate(home, .Some("b"), true, true)
+    assert dialog.active.is_none()
+    let jumped = project_tab_state_jump(state, 1, true, false, false)
+    assert jumped.active is .Some(id) && id == "b"
+    let out_of_range = project_tab_state_jump(state, 99, true, false, false)
+    assert out_of_range.active.is_none()
+    let searching = project_tab_state_jump(state, 1, true, true, false)
+    assert searching.active.is_none()
+    let cycled = project_tab_state_cycle(state, true, .None, true, false, false)
+    assert cycled.active is .Some(id) && id == "a"
+    let cycled_back = project_tab_state_cycle(cycled, false, .None, true, false, false)
+    assert cycled_back.active is .Some(id) && id == "c"
+    let blocked_cycle = project_tab_state_cycle(state, true, .None, false, false, false)
+    assert blocked_cycle.active.is_none()
+}
