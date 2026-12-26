@@ -1,0 +1,85 @@
+namespace refract
+
+// Pure in-memory projections of native/src/vertically_lifted_card.rs.
+// GPUI bounds, scroll handles, deferred drawing, and window painting are not implied.
+@derive(Copy)
+priv struct SlidingCardPosition {
+    target: f32,
+    from: f32,
+    start: f32,
+}
+
+@derive(Copy)
+priv struct SlidingCardFrameProjection {
+    offset: f32,
+    request_animation: bool,
+    position: Option<SlidingCardPosition>,
+    held: bool,
+}
+
+priv fn sliding_card_offset(position: SlidingCardPosition, now: f32) -> f32 {
+    let progress: f32 = 1.0
+    let sampled = workspace_layout_progress(position.start, now)
+    if sampled is .Some(value) { progress = value }
+    (position.from - position.target) * (1.0 - progress)
+}
+
+priv fn sliding_card_retarget(
+    previous: Option<SlidingCardPosition>,
+    target: f32,
+    now: f32,
+    animate: bool
+) -> SlidingCardPosition {
+    if previous is .Some(old) {
+        if animate && old.target == target { return old }
+        if animate {
+            return SlidingCardPosition {
+                target: target,
+                from: old.target + sliding_card_offset(old, now),
+                start: now,
+            }
+        }
+    }
+    SlidingCardPosition { target: target, from: target, start: now }
+}
+
+priv fn lifted_card_top(
+    clip: bool,
+    mouse_y: f32,
+    grab_y: f32,
+    mask_top: f32,
+    mask_bottom: f32,
+    bounds_height: f32
+) -> f32 {
+    let top: f32 = mouse_y - grab_y
+    if !clip { return top }
+    let maximum: f32 = std.f32.max(mask_bottom - bounds_height, mask_top)
+    std.f32.clamp(top, mask_top, maximum)
+}
+
+priv fn sliding_card_frame_projection(
+    target: f32,
+    held_top: Option<f32>,
+    animate: bool,
+    previous: Option<SlidingCardPosition>,
+    now: f32
+) -> SlidingCardFrameProjection {
+    if held_top is .Some(top) {
+        if animate {
+            return SlidingCardFrameProjection {
+                offset: top - target,
+                request_animation: false,
+                position: previous,
+                held: true,
+            }
+        }
+    }
+    let position = sliding_card_retarget(previous, target, now, animate)
+    let offset = sliding_card_offset(position, now)
+    SlidingCardFrameProjection {
+        offset: offset,
+        request_animation: offset != 0.0,
+        position: .Some(position),
+        held: false,
+    }
+}
