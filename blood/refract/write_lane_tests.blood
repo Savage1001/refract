@@ -308,3 +308,40 @@ test "ports pure navigation resume payload requeue projections" {
     assert blocked.requeue_front && !blocked.start_build
     assert blocked.pending.len() == 2 && blocked.pending[0] is .CloseWindow && blocked.pending[1] is .CloseProjectTab
 }
+
+test "ports pure navigation payload-aware queue draining integration projections" {
+    let idle = write_lane_state_idle()
+    let empty_queue = write_lane_navigation_state_idle()
+    let empty = write_lane_payload_queue_draining_projection(idle, mut empty_queue, true, [])
+    assert empty.pending.is_empty() && empty.start_build && !empty.stop && !empty.dispatch_pending
+    let blocked_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut blocked_queue, .Projects)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    let blocked = write_lane_payload_queue_draining_projection(discard, mut blocked_queue, true, [.Done])
+    assert blocked.pending.len() == 1 && blocked.pending[0] is .Projects && !blocked.start_build
+    let done_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut done_queue, .Projects)
+    let done = write_lane_payload_queue_draining_projection(idle, mut done_queue, true, [.Done])
+    assert done.pending.is_empty() && done.start_build && !done.stop
+    let stop_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut stop_queue, .Projects)
+    write_lane_queue_navigation(mut stop_queue, .CloseWindow)
+    let stopped = write_lane_payload_queue_draining_projection(idle, mut stop_queue, true, [.Done, .Done])
+    assert stopped.stop && stopped.pending.is_empty() && !stopped.start_build
+    let close_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut close_queue, .CloseProjectTab)
+    let closed = write_lane_payload_queue_draining_projection(idle, mut close_queue, true, [.Blocked(.Projects)])
+    assert closed.finish_close && closed.start_build && closed.pending.is_empty()
+    let deferred_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut deferred_queue, .CloseFile)
+    write_lane_queue_navigation(mut deferred_queue, .CloseProjectTab)
+    let deferred = write_lane_payload_queue_draining_projection(idle, mut deferred_queue, true, [.Deferred(.Projects)])
+    assert deferred.pending.len() == 2 && deferred.pending[0] is .Projects && deferred.pending[1] is .CloseProjectTab
+    assert !deferred.start_build && !deferred.dispatch_pending
+    let boundary_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut boundary_queue, .Projects)
+    write_lane_queue_navigation(mut boundary_queue, .CloseFile)
+    let boundary = write_lane_payload_queue_draining_projection(idle, mut boundary_queue, true, [])
+    assert boundary.dispatch_pending && boundary.pending.len() == 2
+    assert boundary.pending[0] is .Projects && boundary.pending[1] is .CloseFile
+}
