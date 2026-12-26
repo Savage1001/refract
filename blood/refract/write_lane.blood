@@ -505,6 +505,79 @@ priv fn write_lane_immediate_exit_projection(
     }
 }
 
+// Pure projection of native/src/main.rs close_file tab-path matching.
+// The caller supplies in-memory tab paths; no editor, focus, or window effect is implied.
+priv fn write_lane_close_file_tab_index(tabs: Vec<str>, path: str) -> Option<u64> {
+    for index in 0..tabs.len() {
+        if tabs[index] == path { return .Some(index) }
+    }
+    .None
+}
+
+// Pure projection of native/src/main.rs close_file selection and active-file fallback.
+// Removal and fallback are data-only; editor remembering, focus, and window updates are excluded.
+@derive(std.Eq)
+priv struct WriteLaneCloseFileSelectionProjection {
+    found: bool,
+    remove_index: Option<u64>,
+    removed_path: Option<str>,
+    remaining: Vec<str>,
+    active_file_matches: bool,
+    fallback_path: Option<str>,
+    clear_active_file: bool,
+    start_queued_build: bool,
+    notify: bool,
+}
+
+priv fn write_lane_close_file_selection_projection(
+    navigation: WriteLaneNavigation,
+    selection_present: bool,
+    tabs: Vec<str>,
+    active_file: Option<str>,
+    pending_navigation: bool
+) -> WriteLaneCloseFileSelectionProjection {
+    let found: bool = false
+    let remove_index: Option<u64> = .None
+    let removed_path: Option<str> = .None
+    let remaining: Vec<str> = tabs.clone()
+    let active_match: bool = false
+    let fallback_path: Option<str> = .None
+    let clear_active: bool = false
+    if selection_present && navigation is .CloseFile(path) {
+        let index = write_lane_close_file_tab_index(tabs, path)
+        if index is .Some(index) {
+            found = true
+            remove_index = .Some(index)
+            removed_path = .Some(tabs[index].clone())
+            let before: Vec<str> = tabs.slice(0, index)
+            let after: Vec<str> = tabs.slice(index + 1, tabs.len())
+            remaining = before
+            for remaining_path in after {
+                remaining.push(remaining_path.clone())
+            }
+            if active_file is .Some(current) && current == path {
+                active_match = true
+                if remaining.is_empty() {
+                    clear_active = true
+                } else {
+                    fallback_path = .Some(remaining[remaining.len() - 1].clone())
+                }
+            }
+        }
+    }
+    return WriteLaneCloseFileSelectionProjection {
+        found: found,
+        remove_index: remove_index,
+        removed_path: removed_path,
+        remaining: remaining,
+        active_file_matches: active_match,
+        fallback_path: fallback_path,
+        clear_active_file: clear_active,
+        start_queued_build: found && !pending_navigation,
+        notify: found,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

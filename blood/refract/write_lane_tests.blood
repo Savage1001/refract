@@ -596,3 +596,31 @@ test "ports pure navigation CloseFile path payload projections" {
     let resumed = write_lane_resume_payload_projection(.CloseFile("sections/main.tex"), remaining, .Deferred(.CloseFile("other.tex")))
     assert resumed.requeue_front && resumed.pending[0] is .CloseFile(path) && path == "other.tex"
 }
+
+test "ports pure navigation CloseFile tab matching and active-file fallback projections" {
+    let tabs: Vec<str> = ["main.tex", "sections/other.tex", "last.tex"]
+    assert write_lane_close_file_tab_index(tabs, "sections/other.tex") is .Some(index) && index == 1
+    assert write_lane_close_file_tab_index(tabs, "missing.tex").is_none()
+    let missing = write_lane_close_file_selection_projection(.CloseFile("missing.tex"), true, tabs, .Some("main.tex"), false)
+    assert !missing.found && missing.remove_index.is_none() && missing.removed_path.is_none()
+    assert missing.remaining.len() == 3 && !missing.active_file_matches && missing.fallback_path.is_none()
+    assert !missing.clear_active_file && !missing.start_queued_build && !missing.notify
+    let no_selection = write_lane_close_file_selection_projection(.CloseFile("main.tex"), false, tabs, .Some("main.tex"), false)
+    assert !no_selection.found && no_selection.remaining.len() == 3 && !no_selection.notify
+    let matched = write_lane_close_file_selection_projection(.CloseFile("sections/other.tex"), true, tabs, .Some("sections/other.tex"), false)
+    assert matched.found && matched.remove_index is .Some(index) && index == 1
+    assert matched.removed_path is .Some(path) && path == "sections/other.tex"
+    assert matched.remaining.len() == 2 && matched.remaining[0] == "main.tex" && matched.remaining[1] == "last.tex"
+    assert matched.active_file_matches && matched.fallback_path is .Some(path) && path == "last.tex"
+    assert !matched.clear_active_file && matched.start_queued_build && matched.notify
+    let last = write_lane_close_file_selection_projection(.CloseFile("last.tex"), true, tabs, .Some("last.tex"), true)
+    assert last.found && last.remaining.len() == 2
+    assert last.fallback_path is .Some(path) && path == "sections/other.tex"
+    assert last.active_file_matches && !last.clear_active_file && !last.start_queued_build && last.notify
+    let single: Vec<str> = ["only.tex"]
+    let empty = write_lane_close_file_selection_projection(.CloseFile("only.tex"), true, single, .Some("only.tex"), false)
+    assert empty.found && empty.remaining.is_empty() && empty.clear_active_file && empty.fallback_path.is_none()
+    assert empty.start_queued_build && empty.notify
+    let inactive = write_lane_close_file_selection_projection(.CloseFile("sections/other.tex"), true, tabs, .Some("main.tex"), false)
+    assert inactive.found && !inactive.active_file_matches && inactive.fallback_path.is_none() && !inactive.clear_active_file
+}
