@@ -174,3 +174,44 @@ test "ports project tab reopen stack selection" {
     let dialog = project_tab_state_reopen(already_open, ["b"], true, true, false, true)
     assert dialog.ids.len() == 2 && dialog.active.is_none() && dialog.closed.len() == 2
 }
+
+test "ports project tab top bar pointer timing and eased height" {
+    let revealed = project_tab_top_bar_update_pointer(0.0, false, .None, 4.0, 40.0, 1000)
+    assert revealed.revealed
+    assert revealed.next_tick_ms is .Some(tick) && tick == 1000
+    let kept = project_tab_top_bar_update_pointer(
+        0.0, revealed.revealed, revealed.next_tick_ms, 25.0, 40.0, 1100
+    )
+    assert kept.revealed && kept.next_tick_ms is .Some(tick) && tick == 1000
+    let hidden = project_tab_top_bar_update_pointer(0.5, true, .Some(1000), 80.0, 40.0, 1200)
+    assert !hidden.revealed && hidden.next_tick_ms is .Some(tick) && tick == 1350
+    let unchanged = project_tab_top_bar_update_pointer(
+        0.5, hidden.revealed, hidden.next_tick_ms, 80.0, 40.0, 1300
+    )
+    assert !unchanged.revealed && unchanged.next_tick_ms is .Some(tick) && tick == 1350
+    assert project_tab_top_bar_eased_progress(0.5) == 0.5
+    assert project_tab_top_bar_strip_height(true, false, 40.0, 0.5) == 20.0
+    assert project_tab_top_bar_strip_height(true, true, 40.0, 0.5) == 40.0
+    assert project_tab_top_bar_strip_height(false, false, 40.0, 0.5) == 40.0
+}
+
+test "ports project tab top bar slide timing" {
+    let reduced = project_tab_top_bar_slide(0.25, true, .Some(1000), true, 1500)
+    assert reduced.state.progress == 1.0 && reduced.state.next_tick_ms.is_none()
+    assert !reduced.request_animation
+    let waiting = project_tab_top_bar_slide(0.0, true, .Some(1500), false, 1400)
+    assert waiting.state.progress == 0.0 && waiting.request_animation
+    assert waiting.state.next_tick_ms is .Some(tick) && tick == 1500
+    let halfway = project_tab_top_bar_slide(0.0, true, .Some(1000), false, 1100)
+    assert halfway.state.progress == 0.5 && halfway.request_animation
+    assert halfway.state.next_tick_ms is .Some(tick) && tick == 1100
+    let finished = project_tab_top_bar_slide(0.5, true, .Some(1000), false, 1200)
+    assert finished.state.progress == 1.0 && finished.state.next_tick_ms.is_none()
+    assert !finished.request_animation
+    let hiding = project_tab_top_bar_slide(1.0, false, .Some(1000), false, 1100)
+    assert hiding.state.progress == 0.5 && hiding.request_animation
+    assert hiding.state.next_tick_ms is .Some(tick) && tick == 1100
+    let idle = project_tab_top_bar_slide(0.25, true, .None, false, 1500)
+    assert idle.state.progress == 0.25 && idle.state.next_tick_ms.is_none()
+    assert !idle.request_animation
+}

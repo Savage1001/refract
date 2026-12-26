@@ -255,3 +255,89 @@ priv fn project_tab_state_reopen(
     }
     current
 }
+
+@derive(Copy, std.Eq)
+priv struct TopBarState {
+    revealed: bool,
+    progress: f32,
+    next_tick_ms: Option<u64>,
+}
+
+@derive(Copy, std.Eq)
+priv struct TopBarSlideProjection {
+    state: TopBarState,
+    request_animation: bool,
+}
+
+priv fn project_tab_top_bar_update_pointer(
+    progress: f32,
+    revealed: bool,
+    next_tick_ms: Option<u64>,
+    y: f32,
+    strip_height: f32,
+    now_ms: u64
+) -> TopBarState {
+    let threshold = if progress > 0.0 || revealed { strip_height + 8.0 } else { 8.0 }
+    let reveal = y < threshold
+    if reveal == revealed {
+        return TopBarState { revealed: revealed, progress: progress, next_tick_ms: next_tick_ms }
+    }
+    let delay: u64 = if reveal { 0 } else { 150 }
+    TopBarState {
+        revealed: reveal,
+        progress: progress,
+        next_tick_ms: .Some(now_ms + delay),
+    }
+}
+
+priv fn project_tab_top_bar_slide(
+    progress: f32,
+    revealed: bool,
+    next_tick_ms: Option<u64>,
+    reduce_motion: bool,
+    now_ms: u64
+) -> TopBarSlideProjection {
+    let target: f32 = if revealed { 1.0 } else { 0.0 }
+    if reduce_motion {
+        return TopBarSlideProjection {
+            state: TopBarState { revealed: revealed, progress: target, next_tick_ms: .None },
+            request_animation: false,
+        }
+    }
+    if next_tick_ms is .Some(tick) {
+        let elapsed_ms: u64 = if now_ms > tick { now_ms - tick } else { 0 }
+        let step: f32 = elapsed_ms.to_f32() / 1000.0 / 0.2
+        let delta: f32 = std.f32.clamp(target - progress, 0.0 - step, step)
+        let next_progress: f32 = std.f32.clamp(progress + delta, 0.0, 1.0)
+        let request: bool = next_progress != target
+        let next_tick: Option<u64> = .None
+        if request {
+            let later: u64 = if now_ms > tick { now_ms } else { tick }
+            next_tick = .Some(later)
+        }
+        return TopBarSlideProjection {
+            state: TopBarState { revealed: revealed, progress: next_progress, next_tick_ms: next_tick },
+            request_animation: request,
+        }
+    }
+    TopBarSlideProjection {
+        state: TopBarState { revealed: revealed, progress: progress, next_tick_ms: .None },
+        request_animation: false,
+    }
+}
+
+priv fn project_tab_top_bar_eased_progress(progress: f32) -> f32 {
+    progress * progress * (3.0 - 2.0 * progress)
+}
+
+priv fn project_tab_top_bar_strip_height(
+    auto_hide: bool,
+    searching: bool,
+    strip_height: f32,
+    progress: f32
+) -> f32 {
+    if auto_hide && !searching {
+        return strip_height * project_tab_top_bar_eased_progress(progress)
+    }
+    strip_height
+}
