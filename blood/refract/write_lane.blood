@@ -1618,6 +1618,36 @@ priv fn write_lane_version_restore_set_tree_data_projection(
     return .None
 }
 
+// Pure projection of native/src/file_thumbnails.rs tree_changed invalidation data.
+// Caller-supplied revision keeps scan tasks, image loading, filesystem operations,
+// GPUI notification, painting, and App/window effects out of this projection.
+@overflow(wrap)
+priv fn write_lane_restore_thumbnail_revision_increment(value: u64) -> u64 {
+    value.wrapping_add(1)
+}
+
+@derive(Copy)
+priv struct WriteLaneRestoreThumbnailInvalidationProjection {
+    scan_cleared: bool,
+    dirty: bool,
+    revision: u64,
+}
+
+priv fn write_lane_version_restore_thumbnail_invalidation_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    revision: u64
+) -> Option<WriteLaneRestoreThumbnailInvalidationProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        return .Some(WriteLaneRestoreThumbnailInvalidationProjection {
+            scan_cleared: true,
+            dirty: true,
+            revision: write_lane_restore_thumbnail_revision_increment(revision),
+        })
+    }
+    return .None
+}
+
 // Pure projection of native/src/main.rs request_version_restore project-selection reset.
 // Caller-supplied restored project data keeps selection mutation, preview-task clearing,
 // filesystem operations, and App/window effects out of this projection.
