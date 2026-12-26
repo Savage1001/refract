@@ -15,11 +15,13 @@ priv struct WriteLaneState {
     sync_task: bool = false,
     save_queue_present: bool = false,
     discard_prompt: bool = false,
+    project_action_prompt: bool = false,
     rename_draft: bool = false,
     entry_draft: bool = false,
     move_draft: bool = false,
     entry_delete_prompt: bool = false,
     deleted_files_dialog: bool = false,
+    deleted_projects_dialog: bool = false,
 }
 
 priv const WRITE_LANE_SAVE_TASK: u16 = 1
@@ -66,11 +68,13 @@ priv fn write_lane_state_idle() -> WriteLaneState {
         sync_task: false,
         save_queue_present: false,
         discard_prompt: false,
+        project_action_prompt: false,
         rename_draft: false,
         entry_draft: false,
         move_draft: false,
         entry_delete_prompt: false,
         deleted_files_dialog: false,
+        deleted_projects_dialog: false,
     }
 }
 
@@ -127,6 +131,20 @@ priv fn write_lane_has_pending_navigation(state: WriteLaneNavigationState) -> bo
 
 priv fn write_lane_navigation_exits(navigation: WriteLaneNavigation) -> bool {
     navigation is .CloseWindow || navigation is .RestartForUpdate
+}
+
+// Pure projection of native/src/main.rs dispatch_navigation initial guards.
+// The Blocked outcome and window effects are not implied.
+priv fn write_lane_dispatch_guard_projection(
+    state: WriteLaneState,
+    navigation: WriteLaneNavigation
+) -> bool {
+    let drafts_blocked: bool = write_lane_busy(state, WRITE_LANE_DRAFTS_ONLY)
+        || state.deleted_projects_dialog
+    let blocked: bool = state.discard_prompt || state.project_action_prompt
+        || state.entry_delete_prompt
+        || (drafts_blocked && !write_lane_navigation_exits(navigation))
+    return blocked
 }
 
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {

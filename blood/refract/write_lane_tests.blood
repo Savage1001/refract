@@ -345,3 +345,32 @@ test "ports pure navigation payload-aware queue draining integration projections
     assert boundary.dispatch_pending && boundary.pending.len() == 2
     assert boundary.pending[0] is .Projects && boundary.pending[1] is .CloseFile
 }
+
+test "ports pure navigation dispatch guard projections" {
+    let idle = write_lane_state_idle()
+    assert !write_lane_dispatch_guard_projection(idle, .Projects)
+    assert !write_lane_dispatch_guard_projection(idle, .CloseWindow)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    assert write_lane_dispatch_guard_projection(discard, .CloseWindow)
+    let action = WriteLaneState { project_action_prompt: true, ..idle }
+    assert write_lane_dispatch_guard_projection(action, .CloseWindow)
+    let entry_delete = WriteLaneState { entry_delete_prompt: true, ..idle }
+    assert write_lane_dispatch_guard_projection(entry_delete, .CloseWindow)
+    let rename = WriteLaneState { rename_draft: true, ..idle }
+    assert write_lane_dispatch_guard_projection(rename, .Projects)
+    assert !write_lane_dispatch_guard_projection(rename, .CloseWindow)
+    let entry = WriteLaneState { entry_draft: true, ..idle }
+    assert write_lane_dispatch_guard_projection(entry, .Projects)
+    assert !write_lane_dispatch_guard_projection(entry, .RestartForUpdate)
+    let moved = WriteLaneState { move_draft: true, ..idle }
+    assert write_lane_dispatch_guard_projection(moved, .CloseProjectTab)
+    assert !write_lane_dispatch_guard_projection(moved, .CloseWindow)
+    let deleted_files = WriteLaneState { deleted_files_dialog: true, ..idle }
+    assert write_lane_dispatch_guard_projection(deleted_files, .Projects)
+    assert !write_lane_dispatch_guard_projection(deleted_files, .CloseWindow)
+    let deleted_projects = WriteLaneState { deleted_projects_dialog: true, ..idle }
+    assert write_lane_dispatch_guard_projection(deleted_projects, .Projects)
+    assert !write_lane_dispatch_guard_projection(deleted_projects, .CloseWindow)
+    let building = WriteLaneState { build_task: true, ..idle }
+    assert !write_lane_dispatch_guard_projection(building, .Projects)
+}
