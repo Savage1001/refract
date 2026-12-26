@@ -376,3 +376,30 @@ priv fn project_tab_cancel_drag_projection(
         clear_landing: !has_press,
     }
 }
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragFinishProjection {
+    reorder: bool,
+    landing: bool,
+    landing_to: f32,
+}
+
+// Pure finish_tab_drag decisions; reordering, persistence, landing state, and window effects are not implied.
+priv fn project_tab_drag_finish_projection(
+    has_press: bool,
+    drag_x_present: bool,
+    slot: Option<ProjectTabDropSlotProjection>,
+    release_x_present: bool,
+    visible: bool,
+    dialog: bool,
+    reduce_motion: bool
+) -> ProjectTabDragFinishProjection {
+    if !has_press || !drag_x_present {
+        return ProjectTabDragFinishProjection { reorder: false, landing: false, landing_to: 0.0 }
+    }
+    let .Some(current) = slot else { return ProjectTabDragFinishProjection { reorder: false, landing: false, landing_to: 0.0 } }
+    let reorder = current.from != current.to && release_x_present && visible && !dialog
+    let to: f32 = if reorder { current.left } else { current.original_left }
+    let landing = !reduce_motion && visible && !dialog && current.preview_left != to
+    ProjectTabDragFinishProjection { reorder: reorder, landing: landing, landing_to: to }
+}

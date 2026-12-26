@@ -212,3 +212,41 @@ test "ports project tab drag cancel decisions" {
     let no_press = project_tab_cancel_drag_projection(false, false)
     assert !no_press.dragging && no_press.clear_landing
 }
+
+priv fn project_tab_test_slot(
+    from: u64,
+    to: u64,
+    left: f32,
+    original_left: f32,
+    preview_left: f32
+) -> ProjectTabDropSlotProjection {
+    ProjectTabDropSlotProjection {
+        from: from,
+        to: to,
+        width: 100.0,
+        left: left,
+        original_left: original_left,
+        preview_left: preview_left,
+    }
+}
+
+test "ports project tab drag finish decisions" {
+    let no_press = project_tab_drag_finish_projection(false, true, .None, false, true, false, false)
+    assert !no_press.reorder && !no_press.landing && no_press.landing_to == 0.0
+    let no_drag_x = project_tab_drag_finish_projection(true, false, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, false, false)
+    assert !no_drag_x.reorder && !no_drag_x.landing && no_drag_x.landing_to == 0.0
+    let no_slot = project_tab_drag_finish_projection(true, true, .None, true, true, false, false)
+    assert !no_slot.reorder && !no_slot.landing && no_slot.landing_to == 0.0
+    let reordered = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, false, false)
+    assert reordered.reorder && reordered.landing && reordered.landing_to == 120.0
+    let cancelled = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), false, true, false, false)
+    assert !cancelled.reorder && cancelled.landing && cancelled.landing_to == 0.0
+    let hidden = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, false, false, false)
+    assert !hidden.reorder && !hidden.landing && hidden.landing_to == 0.0
+    let dialog = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, true, false)
+    assert !dialog.reorder && !dialog.landing && dialog.landing_to == 0.0
+    let reduced = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(0, 1, 120.0, 0.0, 140.0)), true, true, false, true)
+    assert reduced.reorder && !reduced.landing && reduced.landing_to == 120.0
+    let settled = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(1, 1, 120.0, 120.0, 120.0)), true, true, false, false)
+    assert !settled.reorder && !settled.landing && settled.landing_to == 120.0
+}
