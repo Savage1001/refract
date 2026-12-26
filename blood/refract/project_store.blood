@@ -1,0 +1,24 @@
+namespace refract
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+priv struct Project {
+    id: str,
+    name: str,
+    created: Option<str>,
+    root_file: Option<str>,
+    engine: std.json.Value = .Null,
+    draft_mode: std.json.Value = .Null,
+    tab_draft: bool = false,
+}
+
+priv fn is_project_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_hexdigit(b) && b != 45 { return false }
+        i += 1
+    }
+    true
+}

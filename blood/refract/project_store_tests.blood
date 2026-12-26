@@ -1,0 +1,34 @@
+namespace refract
+
+test "accepts legacy and imported project ids" {
+    assert is_project_id("b3b9ffb5-13c0-4d22-b427-54520347684a")
+    assert is_project_id("CD220285-8DD2-57D7-B847-AEC2740C249A")
+    assert !is_project_id("")
+    assert !is_project_id("not-a-uuid")
+    assert !is_project_id(std.text.repeat("x", 36))
+}
+
+test "decodes and encodes camelCase project metadata" {
+    let text = r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","created":"2026-12-25T00:00:00Z","rootFile":"paper\\draft.TeX","engine":"xelatex","draftMode":true}"#
+    let project = std.json.decode<Project>(text)?
+    let encoded = std.json.encode<Project>(project)
+    assert encoded == r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper","created":"2026-12-25T00:00:00Z","rootFile":"paper\\draft.TeX","engine":"xelatex","draftMode":true,"tabDraft":false}"#
+    assert std.json.decode<Project>(encoded)? == project
+}
+
+test "fills missing optional project metadata fields" {
+    let project = std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"A paper"}"#)?
+    assert project.created is .None
+    assert project.root_file is .None
+    assert project.engine is .Null
+    assert project.draft_mode is .Null
+    assert !project.tab_draft
+}
+
+test "rejects malformed project metadata" {
+    let refused: bool = try {
+        let _ = std.json.decode<Project>("{}")?
+        false
+    } catch { std.json.Bad { .. } => true }
+    assert refused
+}
