@@ -94,3 +94,14 @@ priv fn project_folder_path(names: std.Map<str, str>, parents: std.Map<str, str>
     path.reverse()
     path
 }
+
+// Pure ProjectFolders::display_path projection; no folder file or window state is implied.
+priv fn project_folder_display_path(names: std.Map<str, str>, parents: std.Map<str, str>, id: str) -> Option<str> {
+    let path = project_folder_path(names, parents, id)
+    let labels: Vec<str> = []
+    for folder_id in path {
+        let .Some(label) = names.lookup_str(folder_id) else { return .None }
+        labels.push(label)
+    }
+    .Some(std.text.join(labels, " / "))
+}

@@ -59,3 +59,17 @@ test "ports project folder path traversal, missing ids, and cycle cutoff" {
     let self_cycle = project_folder_path(names, parents, "drafts")
     assert self_cycle.len() == 1 && self_cycle[0] == "drafts"
 }
+
+test "ports project folder display path labels and separators" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("research", "Research")
+    names.insert_str_view("drafts", "Drafts")
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("drafts", "research")
+    let displayed = project_folder_display_path(names, parents, "drafts")
+    assert displayed is .Some(text) && text == "Research / Drafts"
+    let missing = project_folder_display_path(names, parents, "missing")
+    assert missing is .Some(text) && text.is_empty()
+    parents.insert_str_view("drafts", "missing")
+    assert project_folder_display_path(names, parents, "drafts").is_none()
+}
