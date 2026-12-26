@@ -39,3 +39,31 @@ test "ports project tab keyboard and vertical scroll routing" {
     let at_edge = project_tab_scroll_projection(0.0, 8.0, 0.0, 100.0)
     assert at_edge.handled && !at_edge.changed && at_edge.offset_x == 0.0
 }
+
+test "ports project tab active index and cycle selection" {
+    assert project_tab_active_index(["a", "b", "c"], .Some("b")) == .Some(1)
+    assert project_tab_active_index(["a", "b", "c"], .Some("missing")).is_none()
+    assert project_tab_active_index(["a", "b", "c"], .None).is_none()
+    let empty = project_tab_cycle_projection([], .None, .None, true, true, false, false)
+    assert empty.index.is_none() && empty.id.is_none()
+    let blocked = project_tab_cycle_projection(["a", "b"], .None, .None, true, false, false, false)
+    assert blocked.index.is_none() && blocked.id.is_none()
+    let searching = project_tab_cycle_projection(["a", "b"], .None, .None, true, true, true, false)
+    assert searching.index.is_none() && searching.id.is_none()
+    let dialog = project_tab_cycle_projection(["a", "b"], .None, .None, true, true, false, true)
+    assert dialog.index.is_none() && dialog.id.is_none()
+    let forward = project_tab_cycle_projection(["a", "b", "c"], .Some(0), .Some("b"), true, true, false, false)
+    assert forward.index == .Some(1) && forward.id == .Some("b")
+    let backward = project_tab_cycle_projection(["a", "b", "c"], .Some(1), .Some("b"), false, true, false, false)
+    assert backward.index == .Some(0) && backward.id == .Some("a")
+    let wrap_forward = project_tab_cycle_projection(["a", "b", "c"], .Some(2), .None, true, true, false, false)
+    assert wrap_forward.index == .Some(0) && wrap_forward.id == .Some("a")
+    let wrap_backward = project_tab_cycle_projection(["a", "b", "c"], .Some(0), .None, false, true, false, false)
+    assert wrap_backward.index == .Some(2) && wrap_backward.id == .Some("c")
+    let active_forward = project_tab_cycle_projection(["a", "b", "c"], .None, .Some("b"), true, true, false, false)
+    assert active_forward.index == .Some(2) && active_forward.id == .Some("c")
+    let home_forward = project_tab_cycle_projection(["a", "b", "c"], .None, .None, true, true, false, false)
+    assert home_forward.index == .Some(0) && home_forward.id == .Some("a")
+    let home_backward = project_tab_cycle_projection(["a", "b", "c"], .None, .None, false, true, false, false)
+    assert home_backward.index == .Some(2) && home_backward.id == .Some("c")
+}

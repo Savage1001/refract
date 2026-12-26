@@ -93,3 +93,63 @@ priv fn project_tab_scroll_projection(
         offset_x: x,
     }
 }
+
+@derive(std.Eq)
+priv struct ProjectTabCycleProjection {
+    index: Option<u64>,
+    id: Option<str>,
+}
+
+priv fn project_tab_active_index(ids: Vec<str>, active: Option<str>) -> Option<u64> {
+    if active is .Some(id) {
+        let index: u64 = 0
+        while index < ids.len() {
+            if ids[index] == id { return .Some(index) }
+            index += 1
+        }
+    }
+    .None
+}
+
+priv fn project_tab_cycle_current(focused: Option<u64>, active: Option<u64>) -> Option<u64> {
+    if focused is .Some(index) { return .Some(index) }
+    active
+}
+
+// Pure ProjectTabs::cycle_project_tab selection; focus, dialog, and active-view effects are not implied.
+priv fn project_tab_cycle_projection(
+    ids: Vec<str>,
+    focused: Option<u64>,
+    active: Option<str>,
+    forward: bool,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabCycleProjection {
+    if ids.is_empty() || !can_switch || searching || dialog {
+        return ProjectTabCycleProjection { index: .None, id: .None }
+    }
+    let current = project_tab_cycle_current(focused, project_tab_active_index(ids, active))
+    if current is .Some(current_index) {
+        let last = ids.len() - 1
+        if forward && current_index < last {
+            let selected = current_index + 1
+            return ProjectTabCycleProjection {
+                index: .Some(selected),
+                id: .Some(ids[selected].clone()),
+            }
+        }
+        if !forward && current_index > 0 {
+            let selected = current_index - 1
+            return ProjectTabCycleProjection {
+                index: .Some(selected),
+                id: .Some(ids[selected].clone()),
+            }
+        }
+    }
+    let selected: u64 = if forward { 0 } else { ids.len() - 1 }
+    ProjectTabCycleProjection {
+        index: .Some(selected),
+        id: .Some(ids[selected].clone()),
+    }
+}
