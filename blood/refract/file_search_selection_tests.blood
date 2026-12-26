@@ -1,0 +1,16 @@
+namespace refract
+
+test "file search selection maps ASCII hit columns to byte ranges" {
+    assert file_search_selection_projection("hello needle world\nother\n", 1, 6, 6) is .Some(projection) && projection.line_index == 0 && projection.start_scalar == 6 && projection.end_scalar == 12 && projection.start_byte == 6 && projection.end_byte == 12
+    assert file_search_selection_projection("hello", 0, 0, 1).is_none()
+    assert file_search_selection_projection("hello", 2, 0, 1).is_none()
+}
+
+test "file search selection preserves Unicode scalar and byte offsets" {
+    let unicode = std.text.concat(std.text.from_scalar(0x10400), " A.b axb\r\n")
+    assert file_search_selection_projection(unicode, 1, 3, 3) is .Some(projection) && projection.start_scalar == 2 && projection.end_scalar == 5 && projection.start_byte == 5 && projection.end_byte == 8
+}
+
+test "file search selection accounts for CRLF previous-line widths" {
+    assert file_search_selection_projection("first\r\nsecond needle\r\nthird\n", 2, 7, 6) is .Some(projection) && projection.line_index == 1 && projection.start_scalar == 7 && projection.end_scalar == 13 && projection.start_byte == 14 && projection.end_byte == 20
+}
