@@ -139,3 +139,32 @@ priv fn file_creation_submit_projection(
     let path_text: str = path?? ""
     .Ready(FileCreationSubmission { path: path_text })
 }
+
+// Pure create-result routing; actual tree updates, file opening, toasts, and write resume are excluded.
+@derive(Copy, std.Eq)
+priv struct FileCreationResultProjection {
+    update_tree: bool,
+    invalidate_build: bool,
+    expand_folders: bool,
+    open_file: bool,
+    show_error: bool,
+    refresh_thumbnails: bool,
+    resume_after_write: bool,
+}
+
+priv fn file_creation_result_projection(
+    result_ok: bool,
+    kind: FileCreationKind,
+    selection_matches: bool
+) -> FileCreationResultProjection {
+    let file_kind: bool = if kind is .File { true } else { false }
+    FileCreationResultProjection {
+        update_tree: selection_matches,
+        invalidate_build: result_ok && selection_matches,
+        expand_folders: result_ok && selection_matches,
+        open_file: result_ok && selection_matches && file_kind,
+        show_error: !result_ok && selection_matches,
+        refresh_thumbnails: true,
+        resume_after_write: true,
+    }
+}
