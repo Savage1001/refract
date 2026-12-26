@@ -178,3 +178,45 @@ priv fn project_folder_rendered_order_projection(
     }
     result
 }
+
+@derive(std.Eq)
+priv struct ProjectFolderOrderedRow {
+    id: str,
+    name: str,
+}
+
+priv fn project_folder_ordered_compare(left: ProjectFolderOrderedRow, right: ProjectFolderOrderedRow, order: Vec<str>) -> std.Ordering {
+    let left_rank = project_folder_position(order, left.id)?? std.u64.MAX
+    let right_rank = project_folder_position(order, right.id)?? std.u64.MAX
+    if left_rank < right_rank { return .Less }
+    if left_rank > right_rank { return .Greater }
+    let folded = std.text.cmp(left.name.lower(), right.name.lower())
+    if folded != .Equal { return folded }
+    std.text.cmp(left.id, right.id)
+}
+
+// Pure ProjectFolders::ordered_folders projection; it returns ids for rendered-order integration.
+priv fn project_folder_ordered_ids(names: std.Map<str, str>, order: Vec<str>) -> Vec<str> {
+    let rows: Vec<ProjectFolderOrderedRow> = []
+    for entry in names.entries() {
+        rows.push(ProjectFolderOrderedRow { id: entry.0.clone(), name: entry.1.clone() })
+    }
+    rows.sort_by({ (left: ProjectFolderOrderedRow, right: ProjectFolderOrderedRow) -> std.Ordering => project_folder_ordered_compare(left, right, order) })
+    let ids: Vec<str> = []
+    for row in rows { ids.push(row.id.clone()) }
+    ids
+}
+
+// Pure rendered-order integration using the sorted folder ids; GPUI state and painting are not implied.
+priv fn project_folder_rendered_order_from_catalog(
+    names: std.Map<str, str>,
+    order: Vec<str>,
+    parents: std.Map<str, str>,
+    members: std.Map<str, str>,
+    visible: Vec<str>,
+    expanded: std.Set<str>,
+    searching: bool
+) -> Vec<str> {
+    let ordered = project_folder_ordered_ids(names, order)
+    project_folder_rendered_order_projection(ordered, parents, members, visible, expanded, searching)
+}

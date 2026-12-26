@@ -112,3 +112,40 @@ test "ports project folder rendered order searching and expanded sections" {
     let searching = project_folder_rendered_order_projection(ordered, parents, members, visible, expanded, true)
     assert searching.len() == 5 && searching[0] == "collapsed" && searching[1] == "root" && searching[2] == "collapsed-sub" && searching[3] == "sub" && searching[4] == "expanded"
 }
+
+test "ports project folder ordered folder sorting" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("b", "Zebra")
+    names.insert_str_view("a", "apple")
+    names.insert_str_view("c", "Apple")
+    let no_order: Vec<str> = []
+    let folded = project_folder_ordered_ids(names, no_order)
+    assert folded.len() == 3 && folded[0] == "a" && folded[1] == "c" && folded[2] == "b"
+    let ranked = project_folder_ordered_ids(names, ["c", "a"])
+    assert ranked.len() == 3 && ranked[0] == "c" && ranked[1] == "a" && ranked[2] == "b"
+}
+
+test "ports project folder rendered order catalog integration" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("alpha", "Alpha")
+    names.insert_str_view("child", "Child")
+    names.insert_str_view("hiddensub", "Hidden subfolder")
+    names.insert_str_view("hidden", "Hidden")
+    let saved_order: Vec<str> = ["alpha", "child", "hiddensub", "hidden"]
+    let visible: Vec<str> = ["collapsed", "root", "collapsed-sub", "sub", "expanded"]
+    let parents = std.Map<str, str>.new()
+    parents.insert_str_view("child", "alpha")
+    parents.insert_str_view("hiddensub", "alpha")
+    let members = std.Map<str, str>.new()
+    members.insert_str_view("expanded", "alpha")
+    members.insert_str_view("sub", "child")
+    members.insert_str_view("collapsed-sub", "hiddensub")
+    members.insert_str_view("collapsed", "hidden")
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("alpha")
+    expanded.insert_str_view("child")
+    let rendered = project_folder_rendered_order_from_catalog(names, saved_order, parents, members, visible, expanded, false)
+    assert rendered.len() == 3 && rendered[0] == "sub" && rendered[1] == "expanded" && rendered[2] == "root"
+    let searching = project_folder_rendered_order_from_catalog(names, saved_order, parents, members, visible, expanded, true)
+    assert searching.len() == 5 && searching[0] == "collapsed" && searching[1] == "root" && searching[2] == "collapsed-sub" && searching[3] == "sub" && searching[4] == "expanded"
+}
