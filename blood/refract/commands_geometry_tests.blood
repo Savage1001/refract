@@ -1,0 +1,18 @@
+namespace refract
+
+test "ports commands popup height and position gates" {
+    assert commands_popup_height(3) == 114.0
+    assert commands_popup_height(10) == 240.0
+    assert commands_popup_position(true, true, true, 90.0, 90.0, 100.0, 800.0, 100.0, 700.0, 3).is_none()
+    assert commands_popup_position(false, false, true, 90.0, 90.0, 100.0, 800.0, 100.0, 700.0, 3).is_none()
+    assert commands_popup_position(false, true, false, 90.0, 90.0, 100.0, 800.0, 100.0, 700.0, 3).is_none()
+}
+
+test "ports commands popup clamp calculations" {
+    let low = commands_popup_position(false, true, true, 90.0, 90.0, 100.0, 800.0, 100.0, 700.0, 3)
+    assert low is .Some(result) && result.height == 114.0 && result.x == 104.0 && result.y == 104.0
+    let high = commands_popup_position(false, true, true, 700.0, 650.0, 100.0, 800.0, 100.0, 700.0, 3)
+    assert high is .Some(result) && result.height == 114.0 && result.x == 596.0 && result.y == 582.0
+    let capped = commands_popup_position(false, true, true, 700.0, 650.0, 100.0, 800.0, 100.0, 700.0, 10)
+    assert capped is .Some(result) && result.height == 240.0 && result.x == 596.0 && result.y == 456.0
+}

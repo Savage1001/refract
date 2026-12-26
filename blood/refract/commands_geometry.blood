@@ -1,0 +1,42 @@
+namespace refract
+
+// Pure in-memory geometry projection of native/src/commands_view.rs
+// position_commands. GPUI bounds, windows, and deferred notification are not implied.
+@derive(Copy, std.Eq)
+priv struct CommandsGeometryProjection {
+    height: f32,
+    x: f32,
+    y: f32,
+}
+
+priv const COMMANDS_OPTION_HEIGHT: f32 = 34.0
+priv const COMMANDS_MENU_WIDTH: f32 = 200.0
+priv const COMMANDS_MENU_MAX_HEIGHT: f32 = 240.0
+priv const COMMANDS_MENU_INSET: f32 = 4.0
+
+priv fn commands_popup_height(item_count: u64) -> f32 {
+    std.f32.min(COMMANDS_OPTION_HEIGHT * item_count.to_f32() + 12.0, COMMANDS_MENU_MAX_HEIGHT)
+}
+
+priv fn commands_popup_position(
+    from_toolbar: bool,
+    active_editor_present: bool,
+    menu_present: bool,
+    anchor_x: f32,
+    anchor_y: f32,
+    pane_left: f32,
+    pane_right: f32,
+    pane_top: f32,
+    pane_bottom: f32,
+    item_count: u64
+) -> Option<CommandsGeometryProjection> {
+    if from_toolbar || !active_editor_present || !menu_present { return .None }
+    let height = commands_popup_height(item_count)
+    let x_limit = std.f32.max(pane_right - COMMANDS_MENU_WIDTH - COMMANDS_MENU_INSET, pane_left + COMMANDS_MENU_INSET)
+    let y_limit = std.f32.max(pane_bottom - height - COMMANDS_MENU_INSET, pane_top + COMMANDS_MENU_INSET)
+    .Some(CommandsGeometryProjection {
+        height: height,
+        x: std.f32.clamp(anchor_x, pane_left + COMMANDS_MENU_INSET, x_limit),
+        y: std.f32.clamp(anchor_y, pane_top + COMMANDS_MENU_INSET, y_limit),
+    })
+}
