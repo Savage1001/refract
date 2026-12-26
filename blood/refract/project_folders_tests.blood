@@ -586,3 +586,22 @@ test "ports pure project folder finish branch" {
     let missing = project_folder_finish_branch_projection(true, "drag", "drag", false, .None, .None)
     assert missing is .Missing
 }
+
+test "ports pure project folder finish landing" {
+    let root = project_folder_finish_landing_projection(.Root, true, false, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert root.create_landing && root.top == 35.0 && project_folder_test_close(root.width_delta, 20.0) && root.from_x == 8.0 && root.from_y == 35.0 && root.landing_start == 1.0
+    let failed = project_folder_finish_landing_projection(.Root, false, false, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !failed.create_landing
+    let nested = project_folder_finish_landing_projection(.Nest("beta"), true, true, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert nested.create_landing
+    let no_nest = project_folder_finish_landing_projection(.Nest("beta"), true, false, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !no_nest.create_landing
+    let reordered = project_folder_finish_landing_projection(.Reorder("land"), true, true, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !reordered.create_landing
+    let missing = project_folder_finish_landing_projection(.Missing, true, true, false, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !missing.create_landing
+    let reduced = project_folder_finish_landing_projection(.Root, true, false, true, .Some(80.0), .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !reduced.create_landing
+    let no_width = project_folder_finish_landing_projection(.Root, true, false, false, .None, .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
+    assert !no_width.create_landing
+}

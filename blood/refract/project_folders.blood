@@ -957,3 +957,56 @@ priv fn project_folder_finish_branch_projection(
     if landing_target is .Some(target) { return .Reorder(target.clone()) }
     .Missing
 }
+
+// Pure finish_folder_drag landing data with caller-supplied branch/update/motion geometry;
+// folder positions, landing/scheduling, window state, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderFinishLandingProjection {
+    top: f32,
+    create_landing: bool,
+    width_delta: f32,
+    from_x: f32,
+    from_y: f32,
+    landing_start: f32,
+}
+
+priv fn project_folder_finish_landing_projection(
+    branch: ProjectFolderFinishBranch,
+    update_succeeded: bool,
+    can_nest: bool,
+    reduce_motion: bool,
+    target_width: Option<f32>,
+    from_width: Option<f32>,
+    from_x: f32,
+    scroll_x: f32,
+    mouse_y: f32,
+    grab_y: f32,
+    scroll_y: f32,
+    now: f32
+) -> ProjectFolderFinishLandingProjection {
+    let top = mouse_y - grab_y - scroll_y
+    let branch_eligible = false
+    if branch is .Root { branch_eligible = update_succeeded }
+    if branch is .Nest(target) { branch_eligible = can_nest && update_succeeded }
+    let create = branch_eligible && !reduce_motion && target_width.is_some() && from_width.is_some()
+    let width_delta = 0.0
+    let adjusted_x = 0.0
+    let landing_start = 0.0
+    if create {
+        if target_width is .Some(target) {
+            if from_width is .Some(from) {
+                width_delta = from - target
+                adjusted_x = from_x - scroll_x
+                landing_start = now
+            }
+        }
+    }
+    ProjectFolderFinishLandingProjection {
+        top: top,
+        create_landing: create,
+        width_delta: width_delta,
+        from_x: adjusted_x,
+        from_y: top,
+        landing_start: landing_start,
+    }
+}
