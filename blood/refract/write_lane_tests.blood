@@ -209,3 +209,22 @@ test "ports pure navigation resume gates and dispatch retention" {
     let deferred = write_lane_resume_dispatch_projection(.CloseFile, .Deferred, false)
     assert deferred.requeue_front && !deferred.start_build
 }
+
+test "ports pure navigation FIFO pop-front and push-front projections" {
+    let idle = write_lane_navigation_state_idle()
+    let empty = write_lane_pop_front_projection(idle)
+    assert empty.navigation.is_none() && empty.pending.is_empty() && !empty.exit_task
+    let state = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut state, .Projects)
+    write_lane_queue_navigation(mut state, .CloseFile)
+    write_lane_queue_navigation(mut state, .CloseProjectTab)
+    let popped = write_lane_pop_front_projection(state)
+    assert popped.navigation is .Some(navigation) && navigation is .Projects
+    assert popped.pending.len() == 2 && popped.pending[0] is .CloseFile && popped.pending[1] is .CloseProjectTab
+    let pushed = write_lane_push_front_projection(state, .RestartForUpdate)
+    assert pushed.pending.len() == 4 && pushed.pending[0] is .RestartForUpdate
+    assert pushed.pending[1] is .Projects && pushed.pending[2] is .CloseFile && pushed.pending[3] is .CloseProjectTab
+    let exiting = WriteLaneNavigationState { pending: [.Projects], exit_task: true }
+    let pushed_exit = write_lane_push_front_projection(exiting, .CloseWindow)
+    assert pushed_exit.exit_task && pushed_exit.pending[0] is .CloseWindow && pushed_exit.pending[1] is .Projects
+}

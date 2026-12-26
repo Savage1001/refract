@@ -203,3 +203,40 @@ priv fn write_lane_resume_dispatch_projection(
         start_build: false,
     }
 }
+
+// Pure FIFO pop-front and push-front projections of native/src/main.rs resume_navigation.
+// Window dispatch and queued-build effects are not implied.
+@derive(std.Eq)
+priv struct WriteLanePopFrontProjection {
+    navigation: Option<WriteLaneNavigation>,
+    pending: Vec<WriteLaneNavigation>,
+    exit_task: bool,
+}
+
+priv fn write_lane_pop_front_projection(
+    state: WriteLaneNavigationState
+) -> WriteLanePopFrontProjection {
+    if state.pending.is_empty() {
+        return WriteLanePopFrontProjection {
+            navigation: .None,
+            pending: state.pending.clone(),
+            exit_task: state.exit_task,
+        }
+    }
+    WriteLanePopFrontProjection {
+        navigation: .Some(state.pending[0]),
+        pending: state.pending.slice(1, state.pending.len()),
+        exit_task: state.exit_task,
+    }
+}
+
+priv fn write_lane_push_front_projection(
+    state: WriteLaneNavigationState,
+    navigation: WriteLaneNavigation
+) -> WriteLaneNavigationState {
+    let pending: Vec<WriteLaneNavigation> = [navigation]
+    for existing in state.pending {
+        pending.push(existing)
+    }
+    WriteLaneNavigationState { pending: pending, exit_task: state.exit_task }
+}
