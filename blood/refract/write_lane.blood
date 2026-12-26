@@ -834,6 +834,42 @@ priv fn write_lane_toggle_folder_projection(
     }
 }
 
+// Pure projection of native/src/main.rs toggle_folder scroll-limit and extent branches.
+// Window pixel snapping, focus, disclosure start, persistence, and notifications are not implied.
+@derive(Copy, std.Eq)
+priv struct WriteLaneToggleFolderExtentProjection {
+    limit: f32,
+    extent_gate: bool,
+    extent: f32,
+}
+
+priv fn write_lane_toggle_folder_extent_projection(
+    entries: Vec<ProjectTreeNode>,
+    tree_ok: bool,
+    parsed: Option<str>,
+    expanded: std.Set<str>,
+    row_bottom: f32,
+    scroll_top: f32,
+    scroll_bottom: f32
+) -> WriteLaneToggleFolderExtentProjection {
+    let limit: f32 = std.f32.max(scroll_bottom - row_bottom, 0.0)
+    let row_gate: bool = row_bottom > scroll_top
+    let children: Option<Vec<ProjectTreeNode>> = .None
+    if row_gate && tree_ok && parsed is .Some(folder) {
+        children = file_tree_folder_children(entries, folder)
+    }
+    let extent_gate: bool = row_gate && tree_ok && children.is_some()
+    let extent: f32 = 0.0
+    if children is .Some(child_nodes) {
+        extent = file_tree_visible_folder_extent(child_nodes, expanded, limit)
+    }
+    return WriteLaneToggleFolderExtentProjection {
+        limit: limit,
+        extent_gate: extent_gate,
+        extent: extent,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

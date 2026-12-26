@@ -733,3 +733,30 @@ test "ports pure navigation toggle-folder path and expanded-folder projections" 
     assert rooted.expanded_folders.len() == 0
     assert rooted.shared_path is .Some(path) && path.is_empty()
 }
+
+test "ports pure navigation toggle-folder scroll-limit and extent-gate projections" {
+    let shown = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("sections"), file_tree_collect_expanded(file_tree_test_tree()), 50.0, 0.0, 200.0
+    )
+    assert shown.extent_gate && shown.limit == 150.0 && shown.extent > 0.0 && shown.extent <= shown.limit
+    let above = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("sections"), std.Set<str>.new(), 50.0, 100.0, 200.0
+    )
+    assert !above.extent_gate && above.limit == 150.0 && above.extent == 0.0
+    let no_tree = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), false, .Some("sections"), std.Set<str>.new(), 50.0, 0.0, 200.0
+    )
+    assert !no_tree.extent_gate && no_tree.limit == 150.0 && no_tree.extent == 0.0
+    let no_parsed = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .None, std.Set<str>.new(), 50.0, 0.0, 200.0
+    )
+    assert !no_parsed.extent_gate && no_parsed.limit == 150.0 && no_parsed.extent == 0.0
+    let file = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("main.tex"), std.Set<str>.new(), 50.0, 0.0, 200.0
+    )
+    assert !file.extent_gate && file.limit == 150.0 && file.extent == 0.0
+    let clamped = write_lane_toggle_folder_extent_projection(
+        file_tree_test_tree(), true, .Some("sections"), file_tree_collect_expanded(file_tree_test_tree()), 300.0, 0.0, 200.0
+    )
+    assert clamped.extent_gate && clamped.limit == 0.0 && clamped.extent == 0.0
+}
