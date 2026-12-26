@@ -1,0 +1,87 @@
+namespace refract
+
+priv fn workspace_test_near(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 0.001
+}
+
+test "splits wide workspaces and clamps both dividers" {
+    let layout = workspace_layout_default()
+    assert workspace_sidebar_width(layout, 1440.0) == 232.0
+    assert workspace_editor_width(layout, 1440.0) == 604.0
+    workspace_resize(mut layout, .Sidebar, 900.0, 1440.0)
+    assert workspace_sidebar_width(layout, 1440.0) == 576.0
+    workspace_resize(mut layout, .Editor, 850.0, 1440.0)
+    assert workspace_editor_width(layout, 1440.0) == 572.0
+    workspace_resize(mut layout, .Editor, 1.0, 1440.0)
+    assert workspace_editor_width(layout, 1440.0) == 300.0
+    layout.sidebar_collapsed = true
+    assert workspace_sidebar_width(layout, 1440.0) == 56.0
+}
+
+test "chat height matches desktop and compact breakpoints until resized" {
+    let layout = workspace_layout_default()
+    assert workspace_chat_height(layout, 1440.0, 900.0, false) == 280.0
+    assert workspace_chat_height(layout, 1200.0, 900.0, false) == 260.0
+    assert workspace_chat_height(layout, 900.0, 650.0, false) == 235.0
+    assert workspace_chat_height(layout, 1440.0, 900.0, true) == 380.0
+    assert workspace_test_near(workspace_chat_height(layout, 900.0, 650.0, true), 357.5)
+    workspace_resize(mut layout, .Chat, 440.0, 900.0)
+    assert workspace_chat_height(layout, 1440.0, 900.0, true) == 440.0
+    assert workspace_test_near(workspace_chat_height(layout, 900.0, 650.0, true), 357.5)
+    workspace_resize(mut layout, .Chat, 40.0, 650.0)
+    assert workspace_chat_height(layout, 900.0, 650.0, false) == 190.0
+    workspace_resize(mut layout, .Chat, 10000.0, 1000.0)
+    assert workspace_chat_height(layout, 1440.0, 2000.0, true) == 900.0
+}
+
+test "compact preview switches without overwriting desktop choices" {
+    let layout = workspace_layout_default()
+    let editor = PaneVisibility { agent: true, editor: true, preview: false }
+    let preview = PaneVisibility { agent: false, editor: false, preview: true }
+    assert workspace_layout_visible(layout, 1200.0) == editor
+    workspace_layout_toggle(mut layout, .Preview, 1200.0, editor)
+    assert workspace_layout_visible(layout, 1200.0) == preview
+    assert workspace_layout_visible(layout, 1201.0) == workspace_panes_default()
+    workspace_layout_toggle(mut layout, .Preview, 1200.0, preview)
+    assert workspace_layout_visible(layout, 1200.0) == editor
+    workspace_layout_toggle(mut layout, .Preview, 1440.0, workspace_panes_default())
+    workspace_layout_toggle(mut layout, .Agent, 1440.0, editor)
+    workspace_layout_toggle(mut layout, .Editor, 1440.0, workspace_layout_visible(layout, 1440.0))
+    let expected = PaneVisibility { agent: false, editor: true, preview: false }
+    assert workspace_layout_visible(layout, 1440.0) == expected
+    workspace_layout_reveal(mut layout, .Preview, 900.0)
+    workspace_layout_reveal(mut layout, .Editor, 900.0)
+    assert workspace_layout_visible(layout, 900.0) == expected
+    assert layout.panes == expected
+}
+
+test "small viewports keep minimum panes inside the window" {
+    let layout = workspace_layout_default()
+    assert workspace_sidebar_width(layout, 120.0) == 120.0
+    workspace_resize(mut layout, .Sidebar, 900.0, 120.0)
+    assert workspace_sidebar_width(layout, 120.0) == 120.0
+    let fixed = workspace_layout_default()
+    assert workspace_editor_width_at_sidebar(fixed, 400.0, 300.0) == 100.0
+    let resized = workspace_layout_default()
+    workspace_resize(mut resized, .Editor, 10000.0, 400.0)
+    assert workspace_editor_width(resized, 400.0) == 240.0
+    let chat = workspace_layout_default()
+    assert workspace_chat_height(chat, 900.0, 250.0, false) == 150.0
+    assert workspace_chat_height(chat, 900.0, 250.0, true) == 150.0
+    workspace_resize(mut chat, .Chat, 10000.0, 250.0)
+    assert workspace_chat_height(chat, 900.0, 250.0, true) == 150.0
+    assert workspace_test_near(workspace_chat_height(chat, 900.0, 90.0, false), 49.5)
+}
+
+test "expand chat and reveal preserve compact preview state" {
+    let layout = workspace_layout_default()
+    workspace_layout_expand_chat(mut layout, true)
+    assert layout.panes.agent && !layout.panes.editor
+    let compact = workspace_layout_visible(layout, 1000.0)
+    assert compact.agent && !compact.editor && !compact.preview
+    workspace_layout_reveal(mut layout, .Preview, 1000.0)
+    assert !workspace_layout_visible(layout, 1000.0).agent
+    workspace_layout_toggle(mut layout, .Agent, 1000.0, workspace_layout_visible(layout, 1000.0))
+    assert workspace_layout_visible(layout, 1000.0).agent
+    assert !workspace_layout_visible(layout, 1000.0).editor
+}
