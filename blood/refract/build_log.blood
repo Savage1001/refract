@@ -1,0 +1,162 @@
+namespace refract
+
+// Pure in-memory projections of native/src/build_log_view.rs; no cache, file I/O, or GPUI elements.
+priv struct BuildLogDiagnostics {
+    errors: u64,
+    warnings: u64,
+    diagnostics: Vec<str>,
+    repeated: bool,
+}
+
+priv struct BuildLogFilteredLine {
+    text: str,
+    level: Option<DiagnosticLevel>,
+}
+
+priv struct BuildLogFilteredOutput {
+    lines: Vec<BuildLogFilteredLine>,
+    widest_line: u64,
+    widest_width: u64,
+}
+
+priv fn build_log_parse_diagnostics(text: str) -> BuildLogDiagnostics {
+    let parsed = BuildLogDiagnostics {
+        errors: 0,
+        warnings: 0,
+        diagnostics: [],
+        repeated: false,
+    }
+    for line in text.lines() {
+        let level = diagnostic_level(line)
+        if level is .Some(level) {
+            if level == .Error { parsed.errors += 1 } else { parsed.warnings += 1 }
+            if parsed.errors + parsed.warnings <= 20 {
+                let index: u64 = 0
+                let seen = false
+                while index < parsed.diagnostics.len() {
+                    if parsed.diagnostics[index] == line {
+                        seen = true
+                        break
+                    }
+                    index += 1
+                }
+                if seen { parsed.repeated = true } else { parsed.diagnostics.push(line.clone()) }
+            }
+        }
+    }
+    parsed
+}
+
+priv fn build_log_line_width(line: str) -> u64 {
+    let width: u64 = 0
+    for c: u32 in line.chars() {
+        width += if c <= 127 { 1 } else { 2 }
+    }
+    width
+}
+
+priv fn build_log_lowercase(text: str) -> str {
+    let lowered: str = ""
+    let index: u64 = 0
+    while index < text.len() {
+        let c = std.text.scalar_at(text, index)
+        if c == 0x03A3 {
+            let scalar = if build_log_final_sigma(text, index) { 0x03C2 } else { 0x03C3 }
+            lowered.push(std.text.from_scalar(scalar))
+        } else if c == 0x0130 {
+            lowered.push("i")
+            lowered.push(std.text.from_scalar(0x0307))
+        } else {
+            let mapped = std.text.from_scalar(c).lower()
+            let mapped_index: u64 = 0
+            while mapped_index < mapped.len() {
+                let folded = std.text.scalar_at(mapped, mapped_index)
+                lowered.push(std.text.from_scalar(folded))
+                mapped_index += pdf_text_char_bytes(folded)
+            }
+        }
+        index += pdf_text_char_bytes(c)
+    }
+    lowered
+}
+
+priv fn build_log_filter_lines(text: str, query: str, issues_only: bool) -> BuildLogFilteredOutput {
+    let filtered = BuildLogFilteredOutput {
+        lines: [],
+        widest_line: 0,
+        widest_width: 0,
+    }
+    for line in text.lines() {
+        if !query.is_empty() && !build_log_lowercase(line).contains(query) { continue }
+        let level = diagnostic_level(line)
+        if issues_only && level.is_none() { continue }
+        let width = build_log_line_width(line)
+        if width > filtered.widest_width {
+            filtered.widest_width = width
+            filtered.widest_line = filtered.lines.len()
+        }
+        filtered.lines.push(BuildLogFilteredLine {
+            text: line.clone(),
+            level: level,
+        })
+    }
+    filtered
+}
+
+priv fn build_log_filter_query(query: str) -> str {
+    build_log_lowercase(query.trim())
+}
+
+priv fn build_log_filter(text: str, query: str, issues_only: bool) -> BuildLogFilteredOutput {
+    build_log_filter_lines(text, build_log_filter_query(query), issues_only)
+}
+
+priv fn build_log_summary(text: str, errors: u64, warnings: u64) -> str {
+    if text.is_empty() { return "No build output yet." }
+    let summary: str = ""
+    std.text.push_u64(mut summary, errors)
+    summary.push(if errors == 1 { " detected error line · " } else { " detected error lines · " })
+    std.text.push_u64(mut summary, warnings)
+    summary.push(if warnings == 1 { " detected warning line" } else { " detected warning lines" })
+    summary
+}
+
+priv fn build_log_disclosure_label(expanded: bool) -> str {
+    if expanded { return "▾ Full build output" }
+    "▸ Full build output"
+}
+
+priv fn build_log_match_count_label(count: u64) -> str {
+    if count == 1 { return "1 matching line" }
+    let label: str = ""
+    std.text.push_u64(mut label, count)
+    label.push(" matching lines")
+    label
+}
+
+priv fn build_log_wrap_label(wrap: bool) -> str {
+    if wrap { return "Disable line wrap" }
+    "Enable line wrap"
+}
+
+priv fn build_log_fallback_text(compiling: bool, queued: bool) -> str {
+    if compiling { return "Compiling…" }
+    if queued { return "Changes pending compilation" }
+    ""
+}
+
+priv fn build_log_repeated_message() -> str {
+    "Repeated diagnostics remain in the full output."
+}
+
+priv fn build_log_no_match_message() -> str {
+    "No output lines match these filters."
+}
+
+priv fn build_log_filter_placeholder() -> str {
+    "Filter output lines"
+}
+
+priv fn build_log_filter_aria_label() -> str {
+    "Filter build output"
+}
