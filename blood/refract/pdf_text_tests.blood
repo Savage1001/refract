@@ -1,0 +1,69 @@
+namespace refract
+
+priv fn pdf_test_add_glyph(mut page: PdfTextPage, character: str, left: f32, top: f32, separator: Option<u32>) {
+    let start = page.text_buf.len()
+    let length = character.len()
+    page.text_buf.push(character)
+    let glyph = PdfGlyphText {
+        bounds: PdfTextBounds {
+            left: left,
+            top: top,
+            right: left + 0.04,
+            bottom: top + 0.08,
+        },
+        text_start: start,
+        text_len: length,
+        separator: separator,
+        vertical: false,
+        forward: true,
+    }
+    pdf_text_page_push(mut page, glyph)
+}
+
+priv fn pdf_test_caret_is(page: PdfTextPage, x: f32, y: f32, allow_outside: bool, expected: u64) -> bool {
+    let actual = pdf_text_caret(page, x, y, allow_outside)
+    if actual is .Some(actual) { return actual == expected }
+    false
+}
+
+test "builds line bands and extracts bounded glyph text" {
+    let page = pdf_text_page_new()
+    pdf_test_add_glyph(mut page, "a", 0.10, 0.10, .None)
+    pdf_test_add_glyph(mut page, "b", 0.14, 0.10, .Some(32))
+    pdf_test_add_glyph(mut page, "c", 0.10, 0.30, .Some(10))
+    assert page.line_bands.len() == 2
+    assert page.line_bands[0].range.start == 0
+    assert page.line_bands[0].range.end == 2
+    assert page.line_bands[1].range.start == 2
+    assert page.line_bands[1].range.end == 3
+    assert pdf_text_page_text(page, PdfTextRange { start: 0, end: 99 }) == "a b\nc"
+    assert pdf_text_page_text(page, PdfTextRange { start: 1, end: 99 }) == "b\nc"
+    assert pdf_text_page_text(page, PdfTextRange { start: 99, end: 99 }) == ""
+}
+
+test "splits line bands when vertical position shifts" {
+    let page = pdf_text_page_new()
+    pdf_test_add_glyph(mut page, "a", 0.10, 0.10, .None)
+    pdf_test_add_glyph(mut page, "b", 0.14, 0.10, .None)
+    pdf_test_add_glyph(mut page, "c", 0.10, 0.30, .None)
+    pdf_test_add_glyph(mut page, "d", 0.14, 0.30, .None)
+    assert page.line_bands.len() == 2
+    assert page.line_bands[0].range.start == 0
+    assert page.line_bands[0].range.end == 2
+    assert page.line_bands[1].range.start == 2
+    assert page.line_bands[1].range.end == 4
+    assert pdf_text_page_text(page, PdfTextRange { start: 0, end: 4 }) == "abcd"
+}
+
+test "caret uses glyph midpoints and handles outside and empty pages" {
+    let page = pdf_text_page_new()
+    pdf_test_add_glyph(mut page, "a", 0.10, 0.10, .None)
+    pdf_test_add_glyph(mut page, "b", 0.14, 0.10, .None)
+    assert pdf_test_caret_is(page, 0.11, 0.14, false, 0)
+    assert pdf_test_caret_is(page, 0.13, 0.14, false, 1)
+    assert pdf_text_caret(page, 0.99, 0.99, false).is_none()
+    assert pdf_test_caret_is(page, 0.99, 0.99, true, 2)
+    let empty = pdf_text_page_new()
+    assert pdf_text_caret(empty, 0.5, 0.5, true).is_none()
+    assert pdf_text_page_text(empty, PdfTextRange { start: 0, end: 0 }) == ""
+}
