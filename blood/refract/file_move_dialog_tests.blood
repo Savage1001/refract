@@ -1,0 +1,23 @@
+namespace refract
+
+test "file move dialog labels and initial values match native" {
+    let file = file_move_dialog_projection(.File, "sections/main.tex")
+    assert file.initial == "main.tex" && file.title == "Rename file" && file.label == "File name" && file.action == "Rename"
+    let folder = file_move_dialog_projection(.Folder, "sections/drafts")
+    assert folder.initial == "sections/drafts" && folder.title == "Move or rename folder" && folder.label == "New project path" && folder.action == "Move"
+}
+
+test "file move submit validation preserves native errors and destinations" {
+    assert (file_move_submit_error(.File, "main.tex", "   ")?? "missing") == "Enter a file name."
+    assert (file_move_submit_error(.File, "main.tex", "sections/invalid.tex")?? "missing") == "Enter a file name without a folder path."
+    assert (file_move_submit_error(.File, "main.tex", "a\\b")?? "missing") == "Enter a file name without a folder path."
+    assert (file_move_submit_error(.File, "main.tex", ".hidden")?? "missing") == "Choose a name that begins with a character other than a dot."
+    assert (file_move_submit_error(.File, "main.tex", "bad?")?? "missing") == "Choose a valid file name."
+    assert (file_move_submit_destination(.File, "sections/main.tex", " paper.tex ")?? "missing") == "sections/paper.tex"
+    assert file_move_submit_no_op(.File, "main.tex", "main.tex")
+    assert (file_move_submit_error(.Folder, "sections", "   ")?? "missing") == "Enter a new project path."
+    assert (file_move_submit_error(.Folder, "sections", "../outside")?? "missing") == "Enter a valid project path."
+    assert (file_move_submit_destination(.Folder, "sections", "draft\\chapters")?? "missing") == "draft/chapters"
+    assert file_move_submit_no_op(.Folder, "sections", "sections")
+    assert (file_move_submit_error(.Folder, "chapters", "chapters/sections")?? "missing") == "Choose a destination outside the original path"
+}
