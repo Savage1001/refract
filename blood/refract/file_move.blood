@@ -875,3 +875,42 @@ priv fn file_move_animated_destination_data_projection(
         parent: parent_path.clone(),
     })
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move landing numeric data.
+// Caller-supplied geometry and viewport values keep GPUI bounds construction, motion
+// restart, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileLandingDataProjection {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    restart: bool,
+    landed: bool,
+}
+
+priv fn file_move_landing_data_projection(
+    drop_present: bool,
+    landing_present: bool,
+    geometry_present: bool,
+    geometry_top: f32,
+    geometry_height: f32,
+    drop_left: f32,
+    drop_width: f32,
+    row_top: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    viewport_height: f32
+) -> Option<FileLandingDataProjection> {
+    if !drop_present || !landing_present || !geometry_present { return .None }
+    let height = std.f32.min(geometry_height, viewport_height)
+    let top = std.f32.clamp(row_top + geometry_top, viewport_top, viewport_bottom - height)
+    return .Some(FileLandingDataProjection {
+        left: drop_left,
+        top: top,
+        width: drop_width,
+        height: height,
+        restart: true,
+        landed: true,
+    })
+}

@@ -550,3 +550,25 @@ test "ports file move animated-destination data and gates" {
         true, false, "sections", false, true, 10.0, 35.5, 200.0, 5.0
     ).is_none()
 }
+
+test "ports file move landing numeric data and gates" {
+    let landed = file_move_landing_data_projection(
+        true, true, true, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    )
+    assert landed is .Some(projection) && projection.left == 5.0 && projection.top == 60.0
+        && projection.width == 200.0 && projection.height == 40.0
+        && projection.restart && projection.landed
+    let lower = file_move_landing_data_projection(
+        true, true, true, 0.0, 35.5, 5.0, 200.0, 5.0, 10.0, 100.0, 40.0
+    )
+    assert lower is .Some(projection) && projection.top == 10.0 && projection.height == 35.5
+    assert file_move_landing_data_projection(
+        false, true, true, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    ).is_none()
+    assert file_move_landing_data_projection(
+        true, false, true, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    ).is_none()
+    assert file_move_landing_data_projection(
+        true, true, false, 90.0, 50.0, 5.0, 200.0, 20.0, 10.0, 100.0, 40.0
+    ).is_none()
+}
