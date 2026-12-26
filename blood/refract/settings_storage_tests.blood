@@ -87,3 +87,24 @@ test "storage row labels preserve native pill copy and action text" {
     let picking = storage_row_projection(false, false, false, true, false)
     assert picking.busy
 }
+
+test "storage panel summaries and metrics match native" {
+    let one = ProjectsDirStats { project_count: 1, file_count: 1, total_bytes: 1536 }
+    let confirmation = storage_confirmation_new("destination", one)
+    assert storage_confirmation_summary(confirmation) == "1 project · 1 file · 1.5 KB will be moved."
+    let completed = storage_completed_new("destination", one, .None)
+    assert storage_completed_summary(completed) == "Moved 1 project · 1 file · 1.5 KB"
+    let many = ProjectsDirStats { project_count: 2, file_count: 42, total_bytes: 12400000 }
+    let completed_many = storage_completed_new("destination", many, .None)
+    assert storage_completed_summary(completed_many) == "Moved 2 projects · 42 files · 11.8 MB"
+    let progress = StorageProgress {
+        phase: .Moving,
+        percent: 46,
+        display_file: .None,
+        files_done: 19,
+        files_total: 42,
+        bytes_done: 5700000,
+        bytes_total: 12400000,
+    }
+    assert storage_progress_metrics(progress) == "19 / 42 files · 5.4 MB / 11.8 MB"
+}

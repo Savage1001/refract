@@ -165,3 +165,37 @@ priv fn storage_row_projection(is_custom: bool, copied: bool, move_active: bool,
         reset_accessibility_label: "Reset projects directory to the default folder",
     }
 }
+
+priv fn storage_stats_summary(stats: ProjectsDirStats, prefix: str, suffix: str) -> str {
+    let result: str = ""
+    result.push(prefix)
+    std.text.push_u64(mut result, stats.project_count)
+    if stats.project_count == 1 { result.push(" project") } else { result.push(" projects") }
+    result.push(" · ")
+    std.text.push_u64(mut result, stats.file_count)
+    if stats.file_count == 1 { result.push(" file") } else { result.push(" files") }
+    result.push(" · ")
+    result.push(storage_format_bytes(stats.total_bytes))
+    result.push(suffix)
+    result
+}
+
+priv fn storage_confirmation_summary(confirmation: StorageConfirmation) -> str {
+    storage_stats_summary(confirmation.stats, "", " will be moved.")
+}
+
+priv fn storage_completed_summary(completed: StorageCompleted) -> str {
+    storage_stats_summary(completed.stats, "Moved ", "")
+}
+
+priv fn storage_progress_metrics(progress: StorageProgress) -> str {
+    let result: str = ""
+    std.text.push_u64(mut result, progress.files_done)
+    result.push(" / ")
+    std.text.push_u64(mut result, progress.files_total)
+    result.push(" files · ")
+    result.push(storage_format_bytes(progress.bytes_done))
+    result.push(" / ")
+    result.push(storage_format_bytes(progress.bytes_total))
+    result
+}
