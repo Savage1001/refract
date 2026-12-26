@@ -1,0 +1,21 @@
+namespace refract
+
+test "ports editor find single replace text and match recomputation" {
+    let query = editor_test_query(editor_find_query_new("needle", true, false))
+    let content = "needle one\n🙂 needle two\n"
+    let selection = EditorFindRange { start: 16, end: 22 }
+    assert editor_find_single_replace_projection(query, content, "$1", selection) is .Some(projection) &&
+        projection.new_text == "needle one\n🙂 $1 two\n" && projection.new_matches.len() == 1 &&
+        projection.new_matches[0].start == 0 && projection.new_matches[0].end == 6
+    assert editor_find_single_replace_projection(query, content, "$1", EditorFindRange { start: 0, end: 8 }).is_none()
+    let literal = editor_test_query(editor_find_query_new("a.b", true, false))
+    assert editor_find_single_replace_projection(literal, "axb", "x", EditorFindRange { start: 0, end: 3 }).is_none()
+}
+
+test "ports editor find single replace with an empty replacement" {
+    let query = editor_test_query(editor_find_query_new("cat", false, false))
+    let selection = EditorFindRange { start: 4, end: 7 }
+    assert editor_find_single_replace_projection(query, "cat cat", "", selection) is .Some(projection) &&
+        projection.new_text == "cat " && projection.new_matches.len() == 1 &&
+        projection.new_matches[0].start == 0 && projection.new_matches[0].end == 3
+}
