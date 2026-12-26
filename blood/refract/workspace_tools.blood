@@ -1,0 +1,92 @@
+namespace refract
+
+// Pure in-memory projections of native/src/workspace_tools.rs. Comparison and
+// line loading tasks, filesystem access, motion requests, painting, focus, and
+// notification side effects are not implied.
+@derive(Copy, std.Eq)
+priv enum WorkspaceToolsExpansion {
+    Manual,
+    Comparison,
+    Logs,
+}
+
+@derive(Copy)
+priv struct WorkspaceToolSelection {
+    tool: Option<WorkspaceTool>,
+    last_tool: WorkspaceTool,
+    tools_expansion: Option<WorkspaceToolsExpansion>,
+    comparison_count: u64,
+}
+
+priv fn workspace_tool_selection_default() -> WorkspaceToolSelection {
+    WorkspaceToolSelection {
+        tool: .None,
+        last_tool: .Logs,
+        tools_expansion: .None,
+        comparison_count: 0,
+    }
+}
+
+priv fn workspace_tool_label(tool: WorkspaceTool) -> str {
+    if tool is .ProjectInfo { return "Project Info" }
+    if tool is .Versions { return "Versions" }
+    if tool is .Comments { return "Comments" }
+    "Logs"
+}
+
+priv fn workspace_tool_id(tool: WorkspaceTool) -> str {
+    if tool is .ProjectInfo { return "tool-info" }
+    if tool is .Versions { return "tool-versions" }
+    if tool is .Comments { return "tool-comments" }
+    "tool-logs"
+}
+
+priv fn workspace_tools_expanded(expansion: Option<WorkspaceToolsExpansion>) -> bool {
+    expansion.is_some()
+}
+
+priv fn workspace_tools_expansion_update(
+    expansion: Option<WorkspaceToolsExpansion>,
+    reason: WorkspaceToolsExpansion,
+    open: bool,
+    compact: bool
+) -> Option<WorkspaceToolsExpansion> {
+    if open {
+        if expansion is .None && !compact { return .Some(reason) }
+        return expansion
+    }
+    if expansion is .Some(current) && current == reason { return .None }
+    expansion
+}
+
+priv fn workspace_clear_comparisons(mut selection: WorkspaceToolSelection) {
+    selection.comparison_count = 0
+    if selection.tools_expansion == .Some(.Comparison) {
+        selection.tools_expansion = .None
+    }
+}
+
+priv fn workspace_select_tool(mut selection: WorkspaceToolSelection, tool: WorkspaceTool) -> bool {
+    if selection.tool == .Some(tool) { return false }
+    selection.tool = .Some(tool)
+    selection.last_tool = tool
+    if selection.tools_expansion != .Some(.Manual) {
+        selection.tools_expansion = .None
+    }
+    if tool != .Versions { workspace_clear_comparisons(mut selection) }
+    true
+}
+
+priv fn workspace_close_tools(mut selection: WorkspaceToolSelection) -> bool {
+    if selection.tool is .Some(_){
+        selection.tool = .None
+        workspace_clear_comparisons(mut selection)
+        selection.tools_expansion = .None
+        return true
+    }
+    false
+}
+
+priv fn workspace_toggle_expansion(expansion: Option<WorkspaceToolsExpansion>) -> Option<WorkspaceToolsExpansion> {
+    if expansion.is_some() { .None } else { .Some(.Manual) }
+}
