@@ -669,3 +669,29 @@ priv fn file_drag_gap_data_projection(
         opacity: 0.25 + 0.75 * progress,
     })
 }
+
+// Pure projection of native/src/file_move_view.rs EntryDragMotion::gap_bounds numeric data.
+// Caller-supplied geometry and progress keep GPUI Bounds, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct FileDragGapBoundsDataProjection {
+    origin_y: f32,
+    root_adjustment: f32,
+}
+
+priv fn file_drag_gap_bounds_data_projection(
+    gap_present: bool,
+    target_present: bool,
+    target_root: bool,
+    gap_origin_y: f32,
+    scroll_delta: f32,
+    root_top: f32,
+    gap_top: f32,
+    progress: f32
+) -> Option<FileDragGapBoundsDataProjection> {
+    if !gap_present || !target_present { return .None }
+    let root_adjustment = if target_root { (root_top - gap_top) * (1.0 - progress) } else { 0.0 }
+    return .Some(FileDragGapBoundsDataProjection {
+        origin_y: gap_origin_y + scroll_delta + root_adjustment,
+        root_adjustment: root_adjustment,
+    })
+}
