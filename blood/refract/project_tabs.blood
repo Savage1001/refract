@@ -485,3 +485,30 @@ priv fn project_tab_blocks_active_input(
     }
     false
 }
+
+// Pure projections of native/src/project_tabs.rs projects-directory move queries.
+priv fn project_tab_has_active_project_turn(active_turns: Vec<bool>) -> bool {
+    for active in active_turns {
+        if active { return true }
+    }
+    false
+}
+
+priv fn project_tab_projects_dir_views_idle(home_idle: bool, tab_idle: Vec<bool>) -> bool {
+    if !home_idle { return false }
+    for idle in tab_idle {
+        if !idle { return false }
+    }
+    true
+}
+
+priv fn project_tab_projects_dir_save_failed(
+    home_failure: Option<str>,
+    tab_failures: Vec<Option<str>>
+) -> Option<str> {
+    if home_failure is .Some(id) { return .Some(id.clone()) }
+    for failure in tab_failures {
+        if failure is .Some(id) { return .Some(id.clone()) }
+    }
+    .None
+}

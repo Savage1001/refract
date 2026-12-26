@@ -240,3 +240,21 @@ test "ports project tab active-input blocking" {
     assert !project_tab_blocks_active_input(false, .None, .None)
     assert project_tab_blocks_active_input(true, .Some("a"), .Some("b"))
 }
+
+test "ports projects directory move idle and failure projections" {
+    assert !project_tab_has_active_project_turn([])
+    assert !project_tab_has_active_project_turn([false, false])
+    assert project_tab_has_active_project_turn([false, true, false])
+    assert project_tab_projects_dir_views_idle(true, [true, true])
+    assert project_tab_projects_dir_views_idle(true, [])
+    assert !project_tab_projects_dir_views_idle(false, [true, true])
+    assert !project_tab_projects_dir_views_idle(true, [true, false])
+    let home = project_tab_projects_dir_save_failed(.Some("home"), [.Some("tab")])
+    assert home is .Some(id) && id == "home"
+    let first = project_tab_projects_dir_save_failed(.None, [.None, .Some("first"), .Some("second")])
+    assert first is .Some(id) && id == "first"
+    let none = project_tab_projects_dir_save_failed(.None, [.None, .None])
+    assert none.is_none()
+    let empty = project_tab_projects_dir_save_failed(.Some("home"), [])
+    assert empty is .Some(id) && id == "home"
+}
