@@ -512,3 +512,24 @@ priv fn project_tab_projects_dir_save_failed(
     }
     .None
 }
+
+// Pure projections of native/src/project_tabs.rs projects-directory move state.
+// Home/tab view updates, notifications, and window side effects are not implied.
+@derive(std.Eq)
+priv struct ProjectTabDirectoryMoveState {
+    projects_dir: str,
+    moving: bool,
+}
+
+priv fn project_tab_finish_projects_dir_move(
+    state: ProjectTabDirectoryMoveState,
+    new_dir: str
+) -> ProjectTabDirectoryMoveState {
+    ProjectTabDirectoryMoveState { projects_dir: new_dir.clone(), moving: false }
+}
+
+priv fn project_tab_abort_projects_dir_move(
+    state: ProjectTabDirectoryMoveState
+) -> ProjectTabDirectoryMoveState {
+    ProjectTabDirectoryMoveState { projects_dir: state.projects_dir.clone(), moving: false }
+}

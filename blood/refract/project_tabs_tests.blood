@@ -258,3 +258,22 @@ test "ports projects directory move idle and failure projections" {
     let empty = project_tab_projects_dir_save_failed(.Some("home"), [])
     assert empty is .Some(id) && id == "home"
 }
+
+priv fn project_tab_move_test_state(dir: str, moving: bool) -> ProjectTabDirectoryMoveState {
+    ProjectTabDirectoryMoveState { projects_dir: dir.clone(), moving: moving }
+}
+
+test "ports projects directory move finish and abort state projections" {
+    let finished = project_tab_finish_projects_dir_move(
+        project_tab_move_test_state("C:\\old", true), "C:\\new"
+    )
+    assert finished.projects_dir == "C:\\new" && !finished.moving
+    let aborted = project_tab_abort_projects_dir_move(
+        project_tab_move_test_state("C:\\old", true)
+    )
+    assert aborted.projects_dir == "C:\\old" && !aborted.moving
+    let already_idle = project_tab_abort_projects_dir_move(
+        project_tab_move_test_state("C:\\old", false)
+    )
+    assert already_idle.projects_dir == "C:\\old" && !already_idle.moving
+}
