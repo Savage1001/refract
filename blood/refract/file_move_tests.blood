@@ -667,3 +667,39 @@ test "ports file move newer-focus selection data" {
     let different = file_move_newer_focus_projection(true, "new", true, "old")
     assert different is .Some(id) && id == "new"
 }
+
+test "ports file move pending-comment restore data" {
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let restored = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, true, "chapters/paper.tex"
+    )
+    assert restored.source is .Some(path) && path == "draft/paper.tex"
+        && restored.pending_taken && restored.pending_restored
+        && restored.restored_file is .Some(file) && file == "draft/paper.tex"
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let mismatch = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, true, "other.tex"
+    )
+    assert mismatch.source.is_some() && mismatch.pending_taken
+        && !mismatch.pending_restored && mismatch.restored_file.is_none()
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let no_source = file_move_pending_comment_restore_projection(
+        false, "chapters/paper.tex", remapped, true, "chapters/paper.tex"
+    )
+    assert no_source.source.is_none() && !no_source.pending_taken && !no_source.pending_restored
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let no_pending = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, false, "chapters/paper.tex"
+    )
+    assert no_pending.source.is_some() && !no_pending.pending_taken && !no_pending.pending_restored
+    let remapped = std.Map<str, str>.new()
+    remapped.insert("chapters/paper.tex", "draft/paper.tex")
+    let invalid = file_move_pending_comment_restore_projection(
+        true, "chapters/paper.tex", remapped, true, ".hidden"
+    )
+    assert invalid.pending_taken && !invalid.pending_restored && invalid.restored_file.is_none()
+}

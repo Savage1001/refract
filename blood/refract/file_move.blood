@@ -1045,3 +1045,51 @@ priv fn file_move_newer_focus_projection(
     if submitted_present && focused_id == submitted_id { return .None }
     return .Some(focused_id.clone())
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move pending-comment
+// source, take, and restore data. Caller-supplied active/pending paths and remap values
+// keep comment loading, window, painting, and App effects out of this projection.
+@derive(std.Eq)
+priv struct FilePendingCommentRestoreProjection {
+    source: Option<str>,
+    pending_taken: bool,
+    pending_restored: bool,
+    restored_file: Option<str>,
+}
+
+priv fn file_move_pending_comment_restore_projection(
+    active_present: bool,
+    active_id: str,
+    remapped: std.Map<str, str>,
+    pending_present: bool,
+    pending_file: str
+) -> FilePendingCommentRestoreProjection {
+    let source: Option<str> = .None
+    if active_present {
+        let found = remapped.lookup_str(active_id)
+        if found is .Some(path) { source = .Some(path) }
+    }
+    let taken = source.is_some() && pending_present
+    let restored = false
+    let restored_file: Option<str> = .None
+    if taken {
+        let normalized = normalize_project_path(pending_file)
+        let remapped_comment: Option<str> = .None
+        if normalized is .Some(file) {
+            let found = remapped.lookup_str(file)
+            if found is .Some(path) { remapped_comment = .Some(path) }
+        }
+        if source is .Some(source_path) {
+            if remapped_comment is .Some(comment_path) && comment_path == source_path {
+                restored = true
+                restored_file = .Some(source_path.clone())
+            }
+        }
+    }
+    return FilePendingCommentRestoreProjection {
+        source: source,
+        pending_taken: taken,
+        pending_restored: restored,
+        restored_file: restored_file,
+    }
+}
