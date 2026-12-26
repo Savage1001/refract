@@ -8,3 +8,34 @@ test "ports project thumbnail scan queue ordering and deduplication" {
     let empty = project_thumbnail_scan_queue([], [], [])
     assert empty.is_empty()
 }
+
+priv fn project_thumbnail_test_state() -> ProjectThumbnailScanState {
+    ProjectThumbnailScanState {
+        next: 0,
+        entries: std.Set<str>.new(),
+        pending: std.Map<u64, ProjectThumbnailOutcome>.new(),
+    }
+}
+
+test "ports project thumbnail scan acceptance prefix and cap" {
+    let state = project_thumbnail_test_state()
+    let later = project_thumbnail_scan_accept(mut state, 1, .Present("b"))
+    assert later.admitted && !later.closed && later.enqueue_count == 0 && later.batch.is_empty()
+    assert state.next == 0 && state.pending.len() == 1
+    let first = project_thumbnail_scan_accept(mut state, 0, .Missing)
+    assert first.admitted && !first.closed && first.enqueue_count == 2
+    assert first.batch.len() == 1 && first.batch[0] == "b"
+    assert state.next == 2 && state.entries.contains_str("b") && state.pending.len() == 0
+    let stale = project_thumbnail_scan_accept(mut state, 1, .Present("stale"))
+    assert !stale.admitted && !stale.closed && stale.enqueue_count == 0 && stale.batch.is_empty()
+    assert state.next == 2
+    let capped = project_thumbnail_test_state()
+    let index: u64 = 0
+    while index < PROJECT_THUMBNAIL_MAX_ENTRIES {
+        capped.entries.insert_str_view(std.text.show(index))
+        index += 1
+    }
+    let rejected = project_thumbnail_scan_accept(mut capped, 0, .Present("new"))
+    assert !rejected.admitted && !rejected.closed && rejected.enqueue_count == 0 && rejected.batch.is_empty()
+    assert capped.pending.len() == 0
+}

@@ -29,3 +29,64 @@ priv fn project_thumbnail_scan_queue(
     }
     queue
 }
+
+priv const PROJECT_THUMBNAIL_MAX_ENTRIES: u64 = 60
+
+@derive(std.Eq)
+priv enum ProjectThumbnailOutcome {
+    Missing,
+    Present(str),
+}
+
+priv struct ProjectThumbnailScanState {
+    next: u64,
+    entries: std.Set<str>,
+    pending: std.Map<u64, ProjectThumbnailOutcome>,
+}
+
+@derive(std.Eq)
+priv struct ProjectThumbnailScanProjection {
+    admitted: bool,
+    closed: bool,
+    enqueue_count: u64,
+    batch: Vec<str>,
+}
+
+// Pure ThumbnailScan::accept projection; channels, workers, and scanning are not implied.
+priv fn project_thumbnail_scan_accept(
+    mut state: ProjectThumbnailScanState,
+    seq: u64,
+    outcome: ProjectThumbnailOutcome
+) -> ProjectThumbnailScanProjection {
+    if seq < state.next || state.entries.len() == PROJECT_THUMBNAIL_MAX_ENTRIES {
+        return ProjectThumbnailScanProjection {
+            admitted: false,
+            closed: false,
+            enqueue_count: 0,
+            batch: [],
+        }
+    }
+    state.pending.insert(seq, outcome.clone())
+    let start = state.next
+    let batch: Vec<str> = []
+    let closed: bool = false
+    while state.entries.len() < PROJECT_THUMBNAIL_MAX_ENTRIES {
+        let .Some(removed) = state.pending.remove(state.next) else { break }
+        state.next += 1
+        if removed is .Present(id) {
+            state.entries.insert_str_view(id)
+            batch.push(id.clone())
+        }
+    }
+    if state.entries.len() == PROJECT_THUMBNAIL_MAX_ENTRIES {
+        closed = true
+        state.pending = std.Map<u64, ProjectThumbnailOutcome>.new()
+    }
+    let enqueue_count: u64 = if closed { 0 } else { state.next - start }
+    ProjectThumbnailScanProjection {
+        admitted: true,
+        closed: closed,
+        enqueue_count: enqueue_count,
+        batch: batch,
+    }
+}
