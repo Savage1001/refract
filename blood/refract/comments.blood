@@ -305,3 +305,11 @@ priv fn comments_source_selection(
         },
     })
 }
+
+// Pure projection of the comments_view date child after local date resolution;
+// no RFC3339 parser, filesystem access, or GPUI element is implied here.
+priv fn comments_date_text(created: Option<str>, date: Option<VersionDate>) -> Option<str> {
+    if created.is_none() { return .None }
+    if date is .Some(found) { return Option.Some(version_timestamp_text(found)) }
+    .None
+}

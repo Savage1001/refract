@@ -139,3 +139,11 @@ test "ports comments source-selection projections" {
     let empty_quote = comments_source_selection(false, "a", "")
     assert empty_quote is .Some(value) && value.range.start == 1 && value.range.end == 1 && value.quote == ""
 }
+
+test "ports comments resolved date projections" {
+    let date = VersionDate { month: 3, day: 7, year: 2026, hour12: 9, minute: 5, second: 6, pm: false }
+    assert comments_date_text(.None, .Some(date)).is_none()
+    assert comments_date_text(.Some("raw"), .None).is_none()
+    assert comments_date_text(.Some("raw"), .Some(date)) is .Some(text) &&
+        text == "3/7/2026, 9:05:06 AM"
+}
