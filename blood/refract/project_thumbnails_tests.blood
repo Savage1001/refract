@@ -55,3 +55,21 @@ test "ports project thumbnail stamp normalization and reuse" {
     let replaced = project_thumbnail_with_stamp_projection(record, changed)
     assert !replaced.reused && replaced.stamp.mtime_secs == 20 && replaced.stamp.mtime_nanos == 30 && replaced.stamp.byte_len == 41
 }
+
+test "ports project thumbnail load reuse and cancellation data" {
+    let cached = project_thumbnail_load_projection(true, true, true, true, true, false)
+    assert cached.cached_stamp_reuse && !cached.pdf_missing && !cached.digest_reuse
+        && !cached.fallback_stamp && !cached.cancelled_before_render && !cached.render_gate
+    let missing = project_thumbnail_load_projection(true, false, false, false, false, false)
+    assert !missing.cached_stamp_reuse && missing.pdf_missing && !missing.digest_reuse
+        && !missing.fallback_stamp && !missing.cancelled_before_render && !missing.render_gate
+    let digest = project_thumbnail_load_projection(true, false, false, true, true, true)
+    assert !digest.cached_stamp_reuse && !digest.pdf_missing && digest.digest_reuse
+        && digest.fallback_stamp && !digest.cancelled_before_render && !digest.render_gate
+    let cancelled = project_thumbnail_load_projection(true, true, false, true, false, true)
+    assert !cancelled.cached_stamp_reuse && !cancelled.pdf_missing && !cancelled.digest_reuse
+        && !cancelled.fallback_stamp && cancelled.cancelled_before_render && !cancelled.render_gate
+    let render = project_thumbnail_load_projection(false, false, false, true, false, false)
+    assert !render.cached_stamp_reuse && !render.pdf_missing && !render.digest_reuse
+        && render.fallback_stamp && !render.cancelled_before_render && render.render_gate
+}

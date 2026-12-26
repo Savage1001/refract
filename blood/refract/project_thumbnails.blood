@@ -148,3 +148,40 @@ priv fn project_thumbnail_with_stamp_projection(
     }
     ProjectThumbnailWithStampProjection { reused: false, stamp: stamp }
 }
+
+// Pure projection of native/src/project_thumbnails.rs load_thumbnail reuse and
+// cancellation data. Caller-supplied presence and match gates keep PDF reads, hashing,
+// rasterization, metadata, cache I/O, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLoadProjection {
+    cached_stamp_reuse: bool,
+    pdf_missing: bool,
+    digest_reuse: bool,
+    fallback_stamp: bool,
+    cancelled_before_render: bool,
+    render_gate: bool,
+}
+
+priv fn project_thumbnail_load_projection(
+    existing_present: bool,
+    stamp_present: bool,
+    stamp_matches: bool,
+    pdf_present: bool,
+    digest_matches: bool,
+    cancelled: bool
+) -> ProjectThumbnailLoadProjection {
+    let cached_stamp_reuse = existing_present && stamp_present && stamp_matches
+    let pdf_missing = !cached_stamp_reuse && !pdf_present
+    let digest_reuse = !cached_stamp_reuse && pdf_present && existing_present && digest_matches
+    let fallback_stamp = !cached_stamp_reuse && pdf_present && !stamp_present
+    let cancelled_before_render = !cached_stamp_reuse && !digest_reuse && pdf_present && cancelled
+    let render_gate = !cached_stamp_reuse && !digest_reuse && pdf_present && !cancelled
+    return ProjectThumbnailLoadProjection {
+        cached_stamp_reuse: cached_stamp_reuse,
+        pdf_missing: pdf_missing,
+        digest_reuse: digest_reuse,
+        fallback_stamp: fallback_stamp,
+        cancelled_before_render: cancelled_before_render,
+        render_gate: render_gate,
+    }
+}
