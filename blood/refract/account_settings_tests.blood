@@ -101,3 +101,12 @@ test "ports account run messages and status application fallbacks" {
     assert preserved.display.is_none() && preserved.selected_mode.is_none()
     assert preserved.error_message.is_none()
 }
+
+test "ports account completion state and provider refresh gate" {
+    let ready = account_completion_projection(false)
+    assert ready.work_cleared && !ready.can_cancel && ready.percent_cleared
+    assert ready.refresh_provider && ready.resume_navigation
+    let exiting = account_completion_projection(true)
+    assert exiting.work_cleared && !exiting.can_cancel && exiting.percent_cleared
+    assert !exiting.refresh_provider && exiting.resume_navigation
+}

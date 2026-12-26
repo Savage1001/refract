@@ -229,3 +229,22 @@ priv fn account_apply_status_projection(
         error_message: .None,
     }
 }
+
+@derive(Copy, std.Eq)
+priv struct AccountCompletionProjection {
+    work_cleared: bool,
+    can_cancel: bool,
+    percent_cleared: bool,
+    refresh_provider: bool,
+    resume_navigation: bool,
+}
+
+priv fn account_completion_projection(preparing_exit: bool) -> AccountCompletionProjection {
+    AccountCompletionProjection {
+        work_cleared: true,
+        can_cancel: false,
+        percent_cleared: true,
+        refresh_provider: !preparing_exit,
+        resume_navigation: true,
+    }
+}
