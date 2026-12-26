@@ -392,3 +392,34 @@ test "ports pure navigation dispatch build/sync defer projections" {
     let build_exit = write_lane_dispatch_build_sync_projection(building, .CloseWindow)
     assert build_exit.stop_build && build_exit.defer_navigation
 }
+
+test "ports pure navigation dispatch queue/snapshot defer projections" {
+    let idle = write_lane_state_idle()
+    let idle_result = write_lane_dispatch_queue_snapshot_projection(idle, .Projects, true, false, false)
+    assert !idle_result.queue_defer && !idle_result.snapshot_defer
+    assert !idle_result.start_snapshot && !idle_result.defer_navigation
+    let saving = WriteLaneState { save_task: true, ..idle }
+    let save_result = write_lane_dispatch_queue_snapshot_projection(saving, .Projects, true, false, false)
+    assert save_result.queue_defer && save_result.defer_navigation && !save_result.start_snapshot
+    let queued = WriteLaneState { save_queue_present: true, ..idle }
+    let queue_result = write_lane_dispatch_queue_snapshot_projection(queued, .Projects, true, false, false)
+    assert queue_result.queue_defer && queue_result.defer_navigation
+    let exit_blocked = write_lane_dispatch_queue_snapshot_projection(idle, .CloseWindow, false, false, false)
+    assert exit_blocked.queue_defer && exit_blocked.defer_navigation
+    let exit_ready = write_lane_dispatch_queue_snapshot_projection(idle, .CloseWindow, true, false, false)
+    assert !exit_ready.queue_defer && !exit_ready.defer_navigation
+    let tab_changes = write_lane_dispatch_queue_snapshot_projection(idle, .CloseProjectTab, true, true, false)
+    assert tab_changes.queue_defer && tab_changes.defer_navigation
+    let project_changes = write_lane_dispatch_queue_snapshot_projection(idle, .Projects, true, true, false)
+    assert !project_changes.queue_defer && !project_changes.defer_navigation
+    let snapshot_needed = write_lane_dispatch_queue_snapshot_projection(idle, .Projects, true, false, true)
+    assert snapshot_needed.snapshot_defer && snapshot_needed.start_snapshot && snapshot_needed.defer_navigation
+    assert !snapshot_needed.queue_defer
+    let snapshotting = WriteLaneState { snapshot_task: true, ..idle }
+    let snapshot_task = write_lane_dispatch_queue_snapshot_projection(snapshotting, .Projects, true, false, false)
+    assert snapshot_task.snapshot_defer && snapshot_task.start_snapshot && snapshot_task.defer_navigation
+    let snapshot_close = write_lane_dispatch_queue_snapshot_projection(idle, .CloseFile, true, false, true)
+    assert !snapshot_close.snapshot_defer && !snapshot_close.start_snapshot && !snapshot_close.defer_navigation
+    let priority = write_lane_dispatch_queue_snapshot_projection(saving, .Projects, true, false, true)
+    assert priority.queue_defer && priority.snapshot_defer && !priority.start_snapshot && priority.defer_navigation
+}

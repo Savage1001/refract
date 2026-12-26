@@ -167,6 +167,37 @@ priv fn write_lane_dispatch_build_sync_projection(
     }
 }
 
+// Pure projection of native/src/main.rs dispatch_navigation queue/snapshot branches.
+// Caller-supplied readiness/conversation/snapshot state keeps window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchQueueSnapshotProjection {
+    queue_defer: bool,
+    snapshot_defer: bool,
+    start_snapshot: bool,
+    defer_navigation: bool,
+}
+
+priv fn write_lane_dispatch_queue_snapshot_projection(
+    state: WriteLaneState,
+    navigation: WriteLaneNavigation,
+    ready_to_exit: bool,
+    pending_conversation_changes: bool,
+    snapshot_needed: bool
+) -> WriteLaneDispatchQueueSnapshotProjection {
+    let close_file = navigation is .CloseFile
+    let closing_tab = navigation is .CloseProjectTab
+    let queue_defer: bool = write_lane_busy(state, WRITE_LANE_NAVIGATION_QUEUE)
+        || (write_lane_navigation_exits(navigation) && !ready_to_exit)
+        || (closing_tab && pending_conversation_changes)
+    let snapshot_defer: bool = !close_file && (snapshot_needed || state.snapshot_task)
+    return WriteLaneDispatchQueueSnapshotProjection {
+        queue_defer: queue_defer,
+        snapshot_defer: snapshot_defer,
+        start_snapshot: !queue_defer && snapshot_defer,
+        defer_navigation: queue_defer || snapshot_defer,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
