@@ -3,6 +3,8 @@ namespace refract
 priv struct ArchiveEntry {
     name: str,
     is_file: bool,
+    size: u64,
+    data: std.bytes.Bytes,
 }
 
 priv fn archive_entry_set_valid(version: Version, entries: Vec<ArchiveEntry>) -> bool {
@@ -26,4 +28,27 @@ priv fn archive_entry_set_valid(version: Version, entries: Vec<ArchiveEntry>) ->
         if !seen.contains_str(name) { return false }
     }
     true
+}
+
+priv fn verify_archive_v2(version: Version, layout_json: str, entries: Vec<ArchiveEntry>) -> bool {
+    if !archive_entry_set_valid(version, entries) { return false }
+    if version.digest.is_empty() { return true }
+    let files = []
+    for name in version.files {
+        let found = false
+        for entry in entries {
+            if entry.is_file && entry.name == name {
+                if entry.data.len() != entry.size { return false }
+                let fingerprint = sha256_hex(entry.data.view_of())
+                files.push(SnapshotFile {
+                    name: name.clone(),
+                    size: entry.size,
+                    fingerprint: fingerprint,
+                })
+                found = true
+            }
+        }
+        if !found { return false }
+    }
+    snapshot_digest_v2(layout_json, files) == version.digest
 }

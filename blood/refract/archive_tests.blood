@@ -16,7 +16,15 @@ priv fn archive_entry(name: str, is_file: bool) -> ArchiveEntry {
     ArchiveEntry {
         name: name.clone(),
         is_file: is_file,
+        size: 0,
+        data: std.bytes.Bytes.new(),
     }
+}
+
+priv fn archive_bytes(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    out
 }
 
 test "accepts the exact archive file set and ignores directories" {
@@ -48,4 +56,40 @@ test "rejects missing extra and duplicate archive entries" {
         archive_entry("main.tex", true),
         archive_entry("sections/a.tex", true),
     ])
+}
+
+test "verifies v2 digest from in-memory archive entries" {
+    let layout = SnapshotLayout { directories: ["sections"], root_file: "main.tex" }
+    let layout_json = snapshot_layout_json(layout)
+    let expected_files: Vec<SnapshotFile> = [
+        SnapshotFile { name: "main.tex", size: 3, fingerprint: sha256_hex(b"abc") },
+        SnapshotFile { name: "sections/a.tex", size: 3, fingerprint: sha256_hex(b"def") },
+    ]
+    let expected = snapshot_digest_v2(layout_json, expected_files)
+    let version = Version {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: expected,
+        files: ["main.tex", "sections/a.tex"],
+        directories: .Some(["sections"]),
+        root_file: .Some("main.tex"),
+    }
+    let entries: Vec<ArchiveEntry> = [
+        ArchiveEntry { name: "main.tex", is_file: true, size: 3, data: archive_bytes(b"abc") },
+        ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
+    ]
+    assert verify_archive_v2(version, layout_json, entries)
+
+    let tampered: Vec<ArchiveEntry> = [
+        ArchiveEntry { name: "main.tex", is_file: true, size: 3, data: archive_bytes(b"abd") },
+        ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
+    ]
+    assert !verify_archive_v2(version, layout_json, tampered)
+
+    let wrong_size: Vec<ArchiveEntry> = [
+        ArchiveEntry { name: "main.tex", is_file: true, size: 4, data: archive_bytes(b"abc") },
+        ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
+    ]
+    assert !verify_archive_v2(version, layout_json, wrong_size)
 }
