@@ -1438,3 +1438,55 @@ priv fn project_folder_edit_projection(
         saved: saved,
     }
 }
+
+// Pure choose_project_folder choices/selection data with caller-supplied choice rows;
+// select state, membership mutation, dialogs, window/GPUI, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderChoiceProjection {
+    label: str,
+    folder: Option<str>,
+}
+
+@derive(std.Eq)
+priv struct ProjectFolderChooseProjection {
+    open_dialog: bool,
+    choices: Vec<ProjectFolderChoiceProjection>,
+    current: Option<str>,
+    selected_present: bool,
+    selected_folder: Option<str>,
+}
+
+priv fn project_folder_choice_compare(
+    left: ProjectFolderChoiceProjection,
+    right: ProjectFolderChoiceProjection
+) -> std.Ordering {
+    std.text.cmp(left.label.lower(), right.label.lower())
+}
+
+priv fn project_folder_choose_projection(
+    active_dialog: bool,
+    choices: Vec<ProjectFolderChoiceProjection>,
+    current: Option<str>,
+    selected: Option<str>
+) -> ProjectFolderChooseProjection {
+    if active_dialog {
+        return ProjectFolderChooseProjection {
+            open_dialog: false,
+            choices: [],
+            current: .None,
+            selected_present: false,
+            selected_folder: .None,
+        }
+    }
+    let result = choices.clone()
+    result.sort_by({ (left: ProjectFolderChoiceProjection, right: ProjectFolderChoiceProjection) -> std.Ordering => project_folder_choice_compare(left, right) })
+    result.insert(0, ProjectFolderChoiceProjection { label: "Your projects", folder: .None })?? ()
+    let selected_present = selected.is_some()
+    ProjectFolderChooseProjection {
+        open_dialog: true,
+        choices: result,
+        current: current.clone(),
+        selected_present: selected_present,
+        selected_folder: selected.clone(),
+    }
+}

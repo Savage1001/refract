@@ -811,3 +811,16 @@ test "ports pure project folder edit decisions" {
     let unsaved = project_folder_edit_projection(false, false, true, true, "Beta", true, false, false)
     assert unsaved.confirm && !unsaved.saved && !unsaved.reveal_parent
 }
+
+test "ports pure project folder choose decisions" {
+    let choices: Vec<ProjectFolderChoiceProjection> = [
+        ProjectFolderChoiceProjection { label: "zebra", folder: .Some("z") },
+        ProjectFolderChoiceProjection { label: "apple", folder: .Some("a") },
+    ]
+    let chosen = project_folder_choose_projection(false, choices, .Some("a"), .Some("a"))
+    assert chosen.open_dialog && chosen.choices.len() == 3 && chosen.choices[0].label == "Your projects" && chosen.choices[0].folder.is_none() && chosen.choices[1].label == "apple" && chosen.choices[2].label == "zebra" && chosen.current is .Some(id) && id == "a" && chosen.selected_present && chosen.selected_folder is .Some(selected) && selected == "a"
+    let active = project_folder_choose_projection(true, choices, .None, .None)
+    assert !active.open_dialog && active.choices.len() == 0 && active.current.is_none() && !active.selected_present && active.selected_folder.is_none()
+    let no_selection = project_folder_choose_projection(false, choices, .None, .None)
+    assert no_selection.open_dialog && !no_selection.selected_present && no_selection.selected_folder.is_none() && no_selection.choices.len() == 3
+}
