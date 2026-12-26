@@ -63,3 +63,37 @@ test "filters Unicode whole-word boundaries without changing byte offsets" {
     let view = std.text.get_view("🙂 İ CAT scatter cat́ cat_ catβ cat 😺", matches[1].start, matches[1].end)
     assert view is .Some(found) && found.to_owned() == "cat"
 }
+
+test "uses Unicode simple case-fold equivalence classes" {
+    assert editor_case_fold_match(75, 107)
+    assert editor_case_fold_match(75, 8490)
+    assert editor_case_fold_match(107, 8490)
+    assert editor_case_fold_match(83, 383)
+    assert editor_case_fold_match(223, 7838)
+    assert editor_case_fold_match(931, 962)
+    assert editor_case_fold_match(962, 963)
+    assert editor_case_fold_match(837, 921)
+    assert editor_case_fold_match(837, 953)
+    assert editor_case_fold_match(837, 8126)
+    assert !editor_case_fold_match(65, 98)
+}
+
+test "case-folded literals keep original UTF-8 byte ranges" {
+    let kelvin = editor_test_query(editor_find_query_new("K", false, false))
+    let kelvin_matches = editor_find_collect_matches(kelvin, "kK")
+    assert kelvin_matches.len() == 2
+    assert kelvin_matches[0].start == 0 && kelvin_matches[0].end == 1
+    assert kelvin_matches[1].start == 1 && kelvin_matches[1].end == 4
+    let kelvin_view = std.text.get_view("kK", 1, 4)
+    assert kelvin_view is .Some(found) && found.to_owned() == "K"
+    let sharp = editor_test_query(editor_find_query_new("ß", false, false))
+    let sharp_matches = editor_find_collect_matches(sharp, "ßẞ")
+    assert sharp_matches.len() == 2
+    assert sharp_matches[0].start == 0 && sharp_matches[0].end == 2
+    assert sharp_matches[1].start == 2 && sharp_matches[1].end == 5
+    let sigma = editor_test_query(editor_find_query_new("Σ", false, false))
+    let sigma_matches = editor_find_collect_matches(sigma, "ςσ")
+    assert sigma_matches.len() == 2
+    assert sigma_matches[0].start == 0 && sigma_matches[0].end == 2
+    assert sigma_matches[1].start == 2 && sigma_matches[1].end == 4
+}

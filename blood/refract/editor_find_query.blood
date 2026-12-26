@@ -71,24 +71,23 @@ priv fn editor_find_whole_word(text: str, range: EditorFindRange) -> bool {
     !editor_previous_is_word(text, range.start) && !editor_next_is_word(text, range.end)
 }
 
-priv fn editor_ascii_fold(byte: u8) -> u8 {
-    if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
-}
-
-priv fn editor_literal_match(text: str, query: str, start: u64, match_case: bool) -> bool {
-    if start > text.len() || query.len() > text.len() - start { return false }
-    let index: u64 = 0
-    while index < query.len() {
-        let left = text.byte(start + index)
-        let right = query.byte(index)
+priv fn editor_literal_match_bytes(text: str, query: str, start: u64, match_case: bool) -> Option<u64> {
+    if query.is_empty() || start >= text.len() { return .None }
+    let text_index = start
+    let query_index: u64 = 0
+    while query_index < query.len() {
+        if text_index >= text.len() { return .None }
+        let left = std.text.scalar_at(text, text_index)
+        let right = std.text.scalar_at(query, query_index)
         if match_case {
-            if left != right { return false }
-        } else if editor_ascii_fold(left) != editor_ascii_fold(right) {
-            return false
+            if left != right { return .None }
+        } else if !editor_case_fold_match(left, right) {
+            return .None
         }
-        index += 1
+        text_index += pdf_text_char_bytes(left)
+        query_index += pdf_text_char_bytes(right)
     }
-    true
+    .Some(text_index - start)
 }
 
 priv fn editor_find_collect_matches(query: EditorFindQuery, text: str) -> Vec<EditorFindRange> {
@@ -96,14 +95,16 @@ priv fn editor_find_collect_matches(query: EditorFindQuery, text: str) -> Vec<Ed
     if query.query.is_empty() { return matches }
     let index: u64 = 0
     while index < text.len() {
-        if editor_literal_match(text, query.query, index, query.match_case) {
-            let range = EditorFindRange { start: index, end: index + query.query.len() }
+        let consumed = editor_literal_match_bytes(text, query.query, index, query.match_case)
+        if consumed is .Some(consumed) {
+            let range = EditorFindRange { start: index, end: index + consumed }
             if !query.whole_word || editor_find_whole_word(text, range) {
                 matches.push(range)
             }
             index = range.end
         } else {
-            index += 1
+            let c = std.text.scalar_at(text, index)
+            index += pdf_text_char_bytes(c)
         }
     }
     matches
