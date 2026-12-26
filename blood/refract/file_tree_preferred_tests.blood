@@ -1,0 +1,9 @@
+namespace refract
+
+test "preferred source finds requested files and otherwise uses depth-first fallback" {
+    assert file_tree_preferred_source(file_tree_test_tree(), "sections/drafts/paper.tex") is .Some(path) && path == "sections/drafts/paper.tex"
+    assert file_tree_preferred_source(file_tree_test_tree(), "sections/intro.tex") is .Some(path) && path == "sections/intro.tex"
+    assert file_tree_preferred_source(file_tree_test_tree(), "main.tex") is .Some(path) && path == "main.tex"
+    assert file_tree_preferred_source(file_tree_test_tree(), "missing") is .Some(path) && path == "sections/intro.tex"
+    assert file_tree_preferred_source([], "main.tex").is_none()
+}

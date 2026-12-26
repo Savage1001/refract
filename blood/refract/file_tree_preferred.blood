@@ -1,0 +1,19 @@
+namespace refract
+
+priv fn file_tree_preferred_source(entries: Vec<ProjectTreeNode>, preferred: str) -> Option<str> {
+    let first: Option<str> = .None
+    for entry in entries {
+        let children = entry.children.clone()
+        let file: Option<str> = .None
+        if children is .Some(child_nodes) {
+            file = file_tree_preferred_source(child_nodes, preferred)
+        } else {
+            file = .Some(entry.path.clone())
+        }
+        if file is .Some(found) {
+            if found == preferred { return .Some(found) }
+            if first.is_none() { first = .Some(found) }
+        }
+    }
+    first
+}
