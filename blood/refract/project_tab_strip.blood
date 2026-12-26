@@ -176,3 +176,78 @@ priv fn project_tab_drag_target_visible(
     if active is .Some(id) { return id == target_id }
     false
 }
+
+priv fn project_tab_drag_elapsed(previous_elapsed_seconds: Option<f32>) -> f32 {
+    if previous_elapsed_seconds is .Some(seconds) {
+        return std.f32.min(std.f32.max(seconds, 0.0), 0.032)
+    }
+    0.0
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragScrollProjection {
+    apply: bool,
+    offset_x: f32,
+    request_animation: bool,
+    clear_frame: bool,
+    elapsed_seconds: f32,
+}
+
+// Pure scroll_tab_drag branch projection; scroll handles, frame timestamps, and window requests are not implied.
+priv fn project_tab_drag_scroll_projection(
+    has_press: bool,
+    live: bool,
+    drag_x_present: bool,
+    direction: f32,
+    offset_x: f32,
+    max_offset_x: f32,
+    previous_elapsed_seconds: Option<f32>
+) -> ProjectTabDragScrollProjection {
+    if !has_press {
+        return ProjectTabDragScrollProjection {
+            apply: false,
+            offset_x: offset_x,
+            request_animation: false,
+            clear_frame: false,
+            elapsed_seconds: 0.0,
+        }
+    }
+    if !live {
+        return ProjectTabDragScrollProjection {
+            apply: false,
+            offset_x: offset_x,
+            request_animation: false,
+            clear_frame: true,
+            elapsed_seconds: 0.0,
+        }
+    }
+    if !drag_x_present {
+        return ProjectTabDragScrollProjection {
+            apply: false,
+            offset_x: offset_x,
+            request_animation: false,
+            clear_frame: false,
+            elapsed_seconds: 0.0,
+        }
+    }
+    let min = 0.0 - max_offset_x
+    if (direction > 0.0 && offset_x < 0.0) || (direction < 0.0 && offset_x > min) {
+        let elapsed = project_tab_drag_elapsed(previous_elapsed_seconds)
+        let delta = 480.0 * (elapsed * direction)
+        let x = std.f32.clamp(offset_x + delta, min, 0.0)
+        return ProjectTabDragScrollProjection {
+            apply: true,
+            offset_x: x,
+            request_animation: true,
+            clear_frame: false,
+            elapsed_seconds: elapsed,
+        }
+    }
+    ProjectTabDragScrollProjection {
+        apply: false,
+        offset_x: offset_x,
+        request_animation: false,
+        clear_frame: true,
+        elapsed_seconds: 0.0,
+    }
+}

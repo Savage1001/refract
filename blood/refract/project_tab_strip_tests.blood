@@ -84,3 +84,29 @@ test "ports project tab drag target visibility" {
     assert !project_tab_drag_target_visible(.None, "a", true)
     assert !project_tab_drag_target_visible(.Some("a"), "a", false)
 }
+
+test "ports project tab drag auto-scroll projection" {
+    assert project_tab_drag_elapsed(.None) == 0.0
+    assert project_tab_drag_elapsed(.Some(0.064)) == 0.032
+    assert project_tab_drag_elapsed(.Some(-1.0)) == 0.0
+    let no_press = project_tab_drag_scroll_projection(false, true, true, 1.0, -10.0, 100.0, .None)
+    assert !no_press.apply && !no_press.clear_frame && !no_press.request_animation && no_press.offset_x == -10.0
+    let not_live = project_tab_drag_scroll_projection(true, false, true, 1.0, -10.0, 100.0, .None)
+    assert !not_live.apply && not_live.clear_frame && !not_live.request_animation && not_live.offset_x == -10.0
+    let no_drag_x = project_tab_drag_scroll_projection(true, true, false, 1.0, -10.0, 100.0, .None)
+    assert !no_drag_x.apply && !no_drag_x.clear_frame && !no_drag_x.request_animation && no_drag_x.offset_x == -10.0
+    let first = project_tab_drag_scroll_projection(true, true, true, 0.5, -10.0, 100.0, .None)
+    assert first.apply && first.request_animation && !first.clear_frame && first.elapsed_seconds == 0.0 && first.offset_x == -10.0
+    let forward = project_tab_drag_scroll_projection(true, true, true, 0.5, -10.0, 100.0, .Some(0.064))
+    assert forward.apply && forward.request_animation && !forward.clear_frame && forward.elapsed_seconds == 0.032 && forward.offset_x > -2.321 && forward.offset_x < -2.319
+    let backward = project_tab_drag_scroll_projection(true, true, true, -0.5, -10.0, 100.0, .Some(0.016))
+    assert backward.apply && backward.request_animation && !backward.clear_frame && backward.elapsed_seconds == 0.016 && backward.offset_x > -13.841 && backward.offset_x < -13.839
+    let clamped = project_tab_drag_scroll_projection(true, true, true, -1.0, -90.0, 100.0, .Some(0.032))
+    assert clamped.apply && clamped.request_animation && !clamped.clear_frame && clamped.offset_x == -100.0
+    let idle = project_tab_drag_scroll_projection(true, true, true, 0.0, -10.0, 100.0, .None)
+    assert !idle.apply && idle.clear_frame && !idle.request_animation && idle.offset_x == -10.0
+    let at_start = project_tab_drag_scroll_projection(true, true, true, 1.0, 0.0, 100.0, .None)
+    assert !at_start.apply && at_start.clear_frame && !at_start.request_animation && at_start.offset_x == 0.0
+    let at_end = project_tab_drag_scroll_projection(true, true, true, -1.0, -100.0, 100.0, .None)
+    assert !at_end.apply && at_end.clear_frame && !at_end.request_animation && at_end.offset_x == -100.0
+}
