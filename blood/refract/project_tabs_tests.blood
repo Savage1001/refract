@@ -127,3 +127,50 @@ test "ports project tab activation, jumps, and cycling" {
     let blocked_cycle = project_tab_state_cycle(state, true, .None, false, false, false)
     assert blocked_cycle.active.is_none()
 }
+
+test "ports project tab reopen stack selection" {
+    let already_open = project_tab_test_state(
+        ["a", "b"],
+        .None,
+        [project_tab_test_closed("a", 0), project_tab_test_closed("b", 1)]
+    )
+    let reopened = project_tab_state_reopen(already_open, [], false, true, false, false)
+    assert reopened.ids.len() == 2 && reopened.active is .Some(id) && id == "b"
+    assert reopened.closed.len() == 1 && reopened.closed[0].id == "a"
+    let attached = project_tab_state_reopen(
+        project_tab_test_state(["a"], .Some("a"), [project_tab_test_closed("b", 1)]),
+        ["b"], true, true, false, false
+    )
+    assert attached.ids.len() == 2 && attached.ids[0] == "a" && attached.ids[1] == "b"
+    assert attached.active is .Some(id) && id == "b" && attached.closed.len() == 0
+    let clamped = project_tab_state_reopen(
+        project_tab_test_state(["a", "b"], .None, [project_tab_test_closed("c", 99)]),
+        ["c"], true, true, false, false
+    )
+    assert clamped.ids.len() == 3 && clamped.ids[2] == "c"
+    assert clamped.active is .Some(id) && id == "c"
+    let queued = project_tab_state_reopen(
+        project_tab_test_state(["a"], .Some("a"), [project_tab_test_closed("b", 1)]),
+        [], false, true, false, false
+    )
+    assert queued.ids.len() == 1 && queued.active is .Some(id) && id == "a"
+    assert queued.closed.len() == 1 && queued.closed[0].id == "b"
+    let skipped = project_tab_state_reopen(
+        project_tab_test_state([], .None, [project_tab_test_closed("a", 0), project_tab_test_closed("b", 1)]),
+        ["a"], true, true, false, false
+    )
+    assert skipped.ids.len() == 1 && skipped.ids[0] == "a"
+    assert skipped.active is .Some(id) && id == "a" && skipped.closed.len() == 0
+    let missing = project_tab_state_reopen(
+        project_tab_test_state(["a"], .Some("a"), [project_tab_test_closed("b", 1)]),
+        [], true, true, false, false
+    )
+    assert missing.ids.len() == 1 && missing.active is .Some(id) && id == "a"
+    assert missing.closed.len() == 0
+    let blocked = project_tab_state_reopen(already_open, ["b"], true, false, false, false)
+    assert blocked.ids.len() == 2 && blocked.active.is_none() && blocked.closed.len() == 2
+    let searching = project_tab_state_reopen(already_open, ["b"], true, true, true, false)
+    assert searching.ids.len() == 2 && searching.active.is_none() && searching.closed.len() == 2
+    let dialog = project_tab_state_reopen(already_open, ["b"], true, true, false, true)
+    assert dialog.ids.len() == 2 && dialog.active.is_none() && dialog.closed.len() == 2
+}

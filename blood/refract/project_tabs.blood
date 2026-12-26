@@ -207,3 +207,51 @@ priv fn project_tab_state_cycle(
     }
     state.clone()
 }
+
+priv fn project_tab_state_reopen(
+    state: ProjectTabState,
+    library_ids: Vec<str>,
+    library_loaded: bool,
+    can_switch: bool,
+    searching: bool,
+    dialog: bool
+) -> ProjectTabState {
+    if !can_switch || searching || dialog { return state.clone() }
+    let current = state.clone()
+    while current.closed.len() > 0 {
+        let last = current.closed.len() - 1
+        let entry = current.closed[last].clone()
+        let id = entry.id.clone()
+        let index = entry.index
+        if project_tab_has_id(current.ids, id) {
+            return ProjectTabState {
+                ids: current.ids.clone(),
+                active: .Some(id),
+                closed: current.closed.slice(0, last),
+            }
+        }
+        if !library_loaded { return current }
+        let closed = current.closed.slice(0, last)
+        if !project_tab_has_id(library_ids, id) {
+            current = ProjectTabState {
+                ids: current.ids.clone(),
+                active: current.active.clone(),
+                closed: closed,
+            }
+            continue
+        }
+        return project_tab_state_attach(
+            ProjectTabState {
+                ids: current.ids.clone(),
+                active: current.active.clone(),
+                closed: closed,
+            },
+            id,
+            .Some(index),
+            true,
+            true,
+            false
+        )
+    }
+    current
+}
