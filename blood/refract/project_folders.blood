@@ -1555,3 +1555,33 @@ priv fn project_folder_remove_update_projection(parent_present: bool) -> Project
         remove_parents: !parent_present,
     }
 }
+
+// Pure reveal_project_folder decision data with caller-supplied path/expanded/query state;
+// expanded-set mutation, slide/window state, GPUI, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderRevealProjection {
+    opened: Vec<str>,
+    first_opened: Option<str>,
+    start_slide: Option<str>,
+}
+
+priv fn project_folder_reveal_projection(
+    path: Vec<str>,
+    expanded: std.Set<str>,
+    query_empty: bool
+) -> ProjectFolderRevealProjection {
+    let opened: Vec<str> = []
+    let first_opened: Option<str> = .None
+    for folder in path {
+        if !expanded.contains_str(folder) {
+            opened.push(folder.clone())
+            if first_opened.is_none() { first_opened = .Some(folder.clone()) }
+        }
+    }
+    let start_slide: Option<str> = if query_empty { first_opened.clone() } else { .None }
+    ProjectFolderRevealProjection {
+        opened: opened,
+        first_opened: first_opened,
+        start_slide: start_slide,
+    }
+}

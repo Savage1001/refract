@@ -852,3 +852,18 @@ test "ports pure project folder remove update plans" {
     let rooted = project_folder_remove_update_projection(false)
     assert rooted.remove_name && rooted.remove_order && !rooted.retarget_members && !rooted.retarget_parents && rooted.remove_members && rooted.remove_parents
 }
+
+test "ports pure project folder reveal decisions" {
+    let path: Vec<str> = ["root", "child"]
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    let revealed = project_folder_reveal_projection(path, expanded, true)
+    assert revealed.opened.len() == 1 && revealed.opened[0] == "child" && revealed.first_opened is .Some(folder) && folder == "child" && revealed.start_slide is .Some(slide) && slide == "child"
+    let all_expanded = std.Set<str>.new()
+    all_expanded.insert_str_view("root")
+    all_expanded.insert_str_view("child")
+    let none = project_folder_reveal_projection(path, all_expanded, true)
+    assert none.opened.len() == 0 && none.first_opened.is_none() && none.start_slide.is_none()
+    let searching = project_folder_reveal_projection(path, expanded, false)
+    assert searching.opened.len() == 1 && searching.first_opened is .Some(folder) && folder == "child" && searching.start_slide.is_none()
+}
