@@ -98,6 +98,22 @@ test "storage completed state retains destination stats and cleanup warning" {
     assert warned.cleanup_warning is .Some("cleanup failed")
 }
 
+test "storage move success projection preserves outcome and directory state" {
+    let stats = ProjectsDirStats { project_count: 3, file_count: 42, total_bytes: 12400000 }
+    let projected = storage_move_success_projection(
+        "C:\\new", stats, .Some("cleanup failed"), true
+    )
+    assert projected.completed.destination == "C:\\new"
+    assert projected.completed.stats.file_count == 42
+    assert projected.completed.cleanup_warning is .Some(warning) && warning == "cleanup failed"
+    assert projected.is_custom
+    assert projected.stats.project_count == 3 && projected.stats.total_bytes == 12400000
+    assert projected.projects_dir == "C:\\new" && !projected.moving
+    assert !projected.move_task_present && !projected.move_cancel_present && !projected.progress_present
+    let default = storage_move_success_projection("papers-moved", stats, .None, false)
+    assert !default.is_custom && default.completed.cleanup_warning.is_none()
+}
+
 test "storage display file prefers loaded names and renders Windows remainders" {
     let loaded: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Loaded paper"}"#)?]
     let open: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Open paper"}"#)?]

@@ -130,6 +130,38 @@ priv fn storage_completed_new(destination: str, stats: ProjectsDirStats, cleanup
     }
 }
 
+// Pure projection of native/src/settings_view.rs successful move completion.
+// Profile customness, view/tab updates, navigation resumes, and notifications are not implied.
+@derive(std.Eq)
+priv struct StorageMoveSuccessProjection {
+    completed: StorageCompleted,
+    is_custom: bool,
+    stats: ProjectsDirStats,
+    projects_dir: str,
+    moving: bool,
+    move_task_present: bool,
+    move_cancel_present: bool,
+    progress_present: bool,
+}
+
+priv fn storage_move_success_projection(
+    destination: str,
+    stats: ProjectsDirStats,
+    cleanup_warning: Option<str>,
+    profile_is_custom: bool
+) -> StorageMoveSuccessProjection {
+    StorageMoveSuccessProjection {
+        completed: storage_completed_new(destination, stats, cleanup_warning),
+        is_custom: profile_is_custom,
+        stats: stats,
+        projects_dir: destination.clone(),
+        moving: false,
+        move_task_present: false,
+        move_cancel_present: false,
+        progress_present: false,
+    }
+}
+
 priv fn storage_display_file(relative: str, projects: Vec<Project>, open_projects: Vec<Project>) -> str {
     let components = profile_path_parse(relative)
     if components.len() == 0 { return relative.clone() }
