@@ -169,3 +169,27 @@ priv fn workspace_pane_timeline_frame(mut timeline: WorkspacePaneTimeline, visib
     if frame.is_none() { timeline.slide = .None }
     frame
 }
+
+@derive(Copy)
+priv struct WorkspaceSidebarSlide {
+    start: f32,
+    from: f32,
+    to: f32,
+    viewport: f32,
+}
+
+priv fn workspace_sidebar_slide_width(slide: WorkspaceSidebarSlide, viewport: f32, target: f32, now: f32) -> Option<f32> {
+    if slide.viewport != viewport || slide.to != target { return .None }
+    let progress = workspace_layout_progress(slide.start, now)
+    if progress is .Some(progress) { return .Some(slide.from + (slide.to - slide.from) * progress) }
+    .None
+}
+
+priv fn workspace_sidebar_slide_new(previous: Option<WorkspaceSidebarSlide>, viewport: f32, from: f32, to: f32, now: f32) -> WorkspaceSidebarSlide {
+    let initial: f32 = from
+    if previous is .Some(slide) {
+        let sampled = workspace_sidebar_slide_width(slide, viewport, from, now)
+        if sampled is .Some(value) { initial = value }
+    }
+    WorkspaceSidebarSlide { start: now, from: initial, to: to, viewport: viewport }
+}

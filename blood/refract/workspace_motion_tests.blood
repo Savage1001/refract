@@ -60,3 +60,39 @@ test "panes reverse and retarget from the current geometry" {
     assert workspace_pane_timeline_frame(mut timeline, both, split, wide, later) is .Some(sizes) && workspace_pane_sizes_equal(sizes, resized)
     assert workspace_pane_timeline_frame(mut timeline, both, split, wide, later + WORKSPACE_LAYOUT_DURATION).is_none()
 }
+
+priv fn motion_test_width(value: Option<f32>) -> f32 {
+    if value is .Some(width) { return width }
+    -1.0
+}
+
+test "sidebar slides reverse in place and expire at the numeric deadline" {
+    let wide: f32 = 1440.0
+    let start: f32 = 0.0
+    let layout = workspace_layout_default()
+    let expanded = workspace_sidebar_width(layout, wide)
+    assert expanded == 232.0
+    layout.sidebar_collapsed = true
+    let collapsed = workspace_sidebar_width(layout, wide)
+    assert collapsed == 56.0
+    let slide = workspace_sidebar_slide_new(.None, wide, expanded, collapsed, start)
+    assert workspace_sidebar_slide_width(slide, wide, collapsed, start) is .Some(width) && width == expanded
+    let middle: f32 = start + WORKSPACE_LAYOUT_DURATION / 2.0
+    let closing_value = workspace_sidebar_slide_width(slide, wide, collapsed, middle)
+    assert closing_value.is_some()
+    let closing = motion_test_width(closing_value)
+    assert closing > collapsed && closing < expanded
+    assert workspace_sidebar_slide_width(slide, 1100.0, collapsed, middle).is_none()
+    assert workspace_sidebar_slide_width(slide, wide, expanded, middle).is_none()
+    layout.sidebar_collapsed = false
+    let expanded_again = workspace_sidebar_width(layout, wide)
+    let reversed = workspace_sidebar_slide_new(.Some(slide), wide, collapsed, expanded_again, middle)
+    assert workspace_sidebar_slide_width(reversed, wide, expanded_again, middle) is .Some(width) && width == closing
+    let later: f32 = middle + WORKSPACE_LAYOUT_DURATION / 4.0
+    let opening_value = workspace_sidebar_slide_width(reversed, wide, expanded_again, later)
+    assert opening_value.is_some()
+    let opening = motion_test_width(opening_value)
+    assert opening > closing && opening < expanded_again
+    assert workspace_sidebar_slide_width(reversed, wide, expanded_again, middle + WORKSPACE_LAYOUT_DURATION).is_none()
+    assert workspace_sidebar_width(layout, wide) == expanded_again
+}
