@@ -1,0 +1,34 @@
+namespace refract
+
+test "ports editor find status messages" {
+    let found = EditorFindMatch { index: 2, bytes: EditorFindRange { start: 5, end: 8 } }
+    let results = EditorFindResults { count: 4, current: .Some(found) }
+    assert editor_find_status(results, false, .None) == "2 / 4"
+    let missed = EditorFindResults { count: 4, current: .None }
+    assert editor_find_status(missed, false, .None) == "– / 4"
+    assert editor_find_status(missed, false, .Some("Start of file")) == "Start of file"
+    assert editor_find_status(missed, false, .Some("End of file")) == "End of file"
+    let empty = EditorFindResults { count: 0, current: .None }
+    assert editor_find_status(empty, true, .None) == "Type to search"
+    assert editor_find_status(empty, false, .None) == "No matches"
+}
+
+test "ports editor find panel labels and control gates" {
+    let controls = editor_find_controls_projection()
+    assert controls.query_placeholder == "Find" && controls.replacement_placeholder == "Replace"
+    assert controls.query_accessibility == "Find in file" && controls.replacement_accessibility == "Replace with"
+    assert controls.match_case_label == "Match case" && controls.whole_word_label == "Whole word" && controls.wrap_label == "Wrap"
+    assert controls.previous_icon == "↑" && controls.previous_accessibility == "Previous match"
+    assert controls.next_icon == "↓" && controls.next_accessibility == "Next match"
+    assert controls.replace_label == "Replace" && controls.all_label == "All"
+    assert controls.replace_all_accessibility == "Replace all"
+    assert controls.close_icon == "×" && controls.close_accessibility == "Close find"
+    assert editor_find_toggle_marker(true) is .Some(marker) && marker == "✓"
+    assert editor_find_toggle_marker(false).is_none()
+    assert editor_find_replace_enabled(false, false)
+    assert !editor_find_replace_enabled(true, false)
+    assert !editor_find_replace_enabled(false, true)
+    assert !editor_find_replace_enabled(true, true)
+    assert editor_find_confirm_action(true) == .Replace
+    assert editor_find_confirm_action(false) == .Navigate
+}
