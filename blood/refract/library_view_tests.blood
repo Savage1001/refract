@@ -1,0 +1,35 @@
+namespace refract
+
+test "library display states and search labels match native" {
+    assert library_header_title() == "Your projects"
+    let header = library_header_action()
+    assert header.label == "New project" && header.selector == "new-project"
+    let empty = library_empty_projection()
+    assert empty.title == "Make space for your ideas"
+    assert empty.message == "Create your first project to start writing and compiling LaTeX."
+    assert empty.action.label == "Start from Scratch" && empty.action.selector == "start-project"
+    let no_matches = library_no_matches_projection()
+    assert no_matches.title == "No projects found"
+    assert no_matches.message == "Try a different search or clear your filter."
+    assert no_matches.action.label == "Clear search" && no_matches.action.selector == "clear-project-search"
+    assert library_loading_message() == "Loading projects…"
+    assert library_error_message("disk failed") == "Couldn’t read projects: disk failed"
+    let search = library_search_projection()
+    assert search.selector == "project-search" && search.placeholder == "Search"
+    assert search.accessibility == "Search projects"
+}
+
+test "library view toggle projection preserves resting highlight and selection" {
+    let list = library_view_toggle_projection(false, false)
+    assert list.label == "List" && list.icon == "refract/list.svg" && list.accessibility == "List view"
+    assert list.selected && list.position == 0 && list.offset == 0
+    let grid_unselected = library_view_toggle_projection(false, true)
+    assert grid_unselected.label == "Grid" && grid_unselected.icon == "refract/grid.svg"
+    assert grid_unselected.accessibility == "Grid view" && !grid_unselected.selected
+    assert grid_unselected.position == 0 && grid_unselected.offset == 0
+    let grid = library_view_toggle_projection(true, true)
+    assert grid.label == "Grid" && grid.selected && grid.position == 1 && grid.offset == 44
+    let list_unselected = library_view_toggle_projection(true, false)
+    assert list_unselected.label == "List" && !list_unselected.selected
+    assert list_unselected.position == 1 && list_unselected.offset == 44
+}
