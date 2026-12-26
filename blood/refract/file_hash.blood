@@ -1,0 +1,73 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv struct FileStamp {
+    size: u64,
+    identity: (u64, [u8; 16], u32),
+    times: [i64; 3],
+}
+
+priv struct MemoEntry {
+    stamp: FileStamp,
+    hash: [u8; 32],
+    recorded_at: std.time.Timestamp,
+}
+
+priv struct HashMemo {
+    entries: std.Map<str, MemoEntry>,
+    order: Vec<str>,
+    capacity: u64,
+}
+
+priv const STABLE_STAMP_AGE: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+priv const FILETIME_EPOCH_OFFSET_SECONDS: i64 = 11_644_473_600
+
+priv fn file_stamp_latest(stamp: FileStamp) -> std.time.Timestamp {
+    let filetime = stamp.times[0]
+    if stamp.times[1] > filetime { filetime = stamp.times[1] }
+    if stamp.times[2] > filetime { filetime = stamp.times[2] }
+    let seconds = filetime / 10_000_000 - FILETIME_EPOCH_OFFSET_SECONDS
+    if seconds <= 0 { return std.time.Timestamp { ns: 0 } }
+    let nanos = (filetime % 10_000_000) * 100
+    std.time.Timestamp { ns: seconds * 1_000_000_000 + nanos }
+}
+
+priv fn hash_memo_with_capacity(capacity: u64) -> HashMemo requires capacity > 0 {
+    HashMemo {
+        entries: std.Map<str, MemoEntry>.new(),
+        order: [],
+        capacity: capacity,
+    }
+}
+
+priv fn hash_memo_get(memo: HashMemo, path: str, stamp: FileStamp) -> Option<[u8; 32]> {
+    let found = memo.entries.lookup_str(path)
+    if found is .Some(entry) {
+        if entry.stamp != stamp { return .None }
+        let latest = file_stamp_latest(stamp)
+        let age = std.time.between(latest, entry.recorded_at)
+        if age.ns < 0 || age.ns < STABLE_STAMP_AGE.ns { return .None }
+        return .Some(entry.hash)
+    }
+    .None
+}
+
+priv fn hash_memo_insert(mut memo: HashMemo, path: str, stamp: FileStamp, hash: [u8; 32], recorded_at: std.time.Timestamp) {
+    let entry = MemoEntry {
+        stamp: stamp,
+        hash: hash,
+        recorded_at: recorded_at,
+    }
+    if memo.entries.contains_str(path) {
+        memo.entries.insert_str_view(path, entry)
+        return
+    }
+    if memo.order.len() == memo.capacity {
+        let oldest = memo.order.try_remove(0)
+        if oldest is .Some(oldest_path) {
+            let _removed = memo.entries.remove(oldest_path)
+        }
+    }
+    memo.order.push(path.clone())
+    memo.entries.insert_str_view(path, entry)
+}
