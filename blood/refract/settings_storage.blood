@@ -1,0 +1,61 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct StorageConfirmation {
+    destination: str,
+    stats: ProjectsDirStats,
+}
+
+@derive(std.Eq)
+priv struct StorageProgress {
+    phase: MovePhase,
+    percent: u8,
+    display_file: Option<str>,
+    files_done: u64,
+    files_total: u64,
+    bytes_done: u64,
+    bytes_total: u64,
+}
+
+@derive(std.Eq)
+priv struct StorageCompleted {
+    destination: str,
+    stats: ProjectsDirStats,
+    cleanup_warning: Option<str>,
+}
+
+priv fn storage_confirmation_new(destination: str, stats: ProjectsDirStats) -> StorageConfirmation {
+    StorageConfirmation { destination: destination.clone(), stats: stats }
+}
+
+priv fn storage_started(confirmation: StorageConfirmation) -> StorageProgress {
+    StorageProgress {
+        phase: .Preparing,
+        percent: 0,
+        display_file: .None,
+        files_done: 0,
+        files_total: confirmation.stats.file_count,
+        bytes_done: 0,
+        bytes_total: confirmation.stats.total_bytes,
+    }
+}
+
+priv fn storage_progress_from_move(progress: MoveProgress, display_file: Option<str>) -> StorageProgress {
+    StorageProgress {
+        phase: progress.phase,
+        percent: progress.percent,
+        display_file: display_file.clone(),
+        files_done: progress.files_done,
+        files_total: progress.files_total,
+        bytes_done: progress.bytes_done,
+        bytes_total: progress.bytes_total,
+    }
+}
+
+priv fn storage_completed_new(destination: str, stats: ProjectsDirStats, cleanup_warning: Option<str>) -> StorageCompleted {
+    StorageCompleted {
+        destination: destination.clone(),
+        stats: stats,
+        cleanup_warning: cleanup_warning.clone(),
+    }
+}

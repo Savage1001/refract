@@ -1,0 +1,37 @@
+namespace refract
+
+test "storage confirmation and started progress preserve native totals" {
+    let stats = ProjectsDirStats { project_count: 3, file_count: 42, total_bytes: 12400000 }
+    let confirmation = storage_confirmation_new("papers-moved", stats)
+    assert confirmation.destination == "papers-moved" && confirmation.stats.file_count == 42
+    let started = storage_started(confirmation)
+    assert started.phase is .Preparing && started.percent == 0 && started.display_file is .None
+    assert started.files_done == 0 && started.files_total == 42
+    assert started.bytes_done == 0 && started.bytes_total == 12400000
+}
+
+test "storage move progress projects display file and counters" {
+    let progress = MoveProgress {
+        phase: .Moving,
+        percent: 46,
+        current_file: .Some("project-id/sections/figures.tex"),
+        files_done: 19,
+        files_total: 42,
+        bytes_done: 5700000,
+        bytes_total: 12400000,
+    }
+    let projected = storage_progress_from_move(progress, .Some("Conference paper - autumn notes/sections/figures.tex"))
+    assert projected.phase is .Moving && projected.percent == 46
+    assert projected.display_file is .Some("Conference paper - autumn notes/sections/figures.tex")
+    assert projected.files_done == 19 && projected.files_total == 42
+    assert projected.bytes_done == 5700000 && projected.bytes_total == 12400000
+}
+
+test "storage completed state retains destination stats and cleanup warning" {
+    let stats = ProjectsDirStats { project_count: 3, file_count: 42, total_bytes: 12400000 }
+    let completed = storage_completed_new("papers-moved", stats, .None)
+    assert completed.destination == "papers-moved" && completed.stats.total_bytes == 12400000
+    assert completed.cleanup_warning is .None
+    let warned = storage_completed_new("papers-moved", stats, .Some("cleanup failed"))
+    assert warned.cleanup_warning is .Some("cleanup failed")
+}
