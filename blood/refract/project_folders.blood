@@ -1585,3 +1585,29 @@ priv fn project_folder_reveal_projection(
         start_slide: start_slide,
     }
 }
+
+// Pure start_project_folder_slide branch data with caller-supplied motion/visibility and
+// previous slide values; active-slide mutation, window/GPUI state, and persistence are
+// not implied.
+@derive(Copy, std.Eq)
+priv enum ProjectFolderStartSlideProjection {
+    Clear,
+    PreviewOff,
+    Create { from: f32, extent: Option<f32> },
+}
+
+priv fn project_folder_start_slide_projection(
+    reduce_motion: bool,
+    visible: bool,
+    expanded: bool,
+    active_present: bool,
+    active_preview: bool,
+    previous_openness: Option<f32>,
+    previous_extent: Option<f32>
+) -> ProjectFolderStartSlideProjection {
+    if reduce_motion || !visible { return .Clear }
+    if expanded && active_present && active_preview { return .PreviewOff }
+    let from: f32 = if expanded { 0.0 } else { 1.0 }
+    if previous_openness is .Some(value) { from = value }
+    .Create { from: from, extent: previous_extent }
+}

@@ -867,3 +867,22 @@ test "ports pure project folder reveal decisions" {
     let searching = project_folder_reveal_projection(path, expanded, false)
     assert searching.opened.len() == 1 && searching.first_opened is .Some(folder) && folder == "child" && searching.start_slide.is_none()
 }
+
+test "ports pure project folder start slide branches" {
+    let clear = project_folder_start_slide_projection(true, true, true, false, false, .None, .None)
+    assert clear is .Clear
+    let hidden = project_folder_start_slide_projection(false, false, true, false, false, .None, .None)
+    assert hidden is .Clear
+    let preview = project_folder_start_slide_projection(false, true, true, true, true, .None, .None)
+    assert preview is .PreviewOff
+    let zero: f32 = 0.0
+    let expanded_new = project_folder_start_slide_projection(false, true, true, false, false, .None, .None)
+    assert expanded_new is .Create { from, extent } && from == zero && extent.is_none()
+    let quarter: f32 = 0.25
+    let twelve: f32 = 12.0
+    let collapsed_previous = project_folder_start_slide_projection(false, true, false, true, false, .Some(quarter), .Some(twelve))
+    assert collapsed_previous is .Create { from, extent } && from == quarter && extent is .Some(value) && value == twelve
+    let three_quarters: f32 = 0.75
+    let expanded_previous = project_folder_start_slide_projection(false, true, true, true, false, .Some(three_quarters), .None)
+    assert expanded_previous is .Create { from, extent } && from == three_quarters && extent.is_none()
+}
