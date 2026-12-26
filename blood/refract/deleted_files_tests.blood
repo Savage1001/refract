@@ -1,0 +1,67 @@
+namespace refract
+
+test "deleted file kind defaults names icons and countdown labels match native" {
+    assert deleted_files_kind(.None) is .File
+    assert deleted_files_kind(.Some(.Folder)) is .Folder
+    assert deleted_files_kind_label(.File) == "File"
+    assert deleted_files_kind_label(.Folder) == "Folder"
+    assert deleted_files_row_name("main.tex", .File) == "main.tex"
+    assert deleted_files_row_name("sections", .Folder) == "sections/"
+    assert deleted_files_row_icon(.File) == "refract/preview.svg"
+    assert deleted_files_row_icon(.Folder) == "refract/folder.svg"
+    assert deleted_files_remaining_text(1) == "1 day remaining"
+    assert deleted_files_remaining_text(30) == "30 days remaining"
+}
+
+test "deleted file row details preserve native labels and busy state" {
+    let folder = deleted_files_details_projection(
+        "r",
+        "sections",
+        .Some(.Folder),
+        .Some("03/07/2026 09:05"),
+        .Some(1),
+        false,
+    )
+    assert folder.id == "r" && folder.name == "sections/" && folder.kind_label == "Folder"
+    assert folder.icon == "refract/folder.svg"
+    assert folder.detail == "Folder · Deleted 03/07/2026 09:05"
+    assert folder.remaining is .Some(text) && text == "1 day remaining"
+    assert folder.restore.id == "restore" && folder.restore.label == "Restore" && folder.restore.enabled
+    let file = deleted_files_details_projection("f", "main.tex", .None, .None, .Some(30), true)
+    assert file.name == "main.tex" && file.kind_label == "File"
+    assert file.icon == "refract/preview.svg" && file.detail == "File"
+    assert file.remaining is .Some(text) && text == "30 days remaining"
+    assert !file.restore.enabled
+}
+
+test "deleted files prompts expiry notices and dialog labels match native" {
+    let file_prompt = deleted_files_prompt_projection("main.tex", .File)
+    assert file_prompt.message == "Delete main.tex?" && file_prompt.confirm == "Delete file"
+    assert file_prompt.cancel == "Cancel"
+    let folder_prompt = deleted_files_prompt_projection("sections", .Folder)
+    assert folder_prompt.message == "Move sections and its contents to Deleted files?"
+    assert folder_prompt.confirm == "Delete folder" && folder_prompt.cancel == "Cancel"
+    assert deleted_files_expiry_notice(0).is_none()
+    assert deleted_files_expiry_notice(1) is .Some(text) && text == "1 deleted item expired after 30 days and was removed."
+    assert deleted_files_expiry_notice(2) is .Some(text) && text == "2 deleted items expired after 30 days and were removed."
+    let button = deleted_files_button_projection()
+    assert button.selector == "deleted-files" && button.tooltip == "Deleted files"
+    assert button.icon == "refract/trash.svg"
+    let empty = deleted_files_empty_projection()
+    assert empty.title == "No deleted files"
+    assert empty.description == "Deleted files and folders from this project appear here for up to 30 days."
+    assert deleted_files_loading_message() == "Loading deleted files…"
+    assert deleted_files_load_error_message("disk failed") == "Couldn’t load deleted files. disk failed"
+    assert deleted_files_refresh_error_message("disk failed") == "Couldn’t refresh deleted files. disk failed"
+    assert deleted_files_restore_error_message("disk failed") == "Couldn’t restore item. disk failed"
+    assert deleted_files_delete_error_message("disk failed") == "Couldn’t delete item. disk failed"
+    assert deleted_files_restored_message("sections") == "Restored sections"
+    assert deleted_files_wait_message() == "Wait for the current project operation to finish."
+    assert deleted_files_save_pending_message() == "Save pending changes before deleting this item."
+    assert deleted_files_list_selector() == "deleted-file-list"
+    assert deleted_files_dialog_selector() == "deleted-files-dialog"
+    assert deleted_files_key_context() == "DeletedFilesDialog"
+    assert deleted_files_title() == "Deleted files"
+    assert deleted_files_close_projection(false).enabled
+    assert !deleted_files_close_projection(true).enabled
+}
