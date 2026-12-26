@@ -261,3 +261,17 @@ test "ports pure navigation queue draining loop projections" {
     let boundary = write_lane_queue_draining_projection(idle, mut retain_queue, true, [])
     assert boundary.dispatch_pending && boundary.pending.len() == 2 && boundary.pending[0] is .Projects
 }
+
+test "ports pure navigation dispatch outcome payload projections" {
+    let done = write_lane_dispatch_payload_projection(.Done)
+    assert done.outcome is .Done && done.navigation.is_none()
+    let deferred = write_lane_dispatch_payload_projection(.Deferred(.Projects))
+    assert deferred.outcome is .Deferred
+    assert deferred.navigation is .Some(navigation) && navigation is .Projects
+    let blocked = write_lane_dispatch_payload_projection(.Blocked(.CloseProjectTab))
+    assert blocked.outcome is .Blocked
+    assert blocked.navigation is .Some(navigation) && navigation is .CloseProjectTab
+    let exit = write_lane_dispatch_payload_projection(.Deferred(.CloseWindow))
+    assert exit.outcome is .Deferred
+    assert exit.navigation is .Some(navigation) && navigation is .CloseWindow
+}

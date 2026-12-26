@@ -157,6 +157,38 @@ priv enum WriteLaneDispatchOutcome {
     Deferred,
 }
 
+// Pure projection of native/src/main.rs DispatchOutcome payload variants.
+// Window dispatch and requeue effects are not implied.
+@derive(Copy, std.Eq)
+priv enum WriteLaneDispatchPayload {
+    Done,
+    Deferred(WriteLaneNavigation),
+    Blocked(WriteLaneNavigation),
+}
+
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchPayloadProjection {
+    outcome: WriteLaneDispatchOutcome,
+    navigation: Option<WriteLaneNavigation>,
+}
+
+priv fn write_lane_dispatch_payload_projection(
+    outcome: WriteLaneDispatchPayload
+) -> WriteLaneDispatchPayloadProjection {
+    let kind: WriteLaneDispatchOutcome = .Blocked
+    let navigation: Option<WriteLaneNavigation> = .None
+    if outcome is .Done {
+        kind = .Done
+    } else if outcome is .Deferred(found) {
+        kind = .Deferred
+        navigation = .Some(found)
+    } else if outcome is .Blocked(found) {
+        kind = .Blocked
+        navigation = .Some(found)
+    }
+    WriteLaneDispatchPayloadProjection { outcome: kind, navigation: navigation }
+}
+
 @derive(Copy, std.Eq)
 priv struct WriteLaneResumeProjection {
     finish_close: bool,
