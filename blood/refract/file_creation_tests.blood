@@ -84,3 +84,27 @@ test "ports file creation upload pick gates" {
     assert busy is .Busy(message) && message == "Wait for the current project operation to finish."
     assert file_creation_upload_pick_projection(true, true, false) is .Ready
 }
+
+test "ports file creation upload result routing" {
+    let applied = file_creation_upload_result_projection(.Applied, true, true, true)
+    assert applied.clear_entry_write && applied.update_tree && applied.clear_tree_task
+    assert applied.invalidate_build && applied.error_message.is_none()
+    assert applied.refresh_thumbnails && applied.resume_after_write
+    let applied_error = file_creation_upload_result_projection(.AppliedError("disk failed"), true, true, true)
+    assert applied_error.update_tree && applied_error.error_message is .Some(message) && message == "Couldn’t upload files. disk failed"
+    let folder_error = file_creation_upload_result_projection(.AppliedError("disk failed"), false, true, true)
+    assert folder_error.error_message is .Some(message) && message == "Couldn’t upload folder. disk failed"
+    let prompt_error = file_creation_upload_result_projection(.PromptError("prompt failed"), true, true, true)
+    assert !prompt_error.update_tree && !prompt_error.clear_tree_task && !prompt_error.invalidate_build
+    assert prompt_error.error_message is .Some(message) && message == "Couldn’t upload files. prompt failed"
+    let cancelled = file_creation_upload_result_projection(.Cancelled, true, true, true)
+    assert !cancelled.update_tree && cancelled.error_message.is_none()
+    assert cancelled.clear_entry_write && cancelled.refresh_thumbnails && cancelled.resume_after_write
+    let other_selection = file_creation_upload_result_projection(.AppliedError("disk failed"), true, true, false)
+    assert !other_selection.update_tree && other_selection.error_message.is_none()
+    assert other_selection.clear_entry_write && other_selection.refresh_thumbnails && other_selection.resume_after_write
+    let no_update = file_creation_upload_result_projection(.Applied, true, false, true)
+    assert !no_update.clear_entry_write && !no_update.update_tree && !no_update.clear_tree_task
+    assert !no_update.invalidate_build && no_update.error_message.is_none()
+    assert !no_update.refresh_thumbnails && !no_update.resume_after_write
+}

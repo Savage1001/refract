@@ -186,3 +186,59 @@ priv fn file_creation_upload_pick_projection(
     if busy_ready { return .Busy("Wait for the current project operation to finish.") }
     .Ready
 }
+
+// Pure upload-result routing; path prompts, uploads, tree updates, toasts, and write resume are excluded.
+@derive(std.Eq)
+priv enum FileCreationUploadOutcome {
+    Applied,
+    AppliedError(str),
+    PromptError(str),
+    Cancelled,
+}
+
+@derive(std.Eq)
+priv struct FileCreationUploadResultProjection {
+    clear_entry_write: bool,
+    update_tree: bool,
+    clear_tree_task: bool,
+    invalidate_build: bool,
+    error_message: Option<str>,
+    refresh_thumbnails: bool,
+    resume_after_write: bool,
+}
+
+priv fn file_creation_upload_result_projection(
+    outcome: FileCreationUploadOutcome,
+    files: bool,
+    update_present: bool,
+    selection_matches: bool
+) -> FileCreationUploadResultProjection {
+    let tree_present: bool = false
+    let error_message: Option<str> = .None
+    if outcome is .Applied {
+        tree_present = true
+    } else {
+        if outcome is .AppliedError(error) {
+            tree_present = true
+            if update_present && selection_matches {
+                error_message = .Some(file_creation_upload_error(files, error))
+            }
+        } else {
+            if outcome is .PromptError(error) {
+                if update_present && selection_matches {
+                    error_message = .Some(file_creation_upload_error(files, error))
+                }
+            }
+        }
+    }
+    let update_tree: bool = update_present && tree_present && selection_matches
+    FileCreationUploadResultProjection {
+        clear_entry_write: update_present,
+        update_tree: update_tree,
+        clear_tree_task: update_tree,
+        invalidate_build: update_tree,
+        error_message: error_message,
+        refresh_thumbnails: update_present,
+        resume_after_write: update_present,
+    }
+}
