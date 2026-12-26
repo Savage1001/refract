@@ -1,0 +1,75 @@
+namespace refract
+
+priv const STARTUP_FIRST: str = "b3b9ffb5-13c0-4d22-b427-54520347684a"
+priv const STARTUP_SECOND: str = "b3b9ffb5-13c0-4d22-b427-54520347684b"
+priv const STARTUP_THIRD: str = "b3b9ffb5-13c0-4d22-b427-54520347684c"
+
+priv fn startup_test_available() -> Vec<str> {
+    [STARTUP_FIRST, STARTUP_SECOND, STARTUP_THIRD]
+}
+
+test "defaults to closing all tabs for missing or damaged content" {
+    let default = startup_tabs_default()
+    assert startup_tabs_parse("") == default
+    assert startup_tabs_parse("{") == default
+    assert startup_tabs_parse(r#"{"restore_tabs_on_startup":"yes"}"#) == default
+    assert startup_tabs_parse(std.text.repeat("x", 65537)) == default
+    assert !default.restore_tabs_on_startup
+}
+
+test "round-trips policy order and selection through pure JSON" {
+    let tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: false,
+        open_tab_ids: [STARTUP_SECOND, STARTUP_FIRST],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let encoded = startup_tabs_save_json(tabs)
+    assert startup_tabs_parse(encoded) == tabs
+}
+
+test "plan keeps saved order and selection" {
+    let tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: false,
+        open_tab_ids: [STARTUP_SECOND, STARTUP_FIRST],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let plan = startup_tabs_plan(tabs, startup_test_available())
+    assert plan.open.len() == 2 && plan.open[0] == STARTUP_SECOND && plan.open[1] == STARTUP_FIRST
+    assert plan.active is .Some(selected) && selected == STARTUP_FIRST
+}
+
+test "plan drops missing duplicate malformed tabs and falls back home" {
+    let tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: false,
+        open_tab_ids: [
+            STARTUP_FIRST,
+            "not-a-project-id",
+            STARTUP_FIRST,
+            "b3b9ffb5-13c0-4d22-b427-54520347684d",
+            STARTUP_SECOND,
+        ],
+        active_tab_id: .Some("b3b9ffb5-13c0-4d22-b427-54520347684d"),
+    }
+    let plan = startup_tabs_plan(tabs, startup_test_available())
+    assert plan.open.len() == 2 && plan.open[0] == STARTUP_FIRST && plan.open[1] == STARTUP_SECOND
+    assert plan.active.is_none()
+}
+
+test "plan is empty while remembering is off and save drops stale history" {
+    let tabs = StartupTabs {
+        restore_tabs_on_startup: false,
+        auto_hide_top_bar: true,
+        open_tab_ids: [STARTUP_FIRST, STARTUP_SECOND],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let plan = startup_tabs_plan(tabs, startup_test_available())
+    assert plan.open.len() == 0 && plan.active.is_none()
+    let snapshot = startup_tabs_snapshot(tabs)
+    assert !snapshot.restore_tabs_on_startup && snapshot.auto_hide_top_bar
+    assert snapshot.open_tab_ids.len() == 0 && snapshot.active_tab_id.is_none()
+    let encoded = startup_tabs_save_json(tabs)
+    assert startup_tabs_parse(encoded) == snapshot
+}
