@@ -291,6 +291,51 @@ priv fn write_lane_discard_completion_projection(
     }
 }
 
+// Pure projection of native/src/main.rs navigate draft-flush branches.
+// Caller-supplied flush results keep prompt, close, abort, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneNavigateDraftProjection {
+    discard_warm_assistant: bool,
+    finish_close_safe: bool,
+    open_prompt: bool,
+    abort_exit: bool,
+    returned: bool,
+}
+
+priv fn write_lane_navigate_draft_projection(
+    navigation: WriteLaneNavigation,
+    flush_saved: bool
+) -> WriteLaneNavigateDraftProjection {
+    let closing_tab = navigation is .CloseProjectTab
+    let close_file = navigation is .CloseFile
+    let closing_window = write_lane_navigation_exits(navigation)
+    let discard_warm: bool = false
+    let finish_close: bool = false
+    let open_prompt: bool = false
+    let abort_exit: bool = false
+    let returned: bool = false
+    if closing_tab {
+        if flush_saved {
+            discard_warm = true
+            finish_close = true
+        } else {
+            open_prompt = true
+        }
+        returned = true
+    } else if !close_file && !flush_saved && closing_window {
+        open_prompt = true
+        abort_exit = true
+        returned = true
+    }
+    return WriteLaneNavigateDraftProjection {
+        discard_warm_assistant: discard_warm,
+        finish_close_safe: finish_close,
+        open_prompt: open_prompt,
+        abort_exit: abort_exit,
+        returned: returned,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

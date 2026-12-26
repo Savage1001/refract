@@ -471,3 +471,22 @@ test "ports pure navigation discard-prompt completion projections" {
     let queued_tab = write_lane_discard_completion_projection(.CloseProjectTab, true, true)
     assert queued_tab.queue_navigation && !queued_tab.finish_close && queued_tab.resume
 }
+
+test "ports pure navigation close-tab draft flush projections" {
+    let safe = write_lane_navigate_draft_projection(.CloseProjectTab, true)
+    assert safe.discard_warm_assistant && safe.finish_close_safe && !safe.open_prompt
+    assert !safe.abort_exit && safe.returned
+    let retry = write_lane_navigate_draft_projection(.CloseProjectTab, false)
+    assert !retry.discard_warm_assistant && !retry.finish_close_safe && retry.open_prompt
+    assert !retry.abort_exit && retry.returned
+    let exit_failed = write_lane_navigate_draft_projection(.CloseWindow, false)
+    assert exit_failed.open_prompt && exit_failed.abort_exit && exit_failed.returned
+    let exit_saved = write_lane_navigate_draft_projection(.CloseWindow, true)
+    assert !exit_saved.open_prompt && !exit_saved.abort_exit && !exit_saved.returned
+    let restart_failed = write_lane_navigate_draft_projection(.RestartForUpdate, false)
+    assert restart_failed.open_prompt && restart_failed.abort_exit && restart_failed.returned
+    let file_failed = write_lane_navigate_draft_projection(.CloseFile, false)
+    assert !file_failed.open_prompt && !file_failed.abort_exit && !file_failed.returned
+    let projects_failed = write_lane_navigate_draft_projection(.Projects, false)
+    assert !projects_failed.open_prompt && !projects_failed.abort_exit && !projects_failed.returned
+}
