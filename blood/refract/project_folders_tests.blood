@@ -21,3 +21,16 @@ test "ports project folder slide openness and paused sampling" {
     assert active.is_some() && paused.is_some()
     assert project_folder_test_close(project_folder_test_value(active), project_folder_test_value(paused))
 }
+
+test "ports project folder slide hold and resume decisions" {
+    let held = project_folder_slide_hold(.None, 0.1)
+    assert held is .Some(paused) && paused == 0.1
+    let existing = project_folder_slide_hold(.Some(0.2), 0.1)
+    assert existing is .Some(paused) && paused == 0.2
+    let idle = project_folder_slide_resume(1.0, .None, 0.5)
+    assert !idle.resumed && idle.start == 1.0 && idle.paused_at.is_none()
+    let resumed = project_folder_slide_resume(1.0, .Some(0.2), 0.5)
+    assert resumed.resumed && resumed.start == 1.3 && resumed.paused_at.is_none()
+    let reversed = project_folder_slide_resume(1.0, .Some(0.2), 0.1)
+    assert reversed.resumed && reversed.start == 1.0 && reversed.paused_at.is_none()
+}

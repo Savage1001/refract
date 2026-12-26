@@ -22,3 +22,29 @@ priv fn project_folder_slide_openness(slide: ProjectFolderSlideProjection, now: 
         .None
     }
 }
+
+// Pure ProjectFolderSlide::hold; no mutable folder or window state is implied.
+priv fn project_folder_slide_hold(paused_at: Option<f32>, frame_time: f32) -> Option<f32> {
+    if paused_at.is_none() { return .Some(frame_time) }
+    paused_at
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideResumeProjection {
+    resumed: bool,
+    start: f32,
+    paused_at: Option<f32>,
+}
+
+// Pure ProjectFolderSlide::resume decisions; App time and mutable folder state are not implied.
+priv fn project_folder_slide_resume(start: f32, paused_at: Option<f32>, now: f32) -> ProjectFolderSlideResumeProjection {
+    let .Some(paused) = paused_at else {
+        return ProjectFolderSlideResumeProjection { resumed: false, start: start, paused_at: .None }
+    }
+    let elapsed: f32 = if now > paused { now - paused } else { 0.0 }
+    ProjectFolderSlideResumeProjection {
+        resumed: true,
+        start: start + elapsed,
+        paused_at: .None,
+    }
+}
