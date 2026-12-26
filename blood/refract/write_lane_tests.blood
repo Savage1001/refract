@@ -704,3 +704,32 @@ test "ports pure navigation return-to-projects focus projections" {
     let absent = write_lane_return_to_projects_projection(absent_release, false, false)
     assert absent.focus_target is .None && absent.refresh_edits && absent.refresh_thumbnails && absent.notify
 }
+
+test "ports pure navigation toggle-folder path and expanded-folder projections" {
+    let absent_folders = std.Set<str>.new()
+    let absent = write_lane_toggle_folder_projection(false, "sections/drafts", mut absent_folders)
+    assert !absent.handled && absent.parsed.is_none() && !absent.expanded
+    assert absent.expanded_folders.len() == 0 && absent.shared_path.is_none()
+    let opening = std.Set<str>.new()
+    let opened = write_lane_toggle_folder_projection(true, "sections\\drafts", mut opening)
+    assert opened.handled && opened.expanded
+    assert opened.parsed is .Some(path) && path == "sections/drafts"
+    assert opened.shared_path is .Some(shared) && shared == "sections\\drafts"
+    assert opened.expanded_folders.contains_str("sections/drafts")
+    let closing = std.Set<str>.new()
+    closing.insert_str_view("sections/drafts")
+    let closed = write_lane_toggle_folder_projection(true, "sections/drafts", mut closing)
+    assert closed.handled && !closed.expanded
+    assert closed.parsed is .Some(path) && path == "sections/drafts"
+    assert closed.expanded_folders.len() == 0
+    let invalid = std.Set<str>.new()
+    let rejected = write_lane_toggle_folder_projection(true, "CON", mut invalid)
+    assert rejected.handled && !rejected.expanded && rejected.parsed.is_none()
+    assert rejected.expanded_folders.len() == 0
+    assert rejected.shared_path is .Some(path) && path == "CON"
+    let root = std.Set<str>.new()
+    let rooted = write_lane_toggle_folder_projection(true, "", mut root)
+    assert rooted.handled && !rooted.expanded && rooted.parsed.is_none()
+    assert rooted.expanded_folders.len() == 0
+    assert rooted.shared_path is .Some(path) && path.is_empty()
+}

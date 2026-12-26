@@ -789,6 +789,51 @@ priv fn write_lane_return_to_projects_projection(
     }
 }
 
+// Pure projection of native/src/main.rs toggle_folder path and expanded-folder branches.
+// Focus, geometry, disclosure start, persistence, and window updates are not implied.
+@derive(std.Eq)
+priv struct WriteLaneToggleFolderProjection {
+    handled: bool,
+    parsed: Option<str>,
+    expanded: bool,
+    expanded_folders: std.Set<str>,
+    shared_path: Option<str>,
+}
+
+priv fn write_lane_toggle_folder_projection(
+    selection_present: bool,
+    path: str,
+    mut expanded_folders: std.Set<str>
+) -> WriteLaneToggleFolderProjection {
+    let handled: bool = false
+    let parsed: Option<str> = .None
+    let expanded: bool = false
+    let shared_path: Option<str> = .None
+    if selection_present {
+        handled = true
+        shared_path = .Some(path.clone())
+        let normalized = normalize_project_path(path)
+        if normalized is .Some(normalized_path) && !project_path_is_root(normalized_path) {
+            parsed = .Some(normalized_path.clone())
+        }
+        if parsed is .Some(folder) {
+            let was_present = expanded_folders.remove(folder)
+            expanded = !was_present
+            if expanded {
+                let owned: str = folder.clone()
+                let _inserted = expanded_folders.insert(move owned)
+            }
+        }
+    }
+    return WriteLaneToggleFolderProjection {
+        handled: handled,
+        parsed: parsed,
+        expanded: expanded,
+        expanded_folders: expanded_folders.clone(),
+        shared_path: shared_path,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
