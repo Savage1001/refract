@@ -720,3 +720,16 @@ test "ports file move pending-comment activation branches" {
     assert !no_source.open_file && !no_source.jump_comment && !no_source.restore_pending
         && !no_source.editor_selected
 }
+
+test "ports file move open-tab editor invalidation and autosave data" {
+    let watch = file_move_open_tab_editor_projection(true, true, true, true)
+    assert !watch.editor_cleared && watch.autosave_watch
+    let invalid = file_move_open_tab_editor_projection(true, true, true, false)
+    assert invalid.editor_cleared && !invalid.autosave_watch
+    let error = file_move_open_tab_editor_projection(true, true, false, true)
+    assert error.editor_cleared && !error.autosave_watch
+    let unremapped = file_move_open_tab_editor_projection(false, true, true, false)
+    assert !unremapped.editor_cleared && !unremapped.autosave_watch
+    let no_editor = file_move_open_tab_editor_projection(true, false, false, false)
+    assert !no_editor.editor_cleared && !no_editor.autosave_watch
+}

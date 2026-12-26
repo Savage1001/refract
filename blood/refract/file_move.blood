@@ -1120,3 +1120,26 @@ priv fn file_move_pending_comment_activation_projection(
         editor_selected: jump,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs remap_open_tabs editor data.
+// Caller-supplied remap, editor-result, and text-asset gates keep editor inspection,
+// file-preview asset checks, watch_source, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct FileOpenTabEditorProjection {
+    editor_cleared: bool,
+    autosave_watch: bool,
+}
+
+priv fn file_move_open_tab_editor_projection(
+    remapped: bool,
+    editor_present: bool,
+    editor_ok: bool,
+    text_asset: bool
+) -> FileOpenTabEditorProjection {
+    let invalid = remapped && editor_present && (!editor_ok || !text_asset)
+    let watch = remapped && editor_present && editor_ok && text_asset
+    return FileOpenTabEditorProjection {
+        editor_cleared: invalid,
+        autosave_watch: watch,
+    }
+}
