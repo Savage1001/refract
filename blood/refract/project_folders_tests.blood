@@ -460,3 +460,24 @@ test "ports pure project folder preview selection and slide creation gate" {
     assert !project_folder_slide_create_gate_projection(.Some("alpha"), "", false, false, false, false)
     assert !project_folder_slide_create_gate_projection(.None, "", false, true, false, false)
 }
+
+test "ports pure project folder level visible filtering" {
+    let folders: Vec<ProjectFolderOrderedRow> = [
+        ProjectFolderOrderedRow { id: "root", name: "Root" },
+        ProjectFolderOrderedRow { id: "child", name: "Child" },
+        ProjectFolderOrderedRow { id: "other", name: "Other" },
+    ]
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("child", "root")
+    parents.insert_str_view("other", "root")
+    let nested = project_folder_level_visible_projection(folders, parents, "", .Some("root"), false, "root")
+    assert nested.len() == 2 && nested[0].id == "child" && nested[1].id == "other"
+    let root_slot = project_folder_level_visible_projection(folders, parents, "", .Some("root"), true, "root")
+    assert root_slot.len() == 3 && root_slot[0].id == "root" && root_slot[1].id == "child" && root_slot[2].id == "other"
+    let searching = project_folder_level_visible_projection(folders, parents, "chi", .None, false, "root")
+    assert searching.len() == 1 && searching[0].id == "child"
+    let missing = project_folder_level_visible_projection(folders, parents, "missing", .None, false, "root")
+    assert missing.len() == 0
+    let root = project_folder_level_visible_projection(folders, parents, "", .None, false, "root")
+    assert root.len() == 1 && root[0].id == "root"
+}

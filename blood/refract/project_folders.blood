@@ -706,3 +706,35 @@ priv fn project_folder_slide_create_gate_projection(
     if preview_folder.is_none() || !query.is_empty() || reduce_motion || !visible { return false }
     !slide_present || !slide_expanded
 }
+
+// Pure project_folder_level visible-folder filtering; index tracking, reorder-gap mutation,
+// GPUI painting, window state, and persistence are not implied.
+priv fn project_folder_level_parent_equal(left: Option<str>, right: Option<str>) -> bool {
+    if left is .Some(actual) {
+        if right is .Some(expected) { return actual == expected }
+        return false
+    }
+    right.is_none()
+}
+
+priv fn project_folder_level_visible_projection(
+    folders: Vec<ProjectFolderOrderedRow>,
+    parents: std.Map<str, str>,
+    query: str,
+    parent: Option<str>,
+    root_slot: bool,
+    lift_id: str
+) -> Vec<ProjectFolderOrderedRow> {
+    let result: Vec<ProjectFolderOrderedRow> = []
+    for row in folders {
+        let include = false
+        if query.is_empty() {
+            let folder_parent = parents.lookup_str(row.id)
+            include = project_folder_level_parent_equal(folder_parent, parent) || (root_slot && row.id == lift_id)
+        } else {
+            include = row.name.lower().contains(query)
+        }
+        if include { result.push(row.clone()) }
+    }
+    result
+}
