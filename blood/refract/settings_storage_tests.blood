@@ -114,6 +114,11 @@ test "storage move success projection preserves outcome and directory state" {
     assert !default.is_custom && default.completed.cleanup_warning.is_none()
 }
 
+test "storage move I/O error preserves native message" {
+    assert storage_move_io_error("disk missing") == "Couldn’t move the projects directory. disk missing"
+    assert storage_move_io_error("") == "Couldn’t move the projects directory. "
+}
+
 test "storage display file prefers loaded names and renders Windows remainders" {
     let loaded: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Loaded paper"}"#)?]
     let open: Vec<Project> = [std.json.decode<Project>(r#"{"id":"b3b9ffb5-13c0-4d22-b427-54520347684a","name":"Open paper"}"#)?]

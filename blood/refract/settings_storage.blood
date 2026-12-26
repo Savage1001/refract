@@ -162,6 +162,14 @@ priv fn storage_move_success_projection(
     }
 }
 
+// Pure projection of native/src/settings_view.rs move I/O error text.
+// Tab aborts and notifications are not implied.
+priv fn storage_move_io_error(error: str) -> str {
+    let result: str = "Couldn’t move the projects directory. "
+    result.push(error)
+    result
+}
+
 priv fn storage_display_file(relative: str, projects: Vec<Project>, open_projects: Vec<Project>) -> str {
     let components = profile_path_parse(relative)
     if components.len() == 0 { return relative.clone() }
