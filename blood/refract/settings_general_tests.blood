@@ -1,0 +1,16 @@
+namespace refract
+
+test "general settings choice labels match native" {
+    assert update_track_label(.Stable) == "Stable"
+    assert update_track_label(.Beta) == "Pre-release"
+    assert startup_choice_label(false) == "Close all tabs"
+    assert startup_choice_label(true) == "Remember open tabs"
+    assert settings_update_track_description() == "Pre-release gets early builds; Stable gets tested releases."
+}
+
+test "general settings update labels match native platform and initial state" {
+    assert settings_update_install_label(false) == "Restart to update"
+    assert settings_update_install_label(true) == "Install update"
+    assert settings_update_initial_message(true) == "Checked automatically every 10 min"
+    assert settings_update_initial_message(false) == "Automatic updates are available in the installed Windows and Apple Silicon macOS apps."
+}
