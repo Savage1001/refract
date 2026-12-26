@@ -187,3 +187,95 @@ priv fn comment_source_position(comment: Comment, source: str) -> Option<Comment
     }
     .None
 }
+
+// Pure in-memory projections of native/src/comments_view.rs. Comment loading,
+// draft persistence, write tasks, and GPUI controls are not implied here.
+priv fn comments_loading_message() -> str {
+    "Loading comments…"
+}
+
+priv fn comments_load_error_message(error: str) -> str {
+    let message: str = "Couldn’t load comments: "
+    message.push(error)
+    message
+}
+
+priv fn comments_update_error_message(error: str) -> str {
+    let message: str = "Couldn’t update comments. "
+    message.push(error)
+    message
+}
+
+priv fn comments_empty_message(query_empty: bool) -> str {
+    if query_empty { return "No comments yet. Add one to start a discussion." }
+    "No comments match your search."
+}
+
+priv fn comments_search_query(query: str) -> str {
+    build_log_lowercase(query)
+}
+
+priv fn comments_search_matches(comment: Comment, folded_query: str) -> bool {
+    if folded_query.is_empty() { return true }
+    let text: str = comment.text.clone()
+    text.push(" ")
+    text.push(comment.quote)
+    text.push(" ")
+    text.push(comment.file)
+    build_log_lowercase(text).contains(folded_query)
+}
+
+priv fn comments_filter(comments: Vec<Comment>, query: str) -> Vec<Comment> {
+    let folded = comments_search_query(query)
+    let matches: Vec<Comment> = []
+    for comment in comments {
+        if comments_search_matches(comment, folded) { matches.push(comment.clone()) }
+    }
+    matches
+}
+
+priv fn comments_reference_label(comment: Comment) -> str {
+    if comment.quote.is_empty() { return comment.file.clone() }
+    let label: str = comment.file.clone()
+    label.push(": ")
+    label.push(comment.quote)
+    label
+}
+
+priv fn comments_status_label(resolved: bool) -> str {
+    if resolved { return "Resolved" }
+    "Open"
+}
+
+priv fn comments_reply_label(expanded: bool) -> str {
+    if expanded { return "▾ Reply" }
+    "▸ Reply"
+}
+
+priv fn comments_reply_accessibility_label() -> str {
+    "Reply"
+}
+
+priv fn comments_resolve_label(resolved: bool) -> str {
+    if resolved { return "Reopen" }
+    "Resolve"
+}
+
+priv fn comments_selection_unavailable_message() -> str {
+    "Selection unavailable"
+}
+
+priv fn comments_submit_enabled(ready: bool, file_present: bool) -> bool {
+    ready && file_present
+}
+
+priv fn comments_status_colors(
+    resolved: bool,
+    canvas: u32,
+    selection: u32,
+    muted: u32
+) -> (u32, u32) {
+    if !resolved { return (selection, muted) }
+    if canvas == 0x0a0a0a { return (0x28483a, 0xb7e9ca) }
+    (0xe4f2e9, 0x28674a)
+}

@@ -71,3 +71,61 @@ test "relocates a full file anchor after the file gains text" {
     assert position_is(comment, "\nitem", 1, 0)
     assert comment_source_position(comment, "item item").is_none()
 }
+
+priv fn test_search_comment(text: str, quote: str, file: str) -> Comment {
+    Comment {
+        id: "comment",
+        file: file.clone(),
+        quote: quote.clone(),
+        text: text.clone(),
+        created: .None,
+        resolved: false,
+        replies: [],
+        anchor: .None,
+    }
+}
+
+test "ports comments search filtering and empty messages" {
+    let first = test_search_comment("Clarify İ", "item", "main.tex")
+    assert comments_search_matches(first, comments_search_query("ITEM"))
+    assert comments_search_matches(first, comments_search_query("İ"))
+    assert !comments_search_matches(first, comments_search_query("missing"))
+    assert comments_search_matches(first, comments_search_query(""))
+    let comments: Vec<Comment> = [
+        test_search_comment("Clarify", "item", "main.tex"),
+        test_search_comment("Other", "different", "notes.tex"),
+    ]
+    let filtered = comments_filter(comments, "item")
+    assert filtered.len() == 1 && filtered[0].quote == "item"
+    let all = comments_filter(comments, "")
+    assert all.len() == 2
+    assert comments_loading_message() == "Loading comments…"
+    assert comments_load_error_message("disk error") == "Couldn’t load comments: disk error"
+    assert comments_update_error_message("write error") == "Couldn’t update comments. write error"
+    assert comments_empty_message(true) == "No comments yet. Add one to start a discussion."
+    assert comments_empty_message(false) == "No comments match your search."
+}
+
+test "ports comments card labels, gates, and status colors" {
+    let plain = test_search_comment("text", "", "main.tex")
+    assert comments_reference_label(plain) == "main.tex"
+    let quoted = test_search_comment("text", "item", "main.tex")
+    assert comments_reference_label(quoted) == "main.tex: item"
+    assert comments_status_label(false) == "Open"
+    assert comments_status_label(true) == "Resolved"
+    assert comments_reply_label(false) == "▸ Reply"
+    assert comments_reply_label(true) == "▾ Reply"
+    assert comments_reply_accessibility_label() == "Reply"
+    assert comments_resolve_label(false) == "Resolve"
+    assert comments_resolve_label(true) == "Reopen"
+    assert comments_selection_unavailable_message() == "Selection unavailable"
+    assert comments_submit_enabled(true, true)
+    assert !comments_submit_enabled(false, true)
+    assert !comments_submit_enabled(true, false)
+    let open_colors = comments_status_colors(false, 0x0a0a0a, 0x111111, 0x222222)
+    assert open_colors.0 == 0x111111 && open_colors.1 == 0x222222
+    let resolved_light = comments_status_colors(true, 0xfcfcfc, 0, 0)
+    assert resolved_light.0 == 0xe4f2e9 && resolved_light.1 == 0x28674a
+    let resolved_dark = comments_status_colors(true, 0x0a0a0a, 0, 0)
+    assert resolved_dark.0 == 0x28483a && resolved_dark.1 == 0xb7e9ca
+}
