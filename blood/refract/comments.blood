@@ -279,3 +279,29 @@ priv fn comments_status_colors(
     if canvas == 0x0a0a0a { return (0x28483a, 0xb7e9ca) }
     (0xe4f2e9, 0x28674a)
 }
+
+priv struct CommentSourceSelection {
+    quote: str,
+    range: CommentRange,
+}
+
+// Pure projection of native/src/comments_view.rs source_selection. Editor
+// window queries and comment write/persistence tasks are not implied here.
+priv fn comments_source_selection(
+    selected_empty: bool,
+    prefix: str,
+    quote: str
+) -> Option<CommentSourceSelection> {
+    if selected_empty { return .None }
+    let normalized_prefix = prefix.replace("\r\n", "\n")
+    let start = comment_utf16(normalized_prefix).len()
+    let normalized_quote = quote.replace("\r\n", "\n").replace("\r", "\n")
+    let quote_units = comment_utf16(normalized_quote)
+    Option.Some(CommentSourceSelection {
+        quote: normalized_quote,
+        range: CommentRange {
+            start: start,
+            end: start + quote_units.len(),
+        },
+    })
+}

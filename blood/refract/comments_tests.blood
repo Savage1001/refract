@@ -129,3 +129,13 @@ test "ports comments card labels, gates, and status colors" {
     let resolved_dark = comments_status_colors(true, 0x0a0a0a, 0, 0)
     assert resolved_dark.0 == 0x28483a && resolved_dark.1 == 0xb7e9ca
 }
+
+test "ports comments source-selection projections" {
+    assert comments_source_selection(true, "prefix", "quote").is_none()
+    let selection = comments_source_selection(false, "a\r\n", "item\r")
+    assert selection is .Some(value) && value.range.start == 2 && value.range.end == 7 && value.quote == "item\n"
+    let unicode = comments_source_selection(false, "😀", "λ")
+    assert unicode is .Some(value) && value.range.start == 2 && value.range.end == 3 && value.quote == "λ"
+    let empty_quote = comments_source_selection(false, "a", "")
+    assert empty_quote is .Some(value) && value.range.start == 1 && value.range.end == 1 && value.quote == ""
+}
