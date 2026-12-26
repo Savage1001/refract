@@ -1,0 +1,151 @@
+namespace refract
+
+// Pure in-memory projections of native/src/conversation_view/model_menu_keyboard.rs.
+// GPUI focus dispatch, scrolling, menu mutation, and provider/model actions are not implied.
+@derive(Copy, std.Eq)
+priv enum ConversationModelSearchAction {
+    Idle,
+    FocusFirst,
+    FocusAndChoose,
+}
+
+@derive(Copy, std.Eq)
+priv enum ConversationModelHorizontalAction {
+    Idle,
+    FocusStar,
+    FocusChoice,
+}
+
+@derive(Copy, std.Eq)
+priv enum ConversationModelFilterAction {
+    Idle,
+    Activate,
+    FocusSearch,
+    FocusFilter(u64),
+}
+
+@derive(Copy, std.Eq)
+priv enum ConversationModelRowAction {
+    Idle,
+    ToggleFavorite,
+    Choose,
+}
+
+priv fn conversation_model_adjacent(key: str, index: Option<u64>, length: u64) -> Option<u64> {
+    if length == 0 { return .None }
+    if key == "down" || key == "right" {
+        if index is .Some(current) { return .Some((current + 1) % length) }
+        return .Some(0)
+    }
+    if key == "up" || key == "left" {
+        if index is .Some(current) { return .Some((current + length - 1) % length) }
+        return .Some(length - 1)
+    }
+    if key == "home" { return .Some(0) }
+    if key == "end" { return .Some(length - 1) }
+    .None
+}
+
+priv fn conversation_model_numbered_row(
+    available_count: u64,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    key: str
+) -> Option<u64> {
+    if !control || alt || shift || platform || key.len() != 1 { return .None }
+    let digit = key.byte(0)
+    if digit < 49 || digit > 57 { return .None }
+    let number: u64 = (digit - 48).to_u64()
+    if number > available_count { return .None }
+    .Some(number - 1)
+}
+
+priv fn conversation_model_marked_text_suppressed(
+    search_focused: bool,
+    marked_text_present: bool
+) -> bool {
+    search_focused && marked_text_present
+}
+
+priv fn conversation_model_close_requested(key: str) -> bool {
+    key == "escape"
+}
+
+priv fn conversation_model_search_enter(
+    search_focused: bool,
+    key: str,
+    query: str,
+    available_count: u64
+) -> ConversationModelSearchAction {
+    if !search_focused || key != "enter" || query.trim().is_empty() || available_count == 0 {
+        return .Idle
+    }
+    if available_count == 1 { return .FocusAndChoose }
+    .FocusFirst
+}
+
+priv fn conversation_model_result_navigation(
+    search_focused: bool,
+    key: str,
+    focused_index: Option<u64>,
+    available_count: u64
+) -> Option<u64> {
+    let search_vertical: bool = search_focused && (key == "up" || key == "down")
+    let row_vertical: bool = focused_index.is_some() &&
+        (key == "up" || key == "down" || key == "home" || key == "end")
+    if !search_vertical && !row_vertical { return .None }
+    conversation_model_adjacent(key, focused_index, available_count)
+}
+
+priv fn conversation_model_horizontal_action(
+    key: str,
+    title: bool,
+    choice_focused: bool,
+    star_focused: bool
+) -> ConversationModelHorizontalAction {
+    if !title && key == "right" && choice_focused { return .FocusStar }
+    if key == "left" && star_focused { return .FocusChoice }
+    .Idle
+}
+
+priv fn conversation_model_filter_action(
+    key: str,
+    focused_index: Option<u64>,
+    filter_count: u64
+) -> ConversationModelFilterAction {
+    if focused_index is .Some(index) {
+        if key == "enter" || key == "space" { return .Activate }
+        if key == "right" { return .FocusSearch }
+        if key == "up" || key == "down" || key == "home" || key == "end" {
+            let next = conversation_model_adjacent(key, .Some(index), filter_count)
+            if next is .Some(next) { return .FocusFilter(next) }
+        }
+    }
+    .Idle
+}
+
+priv fn conversation_model_effort_target(
+    key: str,
+    focused_index: Option<u64>,
+    effort_count: u64
+) -> Option<u64> {
+    if focused_index is .Some(index) {
+        if key == "enter" || key == "space" { return .Some(index) }
+        return conversation_model_adjacent(key, .Some(index), effort_count)
+    }
+    .None
+}
+
+priv fn conversation_model_row_action(
+    key: str,
+    star_focused: bool,
+    choice_focused: bool,
+    available: bool
+) -> ConversationModelRowAction {
+    if key != "enter" && key != "space" { return .Idle }
+    if star_focused { return .ToggleFavorite }
+    if available && choice_focused { return .Choose }
+    .Idle
+}
