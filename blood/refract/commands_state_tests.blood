@@ -1,0 +1,20 @@
+namespace refract
+
+test "ports commands close result and wrapped selection movement" {
+    let closed = commands_close(CommandsStateProjection { open: true, leave_on_tab: true })
+    assert closed.0 && !closed.1.open && !closed.1.leave_on_tab
+    let missing = commands_close(CommandsStateProjection { open: false, leave_on_tab: true })
+    assert !missing.0 && !missing.1.open && !missing.1.leave_on_tab
+    assert commands_moved_selection(0, 3, false) == 1
+    assert commands_moved_selection(0, 3, true) == 2
+    assert commands_moved_selection(2, 3, false) == 0
+    assert commands_moved_selection(2, 3, true) == 1
+}
+
+test "ports commands selection-change dismissal gate" {
+    let caret = EditorFindRange { start: 4, end: 4 }
+    assert !commands_selection_dismiss(true, true, caret, 4)
+    assert commands_selection_dismiss(true, true, EditorFindRange { start: 4, end: 5 }, 4)
+    assert !commands_selection_dismiss(true, false, EditorFindRange { start: 4, end: 5 }, 4)
+    assert !commands_selection_dismiss(false, true, EditorFindRange { start: 4, end: 5 }, 4)
+}
