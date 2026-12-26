@@ -1335,3 +1335,37 @@ priv fn project_folder_action_projection(
     if action == "new-subfolder" { return .Some(.NewSubfolder(parent.clone())) }
     .None
 }
+
+// Pure move_project_to_folder decisions with caller-supplied destination/current/update
+// state; membership mutation, reveal, notify, toast, window, GPUI, and persistence are
+// not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderMoveProjection {
+    destination_missing: bool,
+    reveal: bool,
+    notify: bool,
+    update_membership: bool,
+    saved: bool,
+}
+
+priv fn project_folder_move_projection(
+    folder_present: bool,
+    destination_known: bool,
+    current_matches: bool,
+    update_saved: bool
+) -> ProjectFolderMoveProjection {
+    let missing = folder_present && !destination_known
+    let same = !missing && current_matches
+    let saved = false
+    if !missing {
+        if same { saved = true } else { saved = update_saved }
+    }
+    let reveal = !missing && folder_present && (same || update_saved)
+    ProjectFolderMoveProjection {
+        destination_missing: missing,
+        reveal: reveal,
+        notify: same && folder_present,
+        update_membership: !missing && !same,
+        saved: saved,
+    }
+}

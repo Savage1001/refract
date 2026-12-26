@@ -777,3 +777,18 @@ test "ports pure project folder action selection" {
     assert nested is .Some(action) && action is .NewSubfolder(parent) && parent == "root"
     assert project_folder_action_projection("missing", "alpha", "root").is_none()
 }
+
+test "ports pure project folder move decisions" {
+    let missing = project_folder_move_projection(true, false, false, true)
+    assert missing.destination_missing && !missing.reveal && !missing.notify && !missing.update_membership && !missing.saved
+    let same = project_folder_move_projection(true, true, true, false)
+    assert !same.destination_missing && same.reveal && same.notify && !same.update_membership && same.saved
+    let same_root = project_folder_move_projection(false, true, true, false)
+    assert !same_root.reveal && !same_root.notify && !same_root.update_membership && same_root.saved
+    let changed = project_folder_move_projection(true, true, false, true)
+    assert !changed.destination_missing && changed.reveal && !changed.notify && changed.update_membership && changed.saved
+    let unsaved = project_folder_move_projection(true, true, false, false)
+    assert !unsaved.reveal && unsaved.update_membership && !unsaved.saved
+    let changed_root = project_folder_move_projection(false, true, false, true)
+    assert !changed_root.reveal && changed_root.update_membership && changed_root.saved
+}
