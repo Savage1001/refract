@@ -360,3 +360,101 @@ priv fn workspace_layout_fade_frame(mut fade: WorkspaceLayoutFade, now: f32, ena
     }
     .None
 }
+
+@derive(Copy, std.Eq)
+priv enum WorkspaceTool {
+    ProjectInfo,
+    Versions,
+    Comments,
+    Logs,
+}
+
+@derive(Copy)
+priv struct WorkspaceMotionSelection {
+    tool: Option<WorkspaceTool>,
+    tools_expanded: bool,
+    versions_ready: bool,
+    comments_ready: bool,
+    pdf_ready: bool,
+}
+
+priv struct WorkspaceMotion {
+    timeline: WorkspaceTimeline,
+    panes: WorkspacePaneTimeline,
+    layout: Option<WorkspaceLayoutChange>,
+    tools_entry: bool,
+    last_tools_expanded: Option<bool>,
+    pdf_seen: bool,
+}
+
+priv fn workspace_motion_default() -> WorkspaceMotion {
+    WorkspaceMotion {
+        timeline: workspace_timeline_default(),
+        panes: workspace_pane_timeline_default(),
+        layout: .None,
+        tools_entry: false,
+        last_tools_expanded: .None,
+        pdf_seen: false,
+    }
+}
+
+priv fn workspace_motion_request_layout(mut motion: WorkspaceMotion, focus_safe_surface: Option<WorkspaceSurface>) {
+    motion.layout = .Some(WorkspaceLayoutChange { focus_safe_surface: focus_safe_surface })
+}
+
+priv fn workspace_motion_request_tools_entry(mut motion: WorkspaceMotion) {
+    motion.tools_entry = true
+}
+
+priv fn workspace_motion_clear_tools_entry(mut motion: WorkspaceMotion) {
+    motion.tools_entry = false
+}
+
+priv fn workspace_motion_tools_ready(selection: WorkspaceMotionSelection) -> bool {
+    if selection.tool is .Some(tool) {
+        if tool is .ProjectInfo { return true }
+        if tool is .Logs { return true }
+        if tool is .Versions { return selection.versions_ready }
+        if tool is .Comments { return selection.comments_ready }
+    }
+    false
+}
+
+priv fn workspace_motion_pane_frame(mut motion: WorkspaceMotion, visible: PaneVisibility, target: WorkspacePaneSizes, viewport: f32, now: f32, enabled: bool) -> Option<WorkspacePaneSizes> {
+    if !enabled {
+        motion.panes = workspace_pane_timeline_default()
+        return .None
+    }
+    workspace_pane_timeline_frame(mut motion.panes, visible, target, viewport, now)
+}
+
+priv fn workspace_motion_frame(mut motion: WorkspaceMotion, now: f32, selection: WorkspaceMotionSelection, panes: PaneVisibility, visible: WorkspaceVisibility, keyboard_focused: WorkspaceFocus, enabled: bool) -> WorkspaceOpacity {
+    let expanded: Option<bool> = .None
+    if selection.tool.is_some() { expanded = .Some(selection.tools_expanded) }
+    let previous_expanded = motion.last_tools_expanded
+    motion.last_tools_expanded = expanded
+    let layout: Option<WorkspaceLayoutChange> = .None
+    if motion.layout is .Some(change) {
+        layout = .Some(change)
+        motion.layout = .None
+    } else if expanded is .Some(current) && previous_expanded is .Some(previous) && current != previous {
+        layout = .Some(WorkspaceLayoutChange { focus_safe_surface: .Some(.Tools) })
+    }
+    let tools_ready = workspace_motion_tools_ready(selection)
+    let entry: Option<WorkspaceSurface> = .None
+    if tools_ready {
+        let requested = motion.tools_entry
+        motion.tools_entry = false
+        if requested { entry = .Some(.Tools) }
+    }
+    if entry.is_none() && panes.preview && selection.pdf_ready {
+        let first = !motion.pdf_seen
+        motion.pdf_seen = true
+        if first { entry = .Some(.PdfPages) }
+    }
+    if !enabled {
+        motion.timeline = workspace_timeline_default()
+        return WorkspaceOpacity { active: .None }
+    }
+    workspace_timeline_frame(mut motion.timeline, now, layout, entry, visible, keyboard_focused)
+}
