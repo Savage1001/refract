@@ -406,3 +406,30 @@ priv fn project_folder_hover_retention(
     let distance = std.f32.sqrt(dx * dx + dy * dy)
     distance <= 12.0 || project_folder_bounds_contains(slot_bounds, pointer)
 }
+
+// Pure hover-data update; RefCell/Cell mutation, window state, painting, and persistence are not implied.
+priv struct ProjectFolderHoverUpdateProjection {
+    pointer: ProjectFolderPointProjection,
+    scroll: ProjectFolderPointProjection,
+    entry: ProjectFolderPointProjection,
+    target: Option<ProjectFolderDropTarget>,
+    clear_slot: bool,
+}
+
+priv fn project_folder_hover_update(
+    pointer: ProjectFolderPointProjection,
+    scroll: ProjectFolderPointProjection,
+    previous_entry: ProjectFolderPointProjection,
+    previous_target: Option<ProjectFolderDropTarget>,
+    target: Option<ProjectFolderDropTarget>
+) -> ProjectFolderHoverUpdateProjection {
+    let same_target = previous_target == target
+    let entry = if same_target { previous_entry } else { pointer }
+    ProjectFolderHoverUpdateProjection {
+        pointer: pointer,
+        scroll: scroll,
+        entry: entry,
+        target: target.clone(),
+        clear_slot: !same_target,
+    }
+}

@@ -299,3 +299,24 @@ test "ports pure project previous-hover retention" {
     let near_slot = ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 30.0, bottom: 30.0 }
     assert project_folder_hover_retention(names, parents, expanded, "search", far, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .Some(near_slot))
 }
+
+test "ports pure project hover data update" {
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    let scroll = ProjectFolderPointProjection { x: 2.0, y: 3.0 }
+    let previous_entry = ProjectFolderPointProjection { x: 7.0, y: 8.0 }
+    let same = project_folder_hover_update(pointer, scroll, previous_entry, .Some(.Folder("alpha")), .Some(.Folder("alpha")))
+    assert !same.clear_slot
+    assert same.entry.x == previous_entry.x && same.entry.y == previous_entry.y
+    assert same.target is .Some(.Folder(folder)) && folder == "alpha"
+    assert same.pointer.x == pointer.x && same.pointer.y == pointer.y
+    assert same.scroll.x == scroll.x && same.scroll.y == scroll.y
+    let changed = project_folder_hover_update(pointer, scroll, previous_entry, .Some(.Folder("alpha")), .Some(.Folder("beta")))
+    assert changed.clear_slot
+    assert changed.entry.x == pointer.x && changed.entry.y == pointer.y
+    assert changed.target is .Some(.Folder(folder)) && folder == "beta"
+    let none = project_folder_hover_update(pointer, scroll, previous_entry, .None, .None)
+    assert !none.clear_slot && none.target.is_none()
+    assert none.entry.x == previous_entry.x && none.entry.y == previous_entry.y
+    let library = project_folder_hover_update(pointer, scroll, previous_entry, .Some(.Library), .Some(.Folder("alpha")))
+    assert library.clear_slot && library.entry.x == pointer.x && library.entry.y == pointer.y
+}
