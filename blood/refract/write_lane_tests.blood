@@ -291,3 +291,20 @@ test "ports pure navigation request dispatch outcome projections" {
     let deferred_exit = write_lane_request_dispatch_projection(.Deferred(.RestartForUpdate))
     assert deferred_exit.queue_navigation is .Some(navigation) && navigation is .RestartForUpdate
 }
+
+test "ports pure navigation resume payload requeue projections" {
+    let empty = write_lane_navigation_state_idle()
+    let done = write_lane_resume_payload_projection(.Projects, empty, .Done)
+    assert done.pending.is_empty() && done.start_build && !done.stop && !done.requeue_front
+    let done_exit = write_lane_resume_payload_projection(.CloseWindow, empty, .Done)
+    assert done_exit.stop && !done_exit.start_build && !done_exit.requeue_front
+    let close = write_lane_resume_payload_projection(.CloseProjectTab, empty, .Blocked(.Projects))
+    assert close.finish_close && close.start_build && !close.requeue_front
+    let remaining = WriteLaneNavigationState { pending: [.CloseProjectTab], exit_task: false }
+    let deferred = write_lane_resume_payload_projection(.CloseFile, remaining, .Deferred(.Projects))
+    assert deferred.requeue_front && !deferred.start_build
+    assert deferred.pending.len() == 2 && deferred.pending[0] is .Projects && deferred.pending[1] is .CloseProjectTab
+    let blocked = write_lane_resume_payload_projection(.CloseFile, remaining, .Blocked(.CloseWindow))
+    assert blocked.requeue_front && !blocked.start_build
+    assert blocked.pending.len() == 2 && blocked.pending[0] is .CloseWindow && blocked.pending[1] is .CloseProjectTab
+}
