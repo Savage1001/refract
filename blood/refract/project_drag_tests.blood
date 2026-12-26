@@ -41,3 +41,20 @@ test "ports project drag landing finished and reveal decisions" {
     let finished = project_drag_landing_motion(0.0, 0.24)
     assert finished.finished && project_drag_test_close(finished.reveal, 1.0)
 }
+
+test "ports project drag landing frame geometry and opacity" {
+    let start = project_drag_landing_frame(0.0, 0.0, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert start.origin_x == 100.0 && start.origin_y == 200.0 && start.width == 180.0 && start.height == 88.0
+    assert start.scale == 0.8 && start.opacity == 0.7 && start.request_animation
+    let middle = project_drag_landing_frame(0.0, 0.12, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert project_drag_test_close(middle.origin_x, 275.0) && project_drag_test_close(middle.origin_y, 375.0)
+    assert project_drag_test_close(middle.width, 197.5) && project_drag_test_close(middle.height, 98.5)
+    assert middle.scale == 0.8 && middle.opacity == 0.7 && middle.request_animation
+    let revealing = project_drag_landing_frame(0.0, 0.192, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert project_drag_test_close(revealing.origin_x, 298.4) && project_drag_test_close(revealing.origin_y, 398.4)
+    assert project_drag_test_close(revealing.width, 199.84) && project_drag_test_close(revealing.height, 99.904)
+    assert project_drag_test_close(revealing.opacity, 0.35) && revealing.request_animation
+    let finished = project_drag_landing_frame(0.0, 0.24, 100.0, 200.0, 180.0, 88.0, 0.8, 0.7, 300.0, 400.0, 200.0, 100.0)
+    assert finished.origin_x == 300.0 && finished.origin_y == 400.0 && finished.width == 200.0 && finished.height == 100.0
+    assert project_drag_test_close(finished.opacity, 0.0) && finished.request_animation
+}

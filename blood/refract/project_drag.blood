@@ -64,3 +64,43 @@ priv fn project_drag_landing_motion(start: f32, now: f32) -> ProjectDragLandingM
         reveal: std.f32.clamp((t - 0.6) / 0.4, 0.0, 1.0),
     }
 }
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragLandingFrame {
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    scale: f32,
+    opacity: f32,
+    request_animation: bool,
+}
+
+// Pure DragLanding::render geometry; the request flag is data only, and painting/window effects are not implied.
+priv fn project_drag_landing_frame(
+    start: f32,
+    now: f32,
+    from_x: f32,
+    from_y: f32,
+    from_width: f32,
+    from_height: f32,
+    scale: f32,
+    opacity: f32,
+    to_x: f32,
+    to_y: f32,
+    to_width: f32,
+    to_height: f32
+) -> ProjectDragLandingFrame {
+    let t = project_drag_progress(start, now, PROJECT_DRAG_LANDING_SECONDS)
+    let eased = settings_theme_ease_out_cubic(t)
+    let reveal = project_drag_landing_motion(start, now).reveal
+    ProjectDragLandingFrame {
+        origin_x: from_x + (to_x - from_x) * eased,
+        origin_y: from_y + (to_y - from_y) * eased,
+        width: from_width + (to_width - from_width) * eased,
+        height: from_height + (to_height - from_height) * eased,
+        scale: scale,
+        opacity: opacity * (1.0 - reveal),
+        request_animation: true,
+    }
+}
