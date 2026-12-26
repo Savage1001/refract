@@ -1155,3 +1155,57 @@ test "ports pure navigation version-restore project-selection reset projections"
         no_update_update, .Ok(.Some(restored.clone())), restored_project
     ).is_none()
 }
+
+test "ports pure navigation version-restore tree-comparison-versions selection projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let selection = version_selection_default()
+    selection.comparisons.insert_str_view("version", version_test_comparison(false, []))
+    selection.tools_expansion = .Some(.Comparison)
+    let updated = write_lane_version_restore_selection_update_projection(
+        routed, mut selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    )
+    assert updated is .Some(projection) && projection.selection.comparisons.len() == 0
+        && projection.selection.tools_expansion.is_none()
+        && projection.tree is .Ok(entries) && entries.len() == 2 && entries[0].path == "sections"
+        && projection.tree_revision == 8
+        && projection.versions is .Ok(items) && items.len() == 1 && items[0].id == "wanted"
+    let manual = version_selection_default()
+    manual.comparisons.insert_str_view("version", version_test_comparison(false, []))
+    manual.tools_expansion = .Some(.Manual)
+    let error_updated = write_lane_version_restore_selection_update_projection(
+        routed, mut manual, .Err("tree failed"), 7, .Err("versions failed")
+    )
+    assert error_updated is .Some(projection) && projection.selection.comparisons.len() == 0
+        && projection.selection.tools_expansion is .Some(reason) && reason == .Manual
+        && projection.tree is .Err(tree_error) && tree_error == "tree failed"
+        && projection.tree_revision == 8
+        && projection.versions is .Err(versions_error) && versions_error == "versions failed"
+    let wrap_selection = version_selection_default()
+    let wrapped = write_lane_version_restore_selection_update_projection(
+        routed, mut wrap_selection, .Ok(file_tree_test_tree()), std.u64.MAX, .Ok(versions.clone())
+    )
+    assert wrapped is .Some(projection) && projection.tree_revision == 0
+        && projection.selection.comparisons.len() == 0
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    let cancelled_selection = version_selection_default()
+    assert write_lane_version_restore_selection_update_projection(
+        cancelled_update, mut cancelled_selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    ).is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    let no_selection_selection = version_selection_default()
+    assert write_lane_version_restore_selection_update_projection(
+        no_selection_update, mut no_selection_selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    ).is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    let no_update_selection = version_selection_default()
+    assert write_lane_version_restore_selection_update_projection(
+        no_update_update, mut no_update_selection, .Ok(file_tree_test_tree()), 7, .Ok(versions.clone())
+    ).is_none()
+}

@@ -1486,6 +1486,55 @@ priv fn write_lane_version_restore_result_projection(
     return .None
 }
 
+// Pure projection of native/src/main.rs request_version_restore selection data updates.
+// Caller-supplied tree/version results keep set_tree side effects, filesystem operations,
+// GPUI notification, painting, and App/window effects out of this projection.
+// Only comparison clearing, tree/version data assignment, and tree_revision increment are represented.
+@overflow(wrap)
+priv fn write_lane_restore_tree_revision_increment(value: u64) -> u64 {
+    value.wrapping_add(1)
+}
+
+priv enum WriteLaneRestoreTreeResult {
+    Ok(Vec<ProjectTreeNode>),
+    Err(str),
+}
+
+priv enum WriteLaneRestoreVersionsResult {
+    Ok(Vec<Version>),
+    Err(str),
+}
+
+priv struct WriteLaneRestoreSelectionUpdateProjection {
+    selection: VersionSelectionState,
+    tree: WriteLaneRestoreTreeResult,
+    tree_revision: u64,
+    versions: WriteLaneRestoreVersionsResult,
+}
+
+priv fn write_lane_version_restore_selection_update_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    mut selection: VersionSelectionState,
+    tree: WriteLaneRestoreTreeResult,
+    tree_revision: u64,
+    versions: WriteLaneRestoreVersionsResult
+) -> Option<WriteLaneRestoreSelectionUpdateProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        selection.comparisons = std.Map<str, VersionComparisonState>.new()
+        if selection.tools_expansion == .Some(.Comparison) {
+            selection.tools_expansion = .None
+        }
+        return .Some(WriteLaneRestoreSelectionUpdateProjection {
+            selection: selection.clone(),
+            tree: tree.clone(),
+            tree_revision: write_lane_restore_tree_revision_increment(tree_revision),
+            versions: versions.clone(),
+        })
+    }
+    return .None
+}
+
 // Pure projection of native/src/main.rs request_version_restore project-selection reset.
 // Caller-supplied restored project data keeps selection mutation, preview-task clearing,
 // filesystem operations, and App/window effects out of this projection.
