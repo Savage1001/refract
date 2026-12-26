@@ -803,3 +803,24 @@ priv fn file_move_row_geometry_data_projection(
     let top: f32 = 0.0
     return file_move_row_geometry_data_into(rows, expanded, path, mut top)
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move comment reference
+// paths. Caller-supplied comment paths and references keep comment loading, window,
+// painting, and App effects out of this projection.
+priv fn file_move_comment_reference_paths_projection(
+    comments: Vec<str>,
+    references: std.Map<str, str>
+) -> Vec<str> {
+    let projected: Vec<str> = []
+    for comment in comments {
+        let normalized = normalize_project_path(comment)
+        let key = if normalized is .Some(path) { path } else { comment.clone() }
+        let found = references.lookup_str(key)
+        if found is .Some(path) {
+            projected.push(path)
+        } else {
+            projected.push(comment.clone())
+        }
+    }
+    return projected
+}

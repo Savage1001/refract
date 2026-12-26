@@ -498,3 +498,18 @@ test "ports file row geometry traversal data" {
         file_tree_test_tree(), std.Set<str>.new(), "missing.tex"
     ).is_none()
 }
+
+test "ports file move comment reference path data" {
+    let references = std.Map<str, str>.new()
+    references.insert("chapters/paper.tex", "draft/paper.tex")
+    references.insert(".hidden", "valid.tex")
+    let projected = file_move_comment_reference_paths_projection(
+        ["chapters\\paper.tex", ".hidden", "notes.md"], references
+    )
+    assert projected.len() == 3 && projected[0] == "draft/paper.tex"
+        && projected[1] == "valid.tex" && projected[2] == "notes.md"
+    let projected = file_move_comment_reference_paths_projection(
+        ["a.tex", "b.tex"], std.Map<str, str>.new()
+    )
+    assert projected.len() == 2 && projected[0] == "a.tex" && projected[1] == "b.tex"
+}
