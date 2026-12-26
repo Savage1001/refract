@@ -1,0 +1,85 @@
+namespace refract
+
+priv fn conversation_test_hit(start: u64, end: u64, left: f32, top: f32, right: f32, bottom: f32, layout: Option<u64>) -> ConversationTextHit {
+    ConversationTextHit {
+        range: ConversationTextRange { start: start, end: end },
+        bounds: ConversationTextBounds { left: left, top: top, right: right, bottom: bottom },
+        layout_byte: layout,
+    }
+}
+
+test "orders selection ranges without changing equal endpoints" {
+    let reversed = conversation_ordered_range(9, 2)
+    assert reversed.start == 2 && reversed.end == 9
+    let equal = conversation_ordered_range(4, 4)
+    assert equal.start == 4 && equal.end == 4
+}
+
+test "selects the nearest hit and applies layout clamping" {
+    let empty: [ConversationTextHit; 0] = []
+    assert conversation_hit_index(empty, 0.0, 0.0).is_none()
+    let hits = [
+        conversation_test_hit(4, 9, 10.0, 10.0, 20.0, 20.0, .None),
+        conversation_test_hit(12, 18, 30.0, 30.0, 40.0, 40.0, .None),
+    ]
+    let left = conversation_hit_index(hits, 12.0, 15.0)
+    assert left is .Some(index) && index == 4
+    let right = conversation_hit_index(hits, 18.0, 15.0)
+    assert right is .Some(index) && index == 9
+    let second = conversation_hit_index(hits, 34.0, 35.0)
+    assert second is .Some(index) && index == 12
+    let laid_out = [
+        conversation_test_hit(4, 9, 10.0, 10.0, 20.0, 20.0, .Some(2)),
+        conversation_test_hit(12, 18, 30.0, 30.0, 40.0, 40.0, .Some(100)),
+    ]
+    let inside = conversation_hit_index(laid_out, 12.0, 15.0)
+    assert inside is .Some(index) && index == 6
+    let clamped = conversation_hit_index(laid_out, 35.0, 35.0)
+    assert clamped is .Some(index) && index == 18
+}
+
+test "keeps the first hit when distance keys tie" {
+    let hits = [
+        conversation_test_hit(1, 2, 0.0, 0.0, 10.0, 10.0, .None),
+        conversation_test_hit(3, 4, 0.0, 0.0, 10.0, 10.0, .None),
+    ]
+    let tied = conversation_hit_index(hits, 4.0, 5.0)
+    assert tied is .Some(index) && index == 1
+}
+
+test "recognizes only the native inline formula marker range" {
+    assert conversation_marker_index(983039).is_none()
+    assert conversation_marker_index(983040) is .Some(index) && index == 0
+    assert conversation_marker_index(983071) is .Some(index) && index == 31
+    assert conversation_marker_index(983072).is_none()
+    assert conversation_marker_index(983073).is_none()
+}
+
+test "detects every native math delimiter form" {
+    assert conversation_contains_math_delimiter(r#"$x$"#)
+    assert conversation_contains_math_delimiter(r#"\[x\]"#)
+    assert conversation_contains_math_delimiter(r#"\(x\)"#)
+    assert !conversation_contains_math_delimiter("plain text")
+}
+
+test "recognizes native bullet and numbered list markers" {
+    assert conversation_is_list_marker("-")
+    assert conversation_is_list_marker("- item")
+    assert conversation_is_list_marker("* item")
+    assert conversation_is_list_marker("+ item")
+    assert conversation_is_list_marker("1.")
+    assert conversation_is_list_marker("1) item")
+    assert conversation_is_list_marker("10. item")
+    assert !conversation_is_list_marker("-item")
+    assert !conversation_is_list_marker("1.x")
+    assert !conversation_is_list_marker("1")
+    assert !conversation_is_list_marker("plain")
+}
+
+test "wraps literal markdown in a fence longer than every source run" {
+    assert conversation_literal_markdown("plain") == "```\nplain\n```"
+    assert conversation_literal_markdown("```") == "````\n```\n````"
+    assert conversation_literal_markdown("a `` b") == "```\na `` b\n```"
+    assert conversation_literal_markdown("````") == "`````\n````\n`````"
+    assert conversation_literal_markdown("a ``` b `````") == "``````\na ``` b `````\n``````"
+}
