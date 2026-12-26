@@ -320,3 +320,33 @@ test "ports pure project hover data update" {
     let library = project_folder_hover_update(pointer, scroll, previous_entry, .Some(.Library), .Some(.Folder("alpha")))
     assert library.clear_slot && library.entry.x == pointer.x && library.entry.y == pointer.y
 }
+
+test "ports pure project drop target decision" {
+    let names: std.Map<str, str> = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("sub", "Sub")
+    names.insert_str_view("leaf", "Leaf")
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("sub", "root")
+    parents.insert_str_view("leaf", "sub")
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 50.0 }
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 60.0 })
+    bounds.insert_str_view("sub", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 60.0 })
+    bounds.insert_str_view("leaf", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 60.0 })
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    expanded.insert_str_view("sub")
+    let area = ProjectFolderBoundsProjection { left: 10.0, top: 30.0, right: 100.0, bottom: 200.0 }
+    let previous_entry = ProjectFolderPointProjection { x: 0.0, y: 0.0 }
+    let outside = ProjectFolderPointProjection { x: 5.0, y: 50.0 }
+    let rejected = project_folder_drop_target_projection(names, parents, expanded, "", outside, bounds, area, 600.0, false, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert rejected.is_none()
+    let retained = project_folder_drop_target_projection(names, parents, expanded, "", pointer, bounds, area, 600.0, true, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert retained is .Some(.Folder(folder)) && folder == "sub"
+    let selected = project_folder_drop_target_projection(names, parents, expanded, "", pointer, bounds, area, 600.0, false, pointer, previous_entry, .None, .None)
+    assert selected is .Some(.Folder(folder)) && folder == "leaf"
+    let empty_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    let library = project_folder_drop_target_projection(names, parents, expanded, "", pointer, empty_bounds, area, 600.0, false, pointer, previous_entry, .None, .None)
+    assert library is .Some(.Library)
+}

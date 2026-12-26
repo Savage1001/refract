@@ -433,3 +433,38 @@ priv fn project_folder_hover_update(
         clear_slot: !same_target,
     }
 }
+
+// Pure project_drop_target decision with caller-supplied geometry/state; window, RefCell/Cell, painting, and persistence are not implied.
+priv fn project_folder_drop_target_projection(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>,
+    query: str,
+    pointer: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>,
+    area: ProjectFolderBoundsProjection,
+    viewport_height: f32,
+    scroll_equal: bool,
+    previous_pointer: ProjectFolderPointProjection,
+    previous_entry: ProjectFolderPointProjection,
+    previous_target: Option<ProjectFolderDropTarget>,
+    slot: Option<ProjectFolderBoundsProjection>
+) -> Option<ProjectFolderDropTarget> {
+    if !project_folder_drop_area_contains(area, pointer, viewport_height) { return .None }
+    if project_folder_hover_retention(
+        names,
+        parents,
+        expanded,
+        query,
+        pointer,
+        bounds,
+        scroll_equal,
+        previous_pointer,
+        previous_entry,
+        previous_target,
+        slot
+    ) {
+        return previous_target.clone()
+    }
+    .Some(project_folder_drop_target_from_bounds(names, parents, expanded, query, pointer, bounds))
+}
