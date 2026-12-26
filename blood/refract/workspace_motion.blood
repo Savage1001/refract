@@ -1,0 +1,171 @@
+namespace refract
+
+@derive(Copy)
+priv struct WorkspaceBezier {
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+}
+
+@derive(Copy)
+priv struct WorkspacePaneSizes {
+    left: f32,
+    editor: f32,
+    agent: f32,
+    sheet_mix: f32,
+}
+
+@derive(Copy)
+priv struct WorkspacePaneSlide {
+    start: f32,
+    end: f32,
+    from: WorkspacePaneSizes,
+    to: WorkspacePaneSizes,
+}
+
+priv struct WorkspacePaneTimeline {
+    previous: Option<(PaneVisibility, WorkspacePaneSizes, f32)>,
+    slide: Option<WorkspacePaneSlide>,
+}
+
+priv const WORKSPACE_LAYOUT_DURATION: f32 = 0.2
+
+priv fn workspace_bezier_new(x1: f32, y1: f32, x2: f32, y2: f32) -> WorkspaceBezier {
+    let cx: f32 = 3.0 * x1
+    let cy: f32 = 3.0 * y1
+    let bx: f32 = 3.0 * (x2 - x1) - cx
+    let by: f32 = 3.0 * (y2 - y1) - cy
+    let ax: f32 = 1.0 - cx - bx
+    let ay: f32 = 1.0 - cy - by
+    WorkspaceBezier { ax: ax, ay: ay, bx: bx, by: by, cx: cx, cy: cy }
+}
+
+priv fn workspace_bezier_x(curve: WorkspaceBezier, t: f32) -> f32 {
+    ((curve.ax * t + curve.bx) * t + curve.cx) * t
+}
+
+priv fn workspace_bezier_y(curve: WorkspaceBezier, t: f32) -> f32 {
+    ((curve.ay * t + curve.by) * t + curve.cy) * t
+}
+
+priv fn workspace_bezier_slope_x(curve: WorkspaceBezier, t: f32) -> f32 {
+    (3.0 * curve.ax * t + 2.0 * curve.bx) * t + curve.cx
+}
+
+priv fn workspace_bezier_solve(curve: WorkspaceBezier, t: f32) -> f32 {
+    let newton: f32 = t
+    let iteration: u64 = 0
+    while iteration < 8 {
+        let error = workspace_bezier_x(curve, newton) - t
+        if std.f32.abs(error) < 0.000001 { return newton }
+        let slope = workspace_bezier_slope_x(curve, newton)
+        if std.f32.abs(slope) < 0.000001 { break }
+        newton = std.f32.clamp(newton - error / slope, 0.0, 1.0)
+        iteration += 1
+    }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    let sample: f32 = t
+    let iteration: u64 = 0
+    while iteration < 32 {
+        let x = workspace_bezier_x(curve, sample)
+        if std.f32.abs(x - t) < 0.000001 { break }
+        if x < t { low = sample } else { high = sample }
+        sample = (low + high) / 2.0
+        iteration += 1
+    }
+    sample
+}
+
+priv fn workspace_layout_ease(progress: f32) -> f32 {
+    let curve = workspace_bezier_new(0.2, 0.7, 0.2, 1.0)
+    let t = std.f32.clamp(progress, 0.0, 1.0)
+    let solved = workspace_bezier_solve(curve, t)
+    std.f32.clamp(workspace_bezier_y(curve, solved), 0.0, 1.0)
+}
+
+priv fn workspace_motion_progress_over(start: f32, now: f32, duration: f32) -> Option<f32> {
+    let elapsed: f32 = if now > start { now - start } else { 0.0 }
+    if elapsed < duration { return .Some(workspace_layout_ease(elapsed / duration)) }
+    .None
+}
+
+priv fn workspace_layout_progress(start: f32, now: f32) -> Option<f32> {
+    workspace_motion_progress_over(start, now, WORKSPACE_LAYOUT_DURATION)
+}
+
+priv fn workspace_motion_mix(from: f32, to: f32, progress: f32) -> f32 {
+    from + (to - from) * progress
+}
+
+priv fn workspace_pane_sizes_equal(left: WorkspacePaneSizes, right: WorkspacePaneSizes) -> bool {
+    left.left == right.left && left.editor == right.editor && left.agent == right.agent && left.sheet_mix == right.sheet_mix
+}
+
+priv fn workspace_pane_sizes_ne(left: WorkspacePaneSizes, right: WorkspacePaneSizes) -> bool {
+    !workspace_pane_sizes_equal(left, right)
+}
+
+priv fn workspace_pane_slide_sample(slide: WorkspacePaneSlide, now: f32) -> Option<WorkspacePaneSizes> {
+    let progress = workspace_motion_progress_over(slide.start, now, slide.end - slide.start)
+    if progress is .Some(progress) {
+        .Some(WorkspacePaneSizes {
+            left: workspace_motion_mix(slide.from.left, slide.to.left, progress),
+            editor: workspace_motion_mix(slide.from.editor, slide.to.editor, progress),
+            agent: workspace_motion_mix(slide.from.agent, slide.to.agent, progress),
+            sheet_mix: workspace_motion_mix(slide.from.sheet_mix, slide.to.sheet_mix, progress),
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn workspace_pane_timeline_default() -> WorkspacePaneTimeline {
+    WorkspacePaneTimeline { previous: .None, slide: .None }
+}
+
+priv fn workspace_pane_timeline_frame(mut timeline: WorkspacePaneTimeline, visible: PaneVisibility, target: WorkspacePaneSizes, viewport: f32, now: f32) -> Option<WorkspacePaneSizes> {
+    let old = timeline.previous
+    timeline.previous = .Some((visible, target, viewport))
+    if old is .Some(bound) {
+        let previous = bound.0
+        let sizes = bound.1
+        let previous_width = bound.2
+        if previous != visible {
+            let current: Option<(WorkspacePaneSizes, f32)> = .None
+            if timeline.slide is .Some(slide) {
+                let sampled = workspace_pane_slide_sample(slide, now)
+                if sampled is .Some(sample) { current = .Some((sample, slide.end)) }
+            }
+            let from: WorkspacePaneSizes = sizes
+            let end: f32 = now + WORKSPACE_LAYOUT_DURATION
+            if current is .Some(bound) {
+                from = bound.0
+                if previous_width != viewport { end = bound.1 } else { end = now + WORKSPACE_LAYOUT_DURATION }
+            }
+            if workspace_pane_sizes_ne(from, target) {
+                timeline.slide = .Some(WorkspacePaneSlide { start: now, end: end, from: from, to: target })
+            } else {
+                timeline.slide = .None
+            }
+        } else if workspace_pane_sizes_ne(sizes, target) {
+            if timeline.slide is .Some(slide) {
+                let sampled = workspace_pane_slide_sample(slide, now)
+                if sampled is .Some(from) && workspace_pane_sizes_ne(from, target) {
+                    timeline.slide = .Some(WorkspacePaneSlide { start: now, end: slide.end, from: from, to: target })
+                } else {
+                    timeline.slide = .None
+                }
+            } else {
+                timeline.slide = .None
+            }
+        }
+    }
+    let frame: Option<WorkspacePaneSizes> = .None
+    if timeline.slide is .Some(slide) { frame = workspace_pane_slide_sample(slide, now) }
+    if frame.is_none() { timeline.slide = .None }
+    frame
+}

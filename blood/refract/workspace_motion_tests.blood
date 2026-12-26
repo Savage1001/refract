@@ -1,0 +1,62 @@
+namespace refract
+
+priv fn motion_test_sizes(value: Option<WorkspacePaneSizes>) -> WorkspacePaneSizes {
+    if value is .Some(sizes) { return sizes }
+    WorkspacePaneSizes { left: -1.0, editor: -1.0, agent: -1.0, sheet_mix: -1.0 }
+}
+
+test "layout easing clamps progress and preserves numeric timing" {
+    assert workspace_layout_ease(0.0) == 0.0
+    assert workspace_layout_ease(1.0) == 1.0
+    assert workspace_layout_ease(-1.0) == 0.0
+    assert workspace_layout_ease(2.0) == 1.0
+    let middle = workspace_layout_ease(0.5)
+    assert middle > 0.0 && middle < 1.0
+    assert workspace_layout_progress(1.0, 1.0) is .Some(progress) && progress == 0.0
+    assert workspace_layout_progress(1.0, 0.5) is .Some(progress) && progress == 0.0
+    assert workspace_layout_progress(0.0, WORKSPACE_LAYOUT_DURATION).is_none()
+    assert workspace_layout_progress(0.0, 0.3).is_none()
+}
+
+test "panes reverse and retarget from the current geometry" {
+    let timeline = workspace_pane_timeline_default()
+    let start: f32 = 0.0
+    let wide: f32 = 1440.0
+    let compact: f32 = 1100.0
+    let both = workspace_panes_default()
+    let preview = PaneVisibility { agent: true, editor: false, preview: true }
+    let agent = PaneVisibility { agent: true, editor: false, preview: false }
+    let split = WorkspacePaneSizes { left: 500.0, editor: 400.0, agent: 300.0, sheet_mix: 1.0 }
+    let full_preview = WorkspacePaneSizes { left: 0.0, editor: 0.0, agent: 0.0, sheet_mix: 0.0 }
+    let full_agent = WorkspacePaneSizes { left: 1000.0, editor: 0.0, agent: 700.0, sheet_mix: 0.0 }
+    let resized_agent = WorkspacePaneSizes { left: 1100.0, editor: 0.0, agent: 700.0, sheet_mix: 0.0 }
+
+    assert workspace_pane_timeline_frame(mut timeline, both, split, wide, start).is_none()
+    assert workspace_pane_timeline_frame(mut timeline, preview, full_preview, wide, start) is .Some(sizes) && workspace_pane_sizes_equal(sizes, split)
+    let middle: f32 = start + WORKSPACE_LAYOUT_DURATION / 2.0
+    let closing_value = workspace_pane_timeline_frame(mut timeline, preview, full_preview, wide, middle)
+    assert closing_value.is_some()
+    let closing = motion_test_sizes(closing_value)
+    assert closing.left > 0.0 && closing.left < split.left
+    assert closing.editor > 0.0 && closing.editor < split.editor
+    assert closing.agent > 0.0 && closing.agent < split.agent
+    assert workspace_pane_timeline_frame(mut timeline, agent, full_agent, wide, middle) is .Some(sizes) && workspace_pane_sizes_equal(sizes, closing)
+
+    let reverse: f32 = middle + WORKSPACE_LAYOUT_DURATION / 2.0
+    let opening_value = workspace_pane_timeline_frame(mut timeline, agent, full_agent, wide, reverse)
+    assert opening_value.is_some()
+    let opening = motion_test_sizes(opening_value)
+    assert opening.left > closing.left && opening.left < resized_agent.left
+    assert opening.agent > closing.agent && opening.agent < full_agent.agent
+    assert workspace_pane_timeline_frame(mut timeline, agent, resized_agent, wide, reverse) is .Some(sizes) && workspace_pane_sizes_equal(sizes, opening)
+    let retargeted = timeline.clone()
+    assert workspace_pane_timeline_frame(mut retargeted, preview, full_preview, compact, reverse) is .Some(sizes) && workspace_pane_sizes_equal(sizes, opening)
+    assert workspace_pane_timeline_frame(mut retargeted, preview, full_preview, compact, middle + WORKSPACE_LAYOUT_DURATION).is_none()
+    let later: f32 = reverse + WORKSPACE_LAYOUT_DURATION / 4.0
+    let resized_value = workspace_pane_timeline_frame(mut timeline, agent, resized_agent, wide, later)
+    assert resized_value.is_some()
+    let resized = motion_test_sizes(resized_value)
+    assert resized.left > opening.left
+    assert workspace_pane_timeline_frame(mut timeline, both, split, wide, later) is .Some(sizes) && workspace_pane_sizes_equal(sizes, resized)
+    assert workspace_pane_timeline_frame(mut timeline, both, split, wide, later + WORKSPACE_LAYOUT_DURATION).is_none()
+}
