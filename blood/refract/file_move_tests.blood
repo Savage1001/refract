@@ -129,3 +129,61 @@ test "ports file drag return data decisions" {
     let submitted = file_drag_return_projection(true, true, true, false, true, true, true)
     assert !submitted.drag_taken && !submitted.landing_candidate && !submitted.reorder_data_present
 }
+
+priv fn file_drag_reorder_test_order(
+    entries: Vec<ProjectTreeNode>,
+    source_path: str,
+    target_path: str,
+    source_name: str,
+    before: bool
+) -> Option<FileDragReorderOrderProjection> {
+    return file_drag_reorder_order_projection(
+        false, true, true, true, true, true, true, true, true,
+        entries, source_path, target_path, source_name, before
+    )
+}
+
+test "ports file drag reorder order construction and gates" {
+    let entries: Vec<ProjectTreeNode> = [
+        file_tree_test_file("a.tex", "a.tex", false),
+        file_tree_test_file("b.tex", "b.tex", false),
+        file_tree_test_file("c.tex", "c.tex", false),
+    ]
+    let changed = file_drag_reorder_test_order(entries, "c.tex", "a.tex", "c.tex", true)
+    assert changed is .Some(projection) && projection.order.len() == 3
+        && projection.order[0] == "c.tex" && projection.order[1] == "a.tex" && projection.order[2] == "b.tex"
+    let unchanged = file_drag_reorder_test_order(entries, "b.tex", "a.tex", "b.tex", false)
+    assert unchanged.is_none()
+    assert file_drag_reorder_order_projection(
+        true, true, true, true, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, false, true, true, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, false, true, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, false, true, true, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, false, true, false, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, true, false, true, true, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, true, true, true, false, true,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+    assert file_drag_reorder_order_projection(
+        false, true, true, true, true, true, true, true, false,
+        file_tree_test_tree(), "main.tex", "sections", "main.tex", true
+    ).is_none()
+}

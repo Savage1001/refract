@@ -251,3 +251,59 @@ priv fn file_drag_return_projection(
         expiry_gate: reorder_data_present,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs reorder_file_tree_entry gates, order
+// construction, and no-op name comparison. Caller-supplied entries and names keep parent
+// lookup, motion geometry, filesystem order saving, notification, painting, and App/window
+// effects out of this projection.
+@derive(std.Eq)
+priv struct FileDragReorderOrderProjection {
+    order: Vec<str>,
+}
+
+priv fn file_drag_reorder_names_equal(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    let index: u64 = 0
+    while index < left.len() {
+        if left[index] != right[index] { return false }
+        index += 1
+    }
+    true
+}
+
+priv fn file_drag_reorder_order_projection(
+    busy: bool,
+    selection_present: bool,
+    project_match: bool,
+    tree_ok: bool,
+    parent_root: bool,
+    root_entries_present: bool,
+    folder_entries_present: bool,
+    source_present: bool,
+    target_present: bool,
+    entries: Vec<ProjectTreeNode>,
+    source_path: str,
+    target_path: str,
+    source_name: str,
+    before: bool
+) -> Option<FileDragReorderOrderProjection> {
+    if busy || !selection_present || !project_match || !tree_ok { return .None }
+    let entries_present = if parent_root { root_entries_present } else { folder_entries_present }
+    if !entries_present || !source_present || !target_present { return .None }
+    let original: Vec<str> = []
+    let order: Vec<str> = []
+    let index: u64 = 0
+    while index < entries.len() {
+        original.push(entries[index].name.clone())
+        if entries[index].path != source_path {
+            if entries[index].path == target_path && before { order.push(source_name.clone()) }
+            order.push(entries[index].name.clone())
+            if entries[index].path == target_path && !before { order.push(source_name.clone()) }
+        }
+        index += 1
+    }
+    if file_drag_reorder_names_equal(original, order) { return .None }
+    return .Some(FileDragReorderOrderProjection {
+        order: order,
+    })
+}
