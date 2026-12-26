@@ -703,3 +703,20 @@ test "ports file move pending-comment restore data" {
     )
     assert invalid.pending_taken && !invalid.pending_restored && invalid.restored_file.is_none()
 }
+
+test "ports file move pending-comment activation branches" {
+    let active = file_move_pending_comment_activation_projection(true, true, true, true)
+    assert active.open_file && active.jump_comment && !active.restore_pending && active.editor_selected
+    let inactive = file_move_pending_comment_activation_projection(true, true, false, true)
+    assert inactive.open_file && !inactive.jump_comment && inactive.restore_pending
+        && !inactive.editor_selected
+    let no_editor = file_move_pending_comment_activation_projection(true, true, true, false)
+    assert no_editor.open_file && !no_editor.jump_comment && no_editor.restore_pending
+        && !no_editor.editor_selected
+    let no_pending = file_move_pending_comment_activation_projection(true, false, true, true)
+    assert no_pending.open_file && !no_pending.jump_comment && !no_pending.restore_pending
+        && !no_pending.editor_selected
+    let no_source = file_move_pending_comment_activation_projection(false, true, true, true)
+    assert !no_source.open_file && !no_source.jump_comment && !no_source.restore_pending
+        && !no_source.editor_selected
+}

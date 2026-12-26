@@ -1093,3 +1093,30 @@ priv fn file_move_pending_comment_restore_projection(
         restored_file: restored_file,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move pending-comment
+// activation branches. Caller-supplied source, pending, active-tab, and editor gates keep
+// open_file, jump_to_comment, editor inspection, window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct FilePendingCommentActivationProjection {
+    open_file: bool,
+    jump_comment: bool,
+    restore_pending: bool,
+    editor_selected: bool,
+}
+
+priv fn file_move_pending_comment_activation_projection(
+    source_present: bool,
+    pending_present: bool,
+    active_tab: bool,
+    editor_present: bool
+) -> FilePendingCommentActivationProjection {
+    let jump = source_present && pending_present && active_tab && editor_present
+    let restore = source_present && pending_present && !jump
+    return FilePendingCommentActivationProjection {
+        open_file: source_present,
+        jump_comment: jump,
+        restore_pending: restore,
+        editor_selected: jump,
+    }
+}
