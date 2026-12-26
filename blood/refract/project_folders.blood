@@ -1369,3 +1369,72 @@ priv fn project_folder_move_projection(
         saved: saved,
     }
 }
+
+// Pure edit_project_folder dialog/validation data with caller-supplied name/parent/update
+// state; dialogs, toasts, folder mutation, reveal, window/GPUI, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv enum ProjectFolderEditMessage {
+    ParentMissing,
+    EmptyName,
+    InvalidName,
+    DuplicateName,
+    Valid,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderEditProjection {
+    open_dialog: bool,
+    message: ProjectFolderEditMessage,
+    confirm: bool,
+    reveal_parent: bool,
+    saved: bool,
+}
+
+priv fn project_folder_edit_projection(
+    active_dialog: bool,
+    folder_present: bool,
+    parent_present: bool,
+    parent_known: bool,
+    name: str,
+    name_valid: bool,
+    duplicate_name: bool,
+    update_saved: bool
+) -> ProjectFolderEditProjection {
+    if active_dialog {
+        return ProjectFolderEditProjection {
+            open_dialog: false,
+            message: .Valid,
+            confirm: false,
+            reveal_parent: false,
+            saved: false,
+        }
+    }
+    let message: ProjectFolderEditMessage = .Valid
+    let confirm = true
+    if parent_present && !parent_known {
+        message = .ParentMissing
+        confirm = false
+    } else if name.is_empty() {
+        message = .EmptyName
+        confirm = false
+    } else if !name_valid {
+        message = .InvalidName
+        confirm = false
+    } else if duplicate_name {
+        message = .DuplicateName
+        confirm = false
+    }
+    let saved = false
+    let reveal_parent = false
+    if confirm {
+        saved = update_saved
+        if saved && !folder_present && parent_present { reveal_parent = true }
+    }
+    ProjectFolderEditProjection {
+        open_dialog: true,
+        message: message,
+        confirm: confirm,
+        reveal_parent: reveal_parent,
+        saved: saved,
+    }
+}

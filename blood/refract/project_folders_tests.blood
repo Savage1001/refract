@@ -792,3 +792,22 @@ test "ports pure project folder move decisions" {
     let changed_root = project_folder_move_projection(false, true, false, true)
     assert !changed_root.reveal && changed_root.update_membership && changed_root.saved
 }
+
+test "ports pure project folder edit decisions" {
+    let active = project_folder_edit_projection(true, false, false, true, "Alpha", true, false, true)
+    assert !active.open_dialog && !active.confirm && !active.saved && !active.reveal_parent
+    let missing = project_folder_edit_projection(false, true, true, false, "Alpha", true, false, true)
+    assert missing.open_dialog && missing.message is .ParentMissing && !missing.confirm && !missing.saved && !missing.reveal_parent
+    let empty = project_folder_edit_projection(false, false, false, true, "", true, false, true)
+    assert empty.message is .EmptyName && !empty.confirm
+    let invalid = project_folder_edit_projection(false, false, false, true, "bad", false, false, true)
+    assert invalid.message is .InvalidName && !invalid.confirm
+    let duplicate = project_folder_edit_projection(false, true, true, true, "Alpha", true, true, true)
+    assert duplicate.message is .DuplicateName && !duplicate.confirm
+    let renamed = project_folder_edit_projection(false, true, true, true, "Alpha", true, false, true)
+    assert renamed.message is .Valid && renamed.confirm && renamed.saved && !renamed.reveal_parent
+    let created = project_folder_edit_projection(false, false, true, true, "Beta", true, false, true)
+    assert created.message is .Valid && created.confirm && created.saved && created.reveal_parent
+    let unsaved = project_folder_edit_projection(false, false, true, true, "Beta", true, false, false)
+    assert unsaved.confirm && !unsaved.saved && !unsaved.reveal_parent
+}
