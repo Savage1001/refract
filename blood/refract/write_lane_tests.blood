@@ -228,3 +228,36 @@ test "ports pure navigation FIFO pop-front and push-front projections" {
     let pushed_exit = write_lane_push_front_projection(exiting, .CloseWindow)
     assert pushed_exit.exit_task && pushed_exit.pending[0] is .CloseWindow && pushed_exit.pending[1] is .Projects
 }
+
+test "ports pure navigation queue draining loop projections" {
+    let idle = write_lane_state_idle()
+    let empty_queue = write_lane_navigation_state_idle()
+    let empty = write_lane_queue_draining_projection(idle, mut empty_queue, true, [])
+    assert empty.pending.is_empty() && empty.start_build && !empty.stop && !empty.dispatch_pending
+    let blocked_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut blocked_queue, .Projects)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    let blocked = write_lane_queue_draining_projection(discard, mut blocked_queue, true, [.Done])
+    assert blocked.pending.len() == 1 && blocked.pending[0] is .Projects && !blocked.start_build
+    let done_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut done_queue, .Projects)
+    let done = write_lane_queue_draining_projection(idle, mut done_queue, true, [.Done])
+    assert done.pending.is_empty() && done.start_build && !done.stop
+    let stop_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut stop_queue, .Projects)
+    write_lane_queue_navigation(mut stop_queue, .CloseWindow)
+    let stopped = write_lane_queue_draining_projection(idle, mut stop_queue, true, [.Done, .Done])
+    assert stopped.stop && stopped.pending.is_empty() && !stopped.start_build
+    let close_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut close_queue, .CloseProjectTab)
+    let closed = write_lane_queue_draining_projection(idle, mut close_queue, true, [.Blocked])
+    assert closed.finish_close && closed.start_build && closed.pending.is_empty()
+    let retain_queue = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut retain_queue, .Projects)
+    write_lane_queue_navigation(mut retain_queue, .CloseFile)
+    let retained = write_lane_queue_draining_projection(idle, mut retain_queue, true, [.Deferred])
+    assert retained.pending.len() == 2 && retained.pending[0] is .Projects && retained.pending[1] is .CloseFile
+    assert !retained.start_build && !retained.dispatch_pending
+    let boundary = write_lane_queue_draining_projection(idle, mut retain_queue, true, [])
+    assert boundary.dispatch_pending && boundary.pending.len() == 2 && boundary.pending[0] is .Projects
+}

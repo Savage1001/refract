@@ -240,3 +240,64 @@ priv fn write_lane_push_front_projection(
     }
     WriteLaneNavigationState { pending: pending, exit_task: state.exit_task }
 }
+
+// Pure projection of native/src/main.rs resume_navigation queue draining.
+// Caller-supplied dispatch outcomes keep window behavior pure; an exhausted outcome
+// list is a projection boundary, and queued-build/window effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneDrainProjection {
+    pending: Vec<WriteLaneNavigation>,
+    exit_task: bool,
+    stop: bool,
+    start_build: bool,
+    finish_close: bool,
+    dispatch_pending: bool,
+}
+
+priv fn write_lane_queue_draining_projection(
+    state: WriteLaneState,
+    mut navigation_state: WriteLaneNavigationState,
+    ready_to_exit: bool,
+    outcomes: Vec<WriteLaneDispatchOutcome>
+) -> WriteLaneDrainProjection {
+    let stop: bool = false
+    let start_build: bool = false
+    let finish_close: bool = false
+    let dispatch_pending: bool = false
+    let outcome_index: u64 = 0
+    while !stop {
+        if write_lane_resume_gate(state, navigation_state, ready_to_exit) { break }
+        let popped = write_lane_pop_front_projection(navigation_state)
+        let .Some(navigation) = popped.navigation else { break }
+        navigation_state.pending = popped.pending
+        navigation_state.exit_task = popped.exit_task
+        if outcome_index >= outcomes.len() {
+            navigation_state = write_lane_push_front_projection(navigation_state, navigation)
+            dispatch_pending = true
+            break
+        }
+        let outcome = outcomes[outcome_index]
+        outcome_index += 1
+        let dispatch = write_lane_resume_dispatch_projection(
+            navigation, outcome, navigation_state.pending.is_empty()
+        )
+        if dispatch.stop {
+            stop = true
+            break
+        }
+        if dispatch.requeue_front {
+            navigation_state = write_lane_push_front_projection(navigation_state, navigation)
+            break
+        }
+        if dispatch.finish_close { finish_close = true }
+    }
+    if !stop && navigation_state.pending.is_empty() { start_build = true }
+    WriteLaneDrainProjection {
+        pending: navigation_state.pending.clone(),
+        exit_task: navigation_state.exit_task,
+        stop: stop,
+        start_build: start_build,
+        finish_close: finish_close,
+        dispatch_pending: dispatch_pending,
+    }
+}
