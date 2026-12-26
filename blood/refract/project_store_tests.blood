@@ -62,3 +62,22 @@ test "returns empty list for absent projects directory" {
         assert !(std.sys.Fs.exists("absent")?? false)
     }
 }
+
+test "sorts projects newest first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?
+        std.sys.write_text("projects/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/.refract.json", r#"{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Z older","created":"2026-01-01T00:00:00Z"}"#)?
+        std.sys.Fs.make_dir_all("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")?
+        std.sys.write_text("projects/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/.refract.json", r#"{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"A newer","created":"2026-12-25T00:00:00Z"}"#)?
+        std.sys.Fs.make_dir_all("projects/cccccccc-cccc-4ccc-8ccc-cccccccccccc")?
+        std.sys.write_text("projects/cccccccc-cccc-4ccc-8ccc-cccccccccccc/.refract.json", r#"{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"B invalid","created":"not-a-date"}"#)?
+        std.sys.Fs.make_dir_all("projects/dddddddd-dddd-4ddd-8ddd-dddddddddddd")?
+        std.sys.write_text("projects/dddddddd-dddd-4ddd-8ddd-dddddddddddd/.refract.json", r#"{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","name":"C missing"}"#)?
+        let projects = list_projects("projects")
+        assert projects.len() == 4
+        assert projects[0].id == "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        assert projects[1].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        assert projects[2].id == "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        assert projects[3].id == "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    }
+}
