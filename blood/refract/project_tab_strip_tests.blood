@@ -1,0 +1,14 @@
+namespace refract
+
+test "ports project tab reveal, roving id, and close labels" {
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 40.0, false, -30.0) == -20.0
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 40.0, true, -30.0) == -20.0
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 150.0, false, 0.0) == -20.0
+    assert project_tab_focused_reveal_offset_x(0.0, 100.0, 20.0, 150.0, true, 0.0) == -70.0
+    assert project_tab_focused_reveal_offset_x(10.0, 100.0, 20.0, 40.0, false, -20.0) == -10.0
+    assert project_tab_roving_id(["a", "b"], .Some("b")) is .Some(id) && id == "b"
+    assert project_tab_roving_id(["a", "b"], .Some("missing")) is .Some(id) && id == "a"
+    assert project_tab_roving_id(["a", "b"], .None) is .Some(id) && id == "a"
+    assert project_tab_roving_id([], .None).is_none()
+    assert project_tab_close_label("Paper") == "Close Paper"
+}

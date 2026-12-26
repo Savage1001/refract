@@ -1,0 +1,34 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_tab_strip.rs.
+// GPUI focus, painting, scrolling handles, and window side effects are not implied.
+priv fn project_tab_focused_reveal_offset_x(
+    viewport_left: f32,
+    viewport_width: f32,
+    tab_left: f32,
+    tab_width: f32,
+    close_focused: bool,
+    offset_x: f32
+) -> f32 {
+    let visible_width = std.f32.min(tab_width, viewport_width)
+    let left: f32 = if close_focused { tab_left + tab_width - visible_width } else { tab_left }
+    let min_offset = viewport_left - left
+    let max_offset = min_offset + (viewport_width - visible_width)
+    std.f32.clamp(offset_x, min_offset, max_offset)
+}
+
+priv fn project_tab_roving_id(ids: Vec<str>, active: Option<str>) -> Option<str> {
+    if active is .Some(id) {
+        for tab_id in ids {
+            if tab_id == id { return .Some(id.clone()) }
+        }
+    }
+    if ids.is_empty() { return .None }
+    .Some(ids[0].clone())
+}
+
+priv fn project_tab_close_label(name: str) -> str {
+    let label: str = "Close "
+    label.push(name)
+    label
+}
