@@ -99,14 +99,22 @@ priv fn write_lane_busy(state: WriteLaneState, lane: u16) -> bool {
 }
 
 // Pure FIFO navigation queue and exit classification from native/src/write_lane.rs.
-// CloseFile's path payload and actual window teardown are outside this projection.
-@derive(Copy, std.Eq)
+// CloseFile carries the native ProjectFilePath payload as an in-memory string.
+// Path validation, filesystem saves, and actual window teardown are not implied.
+@derive(std.Eq)
 priv enum WriteLaneNavigation {
-    CloseFile,
+    CloseFile(str),
     Projects,
     CloseProjectTab,
     CloseWindow,
     RestartForUpdate,
+}
+
+priv fn write_lane_is_close_file(navigation: WriteLaneNavigation) -> bool {
+    match navigation {
+        .CloseFile(_) => true,
+        _ => false,
+    }
 }
 
 priv struct WriteLaneNavigationState {
@@ -122,7 +130,7 @@ priv fn write_lane_queue_navigation(
     mut state: WriteLaneNavigationState,
     navigation: WriteLaneNavigation
 ) {
-    state.pending.push(navigation)
+    state.pending.push(navigation.clone())
 }
 
 priv fn write_lane_has_pending_navigation(state: WriteLaneNavigationState) -> bool {
@@ -159,7 +167,7 @@ priv fn write_lane_dispatch_build_sync_projection(
     state: WriteLaneState,
     navigation: WriteLaneNavigation
 ) -> WriteLaneDispatchBuildSyncProjection {
-    let close_file = navigation is .CloseFile
+    let close_file = write_lane_is_close_file(navigation)
     let defer: bool = (state.build_task || state.sync_task) && !close_file
     return WriteLaneDispatchBuildSyncProjection {
         stop_build: defer,
@@ -184,7 +192,7 @@ priv fn write_lane_dispatch_queue_snapshot_projection(
     pending_conversation_changes: bool,
     snapshot_needed: bool
 ) -> WriteLaneDispatchQueueSnapshotProjection {
-    let close_file = navigation is .CloseFile
+    let close_file = write_lane_is_close_file(navigation)
     let closing_tab = navigation is .CloseProjectTab
     let queue_defer: bool = write_lane_busy(state, WRITE_LANE_NAVIGATION_QUEUE)
         || (write_lane_navigation_exits(navigation) && !ready_to_exit)
@@ -211,7 +219,7 @@ priv fn write_lane_dispatch_close_file_projection(
     active_turn: bool,
     has_unsaved_changes: bool
 ) -> WriteLaneDispatchCloseFileProjection {
-    let close: bool = navigation is .CloseFile && active_turn && !has_unsaved_changes
+    let close: bool = write_lane_is_close_file(navigation) && active_turn && !has_unsaved_changes
     return WriteLaneDispatchCloseFileProjection { close_file: close, done: close }
 }
 
@@ -307,7 +315,7 @@ priv fn write_lane_navigate_draft_projection(
     flush_saved: bool
 ) -> WriteLaneNavigateDraftProjection {
     let closing_tab = navigation is .CloseProjectTab
-    let close_file = navigation is .CloseFile
+    let close_file = write_lane_is_close_file(navigation)
     let closing_window = write_lane_navigation_exits(navigation)
     let discard_warm: bool = false
     let finish_close: bool = false
@@ -461,17 +469,17 @@ priv fn write_lane_exit_drain_critical_projection(
 }
 
 // Pure projection of native/src/main.rs immediate-exit and navigation action match.
-// Window, file, project, and update effects are not implied.
-@derive(Copy, std.Eq)
+// CloseFile's path is preserved; window, file, project, and update effects are not implied.
+@derive(std.Eq)
 priv enum WriteLaneNavigateAction {
-    CloseFile,
+    CloseFile(str),
     ReturnToProjects,
     RemoveWindow,
     LaunchUpdate,
     Unreachable,
 }
 
-@derive(Copy, std.Eq)
+@derive(std.Eq)
 priv struct WriteLaneImmediateExitProjection {
     discard_warm_assistant: bool,
     action: WriteLaneNavigateAction,
@@ -482,8 +490,8 @@ priv fn write_lane_immediate_exit_projection(
 ) -> WriteLaneImmediateExitProjection {
     let exits = write_lane_navigation_exits(navigation)
     let action: WriteLaneNavigateAction = .Unreachable
-    if navigation is .CloseFile {
-        action = .CloseFile
+    if navigation is .CloseFile(path) {
+        action = .CloseFile(path.clone())
     } else if navigation is .Projects {
         action = .ReturnToProjects
     } else if navigation is .CloseWindow {
@@ -527,14 +535,14 @@ priv enum WriteLaneDispatchOutcome {
 
 // Pure projection of native/src/main.rs DispatchOutcome payload variants.
 // Window dispatch and requeue effects are not implied.
-@derive(Copy, std.Eq)
+@derive(std.Eq)
 priv enum WriteLaneDispatchPayload {
     Done,
     Deferred(WriteLaneNavigation),
     Blocked(WriteLaneNavigation),
 }
 
-@derive(Copy, std.Eq)
+@derive(std.Eq)
 priv struct WriteLaneDispatchPayloadProjection {
     outcome: WriteLaneDispatchOutcome,
     navigation: Option<WriteLaneNavigation>,
@@ -549,17 +557,17 @@ priv fn write_lane_dispatch_payload_projection(
         kind = .Done
     } else if outcome is .Deferred(found) {
         kind = .Deferred
-        navigation = .Some(found)
+        navigation = .Some(found.clone())
     } else if outcome is .Blocked(found) {
         kind = .Blocked
-        navigation = .Some(found)
+        navigation = .Some(found.clone())
     }
     WriteLaneDispatchPayloadProjection { outcome: kind, navigation: navigation }
 }
 
 // Pure projection of native/src/main.rs request_navigation outcome branches.
 // Close completion, exit abortion, and queue effects are not implied.
-@derive(Copy, std.Eq)
+@derive(std.Eq)
 priv struct WriteLaneRequestProjection {
     finish_close: bool,
     abort_exit: bool,
@@ -579,7 +587,7 @@ priv fn write_lane_request_dispatch_projection(
         abort_exit = true
     }
     if outcome is .Deferred(found) {
-        queue_navigation = .Some(found)
+        queue_navigation = .Some(found.clone())
     }
     WriteLaneRequestProjection {
         finish_close: finish_close,
@@ -655,7 +663,7 @@ priv fn write_lane_pop_front_projection(
         }
     }
     WriteLanePopFrontProjection {
-        navigation: .Some(state.pending[0]),
+        navigation: .Some(state.pending[0].clone()),
         pending: state.pending.slice(1, state.pending.len()),
         exit_task: state.exit_task,
     }
@@ -665,9 +673,9 @@ priv fn write_lane_push_front_projection(
     state: WriteLaneNavigationState,
     navigation: WriteLaneNavigation
 ) -> WriteLaneNavigationState {
-    let pending: Vec<WriteLaneNavigation> = [navigation]
+    let pending: Vec<WriteLaneNavigation> = [navigation.clone()]
     for existing in state.pending {
-        pending.push(existing)
+        pending.push(existing.clone())
     }
     WriteLaneNavigationState { pending: pending, exit_task: state.exit_task }
 }
@@ -724,9 +732,9 @@ priv fn write_lane_resume_payload_projection(
     }
     let returned: WriteLaneNavigation = .Projects
     if outcome is .Deferred(found) {
-        returned = found
+        returned = found.clone()
     } else if outcome is .Blocked(found) {
-        returned = found
+        returned = found.clone()
     }
     let requeued = write_lane_push_front_projection(navigation_state, returned)
     return WriteLaneResumePayloadProjection {

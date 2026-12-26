@@ -158,11 +158,11 @@ test "ports pure navigation FIFO queue and exit classification" {
     assert !write_lane_has_pending_navigation(state)
     assert !write_lane_preparing_exit(state)
     write_lane_queue_navigation(mut state, .Projects)
-    write_lane_queue_navigation(mut state, .CloseFile)
+    write_lane_queue_navigation(mut state, .CloseFile("main.tex"))
     write_lane_queue_navigation(mut state, .CloseProjectTab)
     assert write_lane_has_pending_navigation(state)
     assert state.pending.len() == 3
-    assert state.pending[0] is .Projects && state.pending[1] is .CloseFile && state.pending[2] is .CloseProjectTab
+    assert state.pending[0] is .Projects && state.pending[1] is .CloseFile(path) && path == "main.tex" && state.pending[2] is .CloseProjectTab
     assert !write_lane_preparing_exit(state)
     write_lane_queue_navigation(mut state, .CloseWindow)
     assert write_lane_preparing_exit(state)
@@ -178,7 +178,7 @@ test "ports pure navigation exit task and restart classification" {
     assert write_lane_navigation_exits(.CloseWindow)
     assert write_lane_navigation_exits(.RestartForUpdate)
     assert !write_lane_navigation_exits(.Projects)
-    assert !write_lane_navigation_exits(.CloseFile)
+    assert !write_lane_navigation_exits(.CloseFile("main.tex"))
     assert !write_lane_navigation_exits(.CloseProjectTab)
 }
 
@@ -206,7 +206,7 @@ test "ports pure navigation resume gates and dispatch retention" {
     assert blocked_tab.finish_close && blocked_tab.start_build && !blocked_tab.requeue_front
     let blocked_projects = write_lane_resume_dispatch_projection(.Projects, .Blocked, false)
     assert blocked_projects.requeue_front && !blocked_projects.start_build
-    let deferred = write_lane_resume_dispatch_projection(.CloseFile, .Deferred, false)
+    let deferred = write_lane_resume_dispatch_projection(.CloseFile("main.tex"), .Deferred, false)
     assert deferred.requeue_front && !deferred.start_build
 }
 
@@ -216,14 +216,14 @@ test "ports pure navigation FIFO pop-front and push-front projections" {
     assert empty.navigation.is_none() && empty.pending.is_empty() && !empty.exit_task
     let state = write_lane_navigation_state_idle()
     write_lane_queue_navigation(mut state, .Projects)
-    write_lane_queue_navigation(mut state, .CloseFile)
+    write_lane_queue_navigation(mut state, .CloseFile("main.tex"))
     write_lane_queue_navigation(mut state, .CloseProjectTab)
     let popped = write_lane_pop_front_projection(state)
     assert popped.navigation is .Some(navigation) && navigation is .Projects
-    assert popped.pending.len() == 2 && popped.pending[0] is .CloseFile && popped.pending[1] is .CloseProjectTab
+    assert popped.pending.len() == 2 && popped.pending[0] is .CloseFile(path) && path == "main.tex" && popped.pending[1] is .CloseProjectTab
     let pushed = write_lane_push_front_projection(state, .RestartForUpdate)
     assert pushed.pending.len() == 4 && pushed.pending[0] is .RestartForUpdate
-    assert pushed.pending[1] is .Projects && pushed.pending[2] is .CloseFile && pushed.pending[3] is .CloseProjectTab
+    assert pushed.pending[1] is .Projects && pushed.pending[2] is .CloseFile(path) && path == "main.tex" && pushed.pending[3] is .CloseProjectTab
     let exiting = WriteLaneNavigationState { pending: [.Projects], exit_task: true }
     let pushed_exit = write_lane_push_front_projection(exiting, .CloseWindow)
     assert pushed_exit.exit_task && pushed_exit.pending[0] is .CloseWindow && pushed_exit.pending[1] is .Projects
@@ -254,9 +254,9 @@ test "ports pure navigation queue draining loop projections" {
     assert closed.finish_close && closed.start_build && closed.pending.is_empty()
     let retain_queue = write_lane_navigation_state_idle()
     write_lane_queue_navigation(mut retain_queue, .Projects)
-    write_lane_queue_navigation(mut retain_queue, .CloseFile)
+    write_lane_queue_navigation(mut retain_queue, .CloseFile("main.tex"))
     let retained = write_lane_queue_draining_projection(idle, mut retain_queue, true, [.Deferred])
-    assert retained.pending.len() == 2 && retained.pending[0] is .Projects && retained.pending[1] is .CloseFile
+    assert retained.pending.len() == 2 && retained.pending[0] is .Projects && retained.pending[1] is .CloseFile(path) && path == "main.tex"
     assert !retained.start_build && !retained.dispatch_pending
     let boundary = write_lane_queue_draining_projection(idle, mut retain_queue, true, [])
     assert boundary.dispatch_pending && boundary.pending.len() == 2 && boundary.pending[0] is .Projects
@@ -301,10 +301,10 @@ test "ports pure navigation resume payload requeue projections" {
     let close = write_lane_resume_payload_projection(.CloseProjectTab, empty, .Blocked(.Projects))
     assert close.finish_close && close.start_build && !close.requeue_front
     let remaining = WriteLaneNavigationState { pending: [.CloseProjectTab], exit_task: false }
-    let deferred = write_lane_resume_payload_projection(.CloseFile, remaining, .Deferred(.Projects))
+    let deferred = write_lane_resume_payload_projection(.CloseFile("main.tex"), remaining, .Deferred(.Projects))
     assert deferred.requeue_front && !deferred.start_build
     assert deferred.pending.len() == 2 && deferred.pending[0] is .Projects && deferred.pending[1] is .CloseProjectTab
-    let blocked = write_lane_resume_payload_projection(.CloseFile, remaining, .Blocked(.CloseWindow))
+    let blocked = write_lane_resume_payload_projection(.CloseFile("main.tex"), remaining, .Blocked(.CloseWindow))
     assert blocked.requeue_front && !blocked.start_build
     assert blocked.pending.len() == 2 && blocked.pending[0] is .CloseWindow && blocked.pending[1] is .CloseProjectTab
 }
@@ -333,17 +333,17 @@ test "ports pure navigation payload-aware queue draining integration projections
     let closed = write_lane_payload_queue_draining_projection(idle, mut close_queue, true, [.Blocked(.Projects)])
     assert closed.finish_close && closed.start_build && closed.pending.is_empty()
     let deferred_queue = write_lane_navigation_state_idle()
-    write_lane_queue_navigation(mut deferred_queue, .CloseFile)
+    write_lane_queue_navigation(mut deferred_queue, .CloseFile("main.tex"))
     write_lane_queue_navigation(mut deferred_queue, .CloseProjectTab)
     let deferred = write_lane_payload_queue_draining_projection(idle, mut deferred_queue, true, [.Deferred(.Projects)])
     assert deferred.pending.len() == 2 && deferred.pending[0] is .Projects && deferred.pending[1] is .CloseProjectTab
     assert !deferred.start_build && !deferred.dispatch_pending
     let boundary_queue = write_lane_navigation_state_idle()
     write_lane_queue_navigation(mut boundary_queue, .Projects)
-    write_lane_queue_navigation(mut boundary_queue, .CloseFile)
+    write_lane_queue_navigation(mut boundary_queue, .CloseFile("main.tex"))
     let boundary = write_lane_payload_queue_draining_projection(idle, mut boundary_queue, true, [])
     assert boundary.dispatch_pending && boundary.pending.len() == 2
-    assert boundary.pending[0] is .Projects && boundary.pending[1] is .CloseFile
+    assert boundary.pending[0] is .Projects && boundary.pending[1] is .CloseFile(path) && path == "main.tex"
 }
 
 test "ports pure navigation dispatch guard projections" {
@@ -385,9 +385,9 @@ test "ports pure navigation dispatch build/sync defer projections" {
     let syncing = WriteLaneState { sync_task: true, ..idle }
     let sync_result = write_lane_dispatch_build_sync_projection(syncing, .CloseProjectTab)
     assert sync_result.stop_build && sync_result.defer_navigation
-    let build_close = write_lane_dispatch_build_sync_projection(building, .CloseFile)
+    let build_close = write_lane_dispatch_build_sync_projection(building, .CloseFile("main.tex"))
     assert !build_close.stop_build && !build_close.defer_navigation
-    let sync_close = write_lane_dispatch_build_sync_projection(syncing, .CloseFile)
+    let sync_close = write_lane_dispatch_build_sync_projection(syncing, .CloseFile("main.tex"))
     assert !sync_close.stop_build && !sync_close.defer_navigation
     let build_exit = write_lane_dispatch_build_sync_projection(building, .CloseWindow)
     assert build_exit.stop_build && build_exit.defer_navigation
@@ -418,18 +418,18 @@ test "ports pure navigation dispatch queue/snapshot defer projections" {
     let snapshotting = WriteLaneState { snapshot_task: true, ..idle }
     let snapshot_task = write_lane_dispatch_queue_snapshot_projection(snapshotting, .Projects, true, false, false)
     assert snapshot_task.snapshot_defer && snapshot_task.start_snapshot && snapshot_task.defer_navigation
-    let snapshot_close = write_lane_dispatch_queue_snapshot_projection(idle, .CloseFile, true, false, true)
+    let snapshot_close = write_lane_dispatch_queue_snapshot_projection(idle, .CloseFile("main.tex"), true, false, true)
     assert !snapshot_close.snapshot_defer && !snapshot_close.start_snapshot && !snapshot_close.defer_navigation
     let priority = write_lane_dispatch_queue_snapshot_projection(saving, .Projects, true, false, true)
     assert priority.queue_defer && priority.snapshot_defer && !priority.start_snapshot && priority.defer_navigation
 }
 
 test "ports pure navigation dispatch CloseFile active-turn projections" {
-    let close = write_lane_dispatch_close_file_projection(.CloseFile, true, false)
+    let close = write_lane_dispatch_close_file_projection(.CloseFile("main.tex"), true, false)
     assert close.close_file && close.done
-    let no_turn = write_lane_dispatch_close_file_projection(.CloseFile, false, false)
+    let no_turn = write_lane_dispatch_close_file_projection(.CloseFile("main.tex"), false, false)
     assert !no_turn.close_file && !no_turn.done
-    let unsaved = write_lane_dispatch_close_file_projection(.CloseFile, true, true)
+    let unsaved = write_lane_dispatch_close_file_projection(.CloseFile("main.tex"), true, true)
     assert !unsaved.close_file && !unsaved.done
     let projects = write_lane_dispatch_close_file_projection(.Projects, true, false)
     assert !projects.close_file && !projects.done
@@ -485,7 +485,7 @@ test "ports pure navigation close-tab draft flush projections" {
     assert !exit_saved.open_prompt && !exit_saved.abort_exit && !exit_saved.returned
     let restart_failed = write_lane_navigate_draft_projection(.RestartForUpdate, false)
     assert restart_failed.open_prompt && restart_failed.abort_exit && restart_failed.returned
-    let file_failed = write_lane_navigate_draft_projection(.CloseFile, false)
+    let file_failed = write_lane_navigate_draft_projection(.CloseFile("main.tex"), false)
     assert !file_failed.open_prompt && !file_failed.abort_exit && !file_failed.returned
     let projects_failed = write_lane_navigate_draft_projection(.Projects, false)
     assert !projects_failed.open_prompt && !projects_failed.abort_exit && !projects_failed.returned
@@ -502,7 +502,7 @@ test "ports pure navigation exit persistence enqueue projections" {
     assert restart.enqueue_window_state && restart.defer_teardown
     let projects = write_lane_exit_persistence_projection(.Projects, false, false)
     assert !projects.enqueue_window_state && !projects.return_exit_task && !projects.defer_teardown
-    let file = write_lane_exit_persistence_projection(.CloseFile, true, false)
+    let file = write_lane_exit_persistence_projection(.CloseFile("main.tex"), true, false)
     assert !file.enqueue_window_state && !file.return_exit_task && !file.defer_teardown
 }
 
@@ -570,8 +570,8 @@ test "ports pure navigation exit drain critical-error projections" {
 }
 
 test "ports pure navigation immediate exit projections" {
-    let file = write_lane_immediate_exit_projection(.CloseFile)
-    assert !file.discard_warm_assistant && file.action is .CloseFile
+    let file = write_lane_immediate_exit_projection(.CloseFile("main.tex"))
+    assert !file.discard_warm_assistant && file.action is .CloseFile(path) && path == "main.tex"
     let projects = write_lane_immediate_exit_projection(.Projects)
     assert !projects.discard_warm_assistant && projects.action is .ReturnToProjects
     let close = write_lane_immediate_exit_projection(.CloseWindow)
@@ -580,4 +580,19 @@ test "ports pure navigation immediate exit projections" {
     assert restart.discard_warm_assistant && restart.action is .LaunchUpdate
     let tab = write_lane_immediate_exit_projection(.CloseProjectTab)
     assert !tab.discard_warm_assistant && tab.action is .Unreachable
+}
+
+test "ports pure navigation CloseFile path payload projections" {
+    assert write_lane_is_close_file(.CloseFile("sections/main.tex"))
+    assert !write_lane_is_close_file(.Projects)
+    let state = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut state, .CloseFile("sections/main.tex"))
+    assert state.pending[0] is .CloseFile(path) && path == "sections/main.tex"
+    let immediate = write_lane_immediate_exit_projection(.CloseFile("sections/main.tex"))
+    assert immediate.action is .CloseFile(path) && path == "sections/main.tex"
+    let deferred = write_lane_dispatch_payload_projection(.Deferred(.CloseFile("sections/main.tex")))
+    assert deferred.navigation is .Some(navigation) && navigation is .CloseFile(path) && path == "sections/main.tex"
+    let remaining = WriteLaneNavigationState { pending: [], exit_task: false }
+    let resumed = write_lane_resume_payload_projection(.CloseFile("sections/main.tex"), remaining, .Deferred(.CloseFile("other.tex")))
+    assert resumed.requeue_front && resumed.pending[0] is .CloseFile(path) && path == "other.tex"
 }
