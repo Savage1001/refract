@@ -1,0 +1,33 @@
+namespace refract
+
+test "ports editor find selection byte and replacement UTF16 ranges" {
+    assert editor_find_selected_bytes("hello needle world", EditorFindRange { start: 6, end: 12 }) == EditorFindRange { start: 6, end: 12 }
+    assert editor_find_replacement_utf16("hello needle world", EditorFindRange { start: 6, end: 12 }) == EditorFindRange { start: 6, end: 12 }
+    let text = "needle one\n🙂 needle two\n"
+    assert editor_find_selected_bytes(text, EditorFindRange { start: 14, end: 20 }) == EditorFindRange { start: 16, end: 22 }
+    assert editor_find_replacement_utf16(text, EditorFindRange { start: 16, end: 22 }) == EditorFindRange { start: 14, end: 20 }
+}
+
+test "ports editor find mid-scalar mapping and out-of-range clamping" {
+    let astral = "🐸"
+    assert editor_find_utf16_offset_to_byte(astral, 0) == 0
+    assert editor_find_utf16_offset_to_byte(astral, 1) == 0
+    assert editor_find_utf16_offset_to_byte(astral, 2) == 4
+    assert editor_find_utf16_offset_to_byte(astral, 3) == 4
+    assert editor_find_byte_offset_to_utf16(astral, 0) == 0
+    assert editor_find_byte_offset_to_utf16(astral, 1) == 0
+    assert editor_find_byte_offset_to_utf16(astral, 2) == 0
+    assert editor_find_byte_offset_to_utf16(astral, 3) == 0
+    assert editor_find_byte_offset_to_utf16(astral, 4) == 2
+    assert editor_find_byte_offset_to_utf16(astral, 5) == 2
+    let bmp = "é"
+    assert editor_find_utf16_offset_to_byte(bmp, 0) == 0
+    assert editor_find_utf16_offset_to_byte(bmp, 1) == 2
+    assert editor_find_utf16_offset_to_byte(bmp, 2) == 2
+    assert editor_find_byte_offset_to_utf16(bmp, 0) == 0
+    assert editor_find_byte_offset_to_utf16(bmp, 1) == 0
+    assert editor_find_byte_offset_to_utf16(bmp, 2) == 1
+    assert editor_find_byte_offset_to_utf16(bmp, 3) == 1
+    assert editor_find_utf16_offset_to_byte("", 10) == 0
+    assert editor_find_byte_offset_to_utf16("", 10) == 0
+}

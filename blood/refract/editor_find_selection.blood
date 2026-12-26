@@ -1,0 +1,44 @@
+namespace refract
+
+// Pure offset projections for native/src/editor_find_view.rs selected_bytes and
+// replace_editor_bytes. Editor/window mutation and file I/O are not implied.
+// Mid-scalar and out-of-range inputs follow the pinned Ropey offset mapping.
+priv fn editor_find_utf16_offset_to_byte(text: str, offset: u64) -> u64 {
+    let byte: u64 = 0
+    let units: u64 = 0
+    while byte < text.len() {
+        let c = std.text.scalar_at(text, byte)
+        let width = file_search_scalar_utf16_units(c)
+        if offset < units + width { return byte }
+        units += width
+        byte += pdf_text_char_bytes(c)
+    }
+    byte
+}
+
+priv fn editor_find_byte_offset_to_utf16(text: str, offset: u64) -> u64 {
+    let byte: u64 = 0
+    let units: u64 = 0
+    while byte < text.len() {
+        let c = std.text.scalar_at(text, byte)
+        let width = pdf_text_char_bytes(c)
+        if offset < byte + width { return units }
+        units += file_search_scalar_utf16_units(c)
+        byte += width
+    }
+    units
+}
+
+priv fn editor_find_selected_bytes(text: str, selection: EditorFindRange) -> EditorFindRange {
+    EditorFindRange {
+        start: editor_find_utf16_offset_to_byte(text, selection.start),
+        end: editor_find_utf16_offset_to_byte(text, selection.end),
+    }
+}
+
+priv fn editor_find_replacement_utf16(text: str, bytes: EditorFindRange) -> EditorFindRange {
+    EditorFindRange {
+        start: editor_find_byte_offset_to_utf16(text, bytes.start),
+        end: editor_find_byte_offset_to_utf16(text, bytes.end),
+    }
+}
