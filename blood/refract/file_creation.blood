@@ -242,3 +242,38 @@ priv fn file_creation_upload_result_projection(
         resume_after_write: update_present,
     }
 }
+
+// Pure folder-choice collection and destination selection; tree I/O and dialogs are not implied.
+priv fn file_creation_collect_folders_into(
+    entries: Vec<ProjectTreeNode>,
+    mut folders: Vec<str>
+) {
+    for entry in entries {
+        let children = entry.children.clone()
+        if children is .Some(child_nodes) {
+            folders.push(entry.path.clone())
+            file_creation_collect_folders_into(child_nodes, mut folders)
+        }
+    }
+}
+
+priv fn file_creation_folder_choices(entries: Vec<ProjectTreeNode>) -> Vec<str> {
+    let folders: Vec<str> = [""]
+    file_creation_collect_folders_into(entries, mut folders)
+    folders
+}
+
+priv fn file_creation_folder_choice_contains(choices: Vec<str>, folder: str) -> bool {
+    for choice in choices {
+        if choice == folder { return true }
+    }
+    false
+}
+
+priv fn file_creation_destination_selection(folder: str, choices: Vec<str>) -> str {
+    let normalized = normalize_project_path(folder)
+    if normalized is .None { return "" }
+    let folder_text: str = normalized?? ""
+    if file_creation_folder_choice_contains(choices, folder_text) { return folder_text }
+    ""
+}

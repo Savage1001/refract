@@ -108,3 +108,39 @@ test "ports file creation upload result routing" {
     assert !no_update.invalidate_build && no_update.error_message.is_none()
     assert !no_update.refresh_thumbnails && !no_update.resume_after_write
 }
+
+priv fn file_creation_test_file(path: str) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: path.clone(),
+        path: path.clone(),
+        children: .None,
+        has_thumbnail: false,
+    }
+}
+
+priv fn file_creation_test_folder(path: str, children: Vec<ProjectTreeNode>) -> ProjectTreeNode {
+    ProjectTreeNode {
+        name: path.clone(),
+        path: path.clone(),
+        children: .Some(children.clone()),
+        has_thumbnail: false,
+    }
+}
+
+priv fn file_creation_test_tree() -> Vec<ProjectTreeNode> {
+    let paper = file_creation_test_file("sections/drafts/paper.tex")
+    let drafts = file_creation_test_folder("sections/drafts", [paper])
+    let intro = file_creation_test_file("sections/intro.tex")
+    let sections = file_creation_test_folder("sections", [intro, drafts])
+    [sections]
+}
+
+test "ports file creation folder choices and destination selection" {
+    let choices = file_creation_folder_choices(file_creation_test_tree())
+    assert choices.len() == 3 && choices[0] == "" && choices[1] == "sections" && choices[2] == "sections/drafts"
+    assert file_creation_destination_selection("sections/drafts", choices) == "sections/drafts"
+    assert file_creation_destination_selection("sections\\drafts", choices) == "sections/drafts"
+    assert file_creation_destination_selection("missing", choices) == ""
+    assert file_creation_destination_selection("bad?", choices) == ""
+    assert file_creation_destination_selection("", choices) == ""
+}
