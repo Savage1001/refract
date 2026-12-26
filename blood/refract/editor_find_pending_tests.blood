@@ -1,0 +1,37 @@
+namespace refract
+
+test "ports editor find pending direction and edge labels" {
+    let selection = EditorFindRange { start: 5, end: 8 }
+    let forward = editor_find_pending_direction(false, selection)
+    assert forward is .AtOrAfter { offset } && offset == 8
+    let backward = editor_find_pending_direction(true, selection)
+    assert backward is .Before { offset } && offset == 5
+    assert editor_find_pending_edge(false) == "End of file"
+    assert editor_find_pending_edge(true) == "Start of file"
+}
+
+test "ports editor find pending seed retention and clearing" {
+    let selection = EditorFindRange { start: 5, end: 8 }
+    let state = EditorFindPendingNavigation { seeks: std.VecDeque.new<bool>(), seed: .None }
+    assert editor_find_queue_navigation(mut state, false, selection)
+    assert state.seeks.len() == 1 && state.seed is .Some(found) && found.start == 5 && found.end == 8
+    assert !editor_find_queue_navigation(mut state, true, EditorFindRange { start: 99, end: 100 })
+    assert state.seeks.len() == 2 && state.seed is .Some(found) && found.start == 5 && found.end == 8
+    editor_find_clear_pending(mut state)
+    assert state.seeks.is_empty() && state.seed.is_none()
+}
+
+test "ports editor find FIFO pending replay from the landed match" {
+    let state = EditorFindPendingNavigation { seeks: std.VecDeque.new<bool>(), seed: .None }
+    let seed = EditorFindRange { start: 24, end: 24 }
+    assert editor_find_queue_navigation(mut state, false, seed)
+    assert !editor_find_queue_navigation(mut state, false, EditorFindRange { start: 99, end: 99 })
+    let matches = editor_test_matches()
+    let projection = editor_find_replay_pending(mut state, EditorFindRange { start: 0, end: 0 }, matches.view_of(), true)
+    assert projection.steps.len() == 2 && !projection.steps[0].backward && !projection.steps[1].backward
+    assert projection.steps[0].results.current is .Some(found) && found.index == 1 && found.bytes.start == 0 && found.bytes.end == 3
+    assert projection.steps[0].selection.start == 0 && projection.steps[0].selection.end == 3
+    assert projection.steps[1].results.current is .Some(found) && found.index == 2 && found.bytes.start == 5 && found.bytes.end == 8
+    assert projection.selection.start == 5 && projection.selection.end == 8
+    assert state.seeks.is_empty() && state.seed.is_none()
+}
