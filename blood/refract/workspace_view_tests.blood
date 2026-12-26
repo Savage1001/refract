@@ -1,0 +1,82 @@
+namespace refract
+
+test "ports workspace viewport, displayed panes, and disclosure gates" {
+    assert workspace_viewport_height(1000.0, 42.0) == 958.0
+    assert workspace_viewport_height(42.0, 42.0) == 0.0
+    assert workspace_viewport_height(30.0, 42.0) == 0.0
+    let layout = workspace_layout_default()
+    let all = workspace_displayed_panes(layout, 1400.0, false, false)
+    assert all.agent && all.editor && all.preview
+    let tools = workspace_displayed_panes(layout, 1400.0, true, false)
+    assert tools.agent && tools.editor && !tools.preview
+    let compact = workspace_displayed_panes(layout, 1000.0, true, false)
+    assert !compact.agent && !compact.editor && !compact.preview
+    let expanded = workspace_displayed_panes(layout, 1400.0, true, true)
+    assert !expanded.agent && !expanded.editor && !expanded.preview
+    layout.compact_preview = true
+    let compact_preview = workspace_displayed_panes(layout, 1000.0, false, false)
+    assert !compact_preview.agent && !compact_preview.editor && compact_preview.preview
+    assert workspace_sidebar_disclosure_active(false, false)
+    assert !workspace_sidebar_disclosure_active(true, false)
+    assert !workspace_sidebar_disclosure_active(false, true)
+    assert !workspace_sidebar_disclosure_active(true, true)
+}
+
+test "ports sidebar openness and keyboard-focus slide suppression" {
+    assert workspace_sidebar_openness(56.0, 232.0) == 0.0
+    assert workspace_sidebar_openness(144.0, 232.0) == 0.5
+    assert workspace_sidebar_openness(232.0, 232.0) == 1.0
+    assert workspace_sidebar_openness(300.0, 232.0) == 1.0
+    assert workspace_sidebar_openness(0.0, 232.0) == 0.0
+    assert !workspace_sidebar_slide_suppressed(false, true, true, true)
+    assert !workspace_sidebar_slide_suppressed(true, false, false, false)
+    assert workspace_sidebar_slide_suppressed(true, true, false, false)
+    assert workspace_sidebar_slide_suppressed(true, false, true, false)
+    assert workspace_sidebar_slide_suppressed(true, false, false, true)
+    assert workspace_content_width(1440.0, 232.0) == 1208.0
+    assert workspace_content_width(100.0, 232.0) == 0.0
+}
+
+test "ports docked and split agent heights" {
+    let layout = workspace_layout_default()
+    assert workspace_docked_agent_height(layout, 1400.0, 1000.0, 42.0, true) == 380.0
+    assert workspace_docked_agent_height(layout, 1400.0, 1000.0, 42.0, false) == 280.0
+    let compact_layout = workspace_layout_default()
+    compact_layout.compact_preview = true
+    assert workspace_docked_agent_height(compact_layout, 1000.0, 742.0, 42.0, false) == 235.0
+    assert workspace_agent_height(false, true, 380.0, 800.0) == 0.0
+    assert workspace_agent_height(true, true, 380.0, 800.0) == 390.0
+    assert workspace_agent_height(true, true, 900.0, 800.0) == 800.0
+    assert workspace_agent_height(true, false, 380.0, 800.0) == 800.0
+}
+
+test "ports pane target geometry and preview gates" {
+    let visible = workspace_panes_default()
+    let split = workspace_pane_target(visible, false, 500.0, 1000.0, 800.0, 390.0)
+    assert split.left == 500.0 && split.editor == 410.0 && split.agent == 390.0 && split.sheet_mix == 1.0
+    let tools = workspace_pane_target(visible, true, 500.0, 1000.0, 800.0, 390.0)
+    assert tools.left == 500.0 && tools.editor == 410.0
+    let agent_only = PaneVisibility { agent: true, editor: false, preview: false }
+    let full_agent = workspace_pane_target(agent_only, false, 500.0, 1000.0, 800.0, 800.0)
+    assert full_agent.left == 1000.0 && full_agent.editor == 0.0 && full_agent.agent == 800.0 && full_agent.sheet_mix == 0.0
+    let none = PaneVisibility { agent: false, editor: false, preview: false }
+    let empty = workspace_pane_target(none, false, 500.0, 1000.0, 800.0, 0.0)
+    assert empty.left == 0.0 && empty.editor == 0.0 && empty.agent == 0.0 && empty.sheet_mix == 0.0
+    assert workspace_preview_width(1000.0, 500.0) == 500.0
+    assert workspace_preview_width(1000.0, 1200.0) == 0.0
+    assert workspace_preview_visible(true, false, 0.0)
+    assert workspace_preview_visible(false, true, 1.0)
+    assert !workspace_preview_visible(false, true, 0.0)
+    assert !workspace_preview_visible(false, false, 1.0)
+}
+
+test "ports home opacity and label visibility" {
+    assert workspace_home_opacity(134.0, 232.0) == 0.0
+    assert workspace_home_opacity(232.0, 232.0) == 1.0
+    assert workspace_home_opacity(300.0, 232.0) == 1.0
+    assert workspace_home_opacity(0.0, 232.0) == 0.0
+    let middle = workspace_home_opacity(165.0, 232.0)
+    assert middle > 0.3 && middle < 0.32
+    assert !workspace_home_label_visible(165.0)
+    assert workspace_home_label_visible(166.0)
+}
