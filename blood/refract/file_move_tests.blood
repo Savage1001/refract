@@ -85,3 +85,24 @@ test "ports file drag preview match and notification gates" {
     let no_selection = file_drag_preview_match_projection(false, true, true, true, false)
     assert !no_selection.matched && !no_selection.last_hit_updated && !no_selection.notify_file_tree
 }
+
+test "ports file drag finish-drop decision gates" {
+    let into = file_drag_finish_drop_projection(true, true, true, true, false, true, true)
+    assert into.sync_pending_gate && into.motion_matched && into.target_accepted
+        && into.drop_dispatched && into.into_drop_dispatched && !into.reorder_drop_dispatched
+    let reorder = file_drag_finish_drop_projection(true, true, true, true, false, true, false)
+    assert reorder.drop_dispatched && !reorder.into_drop_dispatched && reorder.reorder_drop_dispatched
+    let wrong_project = file_drag_finish_drop_projection(true, false, true, true, false, true, true)
+    assert !wrong_project.sync_pending_gate && !wrong_project.motion_matched
+        && !wrong_project.target_accepted && !wrong_project.drop_dispatched
+    let wrong_source = file_drag_finish_drop_projection(true, true, true, false, false, true, true)
+    assert wrong_source.sync_pending_gate && !wrong_source.motion_matched && !wrong_source.drop_dispatched
+    let submitted = file_drag_finish_drop_projection(true, true, true, true, true, true, true)
+    assert submitted.sync_pending_gate && !submitted.motion_matched && !submitted.drop_dispatched
+    let no_target = file_drag_finish_drop_projection(true, true, true, true, false, false, true)
+    assert no_target.motion_matched && !no_target.target_accepted && !no_target.drop_dispatched
+    let no_motion = file_drag_finish_drop_projection(true, true, false, true, false, true, true)
+    assert no_motion.sync_pending_gate && !no_motion.motion_matched && !no_motion.drop_dispatched
+    let no_selection = file_drag_finish_drop_projection(false, true, true, true, false, true, true)
+    assert !no_selection.sync_pending_gate && !no_selection.motion_matched && !no_selection.drop_dispatched
+}

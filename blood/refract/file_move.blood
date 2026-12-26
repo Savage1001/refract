@@ -182,3 +182,39 @@ priv fn file_drag_preview_match_projection(
         notify_file_tree: matched,
     }
 }
+
+// Pure projection of native/src/file_move_view.rs finish_file_drop selection, motion,
+// target, and dispatch gates. Boolean dispatch fields are data only; filesystem moves
+// and reorders, window defer, painting, and App/window effects are not implied.
+@derive(Copy, std.Eq)
+priv struct FileDragFinishDropProjection {
+    sync_pending_gate: bool,
+    motion_matched: bool,
+    target_accepted: bool,
+    drop_dispatched: bool,
+    into_drop_dispatched: bool,
+    reorder_drop_dispatched: bool,
+}
+
+priv fn file_drag_finish_drop_projection(
+    selection_present: bool,
+    project_match: bool,
+    motion_present: bool,
+    source_match: bool,
+    submitted: bool,
+    target_present: bool,
+    zone_into: bool
+) -> FileDragFinishDropProjection {
+    let sync_pending_gate = selection_present && project_match
+    let motion_matched = sync_pending_gate && motion_present && source_match && !submitted
+    let target_accepted = motion_matched && target_present
+    let drop_dispatched = target_accepted
+    return FileDragFinishDropProjection {
+        sync_pending_gate: sync_pending_gate,
+        motion_matched: motion_matched,
+        target_accepted: target_accepted,
+        drop_dispatched: drop_dispatched,
+        into_drop_dispatched: drop_dispatched && zone_into,
+        reorder_drop_dispatched: drop_dispatched && !zone_into,
+    }
+}
