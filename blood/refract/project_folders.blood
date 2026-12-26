@@ -1190,3 +1190,27 @@ priv fn project_folder_row_state_projection(
         root_lift_width: root_width,
     }
 }
+
+// Pure project_folder_level root-drop-slot selection with caller-supplied lift/bounds
+// state; root_slot_bounds and canvas mutation, window state, GPUI painting, and
+// persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRootSlotProjection {
+    selected: bool,
+    height: f32,
+}
+
+priv fn project_folder_root_slot_projection(
+    parent_root: bool,
+    root_drop: bool,
+    lift_present: bool,
+    lift_id: str,
+    id: str,
+    source_bounds_present: bool,
+    source_height: f32
+) -> ProjectFolderRootSlotProjection {
+    let selected = parent_root && root_drop && lift_present && lift_id == id && source_bounds_present
+    let height = 0.0
+    if selected { height = source_height }
+    ProjectFolderRootSlotProjection { selected: selected, height: height }
+}

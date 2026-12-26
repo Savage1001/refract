@@ -693,3 +693,14 @@ test "ports pure project folder row state" {
     let wrong_lift = project_folder_row_state_projection("beta", true, expanded, .None, true, "alpha", names, parents, true, .Some(80.0))
     assert wrong_lift.root_lift_width.is_none()
 }
+
+test "ports pure project folder root slot selection" {
+    let selected = project_folder_root_slot_projection(true, true, true, "alpha", "alpha", true, 48.0)
+    assert selected.selected && selected.height == 48.0
+    assert !project_folder_root_slot_projection(false, true, true, "alpha", "alpha", true, 48.0).selected
+    assert !project_folder_root_slot_projection(true, false, true, "alpha", "alpha", true, 48.0).selected
+    assert !project_folder_root_slot_projection(true, true, false, "alpha", "alpha", true, 48.0).selected
+    assert !project_folder_root_slot_projection(true, true, true, "beta", "alpha", true, 48.0).selected
+    let no_bounds = project_folder_root_slot_projection(true, true, true, "alpha", "alpha", false, 48.0)
+    assert !no_bounds.selected && no_bounds.height == 0.0
+}
