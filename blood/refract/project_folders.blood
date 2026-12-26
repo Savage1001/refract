@@ -803,3 +803,19 @@ priv fn project_folder_level_reorder_projection(
     result.insert(to, row)?? ()
     ProjectFolderReorderProjection { visible: result, show_gap: true }
 }
+
+// Pure project_folder_level animation gate with caller-supplied visibility/motion state;
+// window, GPUI painting, and actual animation requests are not implied.
+priv fn project_folder_level_animate_projection(
+    visible: bool,
+    reduce_motion: bool,
+    query: str,
+    parent: Option<str>,
+    motion_scope: Option<str>,
+    lift_present: bool
+) -> bool {
+    if !visible || reduce_motion || motion_scope.is_none() { return false }
+    if !query.is_empty() { return true }
+    if project_folder_level_parent_equal(motion_scope, parent) { return true }
+    parent.is_none() && lift_present
+}

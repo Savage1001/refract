@@ -501,3 +501,15 @@ test "ports pure project folder level reorder gap" {
     let inactive = project_folder_level_reorder_projection(visible, "a", .Some("c"), false)
     assert !inactive.show_gap && inactive.visible.len() == 3 && inactive.visible[0].id == "a"
 }
+
+test "ports pure project folder level animation gate" {
+    assert project_folder_level_animate_projection(true, false, "", .Some("root"), .Some("root"), false)
+    assert !project_folder_level_animate_projection(false, false, "", .Some("root"), .Some("root"), false)
+    assert !project_folder_level_animate_projection(true, true, "", .Some("root"), .Some("root"), false)
+    assert !project_folder_level_animate_projection(true, false, "search", .None, .None, true)
+    assert project_folder_level_animate_projection(true, false, "search", .None, .Some("other"), false)
+    assert project_folder_level_animate_projection(true, false, "", .None, .Some("other"), true)
+    assert !project_folder_level_animate_projection(true, false, "", .None, .Some("other"), false)
+    assert !project_folder_level_animate_projection(true, false, "", .Some("root"), .Some("other"), true)
+    assert !project_folder_level_animate_projection(true, false, "", .None, .None, true)
+}
