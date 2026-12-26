@@ -174,3 +174,62 @@ test "verifies legacy digest vectors and rejects tampering" {
     ]
     assert !verify_archive_legacy(with_layout, wrong_size)
 }
+
+test "tries v2 then legacy fallback and rejects unsafe layouts" {
+    let v2 = Version {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "533e2bd1732d8c2545f954959311ad16881326cfedc5459247965750b249c3a0",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .Some(["sections"]),
+        root_file: .Some("main.tex"),
+    }
+    assert verify_archive_digest(v2, legacy_entries())
+    let legacy = Version {
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "43e9508341523be6e52c5d3b3a4b52b5c4bffccbcb76f51146c7f9caf653e7f1",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .Some(["sections"]),
+        root_file: .Some("main.tex"),
+    }
+    assert verify_archive_digest(legacy, legacy_entries())
+    let without_layout = Version {
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "77bb739ce3ff01733b0896996fdfd4344e56694b9e9eb93187fc8ecc03844390",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .None,
+        root_file: .None,
+    }
+    assert verify_archive_digest(without_layout, legacy_entries())
+    let tampered: Vec<ArchiveEntry> = [
+        ArchiveEntry { name: "main.tex", is_file: true, size: 3, data: archive_bytes(b"abc") },
+        ArchiveEntry { name: "sections/a.tex", is_file: true, size: 3, data: archive_bytes(b"def") },
+        ArchiveEntry { name: "😀.tex", is_file: true, size: 1, data: archive_bytes(b"x") },
+    ]
+    assert !verify_archive_digest(legacy, tampered)
+    let incomplete = Version {
+        id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "43e9508341523be6e52c5d3b3a4b52b5c4bffccbcb76f51146c7f9caf653e7f1",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .Some(["sections"]),
+        root_file: .None,
+    }
+    assert !verify_archive_digest(incomplete, legacy_entries())
+    let empty = Version {
+        id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        created: "2026-12-25T00:00:00.000Z",
+        sequence: 1,
+        digest: "",
+        files: ["main.tex", "sections/a.tex", "😀.tex"],
+        directories: .Some(["sections"]),
+        root_file: .Some("main.tex"),
+    }
+    assert verify_archive_digest(empty, legacy_entries())
+}

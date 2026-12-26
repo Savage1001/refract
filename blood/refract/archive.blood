@@ -107,3 +107,15 @@ priv fn verify_archive_legacy(version: Version, entries: Vec<ArchiveEntry>) -> b
     }
     false
 }
+
+priv fn verify_archive_digest(version: Version, entries: Vec<ArchiveEntry>) -> bool {
+    if !archive_entry_set_valid(version, entries) { return false }
+    if version.digest.is_empty() { return true }
+    let layout = archive_layout_json(version)
+    if layout is .Some(layout_json) {
+        if !layout_json.is_empty() && verify_archive_v2(version, layout_json, entries) { return true }
+        let legacy = legacy_archive_digest(version, layout_json, entries)
+        if legacy is .Some(actual) && actual == version.digest { return true }
+    }
+    false
+}
