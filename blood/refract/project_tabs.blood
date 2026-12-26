@@ -341,3 +341,69 @@ priv fn project_tab_top_bar_strip_height(
     }
     strip_height
 }
+
+// Pure projection of native/src/project_tabs.rs restore_saved_tabs.
+// Window focus, notification, and actual persistence are not implied.
+@derive(std.Eq)
+priv struct StartupRestoreProjection {
+    state: ProjectTabState,
+    tabs: StartupTabs,
+    restoring: bool,
+    persist: bool,
+}
+
+priv fn project_tab_restore_saved_tabs_projection(
+    state: ProjectTabState,
+    tabs: StartupTabs,
+    available: Vec<str>,
+    projects_loaded: bool,
+    restoring: bool,
+    exit_present: bool,
+    dialog_open: bool
+) -> StartupRestoreProjection {
+    let eligible = tabs.restore_tabs_on_startup
+        && tabs.open_tab_ids.len() > 0
+        && !restoring
+        && state.ids.len() == 0
+        && !exit_present
+        && !dialog_open
+        && projects_loaded
+    if !eligible {
+        return StartupRestoreProjection {
+            state: state.clone(),
+            tabs: tabs.clone(),
+            restoring: restoring,
+            persist: false,
+        }
+    }
+    let plan = startup_tabs_plan(tabs, available)
+    let current = state.clone()
+    for id in plan.open {
+        current = project_tab_state_attach(current, id, .None, false, true, false)
+    }
+    let active: Option<str> = if plan.active is .Some(id) {
+        .Some(id.clone())
+    } else {
+        current.active.clone()
+    }
+    let restored = ProjectTabState {
+        ids: current.ids.clone(),
+        active: active,
+        closed: current.closed.clone(),
+    }
+    let persisted = startup_tabs_enqueue_projection(
+        tabs,
+        restored.ids,
+        [],
+        restored.active,
+        false,
+        false,
+        false
+    )
+    StartupRestoreProjection {
+        state: restored,
+        tabs: persisted.tabs,
+        restoring: false,
+        persist: persisted.enqueue,
+    }
+}
