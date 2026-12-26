@@ -1,0 +1,36 @@
+namespace refract
+
+test "ports native compile labels status and failure gate" {
+    assert compile_label(true, false, false, false) == "Compiling…"
+    assert compile_label(false, true, true, false) == "Compiled"
+    assert compile_label(false, false, true, false) == "Errors"
+    assert compile_label(false, false, true, true) == "Compile"
+    assert compile_label(false, false, false, false) == "Compile"
+    assert compile_status(true, false, false) == "Compiling…"
+    assert compile_status(false, true, false) == "Changes pending compilation"
+    assert compile_status(false, false, true) == "PDF ready"
+    assert compile_status(false, false, false) == "PDF preview"
+    assert compile_failure(false, false, false, true, false)
+    assert !compile_failure(true, false, false, true, false)
+    assert !compile_failure(false, true, false, true, false)
+    assert !compile_failure(false, false, true, true, false)
+    assert !compile_failure(false, false, false, false, false)
+    assert !compile_failure(false, false, false, true, true)
+}
+
+test "ports queued preview banner tooltip and download readiness" {
+    assert compile_queued_message(true) is .Some(message) && message == "Your preview will update after the document is compiled."
+    assert compile_queued_message(false) is .None
+    assert compile_banner_message() == "Showing the last successful build while changes compile."
+    assert compile_tooltip_label() == "Compile document"
+    assert download_tooltip_label() == "Download PDF"
+    assert compile_download_enabled(true, false)
+    assert !compile_download_enabled(true, true)
+    assert !compile_download_enabled(false, false)
+    let projection = compile_view_projection(false, true, true, false, true, false)
+    assert projection.compile_label == "Compiled"
+    assert projection.status == "Changes pending compilation"
+    assert !projection.failure
+    assert projection.queued_message is .Some(message) && message == "Your preview will update after the document is compiled."
+    assert projection.download_enabled
+}

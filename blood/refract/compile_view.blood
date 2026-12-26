@@ -1,0 +1,61 @@
+namespace refract
+
+// Pure in-memory projections of native/src/compile_view.rs; no compiler,
+// filesystem/PDF download, build task, or GPUI element is implied here.
+@derive(std.Eq)
+priv struct CompileViewProjection {
+    compile_label: str,
+    status: str,
+    failure: bool,
+    queued_message: Option<str>,
+    download_enabled: bool,
+}
+
+priv fn compile_label(compiling: bool, has_pdf: bool, has_outcome: bool, cancelled: bool) -> str {
+    if compiling { return "Compiling…" }
+    if has_pdf { return "Compiled" }
+    if has_outcome && !cancelled { return "Errors" }
+    "Compile"
+}
+
+priv fn compile_status(compiling: bool, queued: bool, has_pdf: bool) -> str {
+    if compiling { return "Compiling…" }
+    if queued { return "Changes pending compilation" }
+    if has_pdf { return "PDF ready" }
+    "PDF preview"
+}
+
+priv fn compile_failure(compiling: bool, cancelled: bool, queued: bool, has_outcome: bool, has_pdf: bool) -> bool {
+    !compiling && !cancelled && !queued && has_outcome && !has_pdf
+}
+
+priv fn compile_queued_message(queued: bool) -> Option<str> {
+    if queued { return .Some("Your preview will update after the document is compiled.") }
+    .None
+}
+
+priv fn compile_banner_message() -> str {
+    "Showing the last successful build while changes compile."
+}
+
+priv fn compile_tooltip_label() -> str {
+    "Compile document"
+}
+
+priv fn download_tooltip_label() -> str {
+    "Download PDF"
+}
+
+priv fn compile_download_enabled(has_pdf: bool, entry_write: bool) -> bool {
+    has_pdf && !entry_write
+}
+
+priv fn compile_view_projection(compiling: bool, has_pdf: bool, has_outcome: bool, cancelled: bool, queued: bool, entry_write: bool) -> CompileViewProjection {
+    CompileViewProjection {
+        compile_label: compile_label(compiling, has_pdf, has_outcome, cancelled),
+        status: compile_status(compiling, queued, has_pdf),
+        failure: compile_failure(compiling, cancelled, queued, has_outcome, has_pdf),
+        queued_message: compile_queued_message(queued),
+        download_enabled: compile_download_enabled(has_pdf, entry_write),
+    }
+}
