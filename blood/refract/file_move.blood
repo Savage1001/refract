@@ -645,3 +645,27 @@ priv fn file_drag_motion_source_opacity_projection(
     if gap_present { return 0.18 * (1.0 - progress) }
     0.18
 }
+
+// Pure projection of native/src/file_move_view.rs EntryDragMotion::gap data.
+// Caller-supplied progress, bounds-presence, and target data keep GPUI bounds, window
+// animation requests, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct FileDragGapDataProjection {
+    animation_requested: bool,
+    target_root: bool,
+    opacity: f32,
+}
+
+priv fn file_drag_gap_data_projection(
+    progress: f32,
+    gap_bounds_present: bool,
+    target_present: bool,
+    target_root: bool
+) -> Option<FileDragGapDataProjection> {
+    if !gap_bounds_present || !target_present { return .None }
+    return .Some(FileDragGapDataProjection {
+        animation_requested: progress < 1.0,
+        target_root: target_root,
+        opacity: 0.25 + 0.75 * progress,
+    })
+}

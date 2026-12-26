@@ -410,3 +410,14 @@ test "ports file drag motion progress offset and opacity data" {
     assert file_drag_motion_source_opacity_projection(false, 0.0, 0.0, true) == 0.0
     assert file_drag_motion_source_opacity_projection(true, 1.0, 1.0, true) == 0.18
 }
+
+test "ports file drag gap data and gates" {
+    let active = file_drag_gap_data_projection(0.5, true, true, true)
+    assert active is .Some(projection) && projection.animation_requested
+        && projection.target_root && projection.opacity == 0.625
+    let settled = file_drag_gap_data_projection(1.0, true, true, false)
+    assert settled is .Some(projection) && !projection.animation_requested
+        && !projection.target_root && projection.opacity == 1.0
+    assert file_drag_gap_data_projection(0.5, false, true, true).is_none()
+    assert file_drag_gap_data_projection(0.5, true, false, true).is_none()
+}
