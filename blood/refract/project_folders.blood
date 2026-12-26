@@ -606,3 +606,35 @@ priv fn project_folder_scope_row_projection(
     }
     ProjectFolderScopeRowProjection { kind: .Hidden, reveal: 0.0 }
 }
+
+// Pure Library::folder_drop_target decision with caller-supplied state; window, RefCell/Cell,
+// GPUI painting, drag mutation, and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderDropDecisionProjection {
+    root_drop: bool,
+    nesting_target: Option<str>,
+}
+
+priv fn project_folder_drop_decision_projection(
+    searching: bool,
+    can_land_at_root: bool,
+    nesting_target: Option<str>,
+    parent: Option<str>
+) -> ProjectFolderDropDecisionProjection {
+    if searching {
+        return ProjectFolderDropDecisionProjection { root_drop: false, nesting_target: Option<str>.None }
+    }
+    if can_land_at_root {
+        return ProjectFolderDropDecisionProjection { root_drop: true, nesting_target: Option<str>.None }
+    }
+    let target: Option<str> = if nesting_target is .Some(target_id) {
+        if parent is .Some(parent_id) && parent_id == target_id {
+            Option<str>.None
+        } else {
+            Option<str>.Some(target_id.clone())
+        }
+    } else {
+        Option<str>.None
+    }
+    ProjectFolderDropDecisionProjection { root_drop: false, nesting_target: target }
+}

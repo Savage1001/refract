@@ -413,3 +413,18 @@ test "ports pure project scope row decisions" {
     let no_preview = project_folder_scope_row_projection(.None, "project", root, .None, false, false, 0.0, 0.0)
     assert no_preview.kind is .ProjectRow
 }
+
+test "ports pure project folder drop decision" {
+    let searching = project_folder_drop_decision_projection(true, true, .Some("beta"), .Some("alpha"))
+    assert !searching.root_drop && searching.nesting_target.is_none()
+    let root_drop = project_folder_drop_decision_projection(false, true, .Some("beta"), .Some("alpha"))
+    assert root_drop.root_drop && root_drop.nesting_target.is_none()
+    let nested = project_folder_drop_decision_projection(false, false, .Some("beta"), .None)
+    assert !nested.root_drop && nested.nesting_target is .Some(target) && target == "beta"
+    let same_parent = project_folder_drop_decision_projection(false, false, .Some("beta"), .Some("beta"))
+    assert !same_parent.root_drop && same_parent.nesting_target.is_none()
+    let different_parent = project_folder_drop_decision_projection(false, false, .Some("beta"), .Some("alpha"))
+    assert !different_parent.root_drop && different_parent.nesting_target is .Some(target) && target == "beta"
+    let missing = project_folder_drop_decision_projection(false, false, .None, .None)
+    assert !missing.root_drop && missing.nesting_target.is_none()
+}
