@@ -215,6 +215,32 @@ priv fn write_lane_dispatch_close_file_projection(
     return WriteLaneDispatchCloseFileProjection { close_file: close, done: close }
 }
 
+// Pure projection of native/src/main.rs dispatch_navigation final unsaved-changes branches.
+// Caller-supplied unsaved/selection state keeps navigate, prompt, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDispatchUnsavedProjection {
+    navigate_done: bool,
+    open_prompt: bool,
+    project_tab_title: bool,
+    done: bool,
+}
+
+priv fn write_lane_dispatch_unsaved_projection(
+    navigation: WriteLaneNavigation,
+    has_unsaved_changes: bool,
+    has_project_selection: bool
+) -> WriteLaneDispatchUnsavedProjection {
+    let navigate: bool = !has_unsaved_changes
+    let prompt: bool = has_unsaved_changes
+    let project_title: bool = prompt && navigation is .CloseProjectTab && has_project_selection
+    return WriteLaneDispatchUnsavedProjection {
+        navigate_done: navigate,
+        open_prompt: prompt,
+        project_tab_title: project_title,
+        done: true,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

@@ -436,3 +436,18 @@ test "ports pure navigation dispatch CloseFile active-turn projections" {
     let close_tab = write_lane_dispatch_close_file_projection(.CloseProjectTab, true, false)
     assert !close_tab.close_file && !close_tab.done
 }
+
+test "ports pure navigation dispatch unsaved-changes prompt projections" {
+    let saved = write_lane_dispatch_unsaved_projection(.Projects, false, false)
+    assert saved.navigate_done && !saved.open_prompt && !saved.project_tab_title && saved.done
+    let unsaved = write_lane_dispatch_unsaved_projection(.Projects, true, false)
+    assert !unsaved.navigate_done && unsaved.open_prompt && !unsaved.project_tab_title && unsaved.done
+    let project_tab = write_lane_dispatch_unsaved_projection(.CloseProjectTab, true, true)
+    assert !project_tab.navigate_done && project_tab.open_prompt && project_tab.project_tab_title && project_tab.done
+    let no_selection = write_lane_dispatch_unsaved_projection(.CloseProjectTab, true, false)
+    assert no_selection.open_prompt && !no_selection.project_tab_title
+    let exit_with_selection = write_lane_dispatch_unsaved_projection(.CloseWindow, true, true)
+    assert exit_with_selection.open_prompt && !exit_with_selection.project_tab_title
+    let saved_tab = write_lane_dispatch_unsaved_projection(.CloseProjectTab, false, true)
+    assert saved_tab.navigate_done && !saved_tab.open_prompt && !saved_tab.project_tab_title
+}
