@@ -361,6 +361,38 @@ priv fn write_lane_exit_persistence_projection(
     }
 }
 
+// Pure projection of native/src/main.rs exit-drain blocked-requeue branch.
+// Caller-supplied snapshot/persistence/readiness/unsaved state keeps queue and window effects out.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitDrainBlockedProjection {
+    blocked: bool,
+    queue_exit: bool,
+    resume: bool,
+    returned: bool,
+}
+
+priv fn write_lane_exit_drain_blocked_projection(
+    state: WriteLaneState,
+    snapshot_needed: bool,
+    persistence_idle: bool,
+    ready_to_exit: bool,
+    discard_confirmed: bool,
+    has_unsaved_changes: bool
+) -> WriteLaneExitDrainBlockedProjection {
+    let blocked: bool = state.discard_prompt || state.project_action_prompt
+        || state.entry_delete_prompt
+        || write_lane_busy(state, WRITE_LANE_NAVIGATION)
+        || write_lane_busy(state, WRITE_LANE_NAVIGATION_QUEUE)
+        || snapshot_needed || !persistence_idle || !ready_to_exit
+        || (!discard_confirmed && has_unsaved_changes)
+    return WriteLaneExitDrainBlockedProjection {
+        blocked: blocked,
+        queue_exit: blocked,
+        resume: blocked,
+        returned: blocked,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

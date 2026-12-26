@@ -505,3 +505,34 @@ test "ports pure navigation exit persistence enqueue projections" {
     let file = write_lane_exit_persistence_projection(.CloseFile, true, false)
     assert !file.enqueue_window_state && !file.return_exit_task && !file.defer_teardown
 }
+
+test "ports pure navigation exit drain blocked-requeue projections" {
+    let idle = write_lane_state_idle()
+    let clear = write_lane_exit_drain_blocked_projection(idle, false, true, true, true, false)
+    assert !clear.blocked && !clear.queue_exit && !clear.resume && !clear.returned
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    let discarded = write_lane_exit_drain_blocked_projection(discard, false, true, true, true, false)
+    assert discarded.blocked && discarded.queue_exit && discarded.resume && discarded.returned
+    let action = WriteLaneState { project_action_prompt: true, ..idle }
+    let acted = write_lane_exit_drain_blocked_projection(action, false, true, true, true, false)
+    assert acted.blocked && acted.queue_exit
+    let entry_delete = WriteLaneState { entry_delete_prompt: true, ..idle }
+    let deleted = write_lane_exit_drain_blocked_projection(entry_delete, false, true, true, true, false)
+    assert deleted.blocked && deleted.queue_exit
+    let saving = WriteLaneState { save_task: true, ..idle }
+    let saved = write_lane_exit_drain_blocked_projection(saving, false, true, true, true, false)
+    assert saved.blocked && saved.queue_exit
+    let queued = WriteLaneState { save_queue_present: true, ..idle }
+    let queued_result = write_lane_exit_drain_blocked_projection(queued, false, true, true, true, false)
+    assert queued_result.blocked && queued_result.queue_exit
+    let snapshot = write_lane_exit_drain_blocked_projection(idle, true, true, true, true, false)
+    assert snapshot.blocked && snapshot.queue_exit
+    let persistence = write_lane_exit_drain_blocked_projection(idle, false, false, true, true, false)
+    assert persistence.blocked && persistence.queue_exit
+    let not_ready = write_lane_exit_drain_blocked_projection(idle, false, true, false, true, false)
+    assert not_ready.blocked && not_ready.queue_exit
+    let unsaved = write_lane_exit_drain_blocked_projection(idle, false, true, true, false, true)
+    assert unsaved.blocked && unsaved.queue_exit
+    let confirmed = write_lane_exit_drain_blocked_projection(idle, false, true, true, true, true)
+    assert !confirmed.blocked && !confirmed.queue_exit && !confirmed.resume && !confirmed.returned
+}
