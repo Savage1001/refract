@@ -1,0 +1,73 @@
+namespace refract
+
+test "ports the pure soft-wrap hysteresis latch" {
+    assert !conversation_soft_wrap_stacked(false, 300.0, 300.0, false, true)
+    assert conversation_soft_wrap_stacked(false, 301.0, 300.0, false, true)
+    assert conversation_soft_wrap_stacked(false, 290.0, 300.0, true, true)
+    assert !conversation_soft_wrap_stacked(false, 100.0, 300.0, true, true)
+    assert conversation_soft_wrap_stacked(true, 290.0, 300.0, false, true)
+    assert !conversation_soft_wrap_stacked(true, 284.0, 300.0, false, true)
+    assert conversation_soft_wrap_stacked(true, 400.0, 300.0, false, true)
+    assert conversation_soft_wrap_stacked(true, 100.0, 300.0, false, false)
+    assert !conversation_soft_wrap_stacked(true, 100.0, 300.0, true, true)
+}
+
+test "ports composer placeholders, send gates, and attachment readiness" {
+    assert conversation_composer_placeholder(false, false) == "Ask anything…"
+    assert conversation_composer_placeholder(true, false) == "Steer the agent while it works…"
+    assert conversation_composer_placeholder(true, true) == "Stopping turn…"
+    assert conversation_composer_can_send("hello")
+    assert !conversation_composer_can_send(" \t\n")
+    assert !conversation_composer_disabled(false, false, 9)
+    assert conversation_composer_disabled(true, false, 0)
+    assert conversation_composer_disabled(false, true, 0)
+    assert conversation_composer_disabled(false, false, 10)
+    assert conversation_attachment_remaining(0) == 10
+    assert conversation_attachment_remaining(9) == 1
+    assert conversation_attachment_remaining(10) == 0
+    assert conversation_attachment_remaining(99) == 0
+    let ready = conversation_external_drop_readiness(true, false, 3)
+    assert ready.0 && ready.1 == 3
+    let loading = conversation_external_drop_readiness(true, true, 3)
+    assert !loading.0 && loading.1 == 3
+    let absent = conversation_external_drop_readiness(false, false, 3)
+    assert !absent.0 && absent.1 == 0
+}
+
+test "ports composer width budgets and focus motion" {
+    assert conversation_single_row_text_budget(600.0, 2.0, 160.0) == 364.0
+    assert conversation_single_row_text_budget(100.0, 2.0, 160.0) == 0.0
+    let measured = conversation_capsule_fallback(800.0, false, .Some(500.0))
+    assert measured.0 == 500.0 && measured.1 == 0.0
+    let shown = conversation_capsule_fallback(800.0, true, .None)
+    assert shown.0 == 768.0 && shown.1 == 2.0
+    let capped = conversation_capsule_fallback(800.0, false, .None)
+    assert capped.0 == 600.0 && capped.1 == 2.0
+    let reduced = conversation_focus_motion_sample(0.25, 0.25, 1.0, .Some(0.0), 0.1, true, true)
+    assert reduced.mix == 1.0 && reduced.start.is_none() && !reduced.request_animation
+    let active = conversation_focus_motion_sample(0.25, 0.25, 1.0, .Some(0.0), 0.0, false, true)
+    assert active.mix == 0.25 && active.start is .Some(start) && start == 0.0 && active.request_animation
+    let settled = conversation_focus_motion_sample(0.25, 0.25, 1.0, .Some(0.0), 0.2, false, true)
+    assert settled.mix == 1.0 && settled.start.is_none() && !settled.request_animation
+    let idle = conversation_focus_motion_sample(0.25, 0.25, 1.0, .None, 0.1, false, true)
+    assert idle.mix == 0.25 && idle.start.is_none() && !idle.request_animation
+}
+
+test "ports external drop preview labels and badge gates" {
+    let absent = conversation_drop_preview_projection(false, false, 0, 1, "Screenshot.png", true, false, false)
+    assert !absent.ready && !absent.valid && absent.label == "Chat isn’t ready for attachments" && !absent.show_badge
+    let loading = conversation_drop_preview_projection(true, true, 0, 1, "Screenshot.png", true, false, false)
+    assert !loading.ready && !loading.valid && loading.label == "Chat is still loading" && !loading.show_badge
+    let one = conversation_drop_preview_projection(true, false, 0, 1, "Screenshot.png", true, false, false)
+    assert one.ready && one.valid && one.label == "Drop Screenshot.png to attach" && one.show_badge
+    let many = conversation_drop_preview_projection(true, false, 0, 3, "Screenshot.png", true, false, false)
+    assert many.valid && many.label == "Drop 3 files to attach" && many.show_badge
+    let full = conversation_drop_preview_projection(true, false, 10, 0, "", true, false, false)
+    assert !full.valid && full.label == "Maximum attachments reached" && full.show_badge
+    let folders = conversation_drop_preview_projection(true, false, 0, 0, "", true, true, false)
+    assert !folders.valid && folders.label == "Folders can’t be attached" && !folders.show_badge
+    let large = conversation_drop_preview_projection(true, false, 0, 0, "", true, false, true)
+    assert !large.valid && large.label == "File exceeds 20 MiB limit" && !large.show_badge
+    let unsupported = conversation_drop_preview_projection(true, false, 0, 0, "", true, false, false)
+    assert !unsupported.valid && unsupported.label == "Unsupported file type" && !unsupported.show_badge
+}

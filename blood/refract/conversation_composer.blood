@@ -1,0 +1,162 @@
+namespace refract
+
+// Pure in-memory projections of native/src/conversation_view/composer.rs.
+// GPUI painting, focus dispatch, timers, attachment I/O, and path metadata are not implied.
+@derive(Copy)
+priv struct ConversationFocusMotionProjection {
+    mix: f32,
+    start: Option<f32>,
+    request_animation: bool,
+}
+
+@derive(std.Eq)
+priv struct ConversationDropPreviewProjection {
+    ready: bool,
+    current: u64,
+    valid: bool,
+    label: str,
+    show_badge: bool,
+}
+
+priv const CONVERSATION_SOFT_WRAP_HYSTERESIS: f32 = 16.0
+priv const CONVERSATION_TEXTAREA_HORIZONTAL_INSET: f32 = 18.0
+priv const CONVERSATION_FALLBACK_CONTROLS_WIDTH: f32 = 160.0
+
+priv fn conversation_soft_wrap_stacked(
+    was_latched: bool,
+    text_width: f32,
+    single_row_text_budget: f32,
+    wrapped_in_single_row: bool,
+    measurements_ready: bool
+) -> bool {
+    let exit_threshold: f32 = std.f32.max(single_row_text_budget - CONVERSATION_SOFT_WRAP_HYSTERESIS, 0.0)
+    if was_latched {
+        return !(measurements_ready && text_width <= exit_threshold)
+    }
+    text_width > single_row_text_budget || (wrapped_in_single_row && text_width > exit_threshold)
+}
+
+priv fn conversation_composer_placeholder(running: bool, stopping: bool) -> str {
+    if running && stopping { return "Stopping turn…" }
+    if running { return "Steer the agent while it works…" }
+    "Ask anything…"
+}
+
+priv fn conversation_composer_can_send(text: str) -> bool {
+    !text.trim().is_empty()
+}
+
+priv fn conversation_composer_disabled(
+    load_running: bool,
+    entry_write_busy: bool,
+    attachment_count: u64
+) -> bool {
+    load_running || entry_write_busy || attachment_count >= CONVERSATION_MAX_ATTACHMENTS
+}
+
+priv fn conversation_attachment_remaining(current: u64) -> u64 {
+    if current >= CONVERSATION_MAX_ATTACHMENTS { return 0 }
+    CONVERSATION_MAX_ATTACHMENTS - current
+}
+
+priv fn conversation_external_drop_readiness(
+    composer_present: bool,
+    load_running: bool,
+    attachment_count: u64
+) -> (bool, u64) {
+    if composer_present { return (!load_running, attachment_count) }
+    (false, 0)
+}
+
+priv fn conversation_single_row_text_budget(
+    capsule_width: f32,
+    border_width: f32,
+    controls_width: f32
+) -> f32 {
+    std.f32.max(capsule_width - border_width - 16.0 - 28.0 - 12.0 - controls_width - CONVERSATION_TEXTAREA_HORIZONTAL_INSET, 0.0)
+}
+
+priv fn conversation_capsule_fallback(
+    pane_width: f32,
+    editor_shown: bool,
+    measured: Option<f32>
+) -> (f32, f32) {
+    if measured is .Some(width) { return (width, 0.0) }
+    if editor_shown { return (std.f32.max(pane_width - 32.0, 0.0), 2.0) }
+    (std.f32.clamp(pane_width - 32.0, 0.0, 600.0), 2.0)
+}
+
+priv fn conversation_focus_motion_sample(
+    current_mix: f32,
+    from: f32,
+    target: f32,
+    start: Option<f32>,
+    now: f32,
+    reduce_motion: bool,
+    visible: bool
+) -> ConversationFocusMotionProjection {
+    if reduce_motion {
+        return ConversationFocusMotionProjection { mix: target, start: .None, request_animation: false }
+    }
+    if start is .Some(begin) {
+        let progress = workspace_layout_progress(begin, now)
+        if progress is .Some(progress) {
+            return ConversationFocusMotionProjection {
+                mix: from + (target - from) * progress,
+                start: .Some(begin),
+                request_animation: visible,
+            }
+        }
+        return ConversationFocusMotionProjection { mix: target, start: .None, request_animation: false }
+    }
+    ConversationFocusMotionProjection { mix: current_mix, start: .None, request_animation: false }
+}
+
+priv fn conversation_drop_preview_projection(
+    composer_present: bool,
+    load_running: bool,
+    attachment_count: u64,
+    valid_paths_count: u64,
+    first_name: str,
+    paths_nonempty: bool,
+    all_dirs: bool,
+    all_too_large: bool
+) -> ConversationDropPreviewProjection {
+    let readiness = conversation_external_drop_readiness(composer_present, load_running, attachment_count)
+    let ready: bool = readiness.0
+    let current: u64 = readiness.1
+    let remaining = conversation_attachment_remaining(current)
+    let droppable: u64 = if valid_paths_count < remaining { valid_paths_count } else { remaining }
+    let valid: bool = ready && droppable > 0
+    let label: str = ""
+    if load_running {
+        label = "Chat is still loading"
+    } else if !composer_present {
+        label = "Chat isn’t ready for attachments"
+    } else if valid {
+        if droppable == 1 {
+            label = "Drop "
+            label.push(first_name)
+            label.push(" to attach")
+        } else {
+            label = "Drop "
+            std.text.push_u64(mut label, droppable)
+            label.push(" files to attach")
+        }
+    } else if remaining == 0 {
+        label = "Maximum attachments reached"
+    } else if paths_nonempty && all_dirs {
+        label = "Folders can’t be attached"
+    } else if paths_nonempty && all_too_large {
+        label = "File exceeds 20 MiB limit"
+    } else {
+        label = "Unsupported file type"
+    }
+    ConversationDropPreviewProjection {
+        ready: ready,
+        current: current,
+        valid: valid,
+        label: label,
+        show_badge: ready && (valid || remaining == 0),
+    }
+}

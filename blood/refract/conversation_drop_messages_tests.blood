@@ -1,0 +1,17 @@
+namespace refract
+
+test "ports skipped unsupported and rejected-all messages" {
+    assert conversation_skipped_unsupported_message([]) == ""
+    assert conversation_skipped_unsupported_message(["a.dmg"]) == "Skipped unsupported file: a.dmg"
+    assert conversation_skipped_unsupported_message(["a.dmg", "b.mp4"]) == "Skipped unsupported files: a.dmg, b.mp4"
+    assert conversation_skipped_unsupported_message(["a", "b", "c", "d"]) == "Skipped 4 unsupported files: a, b, and 2 more"
+    assert conversation_rejected_all_message("attach", "", ["a", "b", "c"]) == "Couldn’t attach 3 unsupported files: a, b, and 1 more."
+    assert conversation_rejected_all_message("add", " to Project Files", ["a", "b"]) == "Couldn’t add 2 unsupported files to Project Files: a, b."
+}
+
+test "ports mixed-drop skip summaries" {
+    assert conversation_dropped_skipped_message("", 0) == ""
+    assert conversation_dropped_skipped_message("Skipped unsupported file: a", 0) == "Skipped unsupported file: a"
+    assert conversation_dropped_skipped_message("Skipped unsupported file: a", 1) == "Skipped unsupported file: a Skipped 1 supported file: attachment limit reached."
+    assert conversation_dropped_skipped_message("", 2) == "Skipped 2 supported files: attachment limit reached."
+}
