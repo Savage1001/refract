@@ -1,0 +1,25 @@
+namespace refract
+
+priv const FILE_SEARCH_MAX_BYTES: u64 = 2 * 1024 * 1024
+priv const FILE_SEARCH_MAX_RESULTS: u64 = 200
+priv const FILE_SEARCH_MAX_EXCERPT_UNITS: u64 = 240
+priv const FILE_SEARCH_PREFIX_BYTES: u64 = 8 * 1024
+
+priv fn file_search_query_accepted(query: str) -> bool {
+    !query.trim().is_empty() && query.len() <= FILE_SEARCH_MAX_BYTES
+}
+
+priv fn file_search_known_binary_asset(path: str) -> bool {
+    let raw = project_drop_raw_extension(path)
+    if raw.is_none() { return false }
+    let extension: str = raw?? ""
+    let folded = extension.lower()
+    for candidate in ["pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "zip", "gz", "tar", "ttf", "otf", "woff", "woff2"] {
+        if candidate == folded { return true }
+    }
+    false
+}
+
+priv fn file_search_finished(count: u64, cancelled: bool) -> bool {
+    count == FILE_SEARCH_MAX_RESULTS || cancelled
+}

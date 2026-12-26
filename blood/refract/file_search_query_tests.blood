@@ -1,0 +1,28 @@
+namespace refract
+
+test "file search query acceptance uses trimmed emptiness and byte limits" {
+    assert !file_search_query_accepted("")
+    assert !file_search_query_accepted("   ")
+    assert file_search_query_accepted("needle")
+    let at_limit = std.text.repeat("a", FILE_SEARCH_MAX_BYTES)
+    let over_limit = std.text.repeat("a", FILE_SEARCH_MAX_BYTES + 1)
+    assert file_search_query_accepted(at_limit)
+    assert !file_search_query_accepted(over_limit)
+}
+
+test "file search known binary assets use case-insensitive extensions" {
+    for name in ["paper.pdf", "figure.png", "photo.JPG", "image.jpeg", "anim.gif", "art.webp", "bitmap.bmp", "icon.ico", "archive.zip", "pack.gz", "tar.tar", "font.ttf", "font.otf", "font.woff", "font.woff2"] {
+        assert file_search_known_binary_asset(name)
+    }
+    assert file_search_known_binary_asset("archive.tar.gz")
+    assert !file_search_known_binary_asset("graphic.svg")
+    assert !file_search_known_binary_asset("LICENSE")
+    assert !file_search_known_binary_asset(".pdf")
+}
+
+test "file search stops at the result cap or cancellation" {
+    assert !file_search_finished(199, false)
+    assert file_search_finished(200, false)
+    assert file_search_finished(0, true)
+    assert FILE_SEARCH_MAX_EXCERPT_UNITS == 240 && FILE_SEARCH_PREFIX_BYTES == 8192
+}
