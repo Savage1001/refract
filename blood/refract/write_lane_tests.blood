@@ -910,3 +910,31 @@ test "ports pure navigation version-restore prompt payload projections" {
     )
     assert malformed.is_none()
 }
+
+test "ports pure navigation version-restore prompt-answer branch projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    assert accepted_file is .Some(projection) && projection.accepted && projection.restored
+        && projection.operation is .Some(operation) && operation is .File(path) && path == "main.tex"
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    assert accepted_project is .Some(projection) && projection.accepted && projection.restored
+        && projection.operation is .Some(.Project)
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    assert cancelled is .Some(projection) && !projection.accepted && !projection.restored
+        && projection.operation.is_none()
+    let unavailable = write_lane_version_restore_answer_projection(file_restore, .None)
+    assert unavailable is .Some(projection) && !projection.accepted && !projection.restored
+        && projection.operation.is_none()
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    assert write_lane_version_restore_answer_projection(busy, .Some(true)).is_none()
+}
