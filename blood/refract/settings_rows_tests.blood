@@ -15,3 +15,23 @@ test "startup row labels match native" {
     assert settings_startup_selector() == "settings-startup-behavior"
     assert settings_startup_accessibility() == "On startup"
 }
+
+test "settings general section labels and assistant visibility match native" {
+    assert settings_section_label(.Appearance) == "APPEARANCE"
+    assert settings_section_label(.Startup) == "STARTUP"
+    assert settings_section_label(.Storage) == "STORAGE"
+    assert settings_section_label(.AiProviders) == "AI PROVIDERS"
+    assert settings_section_label(.Assistant) == "ASSISTANT"
+    assert settings_section_label(.Updates) == "UPDATES"
+    let without = settings_general_sections(false)
+    assert without.len() == 5
+    assert settings_section_label(without[0]) == "APPEARANCE"
+    assert settings_section_label(without[1]) == "STARTUP"
+    assert settings_section_label(without[2]) == "STORAGE"
+    assert settings_section_label(without[3]) == "AI PROVIDERS"
+    assert settings_section_label(without[4]) == "UPDATES"
+    let with = settings_general_sections(true)
+    assert with.len() == 6
+    assert settings_section_label(with[4]) == "ASSISTANT"
+    assert settings_section_label(with[5]) == "UPDATES"
+}

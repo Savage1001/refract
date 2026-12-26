@@ -39,3 +39,31 @@ priv fn settings_startup_selector() -> str {
 priv fn settings_startup_accessibility() -> str {
     "On startup"
 }
+
+@derive(Copy, std.Eq)
+priv enum SettingsSection {
+    Appearance,
+    Startup,
+    Storage,
+    AiProviders,
+    Assistant,
+    Updates,
+}
+
+priv fn settings_section_label(section: SettingsSection) -> str {
+    match section {
+        .Appearance => "APPEARANCE",
+        .Startup => "STARTUP",
+        .Storage => "STORAGE",
+        .AiProviders => "AI PROVIDERS",
+        .Assistant => "ASSISTANT",
+        .Updates => "UPDATES",
+    }
+}
+
+priv fn settings_general_sections(has_assistant_titles: bool) -> Vec<SettingsSection> {
+    let sections: Vec<SettingsSection> = [.Appearance, .Startup, .Storage, .AiProviders]
+    if has_assistant_titles { sections.push(.Assistant) }
+    sections.push(.Updates)
+    sections
+}
