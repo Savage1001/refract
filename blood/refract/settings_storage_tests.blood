@@ -10,6 +10,23 @@ test "storage confirmation and started progress preserve native totals" {
     assert started.bytes_done == 0 && started.bytes_total == 12400000
 }
 
+test "storage move confirmation gates preserve native priority" {
+    let blocked_exit = storage_confirm_move_decision(true, false, false, false, true)
+    assert blocked_exit is .Blocked
+    let blocked_move = storage_confirm_move_decision(false, true, false, false, true)
+    assert blocked_move is .Blocked
+    let blocked_priority = storage_confirm_move_decision(true, true, true, true, true)
+    assert blocked_priority is .Blocked
+    let home_turn = storage_confirm_move_decision(false, false, true, false, true)
+    assert home_turn is .ActiveTurnError
+    let tab_turn = storage_confirm_move_decision(false, false, false, true, false)
+    assert tab_turn is .ActiveTurnError
+    let missing = storage_confirm_move_decision(false, false, false, false, false)
+    assert missing is .MissingConfirmation
+    let start = storage_confirm_move_decision(false, false, false, false, true)
+    assert start is .Start
+}
+
 test "storage move progress projects display file and counters" {
     let progress = MoveProgress {
         phase: .Moving,

@@ -40,6 +40,29 @@ priv fn storage_started(confirmation: StorageConfirmation) -> StorageProgress {
     }
 }
 
+// Pure projection of native/src/settings_view.rs confirm_projects_dir_move gates.
+// Background move tasks, cancellation flags, window updates, and notifications are not implied.
+@derive(Copy, std.Eq)
+priv enum StorageMoveConfirmDecision {
+    Blocked,
+    ActiveTurnError,
+    MissingConfirmation,
+    Start,
+}
+
+priv fn storage_confirm_move_decision(
+    preparing_exit: bool,
+    storage_move_task_present: bool,
+    home_active_turn: bool,
+    project_tab_active_turn: bool,
+    confirmation_present: bool
+) -> StorageMoveConfirmDecision {
+    if preparing_exit || storage_move_task_present { return .Blocked }
+    if home_active_turn || project_tab_active_turn { return .ActiveTurnError }
+    if !confirmation_present { return .MissingConfirmation }
+    .Start
+}
+
 priv fn storage_progress_from_move(progress: MoveProgress, display_file: Option<str>) -> StorageProgress {
     StorageProgress {
         phase: progress.phase,
