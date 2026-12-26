@@ -321,3 +321,42 @@ priv fn workspace_timeline_frame(mut timeline: WorkspaceTimeline, now: f32, layo
     }
     WorkspaceOpacity { active: opacity }
 }
+
+@derive(Copy)
+priv struct WorkspaceLayoutFade {
+    active: Option<WorkspaceFade>,
+    initial_opacity: f32,
+}
+
+priv fn workspace_layout_fade_new(initial_opacity: f32) -> WorkspaceLayoutFade {
+    WorkspaceLayoutFade { active: .None, initial_opacity: initial_opacity }
+}
+
+priv fn workspace_layout_fade_restart(mut fade: WorkspaceLayoutFade, now: f32, enabled: bool) {
+    let previous: Option<WorkspaceFade> = .None
+    if fade.active is .Some(value) { previous = .Some(value) }
+    fade.active = .None
+    if enabled {
+        let from: f32 = fade.initial_opacity
+        if previous is .Some(value) {
+            let sampled = workspace_fade_opacity(value, now)
+            if sampled is .Some(sample) { from = sample }
+        }
+        fade.active = .Some(WorkspaceFade { start: now, from: from })
+    }
+}
+
+priv fn workspace_layout_fade_stop(mut fade: WorkspaceLayoutFade) {
+    fade.active = .None
+}
+
+priv fn workspace_layout_fade_frame(mut fade: WorkspaceLayoutFade, now: f32, enabled: bool) -> Option<f32> {
+    if fade.active is .Some(value) {
+        if enabled {
+            let sampled = workspace_fade_opacity(value, now)
+            if sampled is .Some(sample) { return .Some(sample) }
+        }
+        fade.active = .None
+    }
+    .None
+}

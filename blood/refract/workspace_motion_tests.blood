@@ -146,3 +146,26 @@ test "delayed tools entry yields to layout and keyboard focus protects the activ
     let empty_motion = workspace_timeline_frame(mut timeline, halfway, .None, .None, shown, no_focus)
     assert empty_motion.active.is_none()
 }
+
+test "layout fade restarts from current opacity and stops when disabled" {
+    let fade = workspace_layout_fade_new(WORKSPACE_ENTRY_OPACITY)
+    let start: f32 = 0.0
+    workspace_layout_fade_restart(mut fade, start, true)
+    assert workspace_layout_fade_frame(mut fade, start, true) is .Some(opacity) && opacity == WORKSPACE_ENTRY_OPACITY
+    let halfway: f32 = start + WORKSPACE_LAYOUT_DURATION / 2.0
+    let current_value = workspace_layout_fade_frame(mut fade, halfway, true)
+    assert current_value.is_some()
+    let current = motion_test_width(current_value)
+    assert current > WORKSPACE_ENTRY_OPACITY && current < 1.0
+    workspace_layout_fade_restart(mut fade, halfway, true)
+    assert workspace_layout_fade_frame(mut fade, halfway, true) is .Some(opacity) && opacity == current
+    let settled = workspace_layout_fade_frame(mut fade, halfway + WORKSPACE_LAYOUT_DURATION, true)
+    assert settled.is_none() && fade.active.is_none()
+    workspace_layout_fade_restart(mut fade, halfway, false)
+    assert fade.active.is_none()
+    workspace_layout_fade_restart(mut fade, start, true)
+    assert workspace_layout_fade_frame(mut fade, halfway, false).is_none() && fade.active.is_none()
+    workspace_layout_fade_restart(mut fade, start, true)
+    workspace_layout_fade_stop(mut fade)
+    assert fade.active.is_none()
+}
