@@ -176,3 +176,56 @@ priv fn account_status_event(message: str, percent: Option<u8>) -> AccountStatus
 priv fn account_browser_gate(work_present: bool, cancelled: bool) -> bool {
     work_present && !cancelled
 }
+
+@derive(std.Eq)
+priv enum AccountRunOutcome {
+    Ok(Option<str>),
+    Interrupted,
+    Error(str),
+}
+
+priv fn account_run_message(outcome: AccountRunOutcome) -> Option<str> {
+    if outcome is .Ok(notice) { return notice.clone() }
+    if outcome is .Interrupted { return .None }
+    if outcome is .Error(error) { return .Some(error.clone()) }
+    .None
+}
+
+@derive(std.Eq)
+priv enum AccountStatusResult {
+    Ok(AccountDisplay),
+    Err,
+}
+
+@derive(std.Eq)
+priv struct AccountStatusProjection {
+    display: Option<AccountDisplay>,
+    selected_mode: Option<CodexMode>,
+    error_message: Option<str>,
+}
+
+priv fn account_apply_status_projection(
+    status: AccountStatusResult,
+    message_present: bool
+) -> AccountStatusProjection {
+    if status is .Ok(display) {
+        let mode = display.mode
+        return AccountStatusProjection {
+            display: .Some(display.clone()),
+            selected_mode: .Some(mode),
+            error_message: .None,
+        }
+    }
+    if !message_present {
+        return AccountStatusProjection {
+            display: .None,
+            selected_mode: .None,
+            error_message: .Some("Could not read Codex settings."),
+        }
+    }
+    AccountStatusProjection {
+        display: .None,
+        selected_mode: .None,
+        error_message: .None,
+    }
+}

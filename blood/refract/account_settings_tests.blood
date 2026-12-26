@@ -81,3 +81,23 @@ test "ports account cancellation, status events, and browser gates" {
     assert !account_browser_gate(false, false)
     assert !account_browser_gate(true, true)
 }
+
+test "ports account run messages and status application fallbacks" {
+    let notice = account_run_message(.Ok(.Some("Installed")))
+    assert notice is .Some(message) && message == "Installed"
+    assert account_run_message(.Ok(.None)).is_none()
+    assert account_run_message(.Interrupted).is_none()
+    let error = account_run_message(.Error("disk failed"))
+    assert error is .Some(message) && message == "disk failed"
+    let display = AccountDisplay { mode: .Cli, installed: true, signed_in: true, email: .None, has_registration: false, remembered: .None }
+    let applied = account_apply_status_projection(.Ok(display), false)
+    assert applied.display is .Some(shown) && shown.mode == .Cli
+    assert applied.selected_mode is .Some(mode) && mode == .Cli
+    assert applied.error_message.is_none()
+    let missing = account_apply_status_projection(.Err, false)
+    assert missing.display.is_none() && missing.selected_mode.is_none()
+    assert missing.error_message is .Some(message) && message == "Could not read Codex settings."
+    let preserved = account_apply_status_projection(.Err, true)
+    assert preserved.display.is_none() && preserved.selected_mode.is_none()
+    assert preserved.error_message.is_none()
+}
