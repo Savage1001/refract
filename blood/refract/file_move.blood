@@ -824,3 +824,22 @@ priv fn file_move_comment_reference_paths_projection(
     }
     return projected
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move expanded-folder
+// remapping. Caller-supplied move and folder paths keep disclosure, window, painting,
+// and App effects out of this projection.
+priv fn file_move_expanded_folder_remap_projection(
+    entry: ProjectEntryMoveProjection,
+    expanded: std.Set<str>
+) -> std.Set<str> {
+    let projected = std.Set<str>.new()
+    for path in expanded.items_view() {
+        let remapped = file_move_remap_path(entry, path)
+        if remapped is .Some(mapped) {
+            let _inserted = projected.insert(mapped)
+        } else {
+            let _inserted = projected.insert_str_view(path)
+        }
+    }
+    return projected
+}

@@ -513,3 +513,20 @@ test "ports file move comment reference path data" {
     )
     assert projected.len() == 2 && projected[0] == "a.tex" && projected[1] == "b.tex"
 }
+
+test "ports file move expanded-folder remap data" {
+    let entry = ProjectEntryMoveProjection { source: "chapters", destination: "draft/sections", kind: .Folder }
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("chapters")
+    expanded.insert_str_view("chapters/paper.tex")
+    expanded.insert_str_view("other")
+    let projected = file_move_expanded_folder_remap_projection(entry, expanded)
+    assert projected.len() == 3 && projected.contains_str("draft/sections")
+        && projected.contains_str("draft/sections/paper.tex") && projected.contains_str("other")
+    let entry = ProjectEntryMoveProjection { source: "main.tex", destination: "paper.tex", kind: .File }
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("main.tex")
+    expanded.insert_str_view("other")
+    let projected = file_move_expanded_folder_remap_projection(entry, expanded)
+    assert projected.len() == 2 && projected.contains_str("paper.tex") && projected.contains_str("other")
+}
