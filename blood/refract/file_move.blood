@@ -575,3 +575,21 @@ priv fn file_order_pending_restore_update(
     }
     return pending.clone()
 }
+
+// Pure projection of native/src/file_move_view.rs EntryReorder::offset data.
+// Caller-supplied timing and offset data keep GPUI pixels, painting, window, and App effects out.
+priv fn file_entry_reorder_offset_projection(
+    start: f32,
+    now: f32,
+    offsets: std.Map<str, f32>,
+    path: str
+) -> Option<f32> {
+    let progress = workspace_layout_progress(start, now)
+    if progress is .Some(value) {
+        let found = offsets.lookup_str(path)
+        if found is .Some(offset) {
+            return .Some(offset * (1.0 - value))
+        }
+    }
+    .None
+}
