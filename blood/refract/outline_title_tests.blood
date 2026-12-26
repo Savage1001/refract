@@ -1,0 +1,27 @@
+namespace refract
+
+priv fn outline_test_text(part: OutlineTitlePart) -> str {
+    if part is .Text(text) { return text.clone() }
+    ""
+}
+
+priv fn outline_test_math(part: OutlineTitlePart) -> (str, str) {
+    if part is .Math { formula, source } { return (formula.clone(), source.clone()) }
+    ("", "")
+}
+
+test "identifies both inline math delimiters and preserves escaped currency" {
+    let title = r#"Cost \$5, $J_{2}$ Truth, \(\Delta t=1800\) s"#
+    let parts = outline_title_parts(title)
+    assert parts.len() == 5
+    assert outline_test_text(parts[0]) == r#"Cost \$5, "#
+    assert outline_test_math(parts[1]) == (r#"J_{2}"#, r#"$J_{2}$"#)
+    assert outline_test_text(parts[2]) == r#" Truth, "#
+    assert outline_test_math(parts[3]) == (r#"\Delta t=1800"#, r#"\(\Delta t=1800\)"#)
+    assert outline_test_text(parts[4]) == r#" s"#
+}
+
+test "keeps double-dollar and incomplete math as text" {
+    let parts = outline_title_parts(r#"$$x$$ and $incomplete"#)
+    assert parts.len() == 1 && outline_test_text(parts[0]) == r#"$$x$$ and $incomplete"#
+}
