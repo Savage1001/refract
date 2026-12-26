@@ -938,3 +938,41 @@ test "ports pure navigation version-restore prompt-answer branch projections" {
     )
     assert write_lane_version_restore_answer_projection(busy, .Some(true)).is_none()
 }
+
+test "ports pure navigation version-restore update routing projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    assert routed is .Some(projection) && projection.clear_restore_task && projection.update_selection
+        && projection.clear_tree_task && projection.refresh_thumbnails && projection.resume_after_write
+    let project_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let accepted_project = write_lane_version_restore_answer_projection(project_restore, .Some(true))
+    let project_routed = write_lane_version_restore_update_projection(accepted_project, true, true)
+    assert project_routed is .Some(projection) && projection.clear_restore_task && projection.update_selection
+        && projection.clear_tree_task && projection.refresh_thumbnails && projection.resume_after_write
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_routed = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert cancelled_routed is .Some(projection) && projection.clear_restore_task
+        && !projection.update_selection && !projection.clear_tree_task
+        && projection.refresh_thumbnails && projection.resume_after_write
+    let no_selection = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert no_selection is .Some(projection) && projection.clear_restore_task
+        && !projection.update_selection && !projection.clear_tree_task
+        && projection.refresh_thumbnails && projection.resume_after_write
+    let no_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert no_update is .Some(projection) && !projection.clear_restore_task
+        && !projection.update_selection && !projection.clear_tree_task
+        && !projection.refresh_thumbnails && !projection.resume_after_write
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_version_restore_projection(
+        busy_state, true, true, true, versions, "wanted", .Project, .None, false, false
+    )
+    let blocked = write_lane_version_restore_answer_projection(busy, .Some(true))
+    assert write_lane_version_restore_update_projection(blocked, true, true).is_none()
+}

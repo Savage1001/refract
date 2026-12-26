@@ -1378,6 +1378,36 @@ priv fn write_lane_version_restore_answer_projection(
     })
 }
 
+// Pure projection of native/src/main.rs request_version_restore update routing.
+// Caller-supplied update and selection presence keep actual task, selection, thumbnail,
+// write-resume, filesystem, and App/window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneRestoreUpdateProjection {
+    clear_restore_task: bool,
+    update_selection: bool,
+    clear_tree_task: bool,
+    refresh_thumbnails: bool,
+    resume_after_write: bool,
+}
+
+priv fn write_lane_version_restore_update_projection(
+    answer: Option<WriteLaneRestoreAnswerProjection>,
+    update_present: bool,
+    selection_present: bool
+) -> Option<WriteLaneRestoreUpdateProjection> {
+    if answer is .Some(value) {
+        let update_selection: bool = update_present && value.restored && selection_present
+        return .Some(WriteLaneRestoreUpdateProjection {
+            clear_restore_task: update_present,
+            update_selection: update_selection,
+            clear_tree_task: update_selection,
+            refresh_thumbnails: update_present,
+            resume_after_write: update_present,
+        })
+    }
+    return .None
+}
+
 // Pure payload-aware projection of native/src/main.rs resume_navigation queue draining.
 // Caller-supplied outcomes keep window behavior pure; exhausted outcomes are a projection boundary.
 priv fn write_lane_payload_queue_draining_projection(
