@@ -118,3 +118,17 @@ test "checks the next snapshot sequence" {
     assert (next_version_sequence(.Some(7))?? 0) == 8
     assert next_version_sequence(.Some(18446744073709551615)).is_none()
 }
+
+test "hashes text and binary project file fingerprints" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("project")?
+        std.sys.write_text("project/main.tex", "abc")?
+        let text = snapshot_fingerprint("project/main.tex")?
+        assert text.0 == 3
+        assert text.1 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        std.sys.Fs.write_atomic("project/binary.bin", [0, 1, 2, 3, 255])?
+        let binary = snapshot_fingerprint("project/binary.bin")?
+        assert binary.0 == 5
+        assert binary.1 == "ff5d8507b6a72bee2debce2c0054798deaccdc5d8a1b945b6280ce8aa9cba52e"
+    }
+}

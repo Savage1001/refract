@@ -88,6 +88,18 @@ priv fn snapshot_file_json(file: SnapshotFile) -> str {
     out.into_str_lossy()
 }
 
+priv fn hex_digest(digest: [u8; 32]) -> str {
+    let hex = std.bytes.Bytes.with_capacity(64)
+    for byte in digest {
+        hex.push_hex(byte.to_u64(), 2, .Lower)
+    }
+    hex.into_str_lossy()
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    hex_digest(std.crypto.sha256(data))
+}
+
 priv fn snapshot_digest_v2(layout_json: str, files: Vec<SnapshotFile>) -> str {
     let data = std.bytes.Bytes.new()
     data.push_str("refract-snapshot-v2:")
@@ -95,12 +107,17 @@ priv fn snapshot_digest_v2(layout_json: str, files: Vec<SnapshotFile>) -> str {
     for file in files {
         data.push_str(snapshot_file_json(file))
     }
-    let digest = std.crypto.sha256(data.view_of())
-    let hex = std.bytes.Bytes.with_capacity(64)
-    for byte in digest {
-        hex.push_hex(byte.to_u64(), 2, .Lower)
+    hex_digest(std.crypto.sha256(data.view_of()))
+}
+
+priv fn snapshot_fingerprint(path: str) -> (u64, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
     }
-    hex.into_str_lossy()
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(path))?
+    let size = bytes.len()
+    (size, sha256_hex(bytes))
 }
 
 priv fn next_version_sequence(latest_sequence: Option<u64>) -> Option<u64> {
