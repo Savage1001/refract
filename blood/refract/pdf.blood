@@ -1,0 +1,82 @@
+namespace refract
+
+priv const MAX_RASTER_DIMENSION: f64 = 4096.0
+priv const MAX_RASTER_PIXELS: u32 = 8_000_000
+priv const MAX_PDF_PAGES: u64 = 20_000
+priv const VIEWPORT_PIXEL_BUDGET: u32 = 16_000_000
+priv const U32_MAX_VALUE: u32 = 4_294_967_295
+
+@derive(Copy) priv struct PageRequest {
+    index: u32,
+    width: Option<f32>,
+    height: Option<f32>,
+    display_scale: f32,
+    pixel_budget: u32,
+}
+
+@derive(Copy) priv struct PageLayout {
+    width: f32,
+    height: f32,
+    pixel_width: u32,
+    pixel_height: u32,
+}
+
+@derive(Copy) priv struct PageSize {
+    width: f64,
+    height: f64,
+}
+
+priv fn page_request_project_file(index: u32) -> PageRequest {
+    PageRequest {
+        index: index,
+        width: .None,
+        height: .None,
+        display_scale: 1.2,
+        pixel_budget: MAX_RASTER_PIXELS,
+    }
+}
+
+priv fn positive_f64(value: f64) -> bool {
+    std.f64.is_finite(value) && value > 0.0
+}
+
+priv fn page_layout(point_width: f64, point_height: f64, request: PageRequest) -> Option<PageLayout> {
+    if !positive_f64(point_width) || !positive_f64(point_height) { return .None }
+    let aspect = point_height / point_width
+    let requested_width = if request.width is .Some(width) { width.to_f64() } else { point_width }
+    let width = if request.height is .Some(height) {
+        let requested_height = height.to_f64() / aspect
+        if requested_width < requested_height { requested_width } else { requested_height }
+    } else {
+        requested_width
+    }
+    let height = width * aspect
+    let width_f32 = width.to_f32()
+    let height_f32 = height.to_f32()
+    if !positive_f64(width_f32.to_f64()) || !positive_f64(height_f32.to_f64()) || !std.f32.is_finite(request.display_scale) { return .None }
+    let quality = std.f32.clamp(request.display_scale, 1.0, 4.0).to_f64() * 1.25
+    let clamped_budget = if request.pixel_budget < 1 { 1 } else if request.pixel_budget > MAX_RASTER_PIXELS { MAX_RASTER_PIXELS } else { request.pixel_budget }
+    let budget = clamped_budget.to_f64()
+    let budget_scale = std.f64.sqrt(budget / (width * height))
+    let dimension_scale = MAX_RASTER_DIMENSION / std.f64.max(width, height)
+    let scale = std.f64.min(quality, budget_scale)
+    let scale = std.f64.min(scale, dimension_scale)
+    let pixel_width = std.f64.max(std.f64.floor(width * scale), 1.0).to_u32_sat()
+    let pixel_height = std.f64.max(std.f64.floor(height * scale), 1.0).to_u32_sat()
+    let shorter = if pixel_height < clamped_budget { pixel_height } else { clamped_budget }
+    let pixel_width = if pixel_width < clamped_budget / shorter { pixel_width } else { clamped_budget / shorter }
+    let pixel_height = if pixel_height < clamped_budget / pixel_width { pixel_height } else { clamped_budget / pixel_width }
+    .Some(PageLayout {
+        width: width_f32,
+        height: height_f32,
+        pixel_width: pixel_width,
+        pixel_height: pixel_height,
+    })
+}
+
+priv fn per_page_budget(count: u64) -> u32 {
+    let converted = if count > U32_MAX_VALUE { U32_MAX_VALUE } else { count.to_u32() }
+    let divisor = if converted < 1 { 1 } else { converted }
+    let budget = VIEWPORT_PIXEL_BUDGET / divisor
+    if budget < 1 { 1 } else { budget }
+}
