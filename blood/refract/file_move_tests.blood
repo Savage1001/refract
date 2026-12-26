@@ -1,0 +1,46 @@
+namespace refract
+
+test "move constructor preserves native path errors and normalization" {
+    assert (file_move_error("", "paper.tex", .File)?? "missing") == "Invalid file or folder path"
+    assert (file_move_error("main.tex", "", .File)?? "missing") == "Invalid file or folder path"
+    assert (file_move_error("../outside.tex", "paper.tex", .File)?? "missing") == "Invalid file or folder path"
+    assert (file_move_error("main.tex", "main.tex", .File)?? "missing") == "Choose a destination outside the original path"
+    assert (file_move_error("chapters", "chapters/sections", .Folder)?? "missing") == "Choose a destination outside the original path"
+    assert file_move_error("chapters", "chapters-old", .Folder).is_none()
+    assert file_move_error("main.tex", "main.tex/nested.tex", .File).is_none()
+    assert file_move_projection("chapters", "draft\\sections", .Folder) is .Some(entry) && entry.source == "chapters" && entry.destination == "draft/sections"
+    assert file_move_projection("main.tex", "paper.tex", .File).is_some()
+}
+
+test "move remapping is exact for files and case-sensitive for folders" {
+    let folder = ProjectEntryMoveProjection { source: "chapters", destination: "draft/sections", kind: .Folder }
+    assert (file_move_remap_path(folder, "chapters")?? "missing") == "draft/sections"
+    assert (file_move_remap_path(folder, "chapters/paper.tex")?? "missing") == "draft/sections/paper.tex"
+    assert file_move_remap_path(folder, "chapters-old/file.tex").is_none()
+    assert file_move_remap_path(folder, "chapters/").is_none()
+    let file = ProjectEntryMoveProjection { source: "main.tex", destination: "paper.tex", kind: .File }
+    assert (file_move_remap_path(file, "main.tex")?? "missing") == "paper.tex"
+    assert file_move_remap_path(file, "main.tex/other.tex").is_none()
+    let notes = ProjectEntryMoveProjection { source: "Notes", destination: "notes/moved", kind: .Folder }
+    assert (file_move_remap_path(notes, "Notes/paper.tex")?? "missing") == "notes/moved/paper.tex"
+    assert file_move_remap_path(notes, "notes/other.tex").is_none()
+}
+
+test "drag destinations exclude parents sources descendants and root targets" {
+    assert file_tree_drag_destination("sections/drafts", "sections").is_none()
+    assert file_tree_drag_destination("sections/drafts", "sections/drafts").is_none()
+    assert file_tree_drag_destination("sections/drafts", "sections/drafts/nested").is_none()
+    assert (file_tree_drag_destination("sections/drafts", "sections/other")?? "missing") == "sections/other/drafts"
+    assert (file_tree_drag_destination("main.tex", "sections")?? "missing") == "sections/main.tex"
+    assert file_tree_drag_destination("main.tex", "").is_none()
+    assert file_tree_drag_destination("main.tex", "main.tex").is_none()
+    assert file_tree_drag_destination("main.tex", "main.tex/child").is_none()
+}
+
+test "drop collision decisions use exact names then folded names and explicit metadata" {
+    assert !file_tree_can_move_into("drafts", "sections", ["drafts"], true)
+    assert file_tree_can_move_into("drafts", "sections", ["Drafts"], true)
+    assert !file_tree_can_move_into("drafts", "sections", ["Drafts"], false)
+    assert file_tree_can_move_into("drafts", "sections", ["other"], false)
+    assert !file_tree_can_move_into("sections/drafts", "sections", [], true)
+}

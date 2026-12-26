@@ -1,0 +1,94 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum EntryMoveKind {
+    File,
+    Folder,
+}
+
+@derive(std.Eq)
+priv struct ProjectEntryMoveProjection {
+    source: str,
+    destination: str,
+    kind: EntryMoveKind,
+}
+
+priv fn file_move_error(source: str, destination: str, kind: EntryMoveKind) -> Option<str> {
+    let source_path = normalize_project_path(source)
+    let destination_path = normalize_project_path(destination)
+    if source_path.is_none() || destination_path.is_none() {
+        return .Some("Invalid file or folder path")
+    }
+    let source_text: str = source_path?? ""
+    let destination_text: str = destination_path?? ""
+    if source_text.is_empty() || destination_text.is_empty() {
+        return .Some("Invalid file or folder path")
+    }
+    if source_text == destination_text {
+        return .Some("Choose a destination outside the original path")
+    }
+    if kind is .Folder {
+        let remaining = project_path_strip_prefix(destination_text, source_text)
+        if remaining is .Some(tail) && !tail.is_empty() {
+            return .Some("Choose a destination outside the original path")
+        }
+    }
+    .None
+}
+
+priv fn file_move_projection(source: str, destination: str, kind: EntryMoveKind) -> Option<ProjectEntryMoveProjection> {
+    if file_move_error(source, destination, kind).is_some() { return .None }
+    let source_text: str = normalize_project_path(source)?? ""
+    let destination_text: str = normalize_project_path(destination)?? ""
+    .Some(ProjectEntryMoveProjection {
+        source: source_text,
+        destination: destination_text,
+        kind: kind,
+    })
+}
+
+priv fn file_move_remap_path(entry: ProjectEntryMoveProjection, path: str) -> Option<str> {
+    let path_value = normalize_project_path(path)
+    if path_value.is_none() { return .None }
+    let path_text: str = path_value?? ""
+    if path_text == entry.source { return .Some(entry.destination.clone()) }
+    if entry.kind is .File { return .None }
+    let remaining = project_path_strip_prefix(path_text, entry.source)
+    if remaining is .None { return .None }
+    let remaining_text: str = remaining?? ""
+    if remaining_text.is_empty() { return .None }
+    project_path_join(entry.destination, remaining_text)
+}
+
+priv fn file_tree_drag_destination(source: str, target: str) -> Option<str> {
+    let source_path = normalize_project_path(source)
+    let target_path = normalize_project_path(target)
+    if source_path.is_none() || target_path.is_none() { return .None }
+    let source_text: str = source_path?? ""
+    let target_text: str = target_path?? ""
+    let parent = project_path_parent_str(source_text)
+    if parent == target_text || target_text == source_text { return .None }
+    let remaining = project_path_strip_prefix(target_text, source_text)
+    if remaining is .Some(tail) && !tail.is_empty() { return .None }
+    project_path_join_component(target_text, project_path_name(source_text))
+}
+
+priv fn file_tree_can_move_into(
+    source: str,
+    target: str,
+    child_names: Vec<str>,
+    destination_not_found: bool,
+) -> bool {
+    let destination = file_tree_drag_destination(source, target)
+    if destination is .None { return false }
+    let destination_text: str = destination?? ""
+    let name = project_path_name(destination_text)
+    for child in child_names {
+        if child == name { return false }
+    }
+    let folded = name.lower()
+    for child in child_names {
+        if child.lower() == folded { return destination_not_found }
+    }
+    true
+}
