@@ -160,3 +160,44 @@ test "retention always keeps at least the newest version" {
     assert pruned.len() == 1
     assert pruned[0].id == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 }
+
+test "ports native version timestamp row and action labels" {
+    let date = VersionDate { month: 3, day: 7, year: 2026, hour12: 9, minute: 5, second: 6, pm: false }
+    assert version_timestamp_text(date) == "3/7/2026, 9:05:06 AM"
+    assert version_row_timestamp("raw timestamp", .Some(date)) == "3/7/2026, 9:05:06 AM"
+    assert version_row_timestamp("raw timestamp", .None) == "raw timestamp"
+    assert version_row_label(2, "3/7/2026, 9:05:06 AM", 1) == "v2 · 3/7/2026, 9:05:06 AM · 1 file"
+    assert version_row_label(2, "raw timestamp", 2) == "v2 · raw timestamp · 2 files"
+    assert version_restore_file_label() == "Restore file"
+    assert version_restore_project_label() == "Restore project"
+    assert version_compare_label() == "Compare with current"
+}
+
+test "ports native change-kind and comparison labels" {
+    assert change_kind_label(.Added) == "added"
+    assert change_kind_label(.Deleted) == "deleted"
+    assert change_kind_label(.Changed) == "changed"
+    assert change_kind_label(.RootDocument) == "changed"
+    assert change_kind_label(.FolderAdded) == "folder added"
+    assert change_kind_label(.FolderDeleted) == "folder deleted"
+    let added = Difference { name: "main.tex", kind: .Added }
+    assert difference_label(added) == "added: main.tex"
+    let root = Difference { name: "root.tex", kind: .RootDocument }
+    assert difference_label(root) == "changed: root.tex"
+    assert comparison_changes_loading_message() == "Loading changes…"
+    assert comparison_changes_error_message("disk error") == "Couldn’t compare: disk error"
+    assert comparison_changes_message(0) == "No file changes"
+    assert comparison_changes_message(1) == "1 file differs from the current project."
+    assert comparison_changes_message(3) == "3 files differ from the current project."
+}
+
+test "ports compared-line messages and toggle labels" {
+    assert compared_lines_loading_message() == "Loading file…"
+    assert compared_lines_error_message("open error") == "Couldn’t open version text: open error"
+    assert compared_lines_hint(false) == "Highlighted lines show changes between the version and the current file."
+    assert compared_lines_hint(true) == "File is too large for line alignment; all lines are highlighted."
+    assert comparison_filter_label(false) == "Show only differing lines"
+    assert comparison_filter_label(true) == "Show all lines"
+    assert comparison_wrap_label(false) == "Wrap lines"
+    assert comparison_wrap_label(true) == "Unwrap lines"
+}

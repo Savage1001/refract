@@ -1,5 +1,146 @@
 namespace refract
 
+@derive(Copy, std.Eq)
+priv enum ChangeKind {
+    Added,
+    Deleted,
+    Changed,
+    FolderAdded,
+    FolderDeleted,
+    RootDocument,
+}
+
+priv fn change_kind_label(kind: ChangeKind) -> str {
+    match kind {
+        .Added => "added",
+        .Deleted => "deleted",
+        .Changed | .RootDocument => "changed",
+        .FolderAdded => "folder added",
+        .FolderDeleted => "folder deleted",
+    }
+}
+
+// Pure in-memory projections of native/src/version_view.rs; no comparison tasks,
+// filesystem access, or GPUI elements are implied by these labels and messages.
+@derive(Copy, std.Eq)
+priv struct VersionDate {
+    month: u8,
+    day: u8,
+    year: i32,
+    hour12: u8,
+    minute: u8,
+    second: u8,
+    pm: bool,
+}
+
+@derive(std.Eq)
+priv struct Difference {
+    name: str,
+    kind: ChangeKind,
+}
+
+priv fn version_timestamp_text(date: VersionDate) -> str {
+    let result: str = ""
+    std.text.push_u64(mut result, date.month.to_u64())
+    result.push("/")
+    std.text.push_u64(mut result, date.day.to_u64())
+    result.push("/")
+    std.text.push_i64(mut result, date.year.to_i64())
+    result.push(", ")
+    std.text.push_u64(mut result, date.hour12.to_u64())
+    result.push(":")
+    if date.minute < 10 { result.push("0") }
+    std.text.push_u64(mut result, date.minute.to_u64())
+    result.push(":")
+    if date.second < 10 { result.push("0") }
+    std.text.push_u64(mut result, date.second.to_u64())
+    if date.pm { result.push(" PM") } else { result.push(" AM") }
+    result
+}
+
+priv fn version_row_timestamp(created: str, date: Option<VersionDate>) -> str {
+    if date is .Some(found) { return version_timestamp_text(found) }
+    created.clone()
+}
+
+priv fn version_row_label(number: u64, timestamp: str, files: u64) -> str {
+    let unit = if files == 1 { "file" } else { "files" }
+    let label: str = "v"
+    std.text.push_u64(mut label, number)
+    label.push(" · ")
+    label.push(timestamp)
+    label.push(" · ")
+    std.text.push_u64(mut label, files)
+    label.push(" ")
+    label.push(unit)
+    label
+}
+
+priv fn version_restore_file_label() -> str {
+    "Restore file"
+}
+
+priv fn version_restore_project_label() -> str {
+    "Restore project"
+}
+
+priv fn version_compare_label() -> str {
+    "Compare with current"
+}
+
+priv fn difference_label(difference: Difference) -> str {
+    let label = change_kind_label(difference.kind)
+    label.push(": ")
+    label.push(difference.name)
+    label
+}
+
+priv fn comparison_changes_loading_message() -> str {
+    "Loading changes…"
+}
+
+priv fn comparison_changes_error_message(error: str) -> str {
+    let message: str = "Couldn’t compare: "
+    message.push(error)
+    message
+}
+
+priv fn comparison_changes_message(count: u64) -> str {
+    if count == 0 { return "No file changes" }
+    if count == 1 { return "1 file differs from the current project." }
+    let message: str = ""
+    std.text.push_u64(mut message, count)
+    message.push(" files differ from the current project.")
+    message
+}
+
+priv fn compared_lines_loading_message() -> str {
+    "Loading file…"
+}
+
+priv fn compared_lines_error_message(error: str) -> str {
+    let message: str = "Couldn’t open version text: "
+    message.push(error)
+    message
+}
+
+priv fn compared_lines_hint(skipped_alignment: bool) -> str {
+    if skipped_alignment {
+        return "File is too large for line alignment; all lines are highlighted."
+    }
+    "Highlighted lines show changes between the version and the current file."
+}
+
+priv fn comparison_filter_label(changed_only: bool) -> str {
+    if changed_only { return "Show all lines" }
+    "Show only differing lines"
+}
+
+priv fn comparison_wrap_label(wrap_lines: bool) -> str {
+    if wrap_lines { return "Unwrap lines" }
+    "Wrap lines"
+}
+
 @derive(std.Json, std.Eq)
 @std.Json(rename_all: "camelCase")
 priv struct Version {
