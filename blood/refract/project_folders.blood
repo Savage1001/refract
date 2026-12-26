@@ -1490,3 +1490,21 @@ priv fn project_folder_choose_projection(
         selected_folder: selected.clone(),
     }
 }
+
+// Pure project-menu button visibility with caller-supplied catalog state; menu items,
+// dismissal, dialogs, window/GPUI actions, folder edits, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderMenuVisibilityProjection {
+    move_to_folder: bool,
+    move_out_of_folder: bool,
+}
+
+priv fn project_folder_menu_visibility_projection(
+    folder_count: u64,
+    member_present: bool
+) -> ProjectFolderMenuVisibilityProjection {
+    ProjectFolderMenuVisibilityProjection {
+        move_to_folder: folder_count > 0,
+        move_out_of_folder: member_present,
+    }
+}

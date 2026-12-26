@@ -824,3 +824,14 @@ test "ports pure project folder choose decisions" {
     let no_selection = project_folder_choose_projection(false, choices, .None, .None)
     assert no_selection.open_dialog && !no_selection.selected_present && no_selection.selected_folder.is_none() && no_selection.choices.len() == 3
 }
+
+test "ports pure project folder menu visibility" {
+    let empty = project_folder_menu_visibility_projection(0, false)
+    assert !empty.move_to_folder && !empty.move_out_of_folder
+    let populated = project_folder_menu_visibility_projection(2, true)
+    assert populated.move_to_folder && populated.move_out_of_folder
+    let no_member = project_folder_menu_visibility_projection(1, false)
+    assert no_member.move_to_folder && !no_member.move_out_of_folder
+    let only_member = project_folder_menu_visibility_projection(0, true)
+    assert !only_member.move_to_folder && only_member.move_out_of_folder
+}
