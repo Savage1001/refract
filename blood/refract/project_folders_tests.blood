@@ -481,3 +481,23 @@ test "ports pure project folder level visible filtering" {
     let root = project_folder_level_visible_projection(folders, parents, "", .None, false, "root")
     assert root.len() == 1 && root[0].id == "root"
 }
+
+test "ports pure project folder level reorder gap" {
+    let visible: Vec<ProjectFolderOrderedRow> = [
+        ProjectFolderOrderedRow { id: "a", name: "A" },
+        ProjectFolderOrderedRow { id: "b", name: "B" },
+        ProjectFolderOrderedRow { id: "c", name: "C" },
+    ]
+    let forward = project_folder_level_reorder_projection(visible, "a", .Some("c"), true)
+    assert forward.show_gap && forward.visible.len() == 3 && forward.visible[0].id == "b" && forward.visible[1].id == "c" && forward.visible[2].id == "a"
+    let reverse = project_folder_level_reorder_projection(visible, "c", .Some("a"), true)
+    assert reverse.show_gap && reverse.visible.len() == 3 && reverse.visible[0].id == "c" && reverse.visible[1].id == "a" && reverse.visible[2].id == "b"
+    let missing_source = project_folder_level_reorder_projection(visible, "missing", .Some("c"), true)
+    assert !missing_source.show_gap && missing_source.visible.len() == 3 && missing_source.visible[0].id == "a"
+    let missing_target = project_folder_level_reorder_projection(visible, "a", .Some("missing"), true)
+    assert !missing_target.show_gap && missing_target.visible.len() == 3 && missing_target.visible[0].id == "a"
+    let no_target = project_folder_level_reorder_projection(visible, "a", .None, true)
+    assert !no_target.show_gap && no_target.visible.len() == 3 && no_target.visible[0].id == "a"
+    let inactive = project_folder_level_reorder_projection(visible, "a", .Some("c"), false)
+    assert !inactive.show_gap && inactive.visible.len() == 3 && inactive.visible[0].id == "a"
+}

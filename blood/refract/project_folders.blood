@@ -738,3 +738,68 @@ priv fn project_folder_level_visible_projection(
     }
     result
 }
+
+// Pure project_folder_level reorder-gap selection with caller-supplied visible rows;
+// original-index tracking, RefCell/Cell target/gap mutation, GPUI painting, window state,
+// and persistence are not implied.
+@derive(std.Eq)
+priv struct ProjectFolderReorderProjection {
+    visible: Vec<ProjectFolderOrderedRow>,
+    show_gap: bool,
+}
+
+priv fn project_folder_level_row_position(
+    rows: Vec<ProjectFolderOrderedRow>,
+    id: str
+) -> Option<u64> {
+    let index: u64 = 0
+    for row in rows {
+        if row.id == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+priv fn project_folder_level_target_position(
+    rows: Vec<ProjectFolderOrderedRow>,
+    target: Option<str>
+) -> Option<u64> {
+    if target is .Some(target_id) {
+        let index: u64 = 0
+        for row in rows {
+            if row.id == target_id { return .Some(index) }
+            index += 1
+        }
+    }
+    .None
+}
+
+priv fn project_folder_level_remove_row(
+    mut rows: Vec<ProjectFolderOrderedRow>,
+    index: u64
+) -> Option<ProjectFolderOrderedRow> {
+    try { .Some(rows.remove(index)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn project_folder_level_reorder_projection(
+    visible: Vec<ProjectFolderOrderedRow>,
+    source_id: str,
+    target: Option<str>,
+    lift_present: bool
+) -> ProjectFolderReorderProjection {
+    let result = visible.clone()
+    if !lift_present {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    let .Some(from) = project_folder_level_row_position(visible, source_id) else {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    let .Some(to) = project_folder_level_target_position(visible, target) else {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    let .Some(row) = project_folder_level_remove_row(mut result, from) else {
+        return ProjectFolderReorderProjection { visible: result, show_gap: false }
+    }
+    result.insert(to, row)?? ()
+    ProjectFolderReorderProjection { visible: result, show_gap: true }
+}
