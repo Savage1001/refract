@@ -451,3 +451,23 @@ test "ports pure navigation dispatch unsaved-changes prompt projections" {
     let saved_tab = write_lane_dispatch_unsaved_projection(.CloseProjectTab, false, true)
     assert saved_tab.navigate_done && !saved_tab.open_prompt && !saved_tab.project_tab_title
 }
+
+test "ports pure navigation discard-prompt completion projections" {
+    let queued = write_lane_discard_completion_projection(.CloseWindow, true, true)
+    assert queued.clear_prompt && queued.queue_navigation && !queued.navigate
+    assert !queued.finish_close && !queued.abort_exit && !queued.closed && queued.resume && queued.notify
+    let navigated_exit = write_lane_discard_completion_projection(.CloseWindow, true, false)
+    assert navigated_exit.navigate && !navigated_exit.queue_navigation
+    assert navigated_exit.closed && !navigated_exit.resume
+    let navigated = write_lane_discard_completion_projection(.Projects, true, false)
+    assert navigated.navigate && !navigated.closed && navigated.resume
+    let finished = write_lane_discard_completion_projection(.CloseProjectTab, false, false)
+    assert finished.finish_close && !finished.abort_exit && !finished.closed && finished.resume
+    let aborted = write_lane_discard_completion_projection(.CloseWindow, false, false)
+    assert aborted.abort_exit && !aborted.finish_close && !aborted.closed && aborted.resume
+    let abandoned = write_lane_discard_completion_projection(.Projects, false, false)
+    assert !abandoned.queue_navigation && !abandoned.navigate && !abandoned.finish_close
+    assert !abandoned.abort_exit && !abandoned.closed && abandoned.resume
+    let queued_tab = write_lane_discard_completion_projection(.CloseProjectTab, true, true)
+    assert queued_tab.queue_navigation && !queued_tab.finish_close && queued_tab.resume
+}

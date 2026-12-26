@@ -241,6 +241,56 @@ priv fn write_lane_dispatch_unsaved_projection(
     }
 }
 
+// Pure projection of native/src/main.rs discard-prompt completion branches.
+// Caller-supplied discard/save state keeps queue, navigate, close, abort, and window effects out.
+@derive(Copy, std.Eq)
+priv struct WriteLaneDiscardCompletionProjection {
+    clear_prompt: bool,
+    queue_navigation: bool,
+    navigate: bool,
+    finish_close: bool,
+    abort_exit: bool,
+    closed: bool,
+    resume: bool,
+    notify: bool,
+}
+
+priv fn write_lane_discard_completion_projection(
+    navigation: WriteLaneNavigation,
+    should_discard: bool,
+    save_task: bool
+) -> WriteLaneDiscardCompletionProjection {
+    let closing_window = write_lane_navigation_exits(navigation)
+    let closing_tab = navigation is .CloseProjectTab
+    let queue: bool = false
+    let navigate: bool = false
+    let finish_close: bool = false
+    let abort_exit: bool = false
+    let closed: bool = false
+    if should_discard {
+        if save_task {
+            queue = true
+        } else {
+            closed = closing_window
+            navigate = true
+        }
+    } else if closing_tab {
+        finish_close = true
+    } else if closing_window {
+        abort_exit = true
+    }
+    return WriteLaneDiscardCompletionProjection {
+        clear_prompt: true,
+        queue_navigation: queue,
+        navigate: navigate,
+        finish_close: finish_close,
+        abort_exit: abort_exit,
+        closed: closed,
+        resume: !closed,
+        notify: true,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
