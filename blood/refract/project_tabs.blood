@@ -407,3 +407,47 @@ priv fn project_tab_restore_saved_tabs_projection(
         persist: persisted.enqueue,
     }
 }
+
+priv fn project_tab_top_bar_default() -> TopBarState {
+    TopBarState { revealed: false, progress: 0.0, next_tick_ms: .None }
+}
+
+// Pure projection of native/src/project_tabs.rs set_auto_hide_top_bar.
+// Notification and actual persistence are not implied.
+@derive(std.Eq)
+priv struct AutoHideTopBarProjection {
+    tabs: StartupTabs,
+    top_bar: TopBarState,
+    enqueue: bool,
+}
+
+priv fn project_tab_set_auto_hide_top_bar_projection(
+    tabs: StartupTabs,
+    enabled: bool,
+    current_ids: Vec<str>,
+    draft_ids: Vec<str>,
+    active: Option<str>,
+    restoring: bool,
+    exit_present: bool
+) -> AutoHideTopBarProjection {
+    let changed = StartupTabs {
+        restore_tabs_on_startup: tabs.restore_tabs_on_startup,
+        auto_hide_top_bar: enabled,
+        open_tab_ids: tabs.open_tab_ids.clone(),
+        active_tab_id: tabs.active_tab_id.clone(),
+    }
+    let persisted = startup_tabs_enqueue_projection(
+        changed,
+        current_ids,
+        draft_ids,
+        active,
+        restoring,
+        exit_present,
+        false
+    )
+    AutoHideTopBarProjection {
+        tabs: persisted.tabs,
+        top_bar: project_tab_top_bar_default(),
+        enqueue: persisted.enqueue,
+    }
+}

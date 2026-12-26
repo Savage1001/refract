@@ -363,3 +363,78 @@ test "ports startup remember policy toggle suppression" {
     assert exiting.tabs.open_tab_ids.len() == 1 && exiting.tabs.open_tab_ids[0] == STARTUP_FIRST
     assert exiting.tabs.active_tab_id is .Some(id) && id == STARTUP_FIRST
 }
+
+test "ports auto-hide top-bar preference reset and session persistence" {
+    let tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: false,
+        open_tab_ids: [STARTUP_FIRST],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let enabled = project_tab_set_auto_hide_top_bar_projection(
+        tabs,
+        true,
+        [STARTUP_FIRST, STARTUP_SECOND, STARTUP_THIRD],
+        [STARTUP_SECOND],
+        .Some(STARTUP_THIRD),
+        false,
+        false
+    )
+    assert enabled.enqueue && enabled.tabs.auto_hide_top_bar
+    assert enabled.tabs.open_tab_ids.len() == 2
+    assert enabled.tabs.open_tab_ids[0] == STARTUP_FIRST && enabled.tabs.open_tab_ids[1] == STARTUP_THIRD
+    assert enabled.tabs.active_tab_id is .Some(id) && id == STARTUP_THIRD
+    assert !enabled.top_bar.revealed && enabled.top_bar.progress == 0.0
+    assert enabled.top_bar.next_tick_ms.is_none()
+    let disable_tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: true,
+        open_tab_ids: [STARTUP_FIRST],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let disabled = project_tab_set_auto_hide_top_bar_projection(
+        disable_tabs, false, [STARTUP_FIRST, STARTUP_SECOND], [], .Some(STARTUP_FIRST), false, false
+    )
+    assert disabled.enqueue && !disabled.tabs.auto_hide_top_bar
+    assert disabled.tabs.open_tab_ids.len() == 2
+    assert disabled.tabs.open_tab_ids[0] == STARTUP_FIRST && disabled.tabs.open_tab_ids[1] == STARTUP_SECOND
+    assert disabled.tabs.active_tab_id is .Some(id) && id == STARTUP_FIRST
+    assert !disabled.top_bar.revealed && disabled.top_bar.progress == 0.0
+    assert disabled.top_bar.next_tick_ms.is_none()
+    let unchanged_tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: false,
+        open_tab_ids: [STARTUP_FIRST],
+        active_tab_id: .Some(STARTUP_FIRST),
+    }
+    let unchanged = project_tab_set_auto_hide_top_bar_projection(
+        unchanged_tabs, false, [STARTUP_FIRST], [], .None, false, false
+    )
+    assert unchanged.enqueue && !unchanged.tabs.auto_hide_top_bar
+    assert !unchanged.top_bar.revealed && unchanged.top_bar.progress == 0.0
+    assert unchanged.top_bar.next_tick_ms.is_none()
+}
+
+test "ports auto-hide top-bar reset suppression gates" {
+    let tabs = StartupTabs {
+        restore_tabs_on_startup: true,
+        auto_hide_top_bar: false,
+        open_tab_ids: [STARTUP_SECOND],
+        active_tab_id: .Some(STARTUP_SECOND),
+    }
+    let restoring = project_tab_set_auto_hide_top_bar_projection(
+        tabs, true, [STARTUP_FIRST], [], .None, true, false
+    )
+    assert !restoring.enqueue && restoring.tabs.auto_hide_top_bar
+    assert restoring.tabs.open_tab_ids.len() == 1 && restoring.tabs.open_tab_ids[0] == STARTUP_SECOND
+    assert restoring.tabs.active_tab_id is .Some(id) && id == STARTUP_SECOND
+    assert !restoring.top_bar.revealed && restoring.top_bar.progress == 0.0
+    assert restoring.top_bar.next_tick_ms.is_none()
+    let exiting = project_tab_set_auto_hide_top_bar_projection(
+        tabs, true, [STARTUP_FIRST], [], .None, false, true
+    )
+    assert !exiting.enqueue && exiting.tabs.auto_hide_top_bar
+    assert exiting.tabs.open_tab_ids.len() == 1 && exiting.tabs.open_tab_ids[0] == STARTUP_SECOND
+    assert !exiting.top_bar.revealed && exiting.top_bar.progress == 0.0
+    assert exiting.top_bar.next_tick_ms.is_none()
+}
