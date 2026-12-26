@@ -147,3 +147,34 @@ priv fn startup_tabs_enqueue_projection(
         enqueue: true,
     }
 }
+
+// Pure projection of native/src/project_tabs.rs set_restore_tabs_on_startup.
+// Current tabs stay untouched; actual persistence and notification are not implied.
+priv fn startup_tabs_set_restore_projection(
+    tabs: StartupTabs,
+    restore: bool,
+    current_ids: Vec<str>,
+    draft_ids: Vec<str>,
+    active: Option<str>,
+    restoring: bool,
+    exit_present: bool
+) -> StartupTabsEnqueueProjection {
+    if tabs.restore_tabs_on_startup == restore {
+        return StartupTabsEnqueueProjection { tabs: tabs.clone(), enqueue: false }
+    }
+    let changed = StartupTabs {
+        restore_tabs_on_startup: restore,
+        auto_hide_top_bar: tabs.auto_hide_top_bar,
+        open_tab_ids: tabs.open_tab_ids.clone(),
+        active_tab_id: tabs.active_tab_id.clone(),
+    }
+    startup_tabs_enqueue_projection(
+        changed,
+        current_ids,
+        draft_ids,
+        active,
+        restoring,
+        exit_present,
+        false
+    )
+}
