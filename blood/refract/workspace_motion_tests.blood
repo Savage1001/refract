@@ -96,3 +96,53 @@ test "sidebar slides reverse in place and expire at the numeric deadline" {
     assert workspace_sidebar_slide_width(reversed, wide, expanded_again, middle + WORKSPACE_LAYOUT_DURATION).is_none()
     assert workspace_sidebar_width(layout, wide) == expanded_again
 }
+
+test "workspace layout takes over a pdf fade at its current opacity" {
+    let timeline = workspace_timeline_default()
+    let start: f32 = 0.0
+    let shown = WorkspaceVisibility { shell: true, tools: true, pdf_pages: true }
+    let no_focus = WorkspaceFocus { shell: false, tools: false, pdf_pages: false }
+    let entry_motion = workspace_timeline_frame(mut timeline, start, .None, .Some(.PdfPages), shown, no_focus)
+    assert workspace_opacity_for_surface(entry_motion, .PdfPages) is .Some(opacity) && opacity == WORKSPACE_ENTRY_OPACITY
+    assert workspace_opacity_for_surface(entry_motion, .Shell).is_none()
+    let halfway: f32 = start + WORKSPACE_LAYOUT_DURATION / 2.0
+    let halfway_motion = workspace_timeline_frame(mut timeline, halfway, .None, .None, shown, no_focus)
+    let pdf_value = workspace_opacity_for_surface(halfway_motion, .PdfPages)
+    assert pdf_value.is_some()
+    let pdf_opacity = motion_test_width(pdf_value)
+    assert pdf_opacity > WORKSPACE_ENTRY_OPACITY && pdf_opacity < 1.0
+    let layout = WorkspaceLayoutChange { focus_safe_surface: .None }
+    let layout_visible = WorkspaceVisibility { shell: true, tools: true, pdf_pages: false }
+    let layout_motion = workspace_timeline_frame(mut timeline, halfway, .Some(layout), .None, layout_visible, no_focus)
+    assert workspace_opacity_for_surface(layout_motion, .Shell) is .Some(opacity) && opacity == pdf_opacity
+    assert workspace_opacity_for_surface(layout_motion, .PdfPages).is_none()
+    let settled_motion = workspace_timeline_frame(mut timeline, halfway + WORKSPACE_LAYOUT_DURATION, .None, .None, shown, no_focus)
+    assert settled_motion.active.is_none()
+}
+
+test "delayed tools entry yields to layout and keyboard focus protects the active surface" {
+    let timeline = workspace_timeline_default()
+    let start: f32 = 0.0
+    let shown = WorkspaceVisibility { shell: true, tools: true, pdf_pages: true }
+    let no_focus = WorkspaceFocus { shell: false, tools: false, pdf_pages: false }
+    let layout = WorkspaceLayoutChange { focus_safe_surface: .Some(.Tools) }
+    let initial_motion = workspace_timeline_frame(mut timeline, start, .Some(layout), .None, shown, no_focus)
+    assert workspace_opacity_for_surface(initial_motion, .Shell) is .Some(opacity) && opacity == WORKSPACE_ENTRY_OPACITY
+    assert workspace_opacity_for_surface(initial_motion, .Tools).is_none()
+    let halfway: f32 = start + WORKSPACE_LAYOUT_DURATION / 2.0
+    let delayed_motion = workspace_timeline_frame(mut timeline, halfway, .None, .Some(.Tools), shown, no_focus)
+    let shell_value = workspace_opacity_for_surface(delayed_motion, .Shell)
+    assert shell_value.is_some()
+    let shell_opacity = motion_test_width(shell_value)
+    assert shell_opacity > WORKSPACE_ENTRY_OPACITY
+    assert workspace_opacity_for_surface(delayed_motion, .Tools).is_none()
+    let focus_shell = WorkspaceFocus { shell: true, tools: false, pdf_pages: false }
+    let focused_motion = workspace_timeline_frame(mut timeline, halfway, .Some(layout), .None, shown, focus_shell)
+    assert workspace_opacity_for_surface(focused_motion, .Shell).is_none()
+    assert workspace_opacity_for_surface(focused_motion, .Tools) is .Some(opacity) && opacity == WORKSPACE_ENTRY_OPACITY
+    let focus_both = WorkspaceFocus { shell: true, tools: true, pdf_pages: false }
+    let blocked_motion = workspace_timeline_frame(mut timeline, halfway, .None, .None, shown, focus_both)
+    assert blocked_motion.active.is_none()
+    let empty_motion = workspace_timeline_frame(mut timeline, halfway, .None, .None, shown, no_focus)
+    assert empty_motion.active.is_none()
+}
