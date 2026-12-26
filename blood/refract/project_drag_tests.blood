@@ -1,0 +1,30 @@
+namespace refract
+
+priv fn project_drag_test_close(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 0.0001
+}
+
+test "ports project drag pickup progress and immediate frame" {
+    let finished = project_drag_progress(10.0, 10.19, PROJECT_DRAG_PICKUP_SECONDS)
+    assert project_drag_test_close(finished, 1.0)
+    let reversed = project_drag_progress(10.0, 9.0, PROJECT_DRAG_PICKUP_SECONDS)
+    assert reversed == 0.0
+    let immediate = project_drag_pickup_frame(0.0, 5.0, false, 20.0, 30.0, 500.0, 400.0)
+    assert immediate.offset_x == 10.0 && immediate.offset_y == 10.0
+    assert immediate.scale == 1.0 && immediate.opacity == 1.0 && !immediate.moving
+}
+
+test "ports project drag pickup start and viewport clamping" {
+    let start = project_drag_pickup_frame(0.0, 0.0, true, 20.0, 30.0, 500.0, 400.0)
+    assert project_drag_test_close(start.offset_x, 0.0) && project_drag_test_close(start.offset_y, 0.0)
+    assert project_drag_test_close(start.scale, 0.73) && project_drag_test_close(start.opacity, 0.4) && start.moving
+    let clamped = project_drag_pickup_frame(0.0, 0.0, true, 200.0, 150.0, 150.0, 100.0)
+    assert project_drag_test_close(clamped.offset_x, -181.4) && project_drag_test_close(clamped.offset_y, -114.24)
+    assert project_drag_test_close(clamped.scale, 0.73) && project_drag_test_close(clamped.opacity, 0.4) && clamped.moving
+}
+
+test "ports project drag pickup midpoint interpolation" {
+    let middle = project_drag_pickup_frame(0.0, 0.095, true, 20.0, 30.0, 500.0, 400.0)
+    assert project_drag_test_close(middle.offset_x, 8.75) && project_drag_test_close(middle.offset_y, 8.75)
+    assert project_drag_test_close(middle.scale, 0.96625) && project_drag_test_close(middle.opacity, 0.925) && middle.moving
+}

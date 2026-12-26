@@ -1,0 +1,49 @@
+namespace refract
+
+// Pure in-memory projections of native/src/project_drag.rs.
+// GPUI cards, windows, painting, and animation-frame requests are not implied.
+priv const PROJECT_DRAG_WIDTH: f32 = 180.0
+priv const PROJECT_DRAG_HEIGHT: f32 = 88.0
+priv const PROJECT_DRAG_PICKUP_SECONDS: f32 = 0.19
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragPickupFrame {
+    offset_x: f32,
+    offset_y: f32,
+    scale: f32,
+    opacity: f32,
+    moving: bool,
+}
+
+priv fn project_drag_progress(start: f32, now: f32, duration: f32) -> f32 {
+    let elapsed: f32 = if now > start { now - start } else { 0.0 }
+    std.f32.min(elapsed / duration, 1.0)
+}
+
+// Pure Pickup::frame geometry; cursor capture, painting, and animation requests are not implied.
+priv fn project_drag_pickup_frame(
+    start: f32,
+    now: f32,
+    animate: bool,
+    cursor_x: f32,
+    cursor_y: f32,
+    viewport_width: f32,
+    viewport_height: f32
+) -> ProjectDragPickupFrame {
+    let t: f32 = if animate { project_drag_progress(start, now, PROJECT_DRAG_PICKUP_SECONDS) } else { 1.0 }
+    let eased = settings_theme_ease_out_cubic(t)
+    let scale: f32 = 0.73 + 0.27 * eased
+    let origin_x: f32 = cursor_x + 10.0 * eased
+    let origin_y: f32 = cursor_y + 10.0 * eased
+    let max_x = std.f32.max(viewport_width - PROJECT_DRAG_WIDTH * scale, 0.0)
+    let max_y = std.f32.max(viewport_height - PROJECT_DRAG_HEIGHT * scale, 0.0)
+    let visible_x = std.f32.clamp(origin_x, 0.0, max_x)
+    let visible_y = std.f32.clamp(origin_y, 0.0, max_y)
+    ProjectDragPickupFrame {
+        offset_x: visible_x - cursor_x,
+        offset_y: visible_y - cursor_y,
+        scale: scale,
+        opacity: 0.4 + 0.6 * eased,
+        moving: t < 1.0,
+    }
+}
