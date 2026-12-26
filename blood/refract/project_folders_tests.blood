@@ -666,3 +666,30 @@ test "ports pure project folder row live decisions" {
     parents.insert_str_view("drafts", "drafts")
     assert project_folder_row_live_projection(false, "drafts", names, parents, collapsed)
 }
+
+test "ports pure project folder row state" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("alpha", "Alpha")
+    names.insert_str_view("beta", "Beta")
+    let parents = std.Map<str, str>.new()
+    let expanded = std.Set<str>.new()
+    expanded.insert_str_view("beta")
+    let expanded_state = project_folder_row_state_projection("beta", true, expanded, .None, false, "alpha", names, parents, false, .None)
+    assert expanded_state.expanded && !expanded_state.highlighted && expanded_state.root_lift_width.is_none()
+    let searching_state = project_folder_row_state_projection("beta", false, expanded, .None, false, "alpha", names, parents, false, .None)
+    assert !searching_state.expanded
+    let highlighted = project_folder_row_state_projection("beta", true, expanded, .Some("beta"), true, "alpha", names, parents, false, .None)
+    assert highlighted.highlighted
+    let no_lift = project_folder_row_state_projection("beta", true, expanded, .Some("beta"), false, "alpha", names, parents, false, .None)
+    assert !no_lift.highlighted
+    let wrong_target = project_folder_row_state_projection("beta", true, expanded, .Some("alpha"), true, "alpha", names, parents, false, .None)
+    assert !wrong_target.highlighted
+    let unknown_lift = project_folder_row_state_projection("beta", true, expanded, .Some("beta"), true, "missing", names, parents, false, .None)
+    assert !unknown_lift.highlighted
+    let root_width = project_folder_row_state_projection("beta", true, expanded, .None, true, "beta", names, parents, true, .Some(80.0))
+    assert root_width.root_lift_width is .Some(width) && width == 80.0
+    let no_root = project_folder_row_state_projection("beta", true, expanded, .None, true, "beta", names, parents, false, .Some(80.0))
+    assert no_root.root_lift_width.is_none()
+    let wrong_lift = project_folder_row_state_projection("beta", true, expanded, .None, true, "alpha", names, parents, true, .Some(80.0))
+    assert wrong_lift.root_lift_width.is_none()
+}

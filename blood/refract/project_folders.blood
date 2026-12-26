@@ -1153,3 +1153,40 @@ priv fn project_folder_row_live_projection(
     }
     true
 }
+
+// Pure project_folder_level row state with caller-supplied expanded/nesting/lift/bounds
+// data; bounds and lift mutation, window state, GPUI painting, and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRowStateProjection {
+    expanded: bool,
+    highlighted: bool,
+    root_lift_width: Option<f32>,
+}
+
+priv fn project_folder_row_state_projection(
+    id: str,
+    query_empty: bool,
+    expanded: std.Set<str>,
+    nesting_target: Option<str>,
+    lift_present: bool,
+    lift_id: str,
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    root_drop: bool,
+    bounds_width: Option<f32>
+) -> ProjectFolderRowStateProjection {
+    let expanded_state = query_empty && expanded.contains_str(id)
+    let highlighted_state = false
+    if nesting_target is .Some(target) && target == id && lift_present {
+        highlighted_state = project_folder_can_nest(names, parents, lift_id, id)
+    }
+    let root_width: Option<f32> = .None
+    if lift_present && root_drop && lift_id == id {
+        if bounds_width is .Some(width) { root_width = .Some(width) }
+    }
+    ProjectFolderRowStateProjection {
+        expanded: expanded_state,
+        highlighted: highlighted_state,
+        root_lift_width: root_width,
+    }
+}
