@@ -1,0 +1,15 @@
+namespace refract
+
+test "file tree folder lookup follows native descendant boundaries" {
+    assert file_tree_descendant("sections/intro.tex", "sections")
+    assert file_tree_descendant("Sections/Intro.tex", "sections") == false
+    assert !file_tree_descendant("sections", "sections")
+    assert !file_tree_descendant("sections-old", "sections")
+    assert !file_tree_descendant("other", "sections")
+    let sections = file_tree_folder_children(file_tree_test_tree(), "sections")
+    assert sections is .Some(children) && children.len() == 2 && children[0].path == "sections/intro.tex" && children[1].path == "sections/drafts"
+    let drafts = file_tree_folder_children(file_tree_test_tree(), "sections/drafts")
+    assert drafts is .Some(children) && children.len() == 1 && children[0].path == "sections/drafts/paper.tex"
+    assert file_tree_folder_children(file_tree_test_tree(), "main.tex").is_none()
+    assert file_tree_folder_children(file_tree_test_tree(), "other").is_none()
+}
