@@ -73,3 +73,56 @@ test "plan is empty while remembering is off and save drops stale history" {
     let encoded = startup_tabs_save_json(tabs)
     assert startup_tabs_parse(encoded) == snapshot
 }
+
+test "loads defaults for missing or damaged filesystem records" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let path = home.join("startup-tabs.json")?
+        let default = startup_tabs_default()
+        assert startup_tabs_load(path) == default
+        std.sys.write_text(path, "{")?
+        assert startup_tabs_load(path) == default
+        std.sys.write_text(path, r#"{"restore_tabs_on_startup":"yes"}"#)?
+        assert startup_tabs_load(path) == default
+        std.sys.write_text(path, std.text.repeat("x", 65537))?
+        assert startup_tabs_load(path) == default
+    }
+}
+
+test "round-trips policy order and selection through atomic filesystem JSON" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let path = home.join("nested/startup-tabs.json")?
+        let tabs = StartupTabs {
+            restore_tabs_on_startup: true,
+            auto_hide_top_bar: false,
+            open_tab_ids: [STARTUP_SECOND, STARTUP_FIRST],
+            active_tab_id: .Some(STARTUP_FIRST),
+        }
+        startup_tabs_save(path, tabs)?
+        assert startup_tabs_load(path) == tabs
+        let text = std.sys.Fs.read_text(path)?
+        assert text.ends_with("\n")
+        let root = startup_tabs_directory(path)
+        let entries = std.sys.Fs.list(root)?
+        assert entries.len() == 1 && entries[0].name == "startup-tabs.json" && entries[0].kind == .File
+    }
+}
+
+test "filesystem save drops stale tab history while remembering is off" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let path = home.join("startup-tabs.json")?
+        let tabs = StartupTabs {
+            restore_tabs_on_startup: false,
+            auto_hide_top_bar: false,
+            open_tab_ids: [STARTUP_FIRST],
+            active_tab_id: .Some(STARTUP_FIRST),
+        }
+        startup_tabs_save(path, tabs)?
+        assert startup_tabs_load(path) == startup_tabs_default()
+    }
+}

@@ -32,6 +32,24 @@ priv fn startup_tabs_parse(contents: str) -> StartupTabs {
     startup_tabs_default()
 }
 
+priv fn startup_tabs_directory(path: str) -> str {
+    let os_path = std.path.OsPath.from_str(path)
+    let parent = std.path.OsPath.parent(os_path)
+    if parent is .Some(bytes) && bytes.len() > 0 {
+        return std.path.OsPath.from_bytes(bytes).to_str_lossy()
+    }
+    "."
+}
+
+priv fn startup_tabs_load(path: str) -> StartupTabs needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 65536)?? std.bytes.Bytes.new()
+    let decoded: Option<StartupTabs> = try {
+        .Some(std.json.decode_bytes<StartupTabs>(bytes.view_of())?)
+    } catch { std.json.Bad { .. } => .None }
+    if decoded is .Some(tabs) { return tabs.clone() }
+    startup_tabs_default()
+}
+
 priv fn startup_tabs_snapshot(tabs: StartupTabs) -> StartupTabs {
     if tabs.restore_tabs_on_startup { return tabs.clone() }
     StartupTabs {
@@ -44,6 +62,15 @@ priv fn startup_tabs_snapshot(tabs: StartupTabs) -> StartupTabs {
 
 priv fn startup_tabs_save_json(tabs: StartupTabs) -> str {
     std.json.encode<StartupTabs>(startup_tabs_snapshot(tabs))
+}
+
+priv fn startup_tabs_save(path: str, tabs: StartupTabs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = startup_tabs_directory(path)
+    if !(std.sys.Fs.exists(root)?) { std.sys.Fs.make_dir_all(root)? }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(startup_tabs_save_json(tabs))
+    bytes.push_byte(10)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
 }
 
 priv fn startup_tabs_plan(tabs: StartupTabs, available: Vec<str>) -> RestoredTabs {
