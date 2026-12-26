@@ -472,3 +472,16 @@ priv fn project_tab_create_gate(
 ) -> bool {
     project_tab_can_create(can_switch, searching, creating, projects_loaded) && !dialog
 }
+
+// Pure projection of native/src/project_tabs.rs blocks_active_input.
+priv fn project_tab_blocks_active_input(
+    exit: bool,
+    closing: Option<str>,
+    active: Option<str>
+) -> bool {
+    if exit { return true }
+    if closing is .Some(id) {
+        if active is .Some(active_id) { return id == active_id }
+    }
+    false
+}

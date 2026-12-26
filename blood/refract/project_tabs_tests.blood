@@ -230,3 +230,13 @@ test "ports project tab creation eligibility gates" {
     assert !project_tab_create_gate(true, false, true, true, false)
     assert !project_tab_create_gate(true, false, false, false, false)
 }
+
+test "ports project tab active-input blocking" {
+    assert project_tab_blocks_active_input(true, .None, .None)
+    assert project_tab_blocks_active_input(false, .Some("a"), .Some("a"))
+    assert !project_tab_blocks_active_input(false, .Some("a"), .Some("b"))
+    assert !project_tab_blocks_active_input(false, .Some("a"), .None)
+    assert !project_tab_blocks_active_input(false, .None, .Some("a"))
+    assert !project_tab_blocks_active_input(false, .None, .None)
+    assert project_tab_blocks_active_input(true, .Some("a"), .Some("b"))
+}
