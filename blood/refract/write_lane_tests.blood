@@ -181,3 +181,31 @@ test "ports pure navigation exit task and restart classification" {
     assert !write_lane_navigation_exits(.CloseFile)
     assert !write_lane_navigation_exits(.CloseProjectTab)
 }
+
+test "ports pure navigation resume gates and dispatch retention" {
+    let idle = write_lane_state_idle()
+    let queue = write_lane_navigation_state_idle()
+    assert !write_lane_resume_gate(idle, queue, true)
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    assert write_lane_resume_gate(discard, queue, true)
+    let busy = WriteLaneState { save_task: true, ..idle }
+    assert write_lane_resume_gate(busy, queue, true)
+    let exiting = WriteLaneNavigationState { pending: [], exit_task: true }
+    assert write_lane_resume_gate(idle, exiting, true)
+    let pending_exit = write_lane_navigation_state_idle()
+    write_lane_queue_navigation(mut pending_exit, .CloseWindow)
+    assert write_lane_resume_gate(idle, pending_exit, false)
+    assert !write_lane_resume_gate(idle, pending_exit, true)
+    let done_window = write_lane_resume_dispatch_projection(.CloseWindow, .Done, true)
+    assert done_window.stop && !done_window.start_build
+    let done_tab = write_lane_resume_dispatch_projection(.CloseProjectTab, .Done, false)
+    assert done_tab.stop && !done_tab.start_build
+    let done_projects = write_lane_resume_dispatch_projection(.Projects, .Done, true)
+    assert !done_projects.stop && done_projects.start_build
+    let blocked_tab = write_lane_resume_dispatch_projection(.CloseProjectTab, .Blocked, true)
+    assert blocked_tab.finish_close && blocked_tab.start_build && !blocked_tab.requeue_front
+    let blocked_projects = write_lane_resume_dispatch_projection(.Projects, .Blocked, false)
+    assert blocked_projects.requeue_front && !blocked_projects.start_build
+    let deferred = write_lane_resume_dispatch_projection(.CloseFile, .Deferred, false)
+    assert deferred.requeue_front && !deferred.start_build
+}

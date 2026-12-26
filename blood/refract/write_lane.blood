@@ -136,3 +136,70 @@ priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     }
     false
 }
+
+// Pure projection of native/src/main.rs resume_navigation gates and dispatch outcomes.
+// Window dispatch, tab-close completion, and queued-build effects are not implied.
+priv fn write_lane_resume_gate(
+    state: WriteLaneState,
+    navigation_state: WriteLaneNavigationState,
+    ready_to_exit: bool
+) -> bool {
+    let navigation_busy = write_lane_busy(state, WRITE_LANE_NAVIGATION)
+    let preparing_exit = write_lane_preparing_exit(navigation_state)
+    state.discard_prompt || navigation_state.exit_task || navigation_busy
+        || (preparing_exit && !ready_to_exit)
+}
+
+@derive(Copy, std.Eq)
+priv enum WriteLaneDispatchOutcome {
+    Done,
+    Blocked,
+    Deferred,
+}
+
+@derive(Copy, std.Eq)
+priv struct WriteLaneResumeProjection {
+    finish_close: bool,
+    requeue_front: bool,
+    stop: bool,
+    start_build: bool,
+}
+
+priv fn write_lane_resume_dispatch_projection(
+    navigation: WriteLaneNavigation,
+    dispatch: WriteLaneDispatchOutcome,
+    pending_empty: bool
+) -> WriteLaneResumeProjection {
+    let closing_window = write_lane_navigation_exits(navigation)
+    let closing_tab = navigation is .CloseProjectTab
+    if dispatch is .Done {
+        if closing_window || closing_tab {
+            return WriteLaneResumeProjection {
+                finish_close: false,
+                requeue_front: false,
+                stop: true,
+                start_build: false,
+            }
+        }
+        return WriteLaneResumeProjection {
+            finish_close: false,
+            requeue_front: false,
+            stop: false,
+            start_build: pending_empty,
+        }
+    }
+    if dispatch is .Blocked && closing_tab {
+        return WriteLaneResumeProjection {
+            finish_close: true,
+            requeue_front: false,
+            stop: false,
+            start_build: pending_empty,
+        }
+    }
+    WriteLaneResumeProjection {
+        finish_close: false,
+        requeue_front: true,
+        stop: false,
+        start_build: false,
+    }
+}
