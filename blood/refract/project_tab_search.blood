@@ -158,3 +158,40 @@ priv fn project_tab_search_match_range(name: str, query: str) -> Option<EditorFi
     }
     .None
 }
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabSearchHeaders {
+    open: bool,
+    closed: bool,
+}
+
+priv fn project_tab_search_section_headers(
+    rows: Vec<ProjectTabSearchRowProjection>,
+    searching: bool,
+) -> ProjectTabSearchHeaders {
+    let has_open = false
+    let has_closed = false
+    for row in rows {
+        if row.open { has_open = true } else { has_closed = true }
+    }
+    ProjectTabSearchHeaders {
+        open: searching && has_open && has_closed,
+        closed: searching && has_closed,
+    }
+}
+
+priv fn project_tab_search_list_position(
+    rows: Vec<ProjectTabSearchRowProjection>,
+    searching: bool,
+    flat: u64,
+) -> u64 {
+    let headers = project_tab_search_section_headers(rows, searching)
+    let open_count: u64 = 0
+    for row in rows {
+        if row.open { open_count += 1 }
+    }
+    let position = flat
+    if headers.open { position += 1 }
+    if headers.closed && flat >= open_count { position += 1 }
+    position
+}

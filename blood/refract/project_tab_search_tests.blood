@@ -71,3 +71,35 @@ test "project tab search match ranges map lowercase expansions and sigma variant
     assert project_tab_search_match_range("ΟΔΟΣΑ", "οδος") is .Some(range) && range.start == 0 && range.end == 8
     assert project_tab_search_match_range("ΣΣ", "σς") is .Some(range) && range.start == 0 && range.end == 4
 }
+
+test "project tab search section headers follow the match mix" {
+    let empty: Vec<ProjectTabSearchRowProjection> = []
+    let empty_headers = project_tab_search_section_headers(empty, true)
+    assert !empty_headers.open && !empty_headers.closed
+    let open: Vec<ProjectTabSearchRowProjection> = [ProjectTabSearchRowProjection { id: "1", name: "1", open: true }]
+    let open_headers = project_tab_search_section_headers(open, true)
+    assert !open_headers.open && !open_headers.closed
+    let closed: Vec<ProjectTabSearchRowProjection> = [ProjectTabSearchRowProjection { id: "1", name: "1", open: false }]
+    let closed_headers = project_tab_search_section_headers(closed, true)
+    assert !closed_headers.open && closed_headers.closed
+    let mixed: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "1", name: "1", open: true },
+        ProjectTabSearchRowProjection { id: "2", name: "2", open: false },
+    ]
+    let mixed_headers = project_tab_search_section_headers(mixed, true)
+    assert mixed_headers.open && mixed_headers.closed
+    let not_searching = project_tab_search_section_headers(mixed, false)
+    assert !not_searching.open && !not_searching.closed
+}
+
+test "project tab search list position counts header rows" {
+    let rows: Vec<ProjectTabSearchRowProjection> = [
+        ProjectTabSearchRowProjection { id: "1", name: "Alpha", open: true },
+        ProjectTabSearchRowProjection { id: "2", name: "Beta", open: true },
+        ProjectTabSearchRowProjection { id: "3", name: "Gamma", open: false },
+    ]
+    assert project_tab_search_list_position(rows, true, 0) == 1
+    assert project_tab_search_list_position(rows, true, 1) == 2
+    assert project_tab_search_list_position(rows, true, 2) == 4
+    assert project_tab_search_list_position(rows, false, 2) == 2
+}
