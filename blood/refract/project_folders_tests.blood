@@ -605,3 +605,19 @@ test "ports pure project folder finish landing" {
     let no_width = project_folder_finish_landing_projection(.Root, true, false, false, .None, .Some(100.0), 10.0, 2.0, 50.0, 10.0, 5.0, 1.0)
     assert !no_width.create_landing
 }
+
+test "ports pure project folder landing render data" {
+    let expected = workspace_layout_progress(0.0, 0.1)
+    let landed = project_folder_landing_render_projection("alpha", "alpha", false, false, 0.0, 0.1, 20.0, true)
+    assert landed.active && expected is .Some(progress) && project_folder_test_close(landed.progress, progress) && project_folder_test_close(landed.width_delta, 20.0 * (1.0 - progress)) && landed.request_animation && landed.landing_position && landed.folder_motion && !landed.fallback_motion
+    let wrong_id = project_folder_landing_render_projection("alpha", "beta", false, false, 0.0, 0.1, 20.0, true)
+    assert !wrong_id.active && wrong_id.width_delta == 0.0 && !wrong_id.request_animation && !wrong_id.landing_position && !wrong_id.folder_motion && wrong_id.fallback_motion
+    let reduced = project_folder_landing_render_projection("alpha", "alpha", true, false, 0.0, 0.1, 20.0, true)
+    assert !reduced.active && reduced.fallback_motion
+    let searching = project_folder_landing_render_projection("alpha", "alpha", false, true, 0.0, 0.1, 20.0, false)
+    assert searching.active && searching.width_delta == 0.0 && searching.folder_motion && !searching.fallback_motion
+    let expired = project_folder_landing_render_projection("alpha", "alpha", false, false, 0.0, WORKSPACE_LAYOUT_DURATION, 20.0, true)
+    assert !expired.active && expired.fallback_motion
+    let no_fallback = project_folder_landing_render_projection("alpha", "beta", false, false, 0.0, 0.1, 20.0, false)
+    assert !no_fallback.active && !no_fallback.fallback_motion
+}

@@ -1010,3 +1010,50 @@ priv fn project_folder_finish_landing_projection(
         landing_start: landing_start,
     }
 }
+
+// Pure project_folder_level folder-landing render data with caller-supplied id,
+// motion, query, and fallback state; window requests, GPUI painting, and catalog
+// or position mutation are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderLandingRenderProjection {
+    active: bool,
+    progress: f32,
+    width_delta: f32,
+    request_animation: bool,
+    landing_position: bool,
+    folder_motion: bool,
+    fallback_motion: bool,
+}
+
+priv fn project_folder_landing_render_projection(
+    landing_id: str,
+    id: str,
+    reduce_motion: bool,
+    searching: bool,
+    start: f32,
+    now: f32,
+    width_delta: f32,
+    fallback_motion_present: bool
+) -> ProjectFolderLandingRenderProjection {
+    let matched = landing_id == id && !reduce_motion
+    let active = false
+    let progress = 0.0
+    if matched {
+        let sample = workspace_layout_progress(start, now)
+        if sample is .Some(value) {
+            active = true
+            progress = value
+        }
+    }
+    let render_width = 0.0
+    if active && !searching { render_width = width_delta * (1.0 - progress) }
+    ProjectFolderLandingRenderProjection {
+        active: active,
+        progress: progress,
+        width_delta: render_width,
+        request_animation: active,
+        landing_position: active,
+        folder_motion: active,
+        fallback_motion: !active && fallback_motion_present,
+    }
+}
