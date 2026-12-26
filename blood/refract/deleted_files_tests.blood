@@ -65,3 +65,16 @@ test "deleted files prompts expiry notices and dialog labels match native" {
     assert deleted_files_close_projection(false).enabled
     assert !deleted_files_close_projection(true).enabled
 }
+
+test "deleted entry containment preserves file equality and folder boundaries" {
+    assert deleted_files_entry_contains("main.tex", .File, "main.tex")
+    assert !deleted_files_entry_contains("main.tex", .File, "Main.tex")
+    assert !deleted_files_entry_contains("main.tex", .File, "other.tex")
+    assert deleted_files_entry_contains("sections", .Folder, "sections")
+    assert deleted_files_entry_contains("sections", .Folder, "sections/intro.tex")
+    assert deleted_files_entry_contains("Sections", .Folder, "sections/Intro.tex")
+    assert !deleted_files_entry_contains("sections", .Folder, "sections2/intro.tex")
+    assert !deleted_files_entry_contains("sections", .Folder, "section")
+    assert deleted_files_entry_contains("", .Folder, "")
+    assert !deleted_files_entry_contains("", .Folder, "main.tex")
+}

@@ -206,3 +206,14 @@ priv fn deleted_files_title() -> str {
 priv fn deleted_files_close_projection(busy: bool) -> RecoveryButtonProjection {
     recovery_button_projection("close", "Close", !busy)
 }
+
+priv fn deleted_files_entry_contains(path: str, kind: DeletedEntryKind, candidate: str) -> bool {
+    if kind is .File { return path == candidate }
+    let folder = path.lower()
+    let candidate_lower = candidate.lower()
+    if candidate_lower.starts_with(folder) {
+        let tail = candidate_lower[folder.len()..]
+        return tail.is_empty() || tail.starts_with("/")
+    }
+    false
+}
