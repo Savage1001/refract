@@ -1,0 +1,94 @@
+namespace refract
+
+@derive(std.Eq)
+priv enum KeyToken {
+    Control,
+    Command,
+    Shift,
+    Alt,
+    Tab,
+    Enter,
+    Space,
+    Escape,
+    F3,
+    PageUp,
+    PageDown,
+    ArrowLeft,
+    ArrowRight,
+    Text(str),
+}
+
+@derive(std.Eq)
+priv struct KeybindEntry {
+    id: str,
+    title: str,
+    description: str,
+    chords: Vec<Vec<str>>,
+    aliases: str,
+}
+
+@derive(std.Eq)
+priv struct KeybindSection {
+    name: str,
+    entries: Vec<KeybindEntry>,
+}
+
+priv fn keybind_token_label(token: KeyToken, macos: bool) -> str {
+    match token {
+        .Control => if macos { "⌃" } else { "Ctrl" },
+        .Command => if macos { "⌘" } else { "Ctrl" },
+        .Shift => if macos { "⇧" } else { "Shift" },
+        .Alt => if macos { "⌥" } else { "Alt" },
+        .Tab => "Tab",
+        .Enter => if macos { "↵" } else { "Enter" },
+        .Space => "Space",
+        .Escape => "Esc",
+        .F3 => "F3",
+        .PageUp => "PgUp",
+        .PageDown => "PgDn",
+        .ArrowLeft => "←",
+        .ArrowRight => "→",
+        .Text(text) => text.clone(),
+    }
+}
+
+priv fn keybind_format_chord(chord: Vec<KeyToken>, macos: bool) -> Vec<str> {
+    let labels: Vec<str> = []
+    for token in chord {
+        labels.push(keybind_token_label(token, macos))
+    }
+    labels
+}
+
+priv fn keybind_entry_search_text(section: str, entry: KeybindEntry) -> str {
+    let text: str = section.lower()
+    text.push(" ")
+    text.push(entry.title.lower())
+    text.push(" ")
+    text.push(entry.description.lower())
+    text.push(" ")
+    text.push(entry.aliases)
+    for chord in entry.chords {
+        text.push(" ")
+        text.push(std.text.join(chord, "+").lower())
+    }
+    text
+}
+
+priv fn keybind_filter_catalog(sections: Vec<KeybindSection>, query: str) -> Vec<KeybindSection> {
+    let term = query.trim().lower()
+    if term.is_empty() { return sections.clone() }
+    let filtered: Vec<KeybindSection> = []
+    for section in sections {
+        let entries: Vec<KeybindEntry> = []
+        for entry in section.entries {
+            if keybind_entry_search_text(section.name, entry).contains(term) {
+                entries.push(entry.clone())
+            }
+        }
+        if entries.len() > 0 {
+            filtered.push(KeybindSection { name: section.name.clone(), entries: entries })
+        }
+    }
+    filtered
+}

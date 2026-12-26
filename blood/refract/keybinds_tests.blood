@@ -1,0 +1,53 @@
+namespace refract
+
+test "keybind token labels are platform specific" {
+    assert keybind_token_label(.Control, false) == "Ctrl"
+    assert keybind_token_label(.Control, true) == "⌃"
+    assert keybind_token_label(.Command, false) == "Ctrl"
+    assert keybind_token_label(.Command, true) == "⌘"
+    assert keybind_token_label(.Shift, false) == "Shift"
+    assert keybind_token_label(.Shift, true) == "⇧"
+    assert keybind_token_label(.Alt, false) == "Alt"
+    assert keybind_token_label(.Alt, true) == "⌥"
+    assert keybind_token_label(.Enter, false) == "Enter"
+    assert keybind_token_label(.Enter, true) == "↵"
+    assert keybind_token_label(.Escape, false) == "Esc"
+    assert keybind_token_label(.PageUp, false) == "PgUp"
+    assert keybind_token_label(.PageDown, false) == "PgDn"
+    assert keybind_token_label(.ArrowLeft, false) == "←"
+    assert keybind_token_label(.ArrowRight, false) == "→"
+    assert keybind_token_label(.Text("A"), false) == "A"
+}
+
+test "keybind chords format every token in order" {
+    let chord = keybind_format_chord([.Command, .Shift, .Text("A")], true)
+    assert chord.len() == 3 && chord[0] == "⌘" && chord[1] == "⇧" && chord[2] == "A"
+    let windows = keybind_format_chord([.Control, .PageDown], false)
+    assert windows.len() == 2 && windows[0] == "Ctrl" && windows[1] == "PgDn"
+}
+
+test "keybind filtering searches titles descriptions sections and key chords" {
+    let find = KeybindEntry {
+        id: "find.next",
+        title: "Find next match",
+        description: "Jump to the next search match",
+        chords: [["F3", "Enter"]],
+        aliases: "f3 enter return",
+    }
+    let close = KeybindEntry {
+        id: "find.close",
+        title: "Close find bar",
+        description: "Dismiss the in-file search bar",
+        chords: [["Ctrl", "W"]],
+        aliases: "esc escape",
+    }
+    let sections: Vec<KeybindSection> = [
+        KeybindSection { name: "EDITOR & FIND", entries: [find, close] },
+    ]
+    assert keybind_filter_catalog(sections, "  ").len() == 1
+    let titled = keybind_filter_catalog(sections, "FIND NEXT")
+    assert titled.len() == 1 && titled[0].entries.len() == 1 && titled[0].entries[0].id == "find.next"
+    let chord = keybind_filter_catalog(sections, "ctrl+w")
+    assert chord.len() == 1 && chord[0].entries.len() == 1 && chord[0].entries[0].id == "find.close"
+    assert keybind_filter_catalog(sections, "not present").len() == 0
+}
