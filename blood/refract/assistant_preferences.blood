@@ -1,0 +1,107 @@
+namespace refract
+
+@derive(Copy, Eq) priv enum AssistantConnection {
+    CodexCli,
+    CodexAccount,
+    OpenCode,
+    Antigravity,
+}
+
+priv struct AssistantPreferences {
+    model: Option<str>,
+    reasoning_effort: Option<str>,
+    favorites: Vec<str>,
+    fast_mode: Option<bool>,
+}
+
+priv fn assistant_connection_file_name(connection: AssistantConnection) -> str {
+    match connection {
+        .CodexCli => "codex-preferences.json",
+        .CodexAccount => "codex-account-preferences.json",
+        .OpenCode => "opencode-preferences.json",
+        .Antigravity => "antigravity-preferences.json",
+    }
+}
+
+priv fn assistant_js_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239
+        || c == 8287 || c == 12288 || c == 65279
+}
+
+priv fn assistant_utf8_len(c: u32) -> u64 {
+    if c <= 127 { 1 } else if c <= 2047 { 2 } else if c <= 65535 { 3 } else { 4 }
+}
+
+priv fn assistant_trim_js(value: str) -> str {
+    let start: u64 = 0
+    for c: u32 in value.chars() {
+        if !assistant_js_whitespace(c) { break }
+        start += assistant_utf8_len(c)
+    }
+    let last: u64 = start
+    let offset: u64 = start
+    for c: u32 in value[start..].chars() {
+        if !assistant_js_whitespace(c) { last = offset + assistant_utf8_len(c) }
+        offset += assistant_utf8_len(c)
+    }
+    value[start..last].clone()
+}
+
+priv fn valid_identifier_length(value: str) -> bool {
+    !value.is_empty() && utf16_len(value) <= 200
+}
+
+priv fn valid_model_id(id: str) -> bool {
+    if !valid_identifier_length(id) || assistant_trim_js(id) != id { return false }
+    for c: u32 in id.chars() {
+        if c <= 31 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_opencode_variant(variant: str) -> bool {
+    if !valid_identifier_length(variant) { return false }
+    for c: u32 in variant.chars() {
+        if assistant_js_whitespace(c) || c <= 31 || c == 127 || c == 35 || c == 47 { return false }
+    }
+    true
+}
+
+priv fn valid_codex_effort(effort: str) -> bool {
+    effort == "minimal" || effort == "low" || effort == "medium" || effort == "high"
+        || effort == "xhigh" || effort == "max" || effort == "ultra"
+}
+
+priv fn assistant_preferences_valid(preferences: AssistantPreferences, connection: AssistantConnection) -> bool {
+    let fast_forbidden = (connection is .OpenCode || connection is .Antigravity) && preferences.fast_mode.is_some()
+    if fast_forbidden { return false }
+    if !preferences.model.is_none() {
+        let model = preferences.model?? ""
+        if !valid_model_id(model) { return false }
+    }
+    let effort_valid = if preferences.reasoning_effort.is_none() {
+        true
+    } else {
+        let effort = preferences.reasoning_effort?? ""
+        match connection {
+            .OpenCode => valid_opencode_variant(effort),
+            .Antigravity => valid_model_id(effort),
+            .CodexCli | .CodexAccount => valid_codex_effort(effort),
+        }
+    }
+    if !effort_valid || preferences.favorites.len() > 500 { return false }
+    let i: u64 = 0
+    while i < preferences.favorites.len() {
+        let model = preferences.favorites.get(i)?? ""
+        if !valid_model_id(model) { return false }
+        let j: u64 = 0
+        while j < i {
+            let earlier = preferences.favorites.get(j)?? ""
+            if earlier == model { return false }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
