@@ -382,3 +382,31 @@ test "ports file entry reorder offset data and gates" {
     offsets.insert("sections", 12.0)
     assert file_entry_reorder_offset_projection(0.0, WORKSPACE_LAYOUT_DURATION, offsets, "sections").is_none()
 }
+
+test "ports file drag motion progress offset and opacity data" {
+    assert file_drag_motion_progress_projection(false, 0.0, WORKSPACE_LAYOUT_DURATION) == 1.0
+    assert file_drag_motion_progress_projection(true, 1.0, 1.0) == 0.0
+    assert file_drag_motion_progress_projection(true, 0.0, WORKSPACE_LAYOUT_DURATION) == 1.0
+    let before = std.Map<str, f32>.new()
+    before.insert("sections", 10.0)
+    let after = std.Map<str, f32>.new()
+    after.insert("sections", 20.0)
+    let offset = file_drag_motion_offset_projection(false, 0.0, 0.0, before, after, "sections")
+    assert offset is .Some(value) && value == 20.0
+    let before = std.Map<str, f32>.new()
+    before.insert("sections", 10.0)
+    let after = std.Map<str, f32>.new()
+    let offset = file_drag_motion_offset_projection(true, 1.0, 1.0, before, after, "sections")
+    assert offset is .Some(value) && value == 10.0
+    let before = std.Map<str, f32>.new()
+    let after = std.Map<str, f32>.new()
+    assert file_drag_motion_offset_projection(false, 0.0, 0.0, before, after, "sections").is_none()
+    assert file_drag_motion_highlight_opacity_projection(false, 0.0, 0.0, false).is_none()
+    let highlight = file_drag_motion_highlight_opacity_projection(false, 0.0, 0.0, true)
+    assert highlight is .Some(value) && value == 0.16
+    let highlight = file_drag_motion_highlight_opacity_projection(true, 1.0, 1.0, true)
+    assert highlight is .Some(value) && value == 0.04
+    assert file_drag_motion_source_opacity_projection(false, 0.0, 0.0, false) == 0.18
+    assert file_drag_motion_source_opacity_projection(false, 0.0, 0.0, true) == 0.0
+    assert file_drag_motion_source_opacity_projection(true, 1.0, 1.0, true) == 0.18
+}

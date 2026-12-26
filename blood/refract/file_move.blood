@@ -593,3 +593,55 @@ priv fn file_entry_reorder_offset_projection(
     }
     .None
 }
+
+// Pure projections of native/src/file_move_view.rs EntryDragMotion progress, offset,
+// highlight_opacity, and source_opacity data. Caller-supplied numeric timing, map, target,
+// and gap data keep GPUI pixels/bounds, painting, window animation requests, and App effects out.
+priv fn file_drag_motion_progress_projection(
+    animate: bool,
+    start: f32,
+    now: f32
+) -> f32 {
+    if !animate { return 1.0 }
+    let progress = workspace_layout_progress(start, now)
+    return progress?? 1.0
+}
+
+priv fn file_drag_motion_offset_projection(
+    animate: bool,
+    start: f32,
+    now: f32,
+    before: std.Map<str, f32>,
+    after: std.Map<str, f32>,
+    path: str
+) -> Option<f32> {
+    let before_found = before.lookup_str(path)
+    let after_found = after.lookup_str(path)
+    if before_found.is_none() && after_found.is_none() { return .None }
+    let before_value = before_found?? 0.0
+    let after_value = after_found?? 0.0
+    let progress = file_drag_motion_progress_projection(animate, start, now)
+    return .Some(before_value + (after_value - before_value) * progress)
+}
+
+priv fn file_drag_motion_highlight_opacity_projection(
+    animate: bool,
+    start: f32,
+    now: f32,
+    target_into_match: bool
+) -> Option<f32> {
+    if !target_into_match { return .None }
+    let progress = file_drag_motion_progress_projection(animate, start, now)
+    return .Some(0.04 + 0.12 * progress)
+}
+
+priv fn file_drag_motion_source_opacity_projection(
+    animate: bool,
+    start: f32,
+    now: f32,
+    gap_present: bool
+) -> f32 {
+    let progress = file_drag_motion_progress_projection(animate, start, now)
+    if gap_present { return 0.18 * (1.0 - progress) }
+    0.18
+}
