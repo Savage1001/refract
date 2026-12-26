@@ -1,0 +1,39 @@
+namespace refract
+
+priv fn conversation_test_range(start: u64, end: u64) -> ConversationTextRange {
+    ConversationTextRange { start: start, end: end }
+}
+
+test "ports inline dollar and bracket candidates" {
+    let empty: [ConversationTextRange; 0] = []
+    let found = conversation_inline_math_candidates(r#"A $x^2$ and \(y_1\)"#, empty, 32)
+    assert found.len() == 2
+    assert found[0].tex == "x^2" && found[0].dollar_delimited
+    assert found[0].range.start == 2 && found[0].range.end == 7
+    assert found[1].tex == "y_1" && !found[1].dollar_delimited
+}
+
+test "rejects escaped protected and dollar-affinity candidates" {
+    let empty: [ConversationTextRange; 0] = []
+    assert conversation_inline_math_candidates(r#"\$x$"#, empty, 32).len() == 0
+    let overlapping = [conversation_test_range(1, 2)]
+    assert conversation_inline_math_candidates(r#"$x$"#, overlapping, 32).len() == 0
+    let non_overlapping = [conversation_test_range(3, 4)]
+    assert conversation_inline_math_candidates(r#"$x$"#, non_overlapping, 32).len() == 1
+    assert conversation_inline_math_candidates(r#"$$x$$"#, empty, 32).len() == 0
+    assert conversation_inline_math_candidates(r#"$ x$"#, empty, 32).len() == 0
+    assert conversation_inline_math_candidates(r#"$x $"#, empty, 32).len() == 0
+    let bracket_space = conversation_inline_math_candidates(r#"\( x\)"#, empty, 32)
+    assert bracket_space.len() == 1 && bracket_space[0].tex == " x"
+}
+
+test "handles escaped content earliest bracket close and the take limit" {
+    let empty: [ConversationTextRange; 0] = []
+    let escaped = conversation_inline_math_candidates(r#"$a\$b$"#, empty, 32)
+    assert escaped.len() == 1 && escaped[0].tex == r#"a\$b"#
+    let bracket = conversation_inline_math_candidates(r#"\(a\) b\)"#, empty, 32)
+    assert bracket.len() == 1 && bracket[0].tex == "a"
+    let limited = conversation_inline_math_candidates(r#"$a$ $b$"#, empty, 1)
+    assert limited.len() == 1 && limited[0].tex == "a"
+    assert conversation_inline_math_candidates(r#"$a$"#, empty, 0).len() == 0
+}
