@@ -717,3 +717,14 @@ test "ports pure project folder held card data" {
     let wrong_lift = project_folder_held_card_projection(true, "beta", "alpha", 50.0, 10.0, 5.0, false, true)
     assert !wrong_lift.held && !wrong_lift.position_present && !wrong_lift.gap_visible
 }
+
+test "ports pure project folder remove gate" {
+    let active = project_folder_remove_gate_projection(true, false)
+    assert !active.open_dialog && !active.confirm_remove && !active.conflict_toast
+    let active_conflict = project_folder_remove_gate_projection(true, true)
+    assert !active_conflict.open_dialog && !active_conflict.confirm_remove && !active_conflict.conflict_toast
+    let confirmed = project_folder_remove_gate_projection(false, false)
+    assert confirmed.open_dialog && confirmed.confirm_remove && !confirmed.conflict_toast
+    let conflict = project_folder_remove_gate_projection(false, true)
+    assert conflict.open_dialog && !conflict.confirm_remove && conflict.conflict_toast
+}

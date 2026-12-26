@@ -1253,3 +1253,31 @@ priv fn project_folder_held_card_projection(
         gap_opacity: gap_opacity,
     }
 }
+
+// Pure remove_project_folder dialog/confirmation gate with caller-supplied active
+// dialog and promotion-conflict state; dialog, toast, catalog, window, GPUI, and
+// persistence effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderRemoveGateProjection {
+    open_dialog: bool,
+    confirm_remove: bool,
+    conflict_toast: bool,
+}
+
+priv fn project_folder_remove_gate_projection(
+    active_dialog: bool,
+    promotion_conflict: bool
+) -> ProjectFolderRemoveGateProjection {
+    if active_dialog {
+        return ProjectFolderRemoveGateProjection {
+            open_dialog: false,
+            confirm_remove: false,
+            conflict_toast: false,
+        }
+    }
+    ProjectFolderRemoveGateProjection {
+        open_dialog: true,
+        confirm_remove: !promotion_conflict,
+        conflict_toast: promotion_conflict,
+    }
+}
