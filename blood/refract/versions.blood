@@ -334,3 +334,184 @@ priv fn version_line_list_projection(side: ComparisonSide) -> VersionLineListPro
 priv fn version_line_list_reset(projection: VersionLineListProjection, changed_only: bool) -> u64 {
     if changed_only { projection.changed_count } else { projection.line_count }
 }
+
+// Pure in-memory state transitions for native/src/version_view.rs and
+// native/src/workspace_tools.rs. Comparison/line loading tasks, filesystem
+// access, window updates, and GPUI list state are not implied here.
+@derive(Copy, std.Eq)
+priv enum VersionToolsExpansion {
+    Manual,
+    Comparison,
+    Logs,
+}
+
+priv struct ComparedFileState {
+    changed_only: bool,
+    wrap_lines: bool,
+    previous: Option<VersionLineListProjection>,
+    current: Option<VersionLineListProjection>,
+}
+
+priv struct VersionComparisonState {
+    // `changes_ready` is true only for a successfully supplied difference list;
+    // loading and error states remain represented by the pure labels above.
+    changes_ready: bool,
+    differences: Vec<Difference>,
+    files: std.Map<u64, ComparedFileState>,
+}
+
+priv struct VersionSelectionState {
+    comparisons: std.Map<str, VersionComparisonState>,
+    tools_expansion: Option<VersionToolsExpansion>,
+}
+
+@derive(Copy, std.Eq)
+priv enum VersionComparisonSetting {
+    ChangedLines,
+    Wrap,
+}
+
+@derive(Copy, std.Eq)
+priv struct VersionComparisonSettingProjection {
+    changed_only: bool,
+    wrap_lines: bool,
+    previous_reset: Option<u64>,
+    current_reset: Option<u64>,
+}
+
+priv fn version_comparison_default() -> VersionComparisonState {
+    VersionComparisonState {
+        changes_ready: false,
+        differences: [],
+        files: std.Map<u64, ComparedFileState>.new(),
+    }
+}
+
+priv fn version_selection_default() -> VersionSelectionState {
+    VersionSelectionState {
+        comparisons: std.Map<str, VersionComparisonState>.new(),
+        tools_expansion: .None,
+    }
+}
+
+priv fn version_tools_expansion_update(
+    expansion: Option<VersionToolsExpansion>,
+    reason: VersionToolsExpansion,
+    open: bool,
+    compact: bool
+) -> Option<VersionToolsExpansion> {
+    if open {
+        if expansion is .None && !compact { return .Some(reason) }
+        return expansion
+    }
+    if expansion is .Some(current) && current == reason { return .None }
+    expansion
+}
+
+priv fn version_toggle_comparison(
+    mut selection: VersionSelectionState,
+    version_id: str,
+    compact: bool
+) -> bool {
+    let removed = selection.comparisons.remove(version_id.clone())
+    if removed.is_some() {
+        if selection.comparisons.len() == 0 {
+            selection.tools_expansion = version_tools_expansion_update(
+                selection.tools_expansion,
+                .Comparison,
+                false,
+                compact
+            )
+        }
+        return true
+    }
+    let comparison = version_comparison_default()
+    selection.comparisons.insert_str_view(version_id, comparison)
+    selection.tools_expansion = version_tools_expansion_update(
+        selection.tools_expansion,
+        .Comparison,
+        true,
+        compact
+    )
+    true
+}
+
+priv fn version_comparison_toggle_file(
+    mut comparison: VersionComparisonState,
+    index: u64
+) -> bool {
+    let removed = comparison.files.remove(index)
+    if removed.is_some() { return true }
+    if !comparison.changes_ready { return false }
+    if index >= comparison.differences.len() { return false }
+    let file = ComparedFileState {
+        changed_only: true,
+        wrap_lines: true,
+        previous: .None,
+        current: .None,
+    }
+    comparison.files.insert(index, file)
+    true
+}
+
+priv fn version_toggle_compared_file(
+    mut selection: VersionSelectionState,
+    version_id: str,
+    index: u64
+) -> bool {
+    let removed = selection.comparisons.remove(version_id.clone())
+    let .Some(comparison) = removed else { return false }
+    let changed = version_comparison_toggle_file(mut comparison, index)
+    selection.comparisons.insert_str_view(version_id, comparison)
+    changed
+}
+
+priv fn version_compared_file_setting(
+    mut file: ComparedFileState,
+    setting: VersionComparisonSetting
+) -> VersionComparisonSettingProjection {
+    match setting {
+        .ChangedLines => file.changed_only = !file.changed_only,
+        .Wrap => file.wrap_lines = !file.wrap_lines,
+    }
+    let previous_reset: Option<u64> = if file.previous is .Some(projection) {
+        Option.Some(version_line_list_reset(projection, file.changed_only))
+    } else {
+        .None
+    }
+    let current_reset: Option<u64> = if file.current is .Some(projection) {
+        Option.Some(version_line_list_reset(projection, file.changed_only))
+    } else {
+        .None
+    }
+    VersionComparisonSettingProjection {
+        changed_only: file.changed_only,
+        wrap_lines: file.wrap_lines,
+        previous_reset: previous_reset,
+        current_reset: current_reset,
+    }
+}
+
+priv fn version_comparison_setting_on_comparison(
+    mut comparison: VersionComparisonState,
+    index: u64,
+    setting: VersionComparisonSetting
+) -> Option<VersionComparisonSettingProjection> {
+    let .Some(file) = comparison.files.remove(index) else { return .None }
+    let projection = version_compared_file_setting(mut file, setting)
+    comparison.files.insert(index, file)
+    .Some(projection)
+}
+
+priv fn version_comparison_setting(
+    mut selection: VersionSelectionState,
+    version_id: str,
+    index: u64,
+    setting: VersionComparisonSetting
+) -> Option<VersionComparisonSettingProjection> {
+    let removed = selection.comparisons.remove(version_id.clone())
+    let .Some(comparison) = removed else { return .None }
+    let projection = version_comparison_setting_on_comparison(mut comparison, index, setting)
+    selection.comparisons.insert_str_view(version_id, comparison)
+    projection
+}

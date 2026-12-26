@@ -240,3 +240,110 @@ test "ports compared-line messages and toggle labels" {
     assert comparison_wrap_label(false) == "Wrap lines"
     assert comparison_wrap_label(true) == "Unwrap lines"
 }
+
+priv fn version_test_difference(name: str, kind: ChangeKind) -> Difference {
+    Difference {
+        name: name.clone(),
+        kind: kind,
+    }
+}
+
+priv fn version_test_comparison(ready: bool, differences: Vec<Difference>) -> VersionComparisonState {
+    VersionComparisonState {
+        changes_ready: ready,
+        differences: differences.clone(),
+        files: std.Map<u64, ComparedFileState>.new(),
+    }
+}
+
+test "ports pure version tools expansion gates" {
+    assert version_tools_expansion_update(.None, .Comparison, true, false) is .Some(reason) && reason == .Comparison
+    assert version_tools_expansion_update(.None, .Comparison, true, true).is_none()
+    assert version_tools_expansion_update(.Some(.Manual), .Comparison, true, false) is .Some(reason) && reason == .Manual
+    assert version_tools_expansion_update(.Some(.Comparison), .Comparison, false, false).is_none()
+    assert version_tools_expansion_update(.Some(.Logs), .Comparison, false, false) is .Some(reason) && reason == .Logs
+    assert version_tools_expansion_update(.None, .Comparison, false, false).is_none()
+}
+
+test "ports comparison toggles and compact expansion gates" {
+    let selection = version_selection_default()
+    assert version_toggle_comparison(mut selection, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", false)
+    assert selection.comparisons.len() == 1
+    assert selection.tools_expansion is .Some(reason) && reason == .Comparison
+    assert version_toggle_comparison(mut selection, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", false)
+    assert selection.comparisons.len() == 2
+    assert version_toggle_comparison(mut selection, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", false)
+    assert selection.comparisons.len() == 1
+    assert selection.tools_expansion is .Some(reason) && reason == .Comparison
+    assert version_toggle_comparison(mut selection, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", false)
+    assert selection.comparisons.len() == 0 && selection.tools_expansion.is_none()
+    let compact = version_selection_default()
+    assert version_toggle_comparison(mut compact, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", true)
+    assert compact.comparisons.len() == 1 && compact.tools_expansion.is_none()
+}
+
+test "ports compared-file toggles and default settings" {
+    let loading = version_selection_default()
+    loading.comparisons.insert_str_view("version", version_test_comparison(false, []))
+    assert !version_toggle_compared_file(mut loading, "version", 0)
+    let loaded = version_selection_default()
+    let differences: Vec<Difference> = [
+        version_test_difference("main.tex", .Added),
+        version_test_difference("notes.tex", .Changed),
+    ]
+    loaded.comparisons.insert_str_view("version", version_test_comparison(true, differences))
+    assert version_toggle_compared_file(mut loaded, "version", 0)
+    assert version_toggle_compared_file(mut loaded, "version", 1)
+    assert loaded.comparisons.lookup_str("version") is .Some(comparison) &&
+        comparison.files.len() == 2 &&
+        comparison.files.lookup(0) is .Some(file) && file.changed_only && file.wrap_lines
+    assert version_toggle_compared_file(mut loaded, "version", 0)
+    assert !version_toggle_compared_file(mut loaded, "version", 9)
+    assert !version_toggle_compared_file(mut loaded, "missing", 0)
+}
+
+test "ports compared-file settings and line-list resets" {
+    let previous = version_line_list_projection(version_test_side([
+        version_test_line("a", true),
+        version_test_line("b", false),
+    ], [0]))
+    let current = version_line_list_projection(version_test_side([
+        version_test_line("a", false),
+        version_test_line("b", true),
+    ], [1]))
+    let file = ComparedFileState {
+        changed_only: false,
+        wrap_lines: true,
+        previous: .Some(previous),
+        current: .Some(current),
+    }
+    let comparison = version_test_comparison(true, [version_test_difference("main.tex", .Changed)])
+    comparison.files.insert(0, file)
+    let selection = VersionSelectionState {
+        comparisons: std.Map<str, VersionComparisonState>.new(),
+        tools_expansion: .None,
+    }
+    selection.comparisons.insert_str_view("version", comparison)
+    let changed = version_comparison_setting(mut selection, "version", 0, .ChangedLines)
+    assert changed is .Some(projection) && projection.changed_only && projection.wrap_lines &&
+        projection.previous_reset is .Some(count) && count == 1 &&
+        projection.current_reset is .Some(count) && count == 1
+    let wrapped = version_comparison_setting(mut selection, "version", 0, .Wrap)
+    assert wrapped is .Some(projection) && projection.changed_only && !projection.wrap_lines &&
+        projection.previous_reset is .Some(count) && count == 1 &&
+        projection.current_reset is .Some(count) && count == 1
+    let all = version_comparison_setting(mut selection, "version", 0, .ChangedLines)
+    assert all is .Some(projection) && !projection.changed_only && !projection.wrap_lines &&
+        projection.previous_reset is .Some(count) && count == 2 &&
+        projection.current_reset is .Some(count) && count == 2
+    assert version_comparison_setting(mut selection, "version", 9, .Wrap).is_none()
+    assert version_comparison_setting(mut selection, "missing", 0, .Wrap).is_none()
+    let without_lines = ComparedFileState {
+        changed_only: true,
+        wrap_lines: true,
+        previous: .None,
+        current: .None,
+    }
+    let projection = version_compared_file_setting(mut without_lines, .Wrap)
+    assert !projection.wrap_lines && projection.previous_reset.is_none() && projection.current_reset.is_none()
+}
