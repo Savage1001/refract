@@ -1408,6 +1408,84 @@ priv fn write_lane_version_restore_update_projection(
     return .None
 }
 
+// Pure projection of native/src/main.rs request_version_restore result branches.
+// Update/selection gates and caller-supplied restore data keep actual result handling,
+// project/selection mutation, build invalidation, restore-error assignment, retention,
+// filesystem operations, and App/window effects out of this projection.
+@derive(std.Eq)
+priv struct WriteLaneProjectRestoreData {
+    cleanup_pending: u64,
+    comment_warning: Option<str>,
+}
+
+@derive(std.Eq)
+priv enum WriteLaneRestoreResult {
+    Ok(Option<WriteLaneProjectRestoreData>),
+    Err(str),
+}
+
+@derive(Copy, std.Eq)
+priv enum WriteLaneRestoreResultBranch {
+    ProjectRestored,
+    FileRestored,
+    Error,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneRestoreResultProjection {
+    branch: WriteLaneRestoreResultBranch,
+    invalidate_build: bool,
+    retention_pending: bool,
+    restore_error_update: bool,
+    restore_error: Option<str>,
+}
+
+priv fn write_lane_version_restore_result_projection(
+    update: Option<WriteLaneRestoreUpdateProjection>,
+    result: WriteLaneRestoreResult,
+    action: str
+) -> Option<WriteLaneRestoreResultProjection> {
+    if update is .Some(value) {
+        if !value.update_selection { return .None }
+        let branch: WriteLaneRestoreResultBranch = .FileRestored
+        let invalidate_build: bool = false
+        let retention_pending: bool = false
+        let restore_error_update: bool = false
+        let restore_error: Option<str> = .None
+        if result is .Ok(found) {
+            if found is .Some(restored) {
+                branch = .ProjectRestored
+                invalidate_build = true
+                if restored.cleanup_pending != 0 { retention_pending = true }
+                restore_error_update = true
+                if restored.comment_warning is .Some(warning) {
+                    let message: str = "Project restored. Comment anchors could not be updated. "
+                    message.push(warning)
+                    restore_error = .Some(message)
+                }
+            } else {
+                invalidate_build = true
+            }
+        } else if result is .Err(error) {
+            branch = .Error
+            restore_error_update = true
+            let message: str = ""
+            message.push(action)
+            message.push(" failed. ")
+            message.push(error)
+            restore_error = .Some(message)
+        }
+        return .Some(WriteLaneRestoreResultProjection {
+            branch: branch,
+            invalidate_build: invalidate_build,
+            retention_pending: retention_pending,
+            restore_error_update: restore_error_update,
+            restore_error: restore_error,
+        })
+    }
+    return .None
+}
+
 // Pure payload-aware projection of native/src/main.rs resume_navigation queue draining.
 // Caller-supplied outcomes keep window behavior pure; exhausted outcomes are a projection boundary.
 priv fn write_lane_payload_queue_draining_projection(

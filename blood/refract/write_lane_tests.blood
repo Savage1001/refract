@@ -976,3 +976,42 @@ test "ports pure navigation version-restore update routing projections" {
     let blocked = write_lane_version_restore_answer_projection(busy, .Some(true))
     assert write_lane_version_restore_update_projection(blocked, true, true).is_none()
 }
+
+test "ports pure navigation version-restore result branch projections" {
+    let idle = write_lane_state_idle()
+    let versions: Vec<Version> = [sample_version("wanted", "2026-01-01T00:00:00Z", 1)]
+    let file_restore = write_lane_version_restore_projection(
+        idle, true, true, true, versions, "wanted", .File, .Some("main.tex"), false, false
+    )
+    let accepted_file = write_lane_version_restore_answer_projection(file_restore, .Some(true))
+    let routed = write_lane_version_restore_update_projection(accepted_file, true, true)
+    let restored = WriteLaneProjectRestoreData { cleanup_pending: 0, comment_warning: .None }
+    let project_result = write_lane_version_restore_result_projection(routed, .Ok(.Some(restored)), "Restore project")
+    assert project_result is .Some(projection) && projection.branch is .ProjectRestored
+        && projection.invalidate_build && !projection.retention_pending
+        && projection.restore_error_update && projection.restore_error.is_none()
+    let warned = WriteLaneProjectRestoreData { cleanup_pending: 2, comment_warning: .Some("anchors stale") }
+    let warning_result = write_lane_version_restore_result_projection(routed, .Ok(.Some(warned)), "Restore project")
+    assert warning_result is .Some(projection) && projection.branch is .ProjectRestored
+        && projection.invalidate_build && projection.retention_pending && projection.restore_error_update
+        && projection.restore_error is .Some(message)
+        && message == "Project restored. Comment anchors could not be updated. anchors stale"
+    let file_result = write_lane_version_restore_result_projection(routed, .Ok(.None), "Restore file")
+    assert file_result is .Some(projection) && projection.branch is .FileRestored
+        && projection.invalidate_build && !projection.retention_pending
+        && !projection.restore_error_update && projection.restore_error.is_none()
+    let error_result = write_lane_version_restore_result_projection(routed, .Err("disk failed"), "Restore file")
+    assert error_result is .Some(projection) && projection.branch is .Error
+        && !projection.invalidate_build && !projection.retention_pending && projection.restore_error_update
+        && projection.restore_error is .Some(message) && message == "Restore file failed. disk failed"
+    let project_error = write_lane_version_restore_result_projection(routed, .Err("disk failed"), "Restore project")
+    assert project_error is .Some(projection) && projection.branch is .Error
+        && projection.restore_error is .Some(message) && message == "Restore project failed. disk failed"
+    let cancelled = write_lane_version_restore_answer_projection(file_restore, .Some(false))
+    let cancelled_update = write_lane_version_restore_update_projection(cancelled, true, true)
+    assert write_lane_version_restore_result_projection(cancelled_update, .Ok(.None), "Restore file").is_none()
+    let no_selection_update = write_lane_version_restore_update_projection(accepted_file, true, false)
+    assert write_lane_version_restore_result_projection(no_selection_update, .Ok(.None), "Restore file").is_none()
+    let no_update_update = write_lane_version_restore_update_projection(accepted_file, false, true)
+    assert write_lane_version_restore_result_projection(no_update_update, .Ok(.None), "Restore file").is_none()
+}
