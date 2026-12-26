@@ -333,3 +333,35 @@ priv fn project_folder_drop_path_visible(
     }
     true
 }
+
+// Pure ProjectDropTarget folder selection from sorted bounds ids; window area gates, hover retention, painting, and persistence are not implied.
+priv fn project_folder_drop_target_from_bounds(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>,
+    query: str,
+    pointer: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>
+) -> ProjectFolderDropTarget {
+    let ids: Vec<str> = []
+    for entry in bounds.entries() {
+        ids.push(entry.0.clone())
+    }
+    ids.sort_by({ (left: str, right: str) -> std.Ordering => project_folder_id_compare(left, right) })
+    let best_depth: u64 = 0
+    let best_id: Option<str> = .None
+    for id in ids {
+        let folder_bounds = bounds.lookup_str(id)
+        if folder_bounds is .Some(folder_bounds) && project_folder_bounds_contains(folder_bounds, pointer) {
+            let path = project_folder_path(names, parents, id)
+            if project_folder_drop_path_visible(query, path, expanded, pointer, bounds) {
+                let depth = path.len()
+                if best_id.is_none() || depth >= best_depth {
+                    best_depth = depth
+                    best_id = .Some(id.clone())
+                }
+            }
+        }
+    }
+    if best_id is .Some(id) { .Folder(id.clone()) } else { .Library }
+}

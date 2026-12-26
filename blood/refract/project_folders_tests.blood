@@ -223,3 +223,40 @@ test "ports pure project drop path visibility and bounds gates" {
     let no_path: Vec<str> = []
     assert project_folder_drop_path_visible("", no_path, no_expanded, pointer, no_bounds)
 }
+
+test "ports pure project drop target depth selection" {
+    let names: std.Map<str, str> = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("sub", "Sub")
+    names.insert_str_view("leaf", "Leaf")
+    names.insert_str_view("other", "Other")
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("sub", "root")
+    parents.insert_str_view("leaf", "sub")
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    bounds.insert_str_view("sub", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 })
+    bounds.insert_str_view("leaf", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 })
+    bounds.insert_str_view("other", ProjectFolderBoundsProjection { left: 15.0, top: 25.0, right: 25.0, bottom: 35.0 })
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    expanded.insert_str_view("sub")
+    let deepest = project_folder_drop_target_from_bounds(names, parents, expanded, "", pointer, bounds)
+    assert deepest is .Folder(folder) && folder == "leaf"
+    let no_expanded: std.Set<str> = std.Set<str>.new()
+    let searching = project_folder_drop_target_from_bounds(names, parents, no_expanded, "search", pointer, bounds)
+    assert searching is .Folder(folder) && folder == "leaf"
+    let outside = ProjectFolderPointProjection { x: 30.0, y: 40.0 }
+    let library = project_folder_drop_target_from_bounds(names, parents, expanded, "", outside, bounds)
+    assert library is .Library
+    let tied_names: std.Map<str, str> = std.Map<str, str>.new()
+    tied_names.insert_str_view("alpha", "Alpha")
+    tied_names.insert_str_view("beta", "Beta")
+    let tied_parents: std.Map<str, str> = std.Map<str, str>.new()
+    let tied_bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    tied_bounds.insert_str_view("alpha", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    tied_bounds.insert_str_view("beta", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    let tied = project_folder_drop_target_from_bounds(tied_names, tied_parents, no_expanded, "", pointer, tied_bounds)
+    assert tied is .Folder(folder) && folder == "beta"
+}
