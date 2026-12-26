@@ -367,3 +367,20 @@ test "ports pure project drop preview selection" {
     let inserted = project_folder_drop_preview_projection(false, landing, true, true, true, "id", .None, .Folder("beta"))
     assert inserted is .Some(preview) && preview.id == "id" && preview.target.folder is .Some(target) && target == "beta"
 }
+
+test "ports pure project finish drag decision" {
+    assert project_folder_finish_drag_projection(false, "drag", "drag", true, .Library, .Some("alpha"), true, false).is_none()
+    assert project_folder_finish_drag_projection(true, "drag", "other", true, .Library, .Some("alpha"), true, false).is_none()
+    assert project_folder_finish_drag_projection(true, "drag", "drag", false, .Library, .Some("alpha"), true, false).is_none()
+    assert project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .None, true, false).is_none()
+    let library = project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .Some("alpha"), true, false)
+    assert library is .Some(current) && current.folder.is_none() && current.create_landing
+    let failed_move = project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .Some("alpha"), false, false)
+    assert failed_move is .Some(current) && current.folder.is_none() && !current.create_landing
+    let reduced = project_folder_finish_drag_projection(true, "drag", "drag", true, .Library, .Some("alpha"), true, true)
+    assert reduced is .Some(current) && current.folder.is_none() && !current.create_landing
+    let folder = project_folder_finish_drag_projection(true, "drag", "drag", true, .Folder("beta"), .Some("alpha"), true, false)
+    assert folder is .Some(current) && current.folder is .Some(target) && target == "beta" && current.create_landing
+    let unchanged = project_folder_finish_drag_projection(true, "drag", "drag", true, .Folder("beta"), .Some("beta"), true, false)
+    assert unchanged is .Some(current) && current.folder is .Some(target) && target == "beta" && !current.create_landing
+}

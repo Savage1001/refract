@@ -492,3 +492,33 @@ priv fn project_folder_drop_preview_projection(
         target: projected_target,
     })
 }
+
+// Pure finish_project_drag payload/landing decision; actual moves, window landing, scheduling, and persistence are not implied.
+priv struct ProjectFolderFinishProjection {
+    folder: Option<str>,
+    create_landing: bool,
+}
+
+priv fn project_folder_finish_drag_projection(
+    lift_present: bool,
+    drag_id: str,
+    lift_id: str,
+    target_present: bool,
+    target: ProjectFolderDropTarget,
+    current_folder: Option<str>,
+    move_succeeded: bool,
+    reduce_motion: bool
+) -> Option<ProjectFolderFinishProjection> {
+    if !lift_present || drag_id != lift_id { return .None }
+    if !target_present { return .None }
+    let changed = project_folder_target_changes_membership(current_folder, target)
+    if target is .Library && !changed { return .None }
+    let folder = match target {
+        .Folder(folder) => Option<str>.Some(folder.clone()),
+        .Library => Option<str>.None,
+    }
+    .Some(ProjectFolderFinishProjection {
+        folder: folder,
+        create_landing: move_succeeded && changed && !reduce_motion,
+    })
+}
