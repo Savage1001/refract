@@ -1201,6 +1201,40 @@ priv fn write_lane_queue_draining_projection(
     }
 }
 
+// Pure projection of native/src/main.rs file_to_restore and can_restore_project.
+// Version files and unsaved-change flags are caller-supplied data; restore tasks,
+// prompts, filesystem operations, and App/window effects are not implied.
+@derive(std.Eq)
+priv struct WriteLaneRestoreEligibilityProjection {
+    file: Option<str>,
+    can_restore_project: bool,
+}
+
+priv fn write_lane_restore_eligibility_projection(
+    state: WriteLaneState,
+    selection_present: bool,
+    active_file: Option<str>,
+    version_files: Vec<str>,
+    close_file_unsaved: bool,
+    projects_unsaved: bool
+) -> WriteLaneRestoreEligibilityProjection {
+    let project_idle_busy = write_lane_busy(state, WRITE_LANE_PROJECT_IDLE)
+    let file: Option<str> = .None
+    if selection_present && active_file is .Some(path) {
+        let found: bool = false
+        for name in version_files {
+            if name == path { found = true }
+        }
+        if !project_idle_busy && !close_file_unsaved && found {
+            file = .Some(path.clone())
+        }
+    }
+    return WriteLaneRestoreEligibilityProjection {
+        file: file,
+        can_restore_project: !project_idle_busy && !projects_unsaved,
+    }
+}
+
 // Pure payload-aware projection of native/src/main.rs resume_navigation queue draining.
 // Caller-supplied outcomes keep window behavior pure; exhausted outcomes are a projection boundary.
 priv fn write_lane_payload_queue_draining_projection(

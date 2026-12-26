@@ -795,3 +795,25 @@ test "ports pure navigation toggle-folder disclosure-start integration projectio
     let suppressed = write_lane_toggle_folder_start_projection(suppressed_toggle, zero_extent, .None, false, false, false, true, 0.0)
     assert suppressed.is_none()
 }
+
+test "ports pure navigation file-restore eligibility projections" {
+    let idle = write_lane_state_idle()
+    let files: Vec<str> = ["main.tex", "sections/a.tex"]
+    let eligible = write_lane_restore_eligibility_projection(idle, true, .Some("main.tex"), files, false, false)
+    assert eligible.file is .Some(path) && path == "main.tex" && eligible.can_restore_project
+    let nested = write_lane_restore_eligibility_projection(idle, true, .Some("sections/a.tex"), files, false, false)
+    assert nested.file is .Some(path) && path == "sections/a.tex" && nested.can_restore_project
+    let missing = write_lane_restore_eligibility_projection(idle, true, .Some("missing.tex"), files, false, false)
+    assert missing.file.is_none() && missing.can_restore_project
+    let busy_state = WriteLaneState { save_task: true, ..idle }
+    let busy = write_lane_restore_eligibility_projection(busy_state, true, .Some("main.tex"), files, false, false)
+    assert busy.file.is_none() && !busy.can_restore_project
+    let unsaved_file = write_lane_restore_eligibility_projection(idle, true, .Some("main.tex"), files, true, false)
+    assert unsaved_file.file.is_none() && unsaved_file.can_restore_project
+    let unsaved_project = write_lane_restore_eligibility_projection(idle, true, .Some("main.tex"), files, false, true)
+    assert unsaved_project.file is .Some(path) && path == "main.tex" && !unsaved_project.can_restore_project
+    let no_selection = write_lane_restore_eligibility_projection(idle, false, .Some("main.tex"), files, false, false)
+    assert no_selection.file.is_none() && no_selection.can_restore_project
+    let no_file = write_lane_restore_eligibility_projection(idle, true, .None, files, false, false)
+    assert no_file.file.is_none() && no_file.can_restore_project
+}
