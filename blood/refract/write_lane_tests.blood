@@ -490,3 +490,18 @@ test "ports pure navigation close-tab draft flush projections" {
     let projects_failed = write_lane_navigate_draft_projection(.Projects, false)
     assert !projects_failed.open_prompt && !projects_failed.abort_exit && !projects_failed.returned
 }
+
+test "ports pure navigation exit persistence enqueue projections" {
+    let existing = write_lane_exit_persistence_projection(.CloseWindow, true, false)
+    assert existing.enqueue_window_state && existing.return_exit_task && !existing.defer_teardown
+    let idle = write_lane_exit_persistence_projection(.CloseWindow, false, true)
+    assert idle.enqueue_window_state && !idle.return_exit_task && !idle.defer_teardown
+    let busy = write_lane_exit_persistence_projection(.CloseWindow, false, false)
+    assert busy.enqueue_window_state && !busy.return_exit_task && busy.defer_teardown
+    let restart = write_lane_exit_persistence_projection(.RestartForUpdate, false, false)
+    assert restart.enqueue_window_state && restart.defer_teardown
+    let projects = write_lane_exit_persistence_projection(.Projects, false, false)
+    assert !projects.enqueue_window_state && !projects.return_exit_task && !projects.defer_teardown
+    let file = write_lane_exit_persistence_projection(.CloseFile, true, false)
+    assert !file.enqueue_window_state && !file.return_exit_task && !file.defer_teardown
+}

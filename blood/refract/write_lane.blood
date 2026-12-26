@@ -336,6 +336,31 @@ priv fn write_lane_navigate_draft_projection(
     }
 }
 
+// Pure projection of native/src/main.rs navigate exit-persistence enqueue branches.
+// Caller-supplied exit/persistence state keeps enqueue, drain, and window effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct WriteLaneExitPersistenceProjection {
+    enqueue_window_state: bool,
+    return_exit_task: bool,
+    defer_teardown: bool,
+}
+
+priv fn write_lane_exit_persistence_projection(
+    navigation: WriteLaneNavigation,
+    exit_task: bool,
+    persistence_idle: bool
+) -> WriteLaneExitPersistenceProjection {
+    let exits = write_lane_navigation_exits(navigation)
+    let enqueue: bool = exits
+    let return_task: bool = exits && exit_task
+    let defer: bool = exits && !exit_task && !persistence_idle
+    return WriteLaneExitPersistenceProjection {
+        enqueue_window_state: enqueue,
+        return_exit_task: return_task,
+        defer_teardown: defer,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {
