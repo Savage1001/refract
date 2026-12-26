@@ -77,3 +77,10 @@ test "ports project tab drag edge direction" {
     assert project_tab_drag_edge_direction(0.0, 0.0, 0.0) == 0.0
     assert project_tab_drag_edge_direction(10.0, 40.0, 10.0) == 1.0
 }
+
+test "ports project tab drag target visibility" {
+    assert project_tab_drag_target_visible(.Some("a"), "a", true)
+    assert !project_tab_drag_target_visible(.Some("b"), "a", true)
+    assert !project_tab_drag_target_visible(.None, "a", true)
+    assert !project_tab_drag_target_visible(.Some("a"), "a", false)
+}

@@ -166,3 +166,13 @@ priv fn project_tab_drag_edge_direction(
     let right = std.f32.clamp((x - viewport_right + edge) / edge, 0.0, 1.0)
     left - right
 }
+
+priv fn project_tab_drag_target_visible(
+    active: Option<str>,
+    target_id: str,
+    can_switch: bool
+) -> bool {
+    if !can_switch { return false }
+    if active is .Some(id) { return id == target_id }
+    false
+}
