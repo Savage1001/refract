@@ -376,3 +376,33 @@ priv fn project_folder_drop_area_contains(
         && pointer.y >= std.f32.max(area.top, WORKSPACE_HEADER_HEIGHT)
         && pointer.y < viewport_height
 }
+
+// Pure previous-hover retention; scroll equality is caller-supplied, and RefCell/window hover state is not implied.
+priv fn project_folder_hover_retention(
+    names: std.Map<str, str>,
+    parents: std.Map<str, str>,
+    expanded: std.Set<str>,
+    query: str,
+    pointer: ProjectFolderPointProjection,
+    bounds: std.Map<str, ProjectFolderBoundsProjection>,
+    scroll_equal: bool,
+    previous_pointer: ProjectFolderPointProjection,
+    previous_entry: ProjectFolderPointProjection,
+    previous_target: Option<ProjectFolderDropTarget>,
+    slot: Option<ProjectFolderBoundsProjection>
+) -> bool {
+    let target_visible = match previous_target {
+        .Some(.Folder(folder)) => {
+            let path = project_folder_path(names, parents, folder)
+            project_folder_drop_path_visible(query, path, expanded, pointer, bounds)
+        }
+        _ => true,
+    }
+    if !scroll_equal || !target_visible { return false }
+    if pointer.x == previous_pointer.x && pointer.y == previous_pointer.y { return true }
+    let .Some(slot_bounds) = slot else { return false }
+    let dx = pointer.x - previous_entry.x
+    let dy = pointer.y - previous_entry.y
+    let distance = std.f32.sqrt(dx * dx + dy * dy)
+    distance <= 12.0 || project_folder_bounds_contains(slot_bounds, pointer)
+}

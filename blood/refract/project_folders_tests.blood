@@ -272,3 +272,30 @@ test "ports pure project drop area gate" {
     let deep_area = ProjectFolderBoundsProjection { left: 10.0, top: 50.0, right: 100.0, bottom: 200.0 }
     assert project_folder_drop_area_contains(deep_area, ProjectFolderPointProjection { x: 15.0, y: 50.0 }, 600.0)
 }
+
+test "ports pure project previous-hover retention" {
+    let names: std.Map<str, str> = std.Map<str, str>.new()
+    names.insert_str_view("root", "Root")
+    names.insert_str_view("sub", "Sub")
+    let parents: std.Map<str, str> = std.Map<str, str>.new()
+    parents.insert_str_view("sub", "root")
+    let pointer = ProjectFolderPointProjection { x: 15.0, y: 25.0 }
+    let bounds: std.Map<str, ProjectFolderBoundsProjection> = std.Map<str, ProjectFolderBoundsProjection>.new()
+    bounds.insert_str_view("root", ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 20.0, bottom: 30.0 })
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("root")
+    let no_expanded: std.Set<str> = std.Set<str>.new()
+    let previous_entry = ProjectFolderPointProjection { x: 0.0, y: 0.0 }
+    assert project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert !project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, false, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert !project_folder_hover_retention(names, parents, no_expanded, "", pointer, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .None)
+    assert project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, true, pointer, previous_entry, .Some(.Library), .None)
+    assert project_folder_hover_retention(names, parents, expanded, "", pointer, bounds, true, pointer, previous_entry, .None, .None)
+    let near = ProjectFolderPointProjection { x: 3.0, y: 4.0 }
+    let far_slot = ProjectFolderBoundsProjection { left: 100.0, top: 100.0, right: 200.0, bottom: 200.0 }
+    assert project_folder_hover_retention(names, parents, expanded, "search", near, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .Some(far_slot))
+    let far = ProjectFolderPointProjection { x: 20.0, y: 25.0 }
+    assert !project_folder_hover_retention(names, parents, expanded, "search", far, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .Some(far_slot))
+    let near_slot = ProjectFolderBoundsProjection { left: 10.0, top: 20.0, right: 30.0, bottom: 30.0 }
+    assert project_folder_hover_retention(names, parents, expanded, "search", far, bounds, true, pointer, previous_entry, .Some(.Folder("sub")), .Some(near_slot))
+}
