@@ -365,3 +365,14 @@ priv fn project_folder_drop_target_from_bounds(
     }
     if best_id is .Some(id) { .Folder(id.clone()) } else { .Library }
 }
+
+// Pure ProjectDropTarget area gate; GPUI bounds, window viewport, painting, and persistence are not implied.
+priv fn project_folder_drop_area_contains(
+    area: ProjectFolderBoundsProjection,
+    pointer: ProjectFolderPointProjection,
+    viewport_height: f32
+) -> bool {
+    pointer.x >= area.left && pointer.x < area.right
+        && pointer.y >= std.f32.max(area.top, WORKSPACE_HEADER_HEIGHT)
+        && pointer.y < viewport_height
+}

@@ -260,3 +260,15 @@ test "ports pure project drop target depth selection" {
     let tied = project_folder_drop_target_from_bounds(tied_names, tied_parents, no_expanded, "", pointer, tied_bounds)
     assert tied is .Folder(folder) && folder == "beta"
 }
+
+test "ports pure project drop area gate" {
+    let area = ProjectFolderBoundsProjection { left: 10.0, top: 30.0, right: 100.0, bottom: 200.0 }
+    assert project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 10.0, y: 50.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 9.0, y: 50.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 100.0, y: 50.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 15.0, y: 41.0 }, 600.0)
+    assert !project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 15.0, y: 600.0 }, 600.0)
+    assert project_folder_drop_area_contains(area, ProjectFolderPointProjection { x: 15.0, y: 599.0 }, 600.0)
+    let deep_area = ProjectFolderBoundsProjection { left: 10.0, top: 50.0, right: 100.0, bottom: 200.0 }
+    assert project_folder_drop_area_contains(deep_area, ProjectFolderPointProjection { x: 15.0, y: 50.0 }, 600.0)
+}
