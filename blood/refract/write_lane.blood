@@ -1,0 +1,95 @@
+namespace refract
+
+// Pure in-memory projection of native/src/write_lane.rs.
+// Boolean fields represent task presence, queue non-emptiness, and draft/dialog presence.
+// No GPUI tasks, windows, filesystem saves, or persisted I/O are implied.
+@derive(Copy, std.Eq)
+priv struct WriteLaneState {
+    save_task: bool = false,
+    build_task: bool = false,
+    snapshot_task: bool = false,
+    restore_task: bool = false,
+    comment_write_task: bool = false,
+    entry_write_task: bool = false,
+    project_rename_task: bool = false,
+    sync_task: bool = false,
+    save_queue_present: bool = false,
+    discard_prompt: bool = false,
+    rename_draft: bool = false,
+    entry_draft: bool = false,
+    move_draft: bool = false,
+    entry_delete_prompt: bool = false,
+    deleted_files_dialog: bool = false,
+}
+
+priv const WRITE_LANE_SAVE_TASK: u16 = 1
+priv const WRITE_LANE_BUILD_TASK: u16 = 2
+priv const WRITE_LANE_SNAPSHOT_TASK: u16 = 4
+priv const WRITE_LANE_RESTORE_TASK: u16 = 8
+priv const WRITE_LANE_COMMENT_WRITE_TASK: u16 = 16
+priv const WRITE_LANE_ENTRY_WRITE_TASK: u16 = 32
+priv const WRITE_LANE_PROJECT_RENAME_TASK: u16 = 64
+priv const WRITE_LANE_SYNC_TASK: u16 = 128
+priv const WRITE_LANE_SAVE_QUEUE: u16 = 256
+priv const WRITE_LANE_DISCARD_PROMPT: u16 = 512
+priv const WRITE_LANE_DRAFTS: u16 = 1024
+
+// Distinct bits make addition equivalent to the native bitwise-OR composition.
+priv const WRITE_LANE_ENTRY_READY: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_SYNC_TASK
+    + WRITE_LANE_RESTORE_TASK + WRITE_LANE_COMMENT_WRITE_TASK
+    + WRITE_LANE_PROJECT_RENAME_TASK + WRITE_LANE_ENTRY_WRITE_TASK
+    + WRITE_LANE_SAVE_QUEUE + WRITE_LANE_SNAPSHOT_TASK + WRITE_LANE_DISCARD_PROMPT
+priv const WRITE_LANE_ENTRY_IDLE: u16 = WRITE_LANE_ENTRY_READY + WRITE_LANE_DRAFTS
+priv const WRITE_LANE_PROJECT_READY: u16 = WRITE_LANE_ENTRY_READY + WRITE_LANE_BUILD_TASK
+priv const WRITE_LANE_PROJECT_IDLE: u16 = WRITE_LANE_ENTRY_IDLE + WRITE_LANE_BUILD_TASK
+priv const WRITE_LANE_SAVE_SNAPSHOT: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_BUILD_TASK
+    + WRITE_LANE_SNAPSHOT_TASK + WRITE_LANE_RESTORE_TASK
+    + WRITE_LANE_COMMENT_WRITE_TASK + WRITE_LANE_ENTRY_WRITE_TASK
+priv const WRITE_LANE_NAVIGATION: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_BUILD_TASK
+    + WRITE_LANE_SYNC_TASK + WRITE_LANE_SNAPSHOT_TASK + WRITE_LANE_RESTORE_TASK
+    + WRITE_LANE_COMMENT_WRITE_TASK + WRITE_LANE_PROJECT_RENAME_TASK
+    + WRITE_LANE_ENTRY_WRITE_TASK
+priv const WRITE_LANE_NAVIGATION_QUEUE: u16 = WRITE_LANE_SAVE_TASK + WRITE_LANE_SAVE_QUEUE
+    + WRITE_LANE_RESTORE_TASK + WRITE_LANE_COMMENT_WRITE_TASK
+    + WRITE_LANE_PROJECT_RENAME_TASK + WRITE_LANE_ENTRY_WRITE_TASK
+priv const WRITE_LANE_DRAFTS_ONLY: u16 = WRITE_LANE_DRAFTS
+
+priv fn write_lane_state_idle() -> WriteLaneState {
+    WriteLaneState {
+        save_task: false,
+        build_task: false,
+        snapshot_task: false,
+        restore_task: false,
+        comment_write_task: false,
+        entry_write_task: false,
+        project_rename_task: false,
+        sync_task: false,
+        save_queue_present: false,
+        discard_prompt: false,
+        rename_draft: false,
+        entry_draft: false,
+        move_draft: false,
+        entry_delete_prompt: false,
+        deleted_files_dialog: false,
+    }
+}
+
+// Query one single-bit participant without requiring unsupported bitwise syntax.
+priv fn write_lane_bit(lane: u16, bit: u64) -> bool {
+    std.u64.bit(lane.to_u64(), bit)
+}
+
+priv fn write_lane_busy(state: WriteLaneState, lane: u16) -> bool {
+    (write_lane_bit(lane, 0) && state.save_task)
+        || (write_lane_bit(lane, 1) && state.build_task)
+        || (write_lane_bit(lane, 2) && state.snapshot_task)
+        || (write_lane_bit(lane, 3) && state.restore_task)
+        || (write_lane_bit(lane, 4) && state.comment_write_task)
+        || (write_lane_bit(lane, 5) && state.entry_write_task)
+        || (write_lane_bit(lane, 6) && state.project_rename_task)
+        || (write_lane_bit(lane, 7) && state.sync_task)
+        || (write_lane_bit(lane, 8) && state.save_queue_present)
+        || (write_lane_bit(lane, 9) && state.discard_prompt)
+        || (write_lane_bit(lane, 10) && (state.rename_draft || state.entry_draft
+            || state.move_draft || state.entry_delete_prompt || state.deleted_files_dialog))
+}

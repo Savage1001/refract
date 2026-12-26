@@ -1,0 +1,154 @@
+namespace refract
+
+test "ports write lane mask composition" {
+    assert WRITE_LANE_SAVE_TASK == 1
+    assert WRITE_LANE_BUILD_TASK == 2
+    assert WRITE_LANE_SNAPSHOT_TASK == 4
+    assert WRITE_LANE_RESTORE_TASK == 8
+    assert WRITE_LANE_COMMENT_WRITE_TASK == 16
+    assert WRITE_LANE_ENTRY_WRITE_TASK == 32
+    assert WRITE_LANE_PROJECT_RENAME_TASK == 64
+    assert WRITE_LANE_SYNC_TASK == 128
+    assert WRITE_LANE_SAVE_QUEUE == 256
+    assert WRITE_LANE_DISCARD_PROMPT == 512
+    assert WRITE_LANE_DRAFTS == 1024
+    assert WRITE_LANE_ENTRY_READY == 1021
+    assert WRITE_LANE_ENTRY_IDLE == 2045
+    assert WRITE_LANE_PROJECT_READY == 1023
+    assert WRITE_LANE_PROJECT_IDLE == 2047
+    assert WRITE_LANE_SAVE_SNAPSHOT == 63
+    assert WRITE_LANE_NAVIGATION == 255
+    assert WRITE_LANE_NAVIGATION_QUEUE == 377
+    assert WRITE_LANE_DRAFTS_ONLY == 1024
+}
+
+test "ports idle and save task write lane gates" {
+    let idle = write_lane_state_idle()
+    assert !write_lane_busy(idle, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(idle, WRITE_LANE_ENTRY_IDLE)
+    assert !write_lane_busy(idle, WRITE_LANE_PROJECT_READY)
+    assert !write_lane_busy(idle, WRITE_LANE_PROJECT_IDLE)
+    assert !write_lane_busy(idle, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(idle, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(idle, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(idle, WRITE_LANE_DRAFTS_ONLY)
+
+    let saving = WriteLaneState { save_task: true, ..idle }
+    assert write_lane_busy(saving, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(saving, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(saving, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(saving, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(saving, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(saving, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(saving, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(saving, WRITE_LANE_DRAFTS_ONLY)
+}
+
+test "ports snapshot restore and comment write lane gates" {
+    let idle = write_lane_state_idle()
+    let snapshotting = WriteLaneState { snapshot_task: true, ..idle }
+    assert write_lane_busy(snapshotting, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(snapshotting, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(snapshotting, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(snapshotting, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(snapshotting, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(snapshotting, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(snapshotting, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let restoring = WriteLaneState { restore_task: true, ..idle }
+    assert write_lane_busy(restoring, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(restoring, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(restoring, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(restoring, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(restoring, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(restoring, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(restoring, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let commenting = WriteLaneState { comment_write_task: true, ..idle }
+    assert write_lane_busy(commenting, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(commenting, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(commenting, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(commenting, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(commenting, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(commenting, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(commenting, WRITE_LANE_NAVIGATION_QUEUE)
+}
+
+test "ports entry rename discard and draft write lane gates" {
+    let idle = write_lane_state_idle()
+    let entry_writing = WriteLaneState { entry_write_task: true, ..idle }
+    assert write_lane_busy(entry_writing, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(entry_writing, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(entry_writing, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let renaming = WriteLaneState { project_rename_task: true, ..idle }
+    assert write_lane_busy(renaming, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(renaming, WRITE_LANE_NAVIGATION)
+    assert write_lane_busy(renaming, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(renaming, WRITE_LANE_SAVE_SNAPSHOT)
+
+    let discard = WriteLaneState { discard_prompt: true, ..idle }
+    assert write_lane_busy(discard, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(discard, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(discard, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(discard, WRITE_LANE_PROJECT_IDLE)
+    assert !write_lane_busy(discard, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(discard, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(discard, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let draft = WriteLaneState { entry_delete_prompt: true, ..idle }
+    assert write_lane_busy(draft, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(draft, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(draft, WRITE_LANE_DRAFTS_ONLY)
+    assert !write_lane_busy(draft, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(draft, WRITE_LANE_PROJECT_READY)
+}
+
+test "ports build sync and save queue write lane gates" {
+    let idle = write_lane_state_idle()
+    let building = WriteLaneState { build_task: true, ..idle }
+    assert write_lane_busy(building, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(building, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(building, WRITE_LANE_SAVE_SNAPSHOT)
+    assert write_lane_busy(building, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(building, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(building, WRITE_LANE_ENTRY_IDLE)
+    assert !write_lane_busy(building, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let syncing = WriteLaneState { sync_task: true, ..idle }
+    assert write_lane_busy(syncing, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(syncing, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(syncing, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(syncing, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(syncing, WRITE_LANE_NAVIGATION)
+    assert !write_lane_busy(syncing, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(syncing, WRITE_LANE_NAVIGATION_QUEUE)
+
+    let queued = WriteLaneState { save_queue_present: true, ..idle }
+    assert write_lane_busy(queued, WRITE_LANE_ENTRY_READY)
+    assert write_lane_busy(queued, WRITE_LANE_ENTRY_IDLE)
+    assert write_lane_busy(queued, WRITE_LANE_PROJECT_READY)
+    assert write_lane_busy(queued, WRITE_LANE_PROJECT_IDLE)
+    assert write_lane_busy(queued, WRITE_LANE_NAVIGATION_QUEUE)
+    assert !write_lane_busy(queued, WRITE_LANE_SAVE_SNAPSHOT)
+    assert !write_lane_busy(queued, WRITE_LANE_NAVIGATION)
+}
+
+test "ports every draft participant in the drafts gate" {
+    let idle = write_lane_state_idle()
+    let rename = WriteLaneState { rename_draft: true, ..idle }
+    let entry = WriteLaneState { entry_draft: true, ..idle }
+    let moved = WriteLaneState { move_draft: true, ..idle }
+    let remove = WriteLaneState { entry_delete_prompt: true, ..idle }
+    let deleted = WriteLaneState { deleted_files_dialog: true, ..idle }
+    assert write_lane_busy(rename, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(entry, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(moved, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(remove, WRITE_LANE_DRAFTS_ONLY)
+    assert write_lane_busy(deleted, WRITE_LANE_DRAFTS_ONLY)
+    assert !write_lane_busy(rename, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(entry, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(moved, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(remove, WRITE_LANE_ENTRY_READY)
+    assert !write_lane_busy(deleted, WRITE_LANE_ENTRY_READY)
+}
