@@ -188,3 +188,18 @@ test "ports project tab drop slot geometry" {
     )
     assert missing_target.is_none()
 }
+
+test "ports project tab drag move routing" {
+    let no_press = project_tab_drag_move_projection(false, true, .None, 0.0, 10.0)
+    assert !no_press.cancel && no_press.drag_x.is_none() && !no_press.notify
+    let cancelled = project_tab_drag_move_projection(true, false, .Some(10.0), 0.0, 10.0)
+    assert cancelled.cancel && cancelled.drag_x == .Some(10.0) && !cancelled.notify
+    let below = project_tab_drag_move_projection(true, true, .None, 10.0, 13.9)
+    assert !below.cancel && below.drag_x.is_none() && !below.notify
+    let threshold = project_tab_drag_move_projection(true, true, .None, 10.0, 14.0)
+    assert !threshold.cancel && threshold.drag_x == .Some(14.0) && threshold.notify
+    let continued = project_tab_drag_move_projection(true, true, .Some(1.0), 0.0, 1.1)
+    assert !continued.cancel && continued.drag_x == .Some(1.1) && continued.notify
+    let same = project_tab_drag_move_projection(true, true, .Some(5.0), 0.0, 5.0)
+    assert !same.cancel && same.drag_x == .Some(5.0) && !same.notify
+}

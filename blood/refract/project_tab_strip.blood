@@ -330,3 +330,32 @@ priv fn project_tab_drop_slot_at(
         preview_left: preview_left,
     })
 }
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDragMoveProjection {
+    cancel: bool,
+    drag_x: Option<f32>,
+    notify: bool,
+}
+
+// Pure move_tab_drag routing; pointer capture, cancellation, and context notification are not implied.
+priv fn project_tab_drag_move_projection(
+    has_press: bool,
+    pressed_left: bool,
+    current_drag_x: Option<f32>,
+    start_x: f32,
+    x: f32
+) -> ProjectTabDragMoveProjection {
+    if !has_press {
+        return ProjectTabDragMoveProjection { cancel: false, drag_x: current_drag_x, notify: false }
+    }
+    if !pressed_left {
+        return ProjectTabDragMoveProjection { cancel: true, drag_x: current_drag_x, notify: false }
+    }
+    let changed = current_drag_x != .Some(x)
+        && (current_drag_x.is_some() || std.f32.abs(x - start_x) >= 4.0)
+    if changed {
+        return ProjectTabDragMoveProjection { cancel: false, drag_x: .Some(x), notify: true }
+    }
+    ProjectTabDragMoveProjection { cancel: false, drag_x: current_drag_x, notify: false }
+}
