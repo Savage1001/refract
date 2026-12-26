@@ -932,3 +932,28 @@ priv fn project_folder_slide_create_projection(
         paused_at: .None,
     })
 }
+
+// Pure finish_folder_drag branch selection with caller-supplied lift/target state;
+// folder updates, reveal/landing creation, window state, and persistence are not implied.
+@derive(std.Eq)
+priv enum ProjectFolderFinishBranch {
+    Root,
+    Nest(str),
+    Reorder(str),
+    Missing,
+}
+
+priv fn project_folder_finish_branch_projection(
+    lift_present: bool,
+    drag_id: str,
+    lift_id: str,
+    root_drop: bool,
+    nesting_target: Option<str>,
+    landing_target: Option<str>
+) -> ProjectFolderFinishBranch {
+    if !lift_present || drag_id != lift_id { return .Missing }
+    if root_drop { return .Root }
+    if nesting_target is .Some(target) { return .Nest(target.clone()) }
+    if landing_target is .Some(target) { return .Reorder(target.clone()) }
+    .Missing
+}

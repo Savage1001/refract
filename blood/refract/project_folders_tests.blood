@@ -573,3 +573,16 @@ test "ports pure project folder slide creation" {
     let fallback = project_folder_slide_create_projection(.Some("alpha"), "", false, true, .Some(expired), WORKSPACE_LAYOUT_DURATION)
     assert fallback is .Some(slide) && slide.from == 0.0 && slide.start == WORKSPACE_LAYOUT_DURATION && slide.expanded && slide.preview
 }
+
+test "ports pure project folder finish branch" {
+    assert project_folder_finish_branch_projection(false, "drag", "drag", false, .None, .None) is .Missing
+    assert project_folder_finish_branch_projection(true, "drag", "other", false, .None, .None) is .Missing
+    let root = project_folder_finish_branch_projection(true, "drag", "drag", true, .Some("beta"), .Some("land"))
+    assert root is .Root
+    let nested = project_folder_finish_branch_projection(true, "drag", "drag", false, .Some("beta"), .Some("land"))
+    assert nested is .Nest(target) && target == "beta"
+    let reordered = project_folder_finish_branch_projection(true, "drag", "drag", false, .None, .Some("land"))
+    assert reordered is .Reorder(target) && target == "land"
+    let missing = project_folder_finish_branch_projection(true, "drag", "drag", false, .None, .None)
+    assert missing is .Missing
+}
