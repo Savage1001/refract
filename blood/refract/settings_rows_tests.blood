@@ -55,3 +55,18 @@ test "update track row projection preserves labels selector and disabled state" 
     let saving = settings_update_track_row_projection(.Beta, true)
     assert saving.selected_label == "Pre-release" && saving.disabled
 }
+
+test "top bar and startup row projections preserve checked and selected states" {
+    let enabled = settings_top_bar_row_projection(true)
+    assert enabled.title == "Auto-hide top bar" && enabled.checked
+    assert enabled.subtitle == "Move the pointer to the top of the window to show tabs and window controls."
+    assert enabled.selector == "settings-auto-hide-top-bar" && enabled.accessibility == "Auto-hide top bar"
+    let disabled = settings_top_bar_row_projection(false)
+    assert !disabled.checked
+    let remember = settings_startup_row_projection(true)
+    assert remember.title == "On startup" && remember.selected_label == "Remember open tabs" && !remember.disabled
+    assert remember.subtitle == "Reopen the previous session, or start fresh with no tabs open."
+    assert remember.selector == "settings-startup-behavior" && remember.accessibility == "On startup"
+    let close = settings_startup_row_projection(false)
+    assert close.selected_label == "Close all tabs" && !close.disabled
+}

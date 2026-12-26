@@ -69,3 +69,12 @@ priv fn settings_theme_segment_id(preference: ThemePreference) -> str {
         .System => "settings-theme-system",
     }
 }
+
+priv fn settings_theme_key_target(preference: ThemePreference, key: str, modified: bool) -> Option<ThemePreference> {
+    if modified { return .None }
+    if key == "right" || key == "down" { return .Some(theme_preference_shifted(preference, true)) }
+    if key == "left" || key == "up" { return .Some(theme_preference_shifted(preference, false)) }
+    if key == "home" { return .Some(.Light) }
+    if key == "end" { return .Some(.System) }
+    .None
+}

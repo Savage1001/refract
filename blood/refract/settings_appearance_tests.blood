@@ -43,3 +43,14 @@ test "theme thumb reversal starts from the sampled position" {
     assert initial is .Some(slide) && slide.from == 2.0 && slide.to == 1 && slide.started_at == 20.0
     assert settings_theme_thumb_change(.Some(previous), 2, .Light, 0.1, true) is .None
 }
+
+test "theme key targets preserve navigation and modifier filtering" {
+    assert settings_theme_key_target(.Light, "right", false) is .Some(right_target) && right_target is .Dark
+    assert settings_theme_key_target(.Dark, "down", false) is .Some(down_target) && down_target is .System
+    assert settings_theme_key_target(.Dark, "left", false) is .Some(left_target) && left_target is .Light
+    assert settings_theme_key_target(.Light, "up", false) is .Some(up_target) && up_target is .System
+    assert settings_theme_key_target(.Dark, "home", false) is .Some(home_target) && home_target is .Light
+    assert settings_theme_key_target(.Light, "end", false) is .Some(end_target) && end_target is .System
+    assert settings_theme_key_target(.Light, "enter", false) is .None
+    assert settings_theme_key_target(.Light, "right", true) is .None
+}

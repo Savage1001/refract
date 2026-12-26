@@ -111,3 +111,43 @@ priv fn settings_update_track_row_projection(track: UpdateTrack, saving: bool) -
         selected_label: update_track_label(track),
     }
 }
+
+@derive(std.Eq)
+priv struct TopBarRowProjection {
+    title: str,
+    subtitle: str,
+    selector: str,
+    accessibility: str,
+    checked: bool,
+}
+
+priv fn settings_top_bar_row_projection(enabled: bool) -> TopBarRowProjection {
+    TopBarRowProjection {
+        title: settings_top_bar_label(),
+        subtitle: settings_top_bar_subtitle(),
+        selector: settings_top_bar_selector(),
+        accessibility: settings_top_bar_accessibility(),
+        checked: enabled,
+    }
+}
+
+@derive(std.Eq)
+priv struct StartupRowProjection {
+    title: str,
+    subtitle: str,
+    selector: str,
+    accessibility: str,
+    selected_label: str,
+    disabled: bool,
+}
+
+priv fn settings_startup_row_projection(restore_tabs: bool) -> StartupRowProjection {
+    StartupRowProjection {
+        title: settings_startup_label(),
+        subtitle: settings_startup_subtitle(),
+        selector: settings_startup_selector(),
+        accessibility: settings_startup_accessibility(),
+        selected_label: startup_choice_label(restore_tabs),
+        disabled: false,
+    }
+}
