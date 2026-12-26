@@ -28,3 +28,16 @@ test "ports project drag pickup midpoint interpolation" {
     assert project_drag_test_close(middle.offset_x, 8.75) && project_drag_test_close(middle.offset_y, 8.75)
     assert project_drag_test_close(middle.scale, 0.96625) && project_drag_test_close(middle.opacity, 0.925) && middle.moving
 }
+
+test "ports project drag landing finished and reveal decisions" {
+    let start = project_drag_landing_motion(0.0, 0.0)
+    assert !start.finished && start.reveal == 0.0
+    let reversed = project_drag_landing_motion(1.0, 0.0)
+    assert !reversed.finished && reversed.reveal == 0.0
+    let threshold = project_drag_landing_motion(0.0, 0.144)
+    assert !threshold.finished && threshold.reveal == 0.0
+    let middle = project_drag_landing_motion(0.0, 0.192)
+    assert !middle.finished && project_drag_test_close(middle.reveal, 0.5)
+    let finished = project_drag_landing_motion(0.0, 0.24)
+    assert finished.finished && project_drag_test_close(finished.reveal, 1.0)
+}

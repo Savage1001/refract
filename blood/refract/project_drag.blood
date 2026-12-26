@@ -47,3 +47,20 @@ priv fn project_drag_pickup_frame(
         moving: t < 1.0,
     }
 }
+
+priv const PROJECT_DRAG_LANDING_SECONDS: f32 = 0.24
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragLandingMotion {
+    finished: bool,
+    reveal: f32,
+}
+
+// Pure DragLanding finished/reveal decisions; creation, painting, and window effects are not implied.
+priv fn project_drag_landing_motion(start: f32, now: f32) -> ProjectDragLandingMotion {
+    let t = project_drag_progress(start, now, PROJECT_DRAG_LANDING_SECONDS)
+    ProjectDragLandingMotion {
+        finished: t >= 1.0,
+        reveal: std.f32.clamp((t - 0.6) / 0.4, 0.0, 1.0),
+    }
+}
