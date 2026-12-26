@@ -178,3 +178,12 @@ test "ports pure project folder catalog recovery and cycle repair" {
     let detached = project_folder_display_path(names, recovered.parents, "d")
     assert detached is .Some(text) && text == "Detached"
 }
+
+test "ports pure project drop target membership changes" {
+    assert !project_folder_target_changes_membership(.None, .Library)
+    assert project_folder_target_changes_membership(.Some("alpha"), .Library)
+    assert project_folder_target_changes_membership(.None, .Folder("alpha"))
+    assert !project_folder_target_changes_membership(.Some("alpha"), .Folder("alpha"))
+    assert project_folder_target_changes_membership(.Some("beta"), .Folder("alpha"))
+    assert project_folder_target_changes_membership(.Some("alpha"), .Folder("beta"))
+}

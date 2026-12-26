@@ -273,3 +273,19 @@ priv fn project_folder_catalog_recovery(
     }
     ProjectFolderCatalogRecovery { members: recovered_members, parents: recovered_parents }
 }
+
+// Pure ProjectDropTarget membership-change projection; drag state, painting, and persistence are not implied.
+@derive(std.Eq)
+priv enum ProjectFolderDropTarget {
+    Library,
+    Folder(str),
+}
+
+priv fn project_folder_target_changes_membership(current: Option<str>, target: ProjectFolderDropTarget) -> bool {
+    match target {
+        .Library => current.is_some(),
+        .Folder(folder) => {
+            if current is .Some(current_folder) { current_folder != folder } else { true }
+        }
+    }
+}
