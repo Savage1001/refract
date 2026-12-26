@@ -58,3 +58,15 @@ test "ports project drag landing frame geometry and opacity" {
     assert finished.origin_x == 300.0 && finished.origin_y == 400.0 && finished.width == 200.0 && finished.height == 100.0
     assert project_drag_test_close(finished.opacity, 0.0) && finished.request_animation
 }
+
+test "ports project drag render state and motion cancellation" {
+    let active = project_drag_render_projection(false, true, true, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert active.animate && active.rendered_at == 0.0 && active.frame.moving && active.request_animation
+    let reduced = project_drag_render_projection(true, true, true, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert !reduced.animate && reduced.rendered_at == 0.0 && !reduced.frame.moving && !reduced.request_animation
+    assert reduced.frame.scale == 1.0 && reduced.frame.opacity == 1.0 && reduced.frame.offset_x == 10.0 && reduced.frame.offset_y == 10.0
+    let hidden = project_drag_render_projection(false, false, true, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert !hidden.animate && !hidden.frame.moving && !hidden.request_animation && hidden.frame.scale == 1.0
+    let immediate = project_drag_render_projection(false, true, false, 0.0, 0.0, 20.0, 30.0, 500.0, 400.0)
+    assert !immediate.animate && !immediate.frame.moving && !immediate.request_animation && immediate.frame.scale == 1.0
+}

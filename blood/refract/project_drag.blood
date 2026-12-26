@@ -104,3 +104,33 @@ priv fn project_drag_landing_frame(
         request_animation: true,
     }
 }
+
+@derive(Copy, std.Eq)
+priv struct ProjectDragRenderProjection {
+    animate: bool,
+    rendered_at: f32,
+    frame: ProjectDragPickupFrame,
+    request_animation: bool,
+}
+
+// Pure ProjectDragView::render state decisions; window, painting, and animation requests are not implied.
+priv fn project_drag_render_projection(
+    reduce_motion: bool,
+    visible: bool,
+    animate: bool,
+    start: f32,
+    now: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+    viewport_width: f32,
+    viewport_height: f32
+) -> ProjectDragRenderProjection {
+    let effective_animate = animate && !reduce_motion && visible
+    let frame = project_drag_pickup_frame(start, now, effective_animate, cursor_x, cursor_y, viewport_width, viewport_height)
+    ProjectDragRenderProjection {
+        animate: effective_animate,
+        rendered_at: now,
+        frame: frame,
+        request_animation: frame.moving,
+    }
+}
