@@ -870,6 +870,34 @@ priv fn write_lane_toggle_folder_extent_projection(
     }
 }
 
+// Pure integration of toggle_folder with sidebar_disclosure.start.
+// Folder target and previous-motion data are represented; focus, window visibility,
+// geometry, animation requests, persistence, and notifications are not performed.
+priv fn write_lane_toggle_folder_start_projection(
+    toggle: WriteLaneToggleFolderProjection,
+    extent: WriteLaneToggleFolderExtentProjection,
+    previous: Option<SidebarDisclosureMotion>,
+    same_target: bool,
+    same_geometry: bool,
+    reduce_motion: bool,
+    visible: bool,
+    now: f32
+) -> Option<SidebarDisclosureMotion> {
+    if !toggle.handled { return .None }
+    let target: SidebarDisclosureTarget = .Folder
+    return sidebar_disclosure_start_projection(
+        target,
+        previous,
+        same_target,
+        same_geometry,
+        toggle.expanded,
+        extent.extent,
+        reduce_motion,
+        visible,
+        now
+    )
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

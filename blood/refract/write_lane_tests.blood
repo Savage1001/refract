@@ -760,3 +760,38 @@ test "ports pure navigation toggle-folder scroll-limit and extent-gate projectio
     )
     assert clamped.extent_gate && clamped.limit == 0.0 && clamped.extent == 0.0
 }
+
+test "ports pure navigation toggle-folder disclosure-start integration projections" {
+    let extent_data = WriteLaneToggleFolderExtentProjection { limit: 150.0, extent_gate: true, extent: 67.0 }
+    let opening_folders = std.Set<str>.new()
+    let opening_toggle = write_lane_toggle_folder_projection(true, "sections", mut opening_folders)
+    let opening = write_lane_toggle_folder_start_projection(opening_toggle, extent_data, .None, false, false, false, true, 0.0)
+    assert opening is .Some(motion) && motion.target is .Folder && motion.from == 0.0 && motion.to == 67.0
+    let absent_toggle = WriteLaneToggleFolderProjection {
+        handled: false,
+        parsed: .None,
+        expanded: false,
+        expanded_folders: std.Set<str>.new(),
+        shared_path: .None,
+    }
+    let absent = write_lane_toggle_folder_start_projection(absent_toggle, extent_data, .None, false, false, false, true, 0.0)
+    assert absent.is_none()
+    let reduced_folders = std.Set<str>.new()
+    let reduced_toggle = write_lane_toggle_folder_projection(true, "sections", mut reduced_folders)
+    let reduced = write_lane_toggle_folder_start_projection(reduced_toggle, extent_data, .None, false, false, true, true, 0.0)
+    assert reduced.is_none()
+    let hidden_folders = std.Set<str>.new()
+    let hidden_toggle = write_lane_toggle_folder_projection(true, "sections", mut hidden_folders)
+    let hidden = write_lane_toggle_folder_start_projection(hidden_toggle, extent_data, .None, false, false, false, false, 0.0)
+    assert hidden.is_none()
+    let closing_folders = std.Set<str>.new()
+    closing_folders.insert_str_view("sections")
+    let closing_toggle = write_lane_toggle_folder_projection(true, "sections", mut closing_folders)
+    let closing = write_lane_toggle_folder_start_projection(closing_toggle, extent_data, .None, false, false, false, true, 0.0)
+    assert closing is .Some(motion) && motion.target is .Folder && motion.from == 67.0 && motion.to == 0.0
+    let zero_extent = WriteLaneToggleFolderExtentProjection { limit: 0.0, extent_gate: false, extent: 0.0 }
+    let suppressed_folders = std.Set<str>.new()
+    let suppressed_toggle = write_lane_toggle_folder_projection(true, "sections", mut suppressed_folders)
+    let suppressed = write_lane_toggle_folder_start_projection(suppressed_toggle, zero_extent, .None, false, false, false, true, 0.0)
+    assert suppressed.is_none()
+}
