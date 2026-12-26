@@ -1,0 +1,71 @@
+namespace refract
+
+priv fn library_test_slide(
+    start: f32,
+    highlight_from: f32,
+    cards_from: f32,
+    grid: bool
+) -> LibraryViewSlideProjection {
+    LibraryViewSlideProjection {
+        start: start,
+        highlight_from: highlight_from,
+        cards_from: cards_from,
+        grid: grid,
+    }
+}
+
+test "ports unchanged library view requests as pure no-ops" {
+    let current = library_test_slide(1.0, 0.25, 0.5, true)
+    let result = library_view_transition_projection(
+        true, true, false, true, 2.0, 0.75, .Some(current), .Some(0.75), 3, 4, 5
+    )
+    assert !result.changed && result.grid
+    assert result.folder_slide_count == 3
+    assert result.slide is .Some(slide) && slide.start == 1.0
+    assert result.slide is .Some(slide) && slide.highlight_from == 0.25 && slide.cards_from == 0.5 && slide.grid
+    assert result.origin_count == 4 && result.measured_origin_count == 5
+    assert !result.fade_restarted && !result.preference_changed
+}
+
+test "ports reduced-motion and hidden-window view changes without slides" {
+    let current = library_test_slide(1.0, 0.25, 0.5, false)
+    let reduced = library_view_transition_projection(
+        false, true, true, true, 2.0, 0.75, .Some(current), .Some(0.4), 3, 4, 5
+    )
+    assert reduced.changed && reduced.grid && reduced.folder_slide_count == 0
+    assert reduced.slide.is_none() && reduced.origin_count == 0
+    assert reduced.measured_origin_count == 5
+    assert reduced.fade_restarted && reduced.preference_changed
+    let hidden = library_view_transition_projection(
+        false, true, false, false, 2.0, 0.75, .Some(current), .Some(0.4), 3, 4, 5
+    )
+    assert hidden.changed && hidden.slide.is_none() && hidden.origin_count == 0
+    assert hidden.measured_origin_count == 5
+}
+
+test "ports animated slide creation and measured-origin transfer" {
+    let current = library_test_slide(1.0, 0.25, 0.5, false)
+    let result = library_view_transition_projection(
+        false, true, false, true, 2.0, 0.75, .Some(current), .Some(0.4), 3, 4, 5
+    )
+    assert result.changed && result.grid && result.folder_slide_count == 0
+    assert result.slide is .Some(slide) && slide.start == 2.0 && slide.grid
+    assert result.slide is .Some(slide) && slide.highlight_from == 0.4 && slide.cards_from == 0.75
+    assert result.origin_count == 5 && result.measured_origin_count == 0
+    assert result.fade_restarted && result.preference_changed
+}
+
+test "ports previous-position fallbacks when no current slide or sample exists" {
+    let no_slide = library_view_transition_projection(
+        true, false, false, true, 3.0, 0.2, .None, .None, 2, 1, 6
+    )
+    assert no_slide.slide is .Some(slide) && slide.start == 3.0 && !slide.grid
+    assert no_slide.slide is .Some(slide) && slide.highlight_from == 1.0 && slide.cards_from == 1.0
+    assert no_slide.origin_count == 6 && no_slide.measured_origin_count == 0
+    let current = library_test_slide(1.0, 0.25, 0.5, false)
+    let unsampled = library_view_transition_projection(
+        false, true, false, true, 2.0, 0.75, .Some(current), .None, 3, 4, 5
+    )
+    assert unsampled.slide is .Some(slide) && slide.highlight_from == 0.0
+    assert unsampled.slide is .Some(slide) && slide.cards_from == 0.75
+}

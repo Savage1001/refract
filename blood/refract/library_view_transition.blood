@@ -1,0 +1,83 @@
+namespace refract
+
+// Pure in-memory projections of native/src/library_list_view.rs view changes.
+// GPUI windows, painting, motion requests, focus, persistence, and notifications are not implied.
+@derive(Copy, std.Eq)
+priv struct LibraryViewSlideProjection {
+    start: f32,
+    highlight_from: f32,
+    cards_from: f32,
+    grid: bool,
+}
+
+@derive(Copy, std.Eq)
+priv struct LibraryViewTransitionProjection {
+    changed: bool,
+    grid: bool,
+    folder_slide_count: u64,
+    slide: Option<LibraryViewSlideProjection>,
+    origin_count: u64,
+    measured_origin_count: u64,
+    fade_restarted: bool,
+    preference_changed: bool,
+}
+
+priv fn library_view_transition_projection(
+    current_grid: bool,
+    requested_grid: bool,
+    reduce_motion: bool,
+    visible: bool,
+    now: f32,
+    rendered_mix: f32,
+    current_slide: Option<LibraryViewSlideProjection>,
+    highlight_sample: Option<f32>,
+    folder_slide_count: u64,
+    origin_count: u64,
+    measured_origin_count: u64
+) -> LibraryViewTransitionProjection {
+    let changed = current_grid != requested_grid
+    let grid = current_grid
+    let folders = folder_slide_count
+    let slide = current_slide
+    let origins = origin_count
+    let measured = measured_origin_count
+    let fade_restarted = false
+    let preference_changed = false
+    if changed {
+        grid = requested_grid
+        folders = 0
+        let previous: f32 = if requested_grid { 0.0 } else { 1.0 }
+        let cards_from: f32 = previous
+        if current_slide.is_some() { cards_from = rendered_mix }
+        let highlight_from: f32 = previous
+        if highlight_sample is .Some(value) { highlight_from = value }
+        slide = .None
+        if !reduce_motion && visible {
+            slide = .Some(LibraryViewSlideProjection {
+                start: now,
+                highlight_from: highlight_from,
+                cards_from: cards_from,
+                grid: requested_grid,
+            })
+        }
+        if slide is .Some(_) {
+            origins = measured_origin_count
+            measured = 0
+        } else {
+            origins = 0
+            measured = measured_origin_count
+        }
+        fade_restarted = true
+        preference_changed = true
+    }
+    LibraryViewTransitionProjection {
+        changed: changed,
+        grid: grid,
+        folder_slide_count: folders,
+        slide: slide,
+        origin_count: origins,
+        measured_origin_count: measured,
+        fade_restarted: fade_restarted,
+        preference_changed: preference_changed,
+    }
+}
