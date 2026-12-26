@@ -34,3 +34,38 @@ test "update check error preserves prior projection and retries" {
     assert finished.update_toast is .Some(toast) && toast == "old-toast"
     assert finished.message == "disk failed. Updates will retry in 10 minutes."
 }
+
+test "update row projection preserves native status priority and labels" {
+    let downloading = settings_update_row_projection(UpdateRowState {
+        install_version: "1.2.3",
+        downloading: .Some(42),
+        restart_visible: true,
+        restart_available: false,
+        check_available: false,
+        macos: true,
+    })
+    assert downloading.version_title == "Version 1.2.3"
+    assert downloading.status is .Some(status) && status == "Downloading"
+    assert downloading.downloading_percent is .Some(percent) && percent == 42
+    assert downloading.check_label == "Check for updates" && downloading.check_disabled
+    assert downloading.restart_visible && downloading.restart_label == "Install update" && downloading.restart_disabled
+    let ready = settings_update_row_projection(UpdateRowState {
+        install_version: "1.2.3",
+        downloading: .None,
+        restart_visible: true,
+        restart_available: true,
+        check_available: true,
+        macos: false,
+    })
+    assert ready.status is .Some(status) && status == "Update ready"
+    assert ready.restart_label == "Restart to update" && !ready.restart_disabled && !ready.check_disabled
+    let idle = settings_update_row_projection(UpdateRowState {
+        install_version: "1.2.3",
+        downloading: .None,
+        restart_visible: false,
+        restart_available: false,
+        check_available: true,
+        macos: false,
+    })
+    assert idle.status.is_none() && !idle.restart_visible && !idle.check_disabled
+}
