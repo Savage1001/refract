@@ -189,6 +189,37 @@ priv fn write_lane_dispatch_payload_projection(
     WriteLaneDispatchPayloadProjection { outcome: kind, navigation: navigation }
 }
 
+// Pure projection of native/src/main.rs request_navigation outcome branches.
+// Close completion, exit abortion, and queue effects are not implied.
+@derive(Copy, std.Eq)
+priv struct WriteLaneRequestProjection {
+    finish_close: bool,
+    abort_exit: bool,
+    queue_navigation: Option<WriteLaneNavigation>,
+}
+
+priv fn write_lane_request_dispatch_projection(
+    outcome: WriteLaneDispatchPayload
+) -> WriteLaneRequestProjection {
+    let finish_close: bool = false
+    let abort_exit: bool = false
+    let queue_navigation: Option<WriteLaneNavigation> = .None
+    if outcome is .Blocked(.CloseProjectTab) {
+        finish_close = true
+    }
+    if outcome is .Blocked(found) && write_lane_navigation_exits(found) {
+        abort_exit = true
+    }
+    if outcome is .Deferred(found) {
+        queue_navigation = .Some(found)
+    }
+    WriteLaneRequestProjection {
+        finish_close: finish_close,
+        abort_exit: abort_exit,
+        queue_navigation: queue_navigation,
+    }
+}
+
 @derive(Copy, std.Eq)
 priv struct WriteLaneResumeProjection {
     finish_close: bool,

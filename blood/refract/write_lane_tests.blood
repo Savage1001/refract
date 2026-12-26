@@ -275,3 +275,19 @@ test "ports pure navigation dispatch outcome payload projections" {
     assert exit.outcome is .Deferred
     assert exit.navigation is .Some(navigation) && navigation is .CloseWindow
 }
+
+test "ports pure navigation request dispatch outcome projections" {
+    let done = write_lane_request_dispatch_projection(.Done)
+    assert !done.finish_close && !done.abort_exit && done.queue_navigation.is_none()
+    let close = write_lane_request_dispatch_projection(.Blocked(.CloseProjectTab))
+    assert close.finish_close && !close.abort_exit && close.queue_navigation.is_none()
+    let exit = write_lane_request_dispatch_projection(.Blocked(.CloseWindow))
+    assert !exit.finish_close && exit.abort_exit && exit.queue_navigation.is_none()
+    let blocked = write_lane_request_dispatch_projection(.Blocked(.Projects))
+    assert !blocked.finish_close && !blocked.abort_exit && blocked.queue_navigation.is_none()
+    let deferred = write_lane_request_dispatch_projection(.Deferred(.Projects))
+    assert !deferred.finish_close && !deferred.abort_exit
+    assert deferred.queue_navigation is .Some(navigation) && navigation is .Projects
+    let deferred_exit = write_lane_request_dispatch_projection(.Deferred(.RestartForUpdate))
+    assert deferred_exit.queue_navigation is .Some(navigation) && navigation is .RestartForUpdate
+}
