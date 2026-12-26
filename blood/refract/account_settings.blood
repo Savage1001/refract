@@ -88,3 +88,68 @@ priv fn account_connection_status(display: AccountDisplay) -> AccountConnectionS
         connected: false,
     }
 }
+
+@derive(Copy, std.Eq)
+priv enum AccountAction {
+    Select(CodexMode),
+    SignIn { new_registration: bool },
+    SignOut,
+}
+
+@derive(std.Eq)
+priv struct AccountActionProjection {
+    accepted: bool,
+    mode: Option<CodexMode>,
+    message: str,
+    can_cancel: bool,
+    work_pending: bool,
+    percent_cleared: bool,
+}
+
+priv fn account_select_confirmation(
+    current_mode: CodexMode,
+    selected: Option<CodexMode>
+) -> Option<AccountAction> {
+    if selected is .Some(mode) {
+        if current_mode != mode { return .Some(.Select(mode)) }
+    }
+    .None
+}
+
+priv fn account_action_projection(
+    preparing_exit: bool,
+    work_present: bool,
+    busy_claimed: bool,
+    action: AccountAction
+) -> AccountActionProjection {
+    if preparing_exit || work_present || !busy_claimed {
+        return AccountActionProjection {
+            accepted: false,
+            mode: .None,
+            message: "",
+            can_cancel: false,
+            work_pending: false,
+            percent_cleared: false,
+        }
+    }
+    let mode: Option<CodexMode> = .None
+    let message: str = ""
+    let can_cancel = false
+    if action is .Select(selected) { mode = .Some(selected) }
+    if action is .SignOut {
+        message = "Signing out of ChatGPT…"
+    } else if action is .SignIn { .. } {
+        message = "Preparing ChatGPT sign-in…"
+        can_cancel = true
+    } else {
+        message = "Updating Codex settings…"
+    }
+    AccountActionProjection {
+        accepted: true,
+        mode: mode,
+        message: message,
+        can_cancel: can_cancel,
+        work_pending: true,
+        percent_cleared: true,
+    }
+}

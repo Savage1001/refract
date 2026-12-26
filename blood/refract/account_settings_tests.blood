@@ -36,3 +36,35 @@ test "account connection status preserves native priority and labels" {
     let signed_out_status = account_connection_status(signed_out)
     assert signed_out_status.status == "Not signed in" && signed_out_status.subtitle == "Connect your ChatGPT account to use Codex." && !signed_out_status.connected
 }
+
+test "ports account mode confirmation only for a changed selection" {
+    let changed = account_select_confirmation(.Account, .Some(.Cli))
+    assert changed is .Some(action) && action is .Select(mode) && mode == .Cli
+    assert account_select_confirmation(.Cli, .Some(.Cli)).is_none()
+    assert account_select_confirmation(.Account, .None).is_none()
+}
+
+test "ports account action gates and initial projections" {
+    let exiting = account_action_projection(true, false, true, .SignOut)
+    assert !exiting.accepted && exiting.mode.is_none() && exiting.message.is_empty()
+    assert !exiting.can_cancel && !exiting.work_pending && !exiting.percent_cleared
+    let working = account_action_projection(false, true, true, .SignIn { new_registration: true })
+    assert !working.accepted
+    let shared = account_action_projection(false, false, false, .Select(.Cli))
+    assert !shared.accepted
+    let selected = account_action_projection(false, false, true, .Select(.Cli))
+    assert selected.accepted && selected.mode is .Some(mode) && mode == .Cli
+    assert selected.message == "Updating Codex settings…"
+    assert !selected.can_cancel && selected.work_pending && selected.percent_cleared
+    let sign_in = account_action_projection(false, false, true, .SignIn { new_registration: true })
+    assert sign_in.accepted && sign_in.mode.is_none()
+    assert sign_in.message == "Preparing ChatGPT sign-in…"
+    assert sign_in.can_cancel && sign_in.work_pending && sign_in.percent_cleared
+    let no_registration = account_action_projection(false, false, true, .SignIn { new_registration: false })
+    assert no_registration.accepted && no_registration.can_cancel
+    assert no_registration.message == "Preparing ChatGPT sign-in…"
+    let sign_out = account_action_projection(false, false, true, .SignOut)
+    assert sign_out.accepted && sign_out.mode.is_none()
+    assert sign_out.message == "Signing out of ChatGPT…"
+    assert !sign_out.can_cancel && sign_out.work_pending && sign_out.percent_cleared
+}
