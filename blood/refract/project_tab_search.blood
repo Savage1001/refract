@@ -1,0 +1,97 @@
+namespace refract
+
+@derive(std.Eq)
+priv struct ProjectTabSearchPair {
+    id: str,
+    name: str,
+}
+
+@derive(std.Eq)
+priv struct ProjectTabSearchRowProjection {
+    id: str,
+    name: str,
+    open: bool,
+}
+
+priv fn project_tab_search_pair(id: str, name: str) -> ProjectTabSearchPair {
+    ProjectTabSearchPair { id: id.clone(), name: name.clone() }
+}
+
+priv fn project_tab_search_folded_scalar(c: u32) -> str {
+    let scalar = std.text.from_scalar(c)
+    let lowered = scalar.lower()
+    if lowered == "ς" { return "σ" }
+    lowered
+}
+
+priv fn project_tab_search_folded_lowercase(text: str) -> str {
+    let folded: str = ""
+    let index: u64 = 0
+    while index < text.len() {
+        let c = std.text.scalar_at(text, index)
+        folded.push(project_tab_search_folded_scalar(c))
+        index += pdf_text_char_bytes(c)
+    }
+    folded
+}
+
+priv fn project_tab_search_id_in(pairs: Vec<ProjectTabSearchPair>, id: str) -> bool {
+    for pair in pairs {
+        if pair.id == id { return true }
+    }
+    false
+}
+
+priv fn project_tab_search_listed_in(listed: Vec<str>, id: str) -> bool {
+    for candidate in listed {
+        if candidate == id { return true }
+    }
+    false
+}
+
+priv fn project_tab_search_rows(
+    query: str,
+    open_tabs: Vec<ProjectTabSearchPair>,
+    library_projects: Vec<ProjectTabSearchPair>,
+) -> Vec<ProjectTabSearchRowProjection> {
+    let term = project_tab_search_folded_lowercase(query.trim())
+    let rows: Vec<ProjectTabSearchRowProjection> = []
+    let listed: Vec<str> = []
+    if term.is_empty() {
+        for pair in open_tabs {
+            if !project_tab_search_listed_in(listed, pair.id) {
+                rows.push(ProjectTabSearchRowProjection {
+                    id: pair.id.clone(),
+                    name: pair.name.clone(),
+                    open: true,
+                })
+                listed.push(pair.id.clone())
+            }
+        }
+        return rows
+    }
+    for pair in open_tabs {
+        if !project_tab_search_listed_in(listed, pair.id) && project_tab_search_folded_lowercase(pair.name).contains(term) {
+            rows.push(ProjectTabSearchRowProjection {
+                id: pair.id.clone(),
+                name: pair.name.clone(),
+                open: true,
+            })
+            listed.push(pair.id.clone())
+        }
+    }
+    for pair in library_projects {
+        let excluded = project_tab_search_id_in(open_tabs, pair.id)
+            || project_tab_search_listed_in(listed, pair.id)
+            || !project_tab_search_folded_lowercase(pair.name).contains(term)
+        if !excluded {
+            rows.push(ProjectTabSearchRowProjection {
+                id: pair.id.clone(),
+                name: pair.name.clone(),
+                open: false,
+            })
+            listed.push(pair.id.clone())
+        }
+    }
+    rows
+}

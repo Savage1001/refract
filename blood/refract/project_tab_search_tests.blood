@@ -1,0 +1,55 @@
+namespace refract
+
+priv fn project_tab_search_test_open() -> Vec<ProjectTabSearchPair> {
+    let pairs: Vec<ProjectTabSearchPair> = []
+    pairs.push(project_tab_search_pair("1", "Alpha"))
+    pairs.push(project_tab_search_pair("2", "Beta"))
+    pairs
+}
+
+priv fn project_tab_search_test_library() -> Vec<ProjectTabSearchPair> {
+    let pairs: Vec<ProjectTabSearchPair> = []
+    pairs.push(project_tab_search_pair("1", "Alpha"))
+    pairs.push(project_tab_search_pair("2", "Beta"))
+    pairs.push(project_tab_search_pair("3", "Gamma"))
+    pairs
+}
+
+test "project tab search empty and whitespace queries list only open tabs" {
+    let rows = project_tab_search_rows("", project_tab_search_test_open(), project_tab_search_test_library())
+    assert rows.len() == 2 && rows[0].id == "1" && rows[0].name == "Alpha" && rows[0].open && rows[1].id == "2" && rows[1].name == "Beta" && rows[1].open
+    let whitespace = project_tab_search_rows("  ", project_tab_search_test_open(), project_tab_search_test_library())
+    assert whitespace.len() == 2
+}
+
+test "project tab search typed query searches open then closed without duplicate ids" {
+    let rows = project_tab_search_rows("A", project_tab_search_test_open(), project_tab_search_test_library())
+    assert rows.len() == 3 && rows[0].id == "1" && rows[0].open && rows[1].id == "2" && rows[1].open && rows[2].id == "3" && rows[2].name == "Gamma" && !rows[2].open
+    let closed = project_tab_search_rows("amm", project_tab_search_test_open(), project_tab_search_test_library())
+    assert closed.len() == 1 && closed[0].id == "3" && closed[0].name == "Gamma" && !closed[0].open
+    assert project_tab_search_rows("zzz", project_tab_search_test_open(), project_tab_search_test_library()).is_empty()
+}
+
+test "project tab search never relists open projects or duplicate ids" {
+    let open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "Alpha")]
+    let library: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "Alpine"), project_tab_search_pair("2", "Alpine")]
+    let rows = project_tab_search_rows("Alpine", open, library)
+    assert rows.len() == 1 && rows[0].id == "2" && rows[0].name == "Alpine" && !rows[0].open
+    let duplicate_open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "Alpha"), project_tab_search_pair("1", "Beta")]
+    assert project_tab_search_rows("", duplicate_open, []).len() == 1
+    assert project_tab_search_rows("a", duplicate_open, []).len() == 1
+    let duplicate_library: Vec<ProjectTabSearchPair> = [project_tab_search_pair("3", "Beta"), project_tab_search_pair("3", "Gamma"), project_tab_search_pair("3", "Gamma")]
+    let closed = project_tab_search_rows("amm", [], duplicate_library)
+    assert closed.len() == 1 && closed[0].id == "3" && closed[0].name == "Gamma"
+}
+
+test "project tab search folds Greek sigma per character" {
+    assert project_tab_search_folded_lowercase("ΟΣΑ") == "οσα"
+    assert project_tab_search_folded_lowercase("ΟΔΟΣ") == "οδοσ"
+    let sigma_open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "ΟΣΑ")]
+    assert project_tab_search_rows("ΟΣ", sigma_open, []).len() == 1
+    let sigma_open2: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "ΟΣΑ")]
+    assert project_tab_search_rows("οσ", sigma_open2, []).len() == 1
+    let final_sigma_open: Vec<ProjectTabSearchPair> = [project_tab_search_pair("1", "ΟΔΟΣ")]
+    assert project_tab_search_rows("οδος", final_sigma_open, []).len() == 1
+}
