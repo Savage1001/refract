@@ -126,3 +126,65 @@ test "ports project tab drop slot shifts" {
     assert project_tab_drop_shift(1, 1, 1, 100.0) == 0.0
     assert project_tab_drop_shift(1, 1, 2, 100.0) == 0.0
 }
+
+priv fn project_tab_test_bound(left: f32, width: f32, present: bool) -> ProjectTabBoundsProjection {
+    ProjectTabBoundsProjection { present: present, left: left, width: width }
+}
+
+test "ports project tab drop slot geometry" {
+    let right = project_tab_drop_slot_at(
+        ["a", "b", "c"], "a", 20.0, 160.0, 0.0, 0.0, 300.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert right is .Some(current) && current.from == 0 && current.to == 1 && current.width == 100.0 && current.left == 120.0 && current.original_left == 0.0 && current.preview_left == 140.0
+    let original = project_tab_drop_slot_at(
+        ["a", "b", "c"], "b", 20.0, 160.0, 0.0, 0.0, 300.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert original is .Some(current) && current.from == 1 && current.to == 1 && current.left == 120.0 && current.original_left == 120.0 && current.preview_left == 140.0
+    let left = project_tab_drop_slot_at(
+        ["a", "b", "c"], "c", 20.0, 10.0, 0.0, 0.0, 300.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert left is .Some(current) && current.from == 2 && current.to == 0 && current.left == 0.0 && current.original_left == 240.0 && current.preview_left == 0.0
+    let clamped = project_tab_drop_slot_at(
+        ["a", "b", "c"], "a", 20.0, 160.0, 0.0, 0.0, 150.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, true),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert clamped is .Some(current) && current.preview_left == 50.0
+    let missing_id = project_tab_drop_slot_at(
+        ["a", "b"], "missing", 0.0, 0.0, 0.0, 0.0, 200.0,
+        [project_tab_test_bound(0.0, 100.0, true), project_tab_test_bound(120.0, 100.0, true)]
+    )
+    assert missing_id.is_none()
+    let missing_source = project_tab_drop_slot_at(
+        ["a", "b"], "a", 0.0, 0.0, 0.0, 0.0, 200.0,
+        [project_tab_test_bound(0.0, 100.0, false), project_tab_test_bound(120.0, 100.0, true)]
+    )
+    assert missing_source.is_none()
+    let missing_target = project_tab_drop_slot_at(
+        ["a", "b", "c"], "a", 0.0, 300.0, 0.0, 0.0, 400.0,
+        [
+            project_tab_test_bound(0.0, 100.0, true),
+            project_tab_test_bound(120.0, 100.0, false),
+            project_tab_test_bound(240.0, 100.0, true),
+        ]
+    )
+    assert missing_target.is_none()
+}

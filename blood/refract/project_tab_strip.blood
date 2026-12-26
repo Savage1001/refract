@@ -259,3 +259,74 @@ priv fn project_tab_drop_shift(from: u64, to: u64, index: u64, width: f32) -> f3
     if from + 1 <= index && index <= to { return 0.0 - (width + PROJECT_TAB_DRAG_GAP) }
     0.0
 }
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabBoundsProjection {
+    present: bool,
+    left: f32,
+    width: f32,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectTabDropSlotProjection {
+    from: u64,
+    to: u64,
+    width: f32,
+    left: f32,
+    original_left: f32,
+    preview_left: f32,
+}
+
+priv fn project_tab_drop_bound(
+    bounds: Vec<ProjectTabBoundsProjection>,
+    index: u64
+) -> Option<ProjectTabBoundsProjection> {
+    if index >= bounds.len() { return .None }
+    let bound = bounds[index]
+    if !bound.present { return .None }
+    .Some(bound)
+}
+
+// Pure DropSlot::at geometry; scroll bounds, persistence, and reordering effects are not implied.
+priv fn project_tab_drop_slot_at(
+    ids: Vec<str>,
+    target_id: str,
+    grab_x: f32,
+    x: f32,
+    offset_x: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+    bounds: Vec<ProjectTabBoundsProjection>
+) -> Option<ProjectTabDropSlotProjection> {
+    let .Some(from) = project_tab_active_index(ids, .Some(target_id.clone())) else { return .None }
+    let .Some(source) = project_tab_drop_bound(bounds, from) else { return .None }
+    let width = source.width
+    let unscrolled_left = x - grab_x - offset_x
+    let center = unscrolled_left + width / 2.0
+    let to: u64 = 0
+    let index: u64 = 0
+    while index < ids.len() {
+        if index != from {
+            let bound = project_tab_drop_bound(bounds, index)
+            if bound is .Some(current_bound) {
+                let bound_center = current_bound.left + current_bound.width / 2.0
+                if !(bound_center < center) { break }
+                to += 1
+            }
+        }
+        index += 1
+    }
+    let .Some(target) = project_tab_drop_bound(bounds, to) else { return .None }
+    let left: f32 = if to > from { target.left + target.width - width } else { target.left }
+    let min = viewport_left - offset_x
+    let max = std.f32.max(viewport_right - offset_x - width, min)
+    let preview_left = std.f32.clamp(unscrolled_left, min, max)
+    .Some(ProjectTabDropSlotProjection {
+        from: from,
+        to: to,
+        width: width,
+        left: left,
+        original_left: source.left,
+        preview_left: preview_left,
+    })
+}
