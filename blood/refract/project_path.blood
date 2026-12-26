@@ -48,3 +48,83 @@ priv fn normalize_project_path(value: str) -> Option<str> {
     }
     .Some(normalized)
 }
+
+priv fn project_path_is_root(path: str) -> bool {
+    path.is_empty()
+}
+
+priv fn project_path_depth(path: str) -> u64 {
+    if path.is_empty() { return 0 }
+    path.split("/").len()
+}
+
+priv fn project_path_components(path: str) -> Vec<str> {
+    if path.is_empty() { return [] }
+    path.split("/")
+}
+
+priv fn project_path_name(path: str) -> str {
+    if path.is_empty() { return "" }
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn project_path_parent_str(path: str) -> str {
+    if path.is_empty() { return "" }
+    let parts = path.split("/")
+    if parts.len() < 2 { return "" }
+    let parents = []
+    let index: u64 = 0
+    while index + 1 < parts.len() {
+        parents.push(parts[index].clone())
+        index += 1
+    }
+    std.text.join(parents, "/")
+}
+
+priv fn project_path_parent(path: str) -> Option<str> {
+    if path.is_empty() { return .None }
+    .Some(project_path_parent_str(path))
+}
+
+priv fn project_path_ancestors(path: str) -> Vec<str> {
+    if path.is_empty() { return [] }
+    let parts = path.split("/")
+    let ancestors = []
+    let prefix: str = ""
+    let index: u64 = 0
+    while index + 1 < parts.len() {
+        if !prefix.is_empty() { prefix.push("/") }
+        prefix.push(parts[index].clone())
+        ancestors.push(prefix.clone())
+        index += 1
+    }
+    ancestors
+}
+
+priv fn project_path_join_component(base: str, name: str) -> Option<str> {
+    if !is_valid_project_component(name, true) { return .None }
+    if base.is_empty() { return normalize_project_path(name) }
+    if project_path_depth(base) + 1 > 128 { return .None }
+    normalize_project_path(std.text.concat(std.text.concat(base, "/"), name))
+}
+
+priv fn project_path_join(base: str, relative: str) -> Option<str> {
+    if relative.is_empty() { return .Some(base.clone()) }
+    if base.is_empty() { return .Some(relative.clone()) }
+    if project_path_depth(base) + project_path_depth(relative) > 128 { return .None }
+    normalize_project_path(std.text.concat(std.text.concat(base, "/"), relative))
+}
+
+priv fn project_path_strip_prefix(path: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() { return .Some(path.clone()) }
+    if path == prefix { return .Some("") }
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..]
+    if !rest.starts_with("/") { return .None }
+    normalize_project_path(rest[1..].clone())
+}
+
+priv fn project_path_starts_with_path(path: str, prefix: str) -> bool {
+    project_path_strip_prefix(path, prefix).is_some()
+}
