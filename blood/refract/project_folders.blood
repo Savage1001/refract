@@ -819,3 +819,78 @@ priv fn project_folder_level_animate_projection(
     if project_folder_level_parent_equal(motion_scope, parent) { return true }
     parent.is_none() && lift_present
 }
+
+// Pure project_folder_rows slide retention and animation sampling with caller-supplied
+// folder/query/motion/visibility/focus state; mutable catalog, window, GPUI painting,
+// and persistence are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideStateProjection {
+    start: f32,
+    from: f32,
+    expanded: bool,
+    preview: bool,
+    frame_time: f32,
+    paused_at: Option<f32>,
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectFolderSlideRetentionProjection {
+    keep: bool,
+    slide: ProjectFolderSlideStateProjection,
+}
+
+priv fn project_folder_slide_state_sample(
+    slide: ProjectFolderSlideStateProjection,
+    now: f32
+) -> Option<f32> {
+    project_folder_slide_openness(ProjectFolderSlideProjection {
+        start: slide.start,
+        from: slide.from,
+        expanded: slide.expanded,
+        paused_at: slide.paused_at,
+    }, now)
+}
+
+priv fn project_folder_slide_retention_projection(
+    folder: str,
+    preview_folder: Option<str>,
+    query: str,
+    folder_known: bool,
+    reduce_motion: bool,
+    visible: bool,
+    keyboard_focus_in_body: bool,
+    slide: ProjectFolderSlideStateProjection,
+    now: f32
+) -> ProjectFolderSlideRetentionProjection {
+    let current = slide
+    if !query.is_empty() || !folder_known || reduce_motion || !visible {
+        return ProjectFolderSlideRetentionProjection { keep: false, slide: current }
+    }
+    if current.preview {
+        let preview_matches = false
+        if preview_folder is .Some(preview_id) { preview_matches = preview_id == folder }
+        if preview_matches {
+            current.frame_time = now
+            return ProjectFolderSlideRetentionProjection { keep: true, slide: current }
+        }
+        let preview_sample = project_folder_slide_state_sample(current, now)
+        if preview_sample is .Some(value) { current.from = value } else { current.from = 1.0 }
+        current.start = now
+        current.expanded = false
+        current.preview = false
+        current.paused_at = .None
+    }
+    let sample = project_folder_slide_state_sample(current, now)
+    if sample.is_none() {
+        return ProjectFolderSlideRetentionProjection { keep: false, slide: current }
+    }
+    current.frame_time = now
+    ProjectFolderSlideRetentionProjection { keep: !keyboard_focus_in_body, slide: current }
+}
+
+priv fn project_folder_slide_animation_request(
+    slide: ProjectFolderSlideStateProjection,
+    now: f32
+) -> bool {
+    slide.paused_at.is_none() && project_folder_slide_state_sample(slide, now).is_some()
+}

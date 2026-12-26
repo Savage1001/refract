@@ -513,3 +513,39 @@ test "ports pure project folder level animation gate" {
     assert !project_folder_level_animate_projection(true, false, "", .Some("root"), .Some("other"), true)
     assert !project_folder_level_animate_projection(true, false, "", .None, .None, true)
 }
+
+test "ports pure project folder slide retention and animation sampling" {
+    let active: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let preview: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: true, frame_time: 0.0, paused_at: .None,
+    }
+    let expired: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .None,
+    }
+    let paused: ProjectFolderSlideStateProjection = ProjectFolderSlideStateProjection {
+        start: 0.0, from: 0.0, expanded: true, preview: false, frame_time: 0.0, paused_at: .Some(0.1),
+    }
+    let searching = project_folder_slide_retention_projection("alpha", .None, "search", true, false, true, false, active, 0.1)
+    assert !searching.keep
+    let unknown = project_folder_slide_retention_projection("alpha", .None, "", true, false, true, false, active, 0.1)
+    assert unknown.keep
+    let unknown_folder = project_folder_slide_retention_projection("alpha", .None, "", false, false, true, false, active, 0.1)
+    assert !unknown_folder.keep
+    let reduced = project_folder_slide_retention_projection("alpha", .None, "", true, true, true, false, active, 0.1)
+    assert !reduced.keep
+    let hidden = project_folder_slide_retention_projection("alpha", .None, "", true, false, false, false, active, 0.1)
+    assert !hidden.keep
+    let matching = project_folder_slide_retention_projection("alpha", .Some("alpha"), "", true, false, true, false, preview, 0.1)
+    assert matching.keep && matching.slide.preview && matching.slide.frame_time == 0.1
+    let reversed = project_folder_slide_retention_projection("alpha", .Some("beta"), "", true, false, true, false, preview, 0.1)
+    assert reversed.keep && !reversed.slide.preview && !reversed.slide.expanded && reversed.slide.paused_at.is_none() && reversed.slide.start == 0.1 && reversed.slide.frame_time == 0.1
+    let expired_result = project_folder_slide_retention_projection("alpha", .None, "", true, false, true, false, expired, WORKSPACE_LAYOUT_DURATION)
+    assert !expired_result.keep
+    let focused = project_folder_slide_retention_projection("alpha", .None, "", true, false, true, true, active, 0.1)
+    assert !focused.keep && focused.slide.frame_time == 0.1
+    assert project_folder_slide_animation_request(active, 0.1)
+    assert !project_folder_slide_animation_request(paused, 1.0)
+    assert !project_folder_slide_animation_request(expired, WORKSPACE_LAYOUT_DURATION)
+}
