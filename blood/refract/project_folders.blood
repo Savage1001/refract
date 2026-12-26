@@ -105,3 +105,27 @@ priv fn project_folder_display_path(names: std.Map<str, str>, parents: std.Map<s
     }
     .Some(std.text.join(labels, " / "))
 }
+
+priv fn project_folder_nesting_conflict(names: std.Map<str, str>, parents: std.Map<str, str>, source: str, target: str) -> bool {
+    let .Some(source_name) = names.lookup_str(source) else { return false }
+    let folded_source = source_name.lower()
+    for entry in names.entries() {
+        let id = entry.0.clone()
+        let name = entry.1.clone()
+        if id != source {
+            let parent = parents.lookup_str(id)
+            if parent is .Some(parent_id) {
+                if parent_id == target && name.lower() == folded_source { return true }
+            }
+        }
+    }
+    false
+}
+
+// Pure ProjectFolders::can_nest projection; drag mutation and persisted parents are not implied.
+priv fn project_folder_can_nest(names: std.Map<str, str>, parents: std.Map<str, str>, source: str, target: str) -> bool {
+    if !names.contains_str(source) || !names.contains_str(target) { return false }
+    let target_path = project_folder_path(names, parents, target)
+    if target_path.contains(source) { return false }
+    !project_folder_nesting_conflict(names, parents, source, target)
+}

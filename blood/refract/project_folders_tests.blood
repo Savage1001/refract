@@ -73,3 +73,22 @@ test "ports project folder display path labels and separators" {
     parents.insert_str_view("drafts", "missing")
     assert project_folder_display_path(names, parents, "drafts").is_none()
 }
+
+test "ports project folder nesting gates and sibling conflicts" {
+    let names = std.Map<str, str>.new()
+    names.insert_str_view("gamma", "Gamma")
+    names.insert_str_view("child", "Child")
+    names.insert_str_view("delta", "gamma")
+    let parents = std.Map<str, str>.new()
+    assert project_folder_can_nest(names, parents, "gamma", "child")
+    assert !project_folder_can_nest(names, parents, "missing", "child")
+    assert !project_folder_can_nest(names, parents, "gamma", "missing")
+    parents.insert_str_view("delta", "child")
+    assert !project_folder_can_nest(names, parents, "gamma", "child")
+    let cycle_names = std.Map<str, str>.new()
+    cycle_names.insert_str_view("gamma", "Gamma")
+    cycle_names.insert_str_view("child", "Child")
+    let cycle_parents = std.Map<str, str>.new()
+    cycle_parents.insert_str_view("child", "gamma")
+    assert !project_folder_can_nest(cycle_names, cycle_parents, "gamma", "child")
+}
