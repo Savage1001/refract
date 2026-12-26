@@ -1,0 +1,47 @@
+namespace refract
+
+test "labels every move phase like the Rust reference" {
+    assert move_phase_label(.Preparing) == "Preparing files…"
+    assert move_phase_label(.Moving) == "Moving project files…"
+    assert move_phase_label(.Verifying) == "Verifying transferred files…"
+    assert move_phase_label(.UpdatingSettings) == "Updating directory settings…"
+}
+
+test "computes supplied-entry project file and byte statistics" {
+    let entries: Vec<MigrationEntry> = [
+        MigrationEntry { relative: "project-a", is_dir: true, size: 0, project_root: true },
+        MigrationEntry { relative: "project-a/main.tex", is_dir: false, size: 7, project_root: false },
+        MigrationEntry { relative: "project-a/assets/image.bin", is_dir: false, size: 4, project_root: false },
+        MigrationEntry { relative: ".refract-project-trash", is_dir: true, size: 0, project_root: false },
+    ]
+    let stats = migration_stats(entries)
+    assert stats.project_count == 1 && stats.file_count == 2 && stats.total_bytes == 11
+}
+
+test "constructs moving verifying and updating phase snapshots" {
+    let empty = ProjectsDirStats { project_count: 0, file_count: 0, total_bytes: 0 }
+    let started_empty = migration_started(empty)
+    assert started_empty.phase is .Moving && started_empty.percent == 90 && started_empty.files_total == 0
+    let stats = ProjectsDirStats { project_count: 1, file_count: 2, total_bytes: 11 }
+    let started = migration_started(stats)
+    assert started.phase is .Moving && started.percent == 5 && started.files_total == 2 && started.bytes_total == 11
+    let verifying = migration_verifying(stats, 2, 11)
+    assert verifying.phase is .Verifying && verifying.percent == 90 && verifying.files_done == 2 && verifying.bytes_done == 11
+    let updating = migration_updating(stats, 97)
+    assert updating.phase is .UpdatingSettings && updating.percent == 97 && updating.files_done == 2 && updating.bytes_done == 11
+}
+
+test "accepts monotonic bounded progress and rejects regressions" {
+    let stats = ProjectsDirStats { project_count: 1, file_count: 2, total_bytes: 11 }
+    let sequence: Vec<MoveProgress> = [
+        migration_started(stats),
+        migration_verifying(stats, 2, 11),
+        migration_updating(stats, 97),
+        migration_updating(stats, 100),
+    ]
+    assert migration_progress_sequence_valid(sequence)
+    let regressed: Vec<MoveProgress> = [migration_updating(stats, 100), migration_updating(stats, 97)]
+    assert !migration_progress_sequence_valid(regressed)
+    let excessive: Vec<MoveProgress> = [migration_updating(stats, 101)]
+    assert !migration_progress_sequence_valid(excessive)
+}

@@ -1,0 +1,103 @@
+namespace refract
+
+@derive(Copy, std.Eq)
+priv enum MovePhase {
+    Preparing,
+    Moving,
+    Verifying,
+    UpdatingSettings,
+}
+
+priv fn move_phase_label(phase: MovePhase) -> str {
+    match phase {
+        .Preparing => "Preparing files…",
+        .Moving => "Moving project files…",
+        .Verifying => "Verifying transferred files…",
+        .UpdatingSettings => "Updating directory settings…",
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectsDirStats {
+    project_count: u64,
+    file_count: u64,
+    total_bytes: u64,
+}
+
+@derive(std.Eq)
+priv struct MigrationEntry {
+    relative: str,
+    is_dir: bool,
+    size: u64,
+    project_root: bool,
+}
+
+@derive(std.Eq)
+priv struct MoveProgress {
+    phase: MovePhase,
+    percent: u8,
+    current_file: Option<str>,
+    files_done: u64,
+    files_total: u64,
+    bytes_done: u64,
+    bytes_total: u64,
+}
+
+priv fn migration_stats(entries: Vec<MigrationEntry>) -> ProjectsDirStats {
+    let stats = ProjectsDirStats { project_count: 0, file_count: 0, total_bytes: 0 }
+    for entry in entries {
+        if entry.is_dir {
+            if entry.project_root { stats.project_count += 1 }
+        } else {
+            stats.file_count += 1
+            stats.total_bytes = std.u64.saturating_add(stats.total_bytes, entry.size)
+        }
+    }
+    stats
+}
+
+priv fn migration_started(stats: ProjectsDirStats) -> MoveProgress {
+    MoveProgress {
+        phase: .Moving,
+        percent: if stats.file_count == 0 { 90 } else { 5 },
+        current_file: .None,
+        files_done: 0,
+        files_total: stats.file_count,
+        bytes_done: 0,
+        bytes_total: stats.total_bytes,
+    }
+}
+
+priv fn migration_verifying(stats: ProjectsDirStats, files_done: u64, bytes_done: u64) -> MoveProgress {
+    MoveProgress {
+        phase: .Verifying,
+        percent: 90,
+        current_file: .None,
+        files_done: files_done,
+        files_total: stats.file_count,
+        bytes_done: bytes_done,
+        bytes_total: stats.total_bytes,
+    }
+}
+
+priv fn migration_updating(stats: ProjectsDirStats, percent: u8) -> MoveProgress {
+    MoveProgress {
+        phase: .UpdatingSettings,
+        percent: percent,
+        current_file: .None,
+        files_done: stats.file_count,
+        files_total: stats.file_count,
+        bytes_done: stats.total_bytes,
+        bytes_total: stats.total_bytes,
+    }
+}
+
+priv fn migration_progress_sequence_valid(progress: Vec<MoveProgress>) -> bool {
+    let index: u64 = 0
+    while index < progress.len() {
+        if progress[index].percent > 100 { return false }
+        if index > 0 && progress[index - 1].percent > progress[index].percent { return false }
+        index += 1
+    }
+    true
+}
