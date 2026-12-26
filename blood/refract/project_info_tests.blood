@@ -45,3 +45,44 @@ test "project settings draft mode resolves pending then writing with explicit pe
     assert !project_settings_draft_pending(empty)
     assert !project_settings_engine_pending(empty)
 }
+
+priv fn project_info_test_settings() -> ProjectSettingsState {
+    ProjectSettingsState {
+        pending: [.Engine(.PdfLatex), .DraftMode(true)],
+        writing: .None,
+        error: .None,
+    }
+}
+
+test "project setting queue replacements and saved no-op match native" {
+    let state = ProjectSettingsState {
+        pending: [.DraftMode(false), .Engine(.PdfLatex), .DraftMode(true)],
+        writing: .None,
+        error: .Some("old error"),
+    }
+    let queued = project_settings_queue(move state, false, .DraftMode(true))
+    assert queued.pending.len() == 2
+    assert queued.pending[0] is .Engine(engine) && engine == .PdfLatex
+    assert queued.pending[1] is .DraftMode(enabled) && enabled
+    assert queued.error.is_none()
+    let saved = ProjectSettingsState { pending: [], writing: .None, error: .Some("old error") }
+    let unchanged = project_settings_queue(move saved, true, .DraftMode(true))
+    assert unchanged.pending.is_empty() && unchanged.writing.is_none()
+    assert unchanged.error is .Some(message) && message == "old error"
+}
+
+test "project setting begin gates and FIFO dequeue match native" {
+    let busy_state = project_info_test_settings()
+    let busy = project_settings_begin(move busy_state, true, true)
+    assert busy.pending.len() == 2 && busy.writing.is_none()
+    let unselected_state = project_info_test_settings()
+    let unselected = project_settings_begin(move unselected_state, false, false)
+    assert unselected.pending.len() == 2 && unselected.writing.is_none()
+    let ready_state = project_info_test_settings()
+    let ready = project_settings_begin(move ready_state, false, true)
+    assert ready.pending.len() == 1 && ready.pending[0] is .DraftMode(enabled) && enabled
+    assert ready.writing is .Some(setting) && setting is .Engine(engine) && engine == .PdfLatex
+    let empty = ProjectSettingsState { pending: [], writing: .None, error: .None }
+    let no_pending = project_settings_begin(move empty, false, true)
+    assert no_pending.pending.is_empty() && no_pending.writing.is_none()
+}

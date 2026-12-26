@@ -78,3 +78,41 @@ priv fn project_settings_engine_pending(state: ProjectSettingsState) -> bool {
     if state.writing is .Some(setting) && setting is .Engine(_) { return true }
     false
 }
+
+priv fn project_settings_same_kind(left: ProjectSetting, right: ProjectSetting) -> bool {
+    if left is .Engine(_) { return right is .Engine(_) }
+    if left is .DraftMode(_) { return right is .DraftMode(_) }
+    false
+}
+
+priv fn project_settings_queue(
+    move state: ProjectSettingsState,
+    saved: bool,
+    setting: ProjectSetting,
+) -> ProjectSettingsState {
+    if saved && state.writing.is_none() && state.pending.is_empty() { return state }
+    let index: u64 = 0
+    while index < state.pending.len() {
+        let queued = state.pending[index]
+        if project_settings_same_kind(queued, setting) {
+            let _removed = state.pending.try_remove(index)
+        } else {
+            index += 1
+        }
+    }
+    state.pending.push(setting)
+    state.error = .None
+    state
+}
+
+priv fn project_settings_begin(
+    move state: ProjectSettingsState,
+    busy: bool,
+    selected: bool,
+) -> ProjectSettingsState {
+    if busy || !selected || state.pending.is_empty() { return state }
+    let setting = state.pending[0]
+    let _removed = state.pending.try_remove(0)
+    state.writing = .Some(setting)
+    state
+}
