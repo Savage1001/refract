@@ -250,3 +250,14 @@ test "ports project tab drag finish decisions" {
     let settled = project_tab_drag_finish_projection(true, true, .Some(project_tab_test_slot(1, 1, 120.0, 120.0, 120.0)), true, true, false, false)
     assert !settled.reorder && !settled.landing && settled.landing_to == 120.0
 }
+
+test "ports project tab shift projection" {
+    let rest = project_tab_shift_projection(0.0, .None, 0.0, true)
+    assert rest.shift == 0.0 && !rest.request_animation && rest.position.is_none()
+    let fresh = project_tab_shift_projection(80.0, .None, 0.0, false)
+    assert fresh.shift == 80.0 && !fresh.request_animation && fresh.position.is_some()
+    let animated = project_tab_shift_projection(50.0, .None, 0.0, true)
+    assert animated.request_animation && animated.position.is_some() && animated.shift != 50.0
+    let cleared = project_tab_shift_projection(0.0, .Some(SlidingCardPosition { target: 50.0, from: 100.0, start: 0.0 }), 0.2, false)
+    assert cleared.shift == 0.0 && !cleared.request_animation && cleared.position.is_none()
+}

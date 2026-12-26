@@ -403,3 +403,44 @@ priv fn project_tab_drag_finish_projection(
     let landing = !reduce_motion && visible && !dialog && current.preview_left != to
     ProjectTabDragFinishProjection { reorder: reorder, landing: landing, landing_to: to }
 }
+
+@derive(Copy)
+priv struct ProjectTabShiftProjection {
+    shift: f32,
+    request_animation: bool,
+    position: Option<SlidingCardPosition>,
+}
+
+priv fn project_tab_shift_retarget(
+    previous: Option<SlidingCardPosition>,
+    rest: SlidingCardPosition,
+    target: f32,
+    now: f32,
+    animate: bool
+) -> SlidingCardPosition {
+    if previous is .Some(old) {
+        return sliding_card_retarget(.Some(old), target, now, animate)
+    }
+    sliding_card_retarget(.Some(rest), target, now, animate)
+}
+
+// Pure tab_shift projection; drag frames, stored positions, and window animation requests are not implied.
+priv fn project_tab_shift_projection(
+    target: f32,
+    previous: Option<SlidingCardPosition>,
+    now: f32,
+    animate: bool
+) -> ProjectTabShiftProjection {
+    if previous.is_none() && target == 0.0 {
+        return ProjectTabShiftProjection { shift: target, request_animation: false, position: .None }
+    }
+    let rest = SlidingCardPosition { target: 0.0, from: 0.0, start: now }
+    let position = project_tab_shift_retarget(previous, rest, target, now, animate)
+    let offset = sliding_card_offset(position, now)
+    let retained: Option<SlidingCardPosition> = if target != 0.0 || offset != 0.0 { .Some(position) } else { .None }
+    ProjectTabShiftProjection {
+        shift: target + offset,
+        request_animation: offset != 0.0,
+        position: retained,
+    }
+}
