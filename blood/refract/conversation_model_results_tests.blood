@@ -1,0 +1,190 @@
+namespace refract
+
+priv fn conversation_model_test_entry(id: str, name: str, disambiguator: Option<str>) -> CatalogEntry {
+    CatalogEntry {
+        id: id.clone(),
+        name: name.clone(),
+        source: .None,
+        disambiguator: disambiguator.clone(),
+        legacy_ids: [],
+        description: "",
+        efforts: [],
+        effort_labels: [],
+        default_effort: .None,
+        is_default: false,
+    }
+}
+
+priv fn conversation_model_test_preferences(model: Option<str>, favorites: [str]) -> AssistantPreferences {
+    let owned: Vec<str> = []
+    for favorite in favorites { owned.push(favorite.clone()) }
+    AssistantPreferences {
+        model: model.clone(),
+        reasoning_effort: .None,
+        favorites: owned,
+        fast_mode: .None,
+    }
+}
+
+priv fn conversation_model_test_key(provider: ConversationProvider, id: str) -> ConversationModelKey {
+    ConversationModelKey { provider: provider, id: id.clone() }
+}
+
+priv fn conversation_model_test_row(
+    provider: ConversationProvider,
+    id: str,
+    available: bool,
+    active: bool,
+    favorite: bool,
+    list_index: u64
+) -> ConversationModelRow {
+    ConversationModelRow {
+        key: conversation_model_test_key(provider, id),
+        name: id.clone(),
+        detail: .None,
+        available: available,
+        favorite: favorite,
+        active: active,
+        handoff: false,
+        list_index: list_index,
+    }
+}
+
+priv fn conversation_model_test_focus(
+    provider: ConversationProvider,
+    id: str,
+    choice_focused: bool,
+    star_focused: bool,
+    available: bool,
+    favorite: bool,
+    list_index: u64
+) -> ConversationModelRowFocus {
+    ConversationModelRowFocus {
+        key: conversation_model_test_key(provider, id),
+        choice_focused: choice_focused,
+        star_focused: star_focused,
+        available: available,
+        favorite: favorite,
+        list_index: list_index,
+    }
+}
+
+test "ports model row availability, preferences, and unavailable details" {
+    let entry = conversation_model_test_entry("lmstudio/example", "Example", .Some("LM Studio"))
+    let preferences = conversation_model_test_preferences(.Some("lmstudio/example"), ["lmstudio/example"])
+    let row = conversation_model_row_projection(.OpenCode, entry, true, false, preferences, .Some(.OpenCode), .Some(.Codex), 2)
+    assert row.available && row.favorite && row.active && row.handoff && row.list_index == 2
+    assert row.name == "Example"
+    assert row.detail is .Some(detail) && detail == "LM Studio"
+    assert row.key.provider == .OpenCode && row.key.id == "lmstudio/example"
+    let loading_entry = conversation_model_test_entry("lmstudio/example", "Example", .None)
+    let loading_preferences = conversation_model_test_preferences(.Some("lmstudio/example"), [])
+    let loading = conversation_model_row_projection(.OpenCode, loading_entry, true, true, loading_preferences, .Some(.OpenCode), .Some(.Codex), 0)
+    assert !loading.available && !loading.handoff && loading.active && !loading.favorite
+    let missing_entry = conversation_model_test_entry("OPENAI/example-4.10", "", .None)
+    let missing_preferences = conversation_model_test_preferences(.None, [])
+    let missing = conversation_model_row_projection(.OpenCode, missing_entry, false, false, missing_preferences, .None, .None, 1)
+    assert !missing.available && !missing.handoff && !missing.active && !missing.favorite
+    assert missing.name == "example 4.10"
+    assert missing.detail is .Some(detail) && detail == "OpenAI · Unavailable"
+    let codex_entry = conversation_model_test_entry("codex/model", "", .None)
+    let codex = conversation_model_row_projection(.Codex, codex_entry, false, false, missing_preferences, .None, .None, 0)
+    assert codex.detail is .Some(detail) && detail == "codex/model · Unavailable"
+}
+
+test "ports model row active and handoff gates" {
+    let entry = conversation_model_test_entry("model", "Model", .None)
+    let preferences = conversation_model_test_preferences(.Some("other"), [])
+    let row = conversation_model_row_projection(.Codex, entry, true, false, preferences, .None, .Some(.Codex), 0)
+    assert row.available && !row.active && !row.handoff
+    let same_entry = conversation_model_test_entry("model", "Model", .None)
+    let same_preferences = conversation_model_test_preferences(.Some("model"), [])
+    let same = conversation_model_row_projection(.Codex, same_entry, true, false, same_preferences, .Some(.Codex), .Some(.Codex), 0)
+    assert same.active && !same.handoff
+}
+
+test "ports model rebuild current retention and focus reuse" {
+    let previous = conversation_model_test_key(.OpenCode, "b")
+    let old = [
+        conversation_model_test_focus(.OpenCode, "a", false, false, true, false, 0),
+        conversation_model_test_focus(.OpenCode, "b", false, false, true, false, 1),
+    ]
+    let new = [
+        conversation_model_test_row(.OpenCode, "a", true, false, false, 0),
+        conversation_model_test_row(.OpenCode, "b", true, false, false, 1),
+    ]
+    let retained = conversation_model_rebuild(.Some(previous), old, new)
+    assert retained.current is .Some(key) && key.id == "b"
+    assert retained.tab_target is .Some(target) && target.id == "b"
+    assert !retained.focus_search && retained.focus_star.is_none()
+    let focused_old = [
+        conversation_model_test_focus(.OpenCode, "a", false, false, true, false, 0),
+        conversation_model_test_focus(.OpenCode, "b", true, false, true, false, 1),
+    ]
+    let focused = conversation_model_rebuild(.None, focused_old, new)
+    assert focused.current is .Some(key) && key.id == "b"
+    assert focused.tab_target is .Some(target) && target.id == "b"
+    assert focused.rows[1].choice_focused && !focused.rows[0].choice_focused
+    let unavailable_old = [
+        conversation_model_test_focus(.OpenCode, "a", false, false, true, false, 0),
+        conversation_model_test_focus(.OpenCode, "b", false, false, true, false, 1),
+    ]
+    let unavailable_new = [
+        conversation_model_test_row(.OpenCode, "a", true, false, false, 0),
+        conversation_model_test_row(.OpenCode, "b", false, false, false, 1),
+        conversation_model_test_row(.OpenCode, "c", true, false, false, 2),
+    ]
+    let fallback = conversation_model_rebuild(.Some(conversation_model_test_key(.OpenCode, "b")), unavailable_old, unavailable_new)
+    assert fallback.current is .Some(key) && key.id == "b"
+    assert fallback.tab_target is .Some(target) && target.id == "a"
+}
+
+test "ports model rebuild active and first-available fallback" {
+    let empty_old: [ConversationModelRowFocus; 0] = []
+    let active_new = [
+        conversation_model_test_row(.OpenCode, "a", false, false, false, 0),
+        conversation_model_test_row(.OpenCode, "b", true, true, false, 1),
+        conversation_model_test_row(.OpenCode, "c", true, true, false, 2),
+    ]
+    let active = conversation_model_rebuild(.None, empty_old, active_new)
+    assert active.current.is_none()
+    assert active.tab_target is .Some(target) && target.id == "c"
+    let first_new = [
+        conversation_model_test_row(.OpenCode, "a", false, false, false, 0),
+        conversation_model_test_row(.OpenCode, "b", true, false, false, 1),
+    ]
+    let first = conversation_model_rebuild(.None, empty_old, first_new)
+    assert first.tab_target is .Some(target) && target.id == "b"
+    assert first.focus_search == false && first.focus_star.is_none()
+}
+
+test "ports model rebuild star retention and fallback" {
+    let star_old = [conversation_model_test_focus(.OpenCode, "a", false, true, true, false, 0)]
+    let star_new = [
+        conversation_model_test_row(.OpenCode, "a", false, false, false, 0),
+        conversation_model_test_row(.OpenCode, "b", true, false, false, 1),
+    ]
+    let retained = conversation_model_rebuild(.None, star_old, star_new)
+    assert retained.current is .Some(key) && key.id == "a"
+    assert retained.tab_target is .Some(target) && target.id == "b"
+    assert retained.rows[0].star_focused && !retained.focus_search
+    let missing_old = [
+        conversation_model_test_focus(.OpenCode, "a", false, false, true, false, 0),
+        conversation_model_test_focus(.OpenCode, "missing", false, true, true, false, 1),
+    ]
+    let missing_new = [
+        conversation_model_test_row(.OpenCode, "x", true, false, false, 0),
+        conversation_model_test_row(.OpenCode, "y", true, false, false, 1),
+    ]
+    let fallback = conversation_model_rebuild(.None, missing_old, missing_new)
+    assert fallback.current is .Some(key) && key.id == "y"
+    assert fallback.tab_target is .Some(target) && target.id == "y"
+    assert fallback.focus_star is .Some(index) && index == 1 && !fallback.focus_search
+    let choice_old = [conversation_model_test_focus(.OpenCode, "missing", true, false, true, false, 0)]
+    let choice = conversation_model_rebuild(.None, choice_old, missing_new)
+    assert choice.current.is_none() && choice.focus_search
+    assert choice.tab_target is .Some(target) && target.id == "x"
+    let empty_new: [ConversationModelRow; 0] = []
+    let empty = conversation_model_rebuild(.None, star_old, empty_new)
+    assert empty.current.is_none() && empty.focus_search && empty.tab_target.is_none()
+}

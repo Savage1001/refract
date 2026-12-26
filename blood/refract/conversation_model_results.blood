@@ -1,0 +1,205 @@
+namespace refract
+
+// Pure in-memory projections of native/src/conversation_view/model_menu_keyboard.rs
+// and native/src/conversation_view/model_menu.rs. GPUI focus/scroll dispatch,
+// catalog loading, provider actions, and painting are not implied.
+@derive(std.Eq)
+priv struct ConversationModelKey {
+    provider: ConversationProvider,
+    id: str,
+}
+
+@derive(std.Eq)
+priv struct ConversationModelRow {
+    key: ConversationModelKey,
+    name: str,
+    detail: Option<str>,
+    available: bool,
+    favorite: bool,
+    active: bool,
+    handoff: bool,
+    list_index: u64,
+}
+
+@derive(std.Eq)
+priv struct ConversationModelRowFocus {
+    key: ConversationModelKey,
+    choice_focused: bool,
+    star_focused: bool,
+    available: bool,
+    favorite: bool,
+    list_index: u64,
+}
+
+@derive(std.Eq)
+priv struct ConversationModelRebuildProjection {
+    rows: Vec<ConversationModelRowFocus>,
+    current: Option<ConversationModelKey>,
+    tab_target: Option<ConversationModelKey>,
+    focus_search: bool,
+    focus_star: Option<u64>,
+}
+
+priv fn conversation_model_row_projection(
+    provider: ConversationProvider,
+    entry: CatalogEntry,
+    model_present: bool,
+    loading: bool,
+    preferences: AssistantPreferences,
+    active_provider: Option<ConversationProvider>,
+    handoff_provider: Option<ConversationProvider>,
+    list_index: u64
+) -> ConversationModelRow {
+    let name: str = ""
+    let detail: Option<str> = .None
+    if model_present {
+        name = entry.name.clone()
+        if entry.disambiguator is .Some(value) { detail = .Some(value.clone()) }
+    } else {
+        let pieces = entry.id.split("/")
+        let leaf: str = if pieces.len() == 0 { entry.id.clone() } else { pieces[pieces.len() - 1].clone() }
+        name = catalog_format_model_name(leaf)
+        let origin: str = if provider is .OpenCode { catalog_open_code_source(entry.id) } else { entry.id.clone() }
+        let unavailable: str = origin
+        unavailable.push(" · Unavailable")
+        detail = .Some(unavailable)
+    }
+    let available: bool = model_present && !loading
+    let favorite = for favored in preferences.favorites {
+        if favored == entry.id { break true }
+    } else { false }
+    let active: bool = false
+    if active_provider is .Some(current) && current == provider {
+        if preferences.model is .Some(preferred) && preferred == entry.id { active = true }
+    }
+    let handoff: bool = false
+    if available {
+        if handoff_provider is .Some(current) && current != provider { handoff = true }
+    }
+    ConversationModelRow {
+        key: ConversationModelKey { provider: provider, id: entry.id.clone() },
+        name: name,
+        detail: detail,
+        available: available,
+        favorite: favorite,
+        active: active,
+        handoff: handoff,
+        list_index: list_index,
+    }
+}
+
+priv fn conversation_model_rebuild(
+    previous_current: Option<ConversationModelKey>,
+    old_rows: [ConversationModelRowFocus],
+    new_rows: [ConversationModelRow]
+) -> ConversationModelRebuildProjection {
+    let focused_index: u64 = 0
+    let focused_key: Option<ConversationModelKey> = .None
+    let focused_star: bool = false
+    let old_index: u64 = 0
+    while old_index < old_rows.len() {
+        let old = old_rows[old_index]
+        if old.star_focused {
+            focused_index = old_index
+            focused_key = .Some(old.key.clone())
+            focused_star = true
+            break
+        } else if old.choice_focused {
+            focused_index = old_index
+            focused_key = .Some(old.key.clone())
+            focused_star = false
+            break
+        }
+        old_index += 1
+    }
+    let active: Option<ConversationModelKey> = .None
+    let rebuilt: Vec<ConversationModelRowFocus> = []
+    let new_index: u64 = 0
+    while new_index < new_rows.len() {
+        let item = new_rows[new_index]
+        if item.active && item.available { active = .Some(item.key.clone()) }
+        let choice_focused: bool = false
+        let star_focused: bool = false
+        let previous_index: u64 = 0
+        while previous_index < old_rows.len() {
+            let old = old_rows[previous_index]
+            if old.key == item.key {
+                choice_focused = old.choice_focused
+                star_focused = old.star_focused
+                break
+            }
+            previous_index += 1
+        }
+        rebuilt.push(ConversationModelRowFocus {
+            key: item.key.clone(),
+            choice_focused: choice_focused,
+            star_focused: star_focused,
+            available: item.available,
+            favorite: item.favorite,
+            list_index: item.list_index,
+        })
+        new_index += 1
+    }
+    let current: Option<ConversationModelKey> = .None
+    if previous_current is .Some(previous) { current = .Some(previous.clone()) }
+    let focus_search: bool = false
+    let focus_star: Option<u64> = .None
+    if focused_key is .Some(key) {
+        let found: Option<ConversationModelKey> = .None
+        let rebuilt_index: u64 = 0
+        while rebuilt_index < rebuilt.len() {
+            let row = rebuilt[rebuilt_index]
+            if row.key == key && (focused_star || row.available) {
+                found = .Some(row.key.clone())
+                break
+            }
+            rebuilt_index += 1
+        }
+        if found is .Some(found_key) {
+            current = .Some(found_key)
+        } else if focused_star {
+            if rebuilt.len() > 0 {
+                let next_index: u64 = if focused_index < rebuilt.len() { focused_index } else { rebuilt.len() - 1 }
+                let next = rebuilt[next_index]
+                current = .Some(next.key.clone())
+                focus_star = .Some(next.list_index)
+            } else {
+                focus_search = true
+            }
+        } else {
+            current = .None
+            focus_search = true
+        }
+    }
+    let tab_target: Option<ConversationModelKey> = .None
+    if current is .Some(candidate) {
+        let candidate_index: u64 = 0
+        while candidate_index < rebuilt.len() {
+            let row = rebuilt[candidate_index]
+            if row.available && row.key == candidate {
+                tab_target = .Some(candidate.clone())
+                break
+            }
+            candidate_index += 1
+        }
+    }
+    if tab_target.is_none() && active is .Some(active_key) { tab_target = .Some(active_key.clone()) }
+    if tab_target.is_none() {
+        let first_index: u64 = 0
+        while first_index < rebuilt.len() {
+            let row = rebuilt[first_index]
+            if row.available {
+                tab_target = .Some(row.key.clone())
+                break
+            }
+            first_index += 1
+        }
+    }
+    ConversationModelRebuildProjection {
+        rows: rebuilt,
+        current: current,
+        tab_target: tab_target,
+        focus_search: focus_search,
+        focus_star: focus_star,
+    }
+}
