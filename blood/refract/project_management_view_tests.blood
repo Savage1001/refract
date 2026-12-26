@@ -1,0 +1,69 @@
+namespace refract
+
+test "ports project action labels, menu items, and readiness gates" {
+    assert project_management_action_label(.Duplicate) == "Duplicate"
+    assert project_management_action_label(.Delete) == "Delete"
+    assert project_management_action_icon(.Duplicate) == "refract/copy.svg"
+    assert project_management_action_icon(.Delete) == "refract/trash.svg"
+    let item = project_menu_item_projection("Rename", "refract/pencil.svg")
+    assert item.label == "Rename" && item.icon == "refract/pencil.svg" && item.enter && item.space
+    assert project_can_create(true, false, false, false, false, false, false)
+    assert !project_can_create(false, false, false, false, false, false, false)
+    assert !project_can_create(true, true, false, false, false, false, false)
+    assert !project_can_create(true, false, true, false, false, false, false)
+    assert !project_can_create(true, false, false, true, false, false, false)
+    assert !project_can_create(true, false, false, false, true, false, false)
+    assert !project_can_create(true, false, false, false, false, true, false)
+    assert !project_can_create(true, false, false, false, false, false, true)
+    assert project_can_rename(false, false, false)
+    assert !project_can_rename(true, false, false)
+    assert !project_can_rename(false, true, false)
+    assert !project_can_rename(false, false, true)
+}
+
+test "ports project menu toggling and operation messages" {
+    let same = project_menu_toggle(.Some("paper"), "paper")
+    assert same.dismissed && same.current.is_none()
+    let different = project_menu_toggle(.Some("paper"), "beta")
+    assert !different.dismissed && different.current is .Some(id) && id == "beta"
+    let fresh = project_menu_toggle(.None, "paper")
+    assert !fresh.dismissed && fresh.current is .Some(id) && id == "paper"
+    assert project_operation_blocked_message(.Duplicate) == "Close the project tab before duplicating the project."
+    assert project_operation_blocked_message(.Delete) == "Close the project tab before deleting the project."
+    assert project_operation_action_name(.None) == "create"
+    assert project_operation_action_name(.Some(.Duplicate)) == "duplicate"
+    assert project_operation_action_name(.Some(.Delete)) == "delete"
+    assert project_operation_error_message("duplicate", "disk") == "Couldn’t duplicate project. disk"
+    let duplicate = project_confirm_prompt(.Duplicate, "Paper")
+    assert duplicate.title == "Duplicate Paper?" && duplicate.confirm == "Duplicate"
+    let delete = project_confirm_prompt(.Delete, "Paper")
+    assert delete.title == "Move Paper to Deleted projects?" && delete.confirm == "Delete project"
+    assert project_confirm_gate(true, true)
+    assert !project_confirm_gate(false, true)
+    assert !project_confirm_gate(true, false)
+}
+
+test "ports rename dialog, submit, and post-rename routing" {
+    assert project_rename_open_projection(true, true, false, false, false) is .Skip
+    assert project_rename_open_projection(false, false, false, false, false) is .Skip
+    assert project_rename_open_projection(false, true, true, false, false) is .Skip
+    assert project_rename_open_projection(false, true, false, true, true) is .RenameOpenProject
+    assert project_rename_open_projection(false, true, false, true, false) is .OpenDialog
+    assert project_rename_open_projection(false, true, false, false, true) is .OpenDialog
+    assert project_rename_submit_projection(false, true, "Paper") is .Blocked
+    assert project_rename_submit_projection(true, false, "Paper") is .NoDraft
+    assert project_rename_submit_projection(true, true, "  \t ") is .Invalid
+    let submitted = project_rename_submit_projection(true, true, "  Alpha  ")
+    assert submitted is .Submit(value) && value.name == "Alpha"
+    assert project_rename_error_message("disk") == "Couldn’t rename project. disk"
+    assert project_rename_query_focus_gate(false, false, true)
+    assert !project_rename_query_focus_gate(true, false, true)
+    assert !project_rename_query_focus_gate(false, true, true)
+    assert !project_rename_query_focus_gate(false, false, false)
+    assert project_rename_tab_projection(true, false) is .TabUpdate
+    assert project_rename_tab_projection(true, true) is .Catalog
+    assert project_rename_tab_projection(false, false) is .Catalog
+    assert project_rename_selection_matches(true, true)
+    assert !project_rename_selection_matches(false, true)
+    assert !project_rename_selection_matches(true, false)
+}
