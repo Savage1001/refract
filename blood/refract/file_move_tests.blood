@@ -332,3 +332,17 @@ test "ports file order save-error toast messages without delivery" {
     let message = file_order_save_error_projection(.Some("disk full"))
     assert message is .Some(text) && text == "Couldn’t save file order: disk full"
 }
+
+test "ports file order pending-map finish updates" {
+    let pending = std.Map<str, std.Map<str, Vec<str>>>.new()
+    let current = std.Map<str, Vec<str>>.new()
+    current.insert("", ["new.tex"])
+    let retained = file_order_pending_finish_update(mut pending, "paper", current, true)
+    assert retained.len() == 1
+    let saved = retained.lookup_str("paper")
+    assert saved is .Some(siblings) && siblings.len() == 1
+        && (siblings.lookup_str("") is .Some(order) && order.len() == 1 && order[0] == "new.tex")
+    let current = std.Map<str, Vec<str>>.new()
+    let removed = file_order_pending_finish_update(mut retained, "paper", current, false)
+    assert removed.len() == 0
+}

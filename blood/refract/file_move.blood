@@ -542,3 +542,20 @@ priv fn file_order_save_error_projection(error: Option<str>) -> Option<str> {
     }
     .None
 }
+
+// Pure projection of native/src/file_move_view.rs finish_entry_move pending_file_orders update.
+// Caller-supplied current order and order_error keep filesystem retry/save, toast, window,
+// notification, painting, and App effects out of this projection.
+priv fn file_order_pending_finish_update(
+    mut pending: std.Map<str, std.Map<str, Vec<str>>>,
+    id: str,
+    current: std.Map<str, Vec<str>>,
+    order_error: bool
+) -> std.Map<str, std.Map<str, Vec<str>>> {
+    if order_error {
+        let _inserted = pending.insert(id.clone(), current.clone())
+    } else {
+        let _removed = pending.remove(id)
+    }
+    return pending.clone()
+}
