@@ -218,3 +218,73 @@ priv fn keybind_bindings_alias_text(bindings: Vec<Vec<KeyToken>>) -> str {
     }
     text
 }
+
+priv fn keybind_entry_new(id: str, title: str, description: str, bindings: Vec<Vec<KeyToken>>, macos: bool) -> KeybindEntry {
+    let chords: Vec<Vec<str>> = []
+    for chord in bindings {
+        chords.push(keybind_format_chord(chord, macos))
+    }
+    KeybindEntry {
+        id: id.clone(),
+        title: title.clone(),
+        description: description.clone(),
+        chords: chords,
+        aliases: keybind_bindings_alias_text(bindings),
+    }
+}
+
+priv fn keybind_catalog(macos: bool) -> Vec<KeybindSection> {
+    let next_tab: Vec<Vec<KeyToken>> = if macos {
+        [[.Control, .Tab], [.Control, .PageDown], [.Command, .Alt, .ArrowRight]]
+    } else {
+        [[.Control, .Tab], [.Control, .PageDown]]
+    }
+    let previous_tab: Vec<Vec<KeyToken>> = if macos {
+        [[.Control, .Shift, .Tab], [.Control, .PageUp], [.Command, .Alt, .ArrowLeft]]
+    } else {
+        [[.Control, .Shift, .Tab], [.Control, .PageUp]]
+    }
+    let command_suggestions: Vec<Vec<KeyToken>> = if macos {
+        [[.Command, .Space], [.Control, .Space]]
+    } else {
+        [[.Control, .Space]]
+    }
+    let sections: Vec<KeybindSection> = [
+        KeybindSection {
+            name: "PROJECT TABS",
+            entries: [
+                keybind_entry_new("project.search", "Search projects & open tabs", "Open the quick switcher to filter open tabs or open a library project", [[.Command, .Shift, .Text("A")]], macos),
+                keybind_entry_new("project.new", "New project tab", "Open a new tab to create or pick a project", [[.Command, .Text("T")]], macos),
+                keybind_entry_new("project.close", "Close active tab", "Close the current project tab", [[.Command, .Text("W")]], macos),
+                keybind_entry_new("project.reopen", "Reopen closed tab", "Restore the most recently closed project tab", [[.Command, .Shift, .Text("T")]], macos),
+                keybind_entry_new("project.next", "Next project tab", "Switch to the next open project tab", next_tab, macos),
+                keybind_entry_new("project.previous", "Previous project tab", "Switch to the previous open project tab", previous_tab, macos),
+                keybind_entry_new("project.jump", "Jump to tab 1–8", "Switch directly to a project tab by position", [[.Command, .Text("1–8")]], macos),
+                keybind_entry_new("project.jump_last", "Jump to last tab", "Switch directly to the rightmost open project tab", [[.Command, .Text("9")]], macos),
+                keybind_entry_new("project.move_left", "Move active tab left", "Reorder the active tab one slot to the left", [[.Control, .Shift, .PageUp]], macos),
+                keybind_entry_new("project.move_right", "Move active tab right", "Reorder the active tab one slot to the right", [[.Control, .Shift, .PageDown]], macos),
+            ],
+        },
+        KeybindSection {
+            name: "EDITOR & FIND",
+            entries: [
+                keybind_entry_new("editor.save", "Save active file", "Save changes in the current LaTeX editor", [[.Command, .Text("S")]], macos),
+                keybind_entry_new("editor.commands", "LaTeX command suggestions", "Open autocomplete for LaTeX commands", command_suggestions, macos),
+                keybind_entry_new("find.open", "Find in file", "Open the in-file search bar", [[.Command, .Text("F")]], macos),
+                keybind_entry_new("find.next", "Find next match", "Jump to the next search match", [[.F3], [.Enter]], macos),
+                keybind_entry_new("find.previous", "Find previous match", "Jump to the previous search match", [[.Shift, .F3], [.Shift, .Enter]], macos),
+                keybind_entry_new("find.close", "Close find bar", "Dismiss the in-file search bar", [[.Escape]], macos),
+            ],
+        },
+        KeybindSection {
+            name: "PDF & ASSISTANT",
+            entries: [
+                keybind_entry_new("pdf.synctex", "SyncTeX jump to source", "Jump from the focused PDF page to its LaTeX source", [[.Enter], [.Space]], macos),
+                keybind_entry_new("chat.new", "New chat", "Start a new chat while the agent pane is visible", [[.Control, .Shift, .Text("O")]], macos),
+                keybind_entry_new("chat.new_line", "New line in chat composer", "Insert a line break without sending the prompt", [[.Shift, .Enter]], macos),
+                keybind_entry_new("chat.quick_select_model", "Quick-select AI model", "Pick a model by position when the model picker is open", [[.Control, .Text("1–9")]], macos),
+            ],
+        },
+    ]
+    sections
+}
