@@ -443,3 +443,20 @@ test "ports pure project folder drag state" {
     let searching = project_folder_drag_state_projection(true, true, true, true, .Some("beta"), .None, .Some("gap"), .Some("land"), 50.0, 10.0, 5.0)
     assert searching is .Some(state) && !state.root_drop && state.nesting_target.is_none() && state.reorder_target is .Some(reorder) && reorder == "land"
 }
+
+test "ports pure project folder preview selection and slide creation gate" {
+    let expanded: std.Set<str> = std.Set<str>.new()
+    expanded.insert_str_view("beta")
+    let selected = project_folder_preview_folder_projection(.Some(.Folder("alpha")), expanded)
+    assert selected is .Some(folder) && folder == "alpha"
+    assert project_folder_preview_folder_projection(.Some(.Folder("beta")), expanded).is_none()
+    assert project_folder_preview_folder_projection(.Some(.Library), expanded).is_none()
+    assert project_folder_preview_folder_projection(.None, expanded).is_none()
+    assert project_folder_slide_create_gate_projection(.Some("alpha"), "", false, true, false, false)
+    assert project_folder_slide_create_gate_projection(.Some("alpha"), "", false, true, true, false)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "", false, true, true, true)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "search", false, true, false, false)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "", true, true, false, false)
+    assert !project_folder_slide_create_gate_projection(.Some("alpha"), "", false, false, false, false)
+    assert !project_folder_slide_create_gate_projection(.None, "", false, true, false, false)
+}

@@ -680,3 +680,29 @@ priv fn project_folder_drag_state_projection(
         root_drop: decision.root_drop,
     })
 }
+
+// Pure project_folder_rows preview-folder selection and slide-creation gate;
+// GPUI elements, mutable slide/window state, painting, and persistence are not implied.
+priv fn project_folder_preview_folder_projection(
+    preview: Option<ProjectFolderDropTarget>,
+    expanded: std.Set<str>
+) -> Option<str> {
+    if preview is .Some(target) {
+        if target is .Folder(folder) && !expanded.contains_str(folder) {
+            return Option<str>.Some(folder.clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn project_folder_slide_create_gate_projection(
+    preview_folder: Option<str>,
+    query: str,
+    reduce_motion: bool,
+    visible: bool,
+    slide_present: bool,
+    slide_expanded: bool
+) -> bool {
+    if preview_folder.is_none() || !query.is_empty() || reduce_motion || !visible { return false }
+    !slide_present || !slide_expanded
+}
