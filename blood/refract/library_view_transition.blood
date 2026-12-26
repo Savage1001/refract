@@ -81,3 +81,34 @@ priv fn library_view_transition_projection(
         preference_changed: preference_changed,
     }
 }
+
+@derive(Copy, std.Eq)
+priv struct LibraryViewSlideSampleProjection {
+    position: Option<f32>,
+    slide: Option<LibraryViewSlideProjection>,
+}
+
+priv fn library_view_slide_sample_projection(
+    slide: Option<LibraryViewSlideProjection>,
+    reduce_motion: bool,
+    visible: bool,
+    current_grid: bool,
+    now: f32
+) -> LibraryViewSlideSampleProjection {
+    let position: Option<f32> = .None
+    let retained: Option<LibraryViewSlideProjection> = .None
+    if slide is .Some(current) {
+        if !reduce_motion && visible && current.grid == current_grid {
+            let progress = workspace_layout_progress(current.start, now)
+            if progress is .Some(value) {
+                let target = project_view_slide_target(current.grid)
+                position = .Some(current.highlight_from + (target - current.highlight_from) * value)
+                retained = .Some(current)
+            }
+        }
+    }
+    LibraryViewSlideSampleProjection {
+        position: position,
+        slide: retained,
+    }
+}

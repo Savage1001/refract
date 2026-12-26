@@ -69,3 +69,46 @@ test "ports previous-position fallbacks when no current slide or sample exists" 
     assert unsampled.slide is .Some(slide) && slide.highlight_from == 0.0
     assert unsampled.slide is .Some(slide) && slide.cards_from == 0.75
 }
+
+priv fn library_test_sample_position(value: Option<f32>) -> f32 {
+    if value is .Some(position) { return position }
+    -1.0
+}
+
+test "ports library slide sampling gates and expiry" {
+    let missing = library_view_slide_sample_projection(.None, false, true, true, 0.0)
+    assert missing.position.is_none() && missing.slide.is_none()
+    let current = library_test_slide(1.0, 0.25, 0.5, true)
+    let reduced = library_view_slide_sample_projection(.Some(current), true, true, true, 1.0)
+    assert reduced.position.is_none() && reduced.slide.is_none()
+    let hidden = library_view_slide_sample_projection(.Some(current), false, false, true, 1.0)
+    assert hidden.position.is_none() && hidden.slide.is_none()
+    let mismatch = library_view_slide_sample_projection(.Some(current), false, true, false, 1.0)
+    assert mismatch.position.is_none() && mismatch.slide.is_none()
+    let expired = library_view_slide_sample_projection(
+        .Some(current), false, true, true, 1.0 + WORKSPACE_LAYOUT_DURATION
+    )
+    assert expired.position.is_none() && expired.slide.is_none()
+}
+
+test "ports library highlight sampling and slide retention" {
+    let current = library_test_slide(1.0, 0.25, 0.5, true)
+    let at_start = library_view_slide_sample_projection(.Some(current), false, true, true, 1.0)
+    assert at_start.position is .Some(position) && position == 0.25
+    assert at_start.slide.is_some()
+    assert at_start.slide is .Some(slide) && slide.start == 1.0 && slide.grid
+    let before_start = library_view_slide_sample_projection(.Some(current), false, true, true, 0.5)
+    assert before_start.position is .Some(position) && position == 0.25
+    let middle = library_view_slide_sample_projection(
+        .Some(current), false, true, true, 1.0 + WORKSPACE_LAYOUT_DURATION / 2.0
+    )
+    assert middle.position.is_some() && middle.slide.is_some()
+    let sampled = library_test_sample_position(middle.position)
+    assert sampled > 0.25 && sampled < 1.0
+    let reverse = library_test_slide(1.0, 1.0, 0.5, false)
+    let reverse_middle = library_view_slide_sample_projection(
+        .Some(reverse), false, true, false, 1.0 + WORKSPACE_LAYOUT_DURATION / 2.0
+    )
+    let reverse_position = library_test_sample_position(reverse_middle.position)
+    assert reverse_position > 0.0 && reverse_position < 1.0
+}
