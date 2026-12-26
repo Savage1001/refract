@@ -17,3 +17,48 @@ test "library preferences default and lowercase query matching match native" {
     assert library_matches_query("atlas", "las")
     assert !library_matches_query("atlas", "zebra")
 }
+
+priv fn library_test_project(id: str, name: str, name_lower: str, created: Option<std.time.Timestamp>) -> LibraryProjectView {
+    LibraryProjectView {
+        id: id.clone(),
+        name: name.clone(),
+        name_lower: name_lower.clone(),
+        created_utc: created,
+    }
+}
+
+priv fn library_test_visible(projects: Vec<LibraryProjectView>, query: str, sort: ProjectSort, edited: std.Map<str, std.time.Timestamp>) -> Vec<u64> {
+    library_visible_indices(projects, query, sort, edited, { (left: str, right: str) -> std.Ordering => std.text.cmp(left, right) })
+}
+
+test "library visible indices match native sort orders and query filtering" {
+    let projects: Vec<LibraryProjectView> = [
+        library_test_project("a", "Zebra", "zebra", .Some(std.time.Timestamp { ns: 0 })),
+        library_test_project("b", "Atlas", "atlas", .Some(std.time.Timestamp { ns: 1 })),
+        library_test_project("c", "Atlas", "atlas", .Some(std.time.Timestamp { ns: 2 })),
+    ]
+    let edited = std.Map<str, std.time.Timestamp>.new()
+    edited.insert_str_view("a", std.time.Timestamp { ns: 120 })
+    edited.insert_str_view("b", std.time.Timestamp { ns: 1 })
+    edited.insert_str_view("c", std.time.Timestamp { ns: 0 })
+    let newest = library_test_visible(projects, "", .Newest, edited)
+    assert newest.len() == 3 && newest[0] == 2 && newest[1] == 1 && newest[2] == 0
+    let oldest = library_test_visible(projects, "", .Oldest, edited)
+    assert oldest.len() == 3 && oldest[0] == 0 && oldest[1] == 1 && oldest[2] == 2
+    let named = library_test_visible(projects, "", .Name, edited)
+    assert named.len() == 3 && named[0] == 2 && named[1] == 1 && named[2] == 0
+    let recent = library_test_visible(projects, "", .Edited, edited)
+    assert recent.len() == 3 && recent[0] == 0 && recent[1] == 1 && recent[2] == 2
+    let atlas = library_test_visible(projects, "atlas", .Name, edited)
+    assert atlas.len() == 2 && atlas[0] == 2 && atlas[1] == 1
+}
+
+test "library edited sort falls back to created time" {
+    let projects: Vec<LibraryProjectView> = [
+        library_test_project("a", "A", "a", .Some(std.time.Timestamp { ns: 1 })),
+        library_test_project("b", "B", "b", .Some(std.time.Timestamp { ns: 2 })),
+    ]
+    let edited = std.Map<str, std.time.Timestamp>.new()
+    let ordered = library_test_visible(projects, "", .Edited, edited)
+    assert ordered.len() == 2 && ordered[0] == 1 && ordered[1] == 0
+}

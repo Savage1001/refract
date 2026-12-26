@@ -37,3 +37,74 @@ priv fn library_preferences_default() -> LibraryPreferences {
 priv fn library_matches_query(name_lower: str, query: str) -> bool {
     query.is_empty() || name_lower.contains(query)
 }
+
+@derive(std.Eq)
+priv struct LibraryProjectView {
+    id: str,
+    name: str,
+    name_lower: str,
+    created_utc: Option<std.time.Timestamp>,
+}
+
+@derive(std.Eq)
+priv struct LibraryMatch {
+    index: u64,
+    id: str,
+    name: str,
+    created: Option<std.time.Timestamp>,
+    edited: Option<std.time.Timestamp>,
+}
+
+priv fn library_compare_match(left: LibraryMatch, right: LibraryMatch, sort: ProjectSort, compare_names: (str, str) -> std.Ordering) -> std.Ordering {
+    match sort {
+        .Newest => {
+            let order = std.Ord.cmp(right.created, left.created)
+            if order != .Equal { return order }
+            let names = compare_names(left.name, right.name)
+            if names != .Equal { return names }
+        }
+        .Oldest => {
+            let order = std.Ord.cmp(left.created, right.created)
+            if order != .Equal { return order }
+            let names = compare_names(left.name, right.name)
+            if names != .Equal { return names }
+        }
+        .Name => {
+            let names = compare_names(left.name, right.name)
+            if names != .Equal { return names }
+            let order = std.Ord.cmp(right.created, left.created)
+            if order != .Equal { return order }
+        }
+        .Edited => {
+            let order = std.Ord.cmp(right.edited, left.edited)
+            if order != .Equal { return order }
+            let names = compare_names(left.name, right.name)
+            if names != .Equal { return names }
+        }
+    }
+    std.text.cmp(left.id, right.id)
+}
+
+priv fn library_visible_indices(projects: Vec<LibraryProjectView>, query: str, sort: ProjectSort, edited: std.Map<str, std.time.Timestamp>, compare_names: (str, str) -> std.Ordering) -> Vec<u64> {
+    let matching: Vec<LibraryMatch> = []
+    let index: u64 = 0
+    while index < projects.len() {
+        if library_matches_query(projects[index].name_lower, query) {
+            let found = edited.lookup_str(projects[index].id)
+            let effective: Option<std.time.Timestamp> = projects[index].created_utc
+            if found is .Some(time) { effective = .Some(time) }
+            matching.push(LibraryMatch {
+                index: index,
+                id: projects[index].id.clone(),
+                name: projects[index].name.clone(),
+                created: projects[index].created_utc,
+                edited: effective,
+            })
+        }
+        index += 1
+    }
+    matching.sort_by({ (left: LibraryMatch, right: LibraryMatch) -> std.Ordering => library_compare_match(left, right, sort, compare_names) })
+    let indices: Vec<u64> = []
+    for matched in matching { indices.push(matched.index) }
+    indices
+}
