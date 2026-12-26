@@ -751,6 +751,44 @@ priv fn write_lane_release_project_projection(
     }
 }
 
+// Pure projection of native/src/main.rs return_to_projects focus and refresh branches.
+// Focus and refresh effects are represented as data; no window or project-query update is performed.
+@derive(std.Eq)
+priv enum WriteLaneProjectsFocusTarget {
+    Project(str),
+    QueryInput,
+    None,
+}
+
+@derive(std.Eq)
+priv struct WriteLaneReturnToProjectsProjection {
+    focus_target: WriteLaneProjectsFocusTarget,
+    refresh_edits: bool,
+    refresh_thumbnails: bool,
+    notify: bool,
+}
+
+priv fn write_lane_return_to_projects_projection(
+    released: WriteLaneReleaseProjectProjection,
+    focus_present: bool,
+    query_matches: bool
+) -> WriteLaneReturnToProjectsProjection {
+    let target: WriteLaneProjectsFocusTarget = .None
+    if released.returned_project_id is .Some(project_id) {
+        if focus_present && query_matches {
+            target = .Project(project_id.clone())
+        } else {
+            target = .QueryInput
+        }
+    }
+    return WriteLaneReturnToProjectsProjection {
+        focus_target: target,
+        refresh_edits: true,
+        refresh_thumbnails: true,
+        notify: true,
+    }
+}
+
 priv fn write_lane_preparing_exit(state: WriteLaneNavigationState) -> bool {
     if state.exit_task { return true }
     for navigation in state.pending {

@@ -687,3 +687,20 @@ test "ports pure navigation release-project cleanup projections" {
     assert inactive.selection_taken && !inactive.forget_cached_pdf && !inactive.release_asset
     assert inactive.returned_project_id is .Some(id) && id == "project-id"
 }
+
+test "ports pure navigation return-to-projects focus projections" {
+    let tabs: Vec<WriteLaneReleaseTabProjection> = [
+        WriteLaneReleaseTabProjection { path: "main.tex", editor_ok: true },
+    ]
+    let released = write_lane_release_project_projection(true, false, false, tabs, "project-id")
+    let project = write_lane_return_to_projects_projection(released, true, true)
+    assert project.focus_target is .Project(id) && id == "project-id"
+    assert project.refresh_edits && project.refresh_thumbnails && project.notify
+    let query = write_lane_return_to_projects_projection(released, true, false)
+    assert query.focus_target is .QueryInput && query.refresh_edits && query.notify
+    let no_focus = write_lane_return_to_projects_projection(released, false, true)
+    assert no_focus.focus_target is .QueryInput && no_focus.refresh_thumbnails
+    let absent_release = write_lane_release_project_projection(false, false, false, tabs, "project-id")
+    let absent = write_lane_return_to_projects_projection(absent_release, false, false)
+    assert absent.focus_target is .None && absent.refresh_edits && absent.refresh_thumbnails && absent.notify
+}
