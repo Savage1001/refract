@@ -1,0 +1,32 @@
+namespace refract
+
+test "defaults missing and damaged pane settings and restores editor" {
+    let default = workspace_pane_settings_default()
+    assert workspace_pane_settings_parse("{}") == default
+    assert workspace_pane_settings_parse("{") == default
+    assert workspace_pane_settings_parse(std.text.repeat("x", 1025)) == default
+    let partial = workspace_pane_settings_parse(r#"{"editor":true,"preview":true}"#)
+    assert partial.agent && partial.editor && partial.preview && !partial.compact_preview
+    let empty = workspace_pane_settings_parse(r#"{"agent":false,"editor":false,"preview":false}"#)
+    assert !empty.agent && empty.editor && !empty.preview
+}
+
+test "round-trips flattened pane visibility JSON" {
+    let panes = PaneVisibility { agent: false, editor: true, preview: false }
+    let encoded = workspace_pane_visibility_save_json(panes)
+    assert workspace_pane_visibility_parse(encoded) == panes
+    let settings = workspace_pane_settings_parse(encoded)
+    assert !settings.compact_preview
+}
+
+test "layout and settings preserve compact preview and desktop panes" {
+    let settings = workspace_pane_settings_parse(r#"{"editor":true,"preview":false}"#)
+    let layout = workspace_layout_from_settings(settings)
+    assert layout.panes.agent && !layout.panes.preview
+    layout.compact_preview = true
+    let restored = workspace_layout_from_settings(workspace_layout_settings(layout))
+    assert restored.compact_preview
+    assert restored.panes == layout.panes
+    assert workspace_layout_visible(restored, 900.0).preview
+    assert workspace_layout_visible(restored, 1440.0) == layout.panes
+}
