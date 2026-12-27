@@ -777,6 +777,25 @@ test "ports project thumbnail PNG dynamic direct code-length alphabet data" {
     assert !reserved.valid && reserved.symbol == 0 && reserved.code_length == 0
 }
 
+test "ports project thumbnail PNG dynamic direct code-length sequence value data" {
+    let symbols: Vec<u64> = [0, 1, 15]
+    let projected = project_thumbnail_png_deflate_direct_sequence_projection(symbols, true)
+    let expected: Vec<u64> = [0, 1, 15]
+    assert projected.valid && projected.values == expected && projected.count == 3
+    let empty_symbols: Vec<u64> = []
+    let empty = project_thumbnail_png_deflate_direct_sequence_projection(empty_symbols, true)
+    assert !empty.valid && empty.values.len() == 0 && empty.count == 0
+    let repeat_symbols: Vec<u64> = [0, 16, 1]
+    let repeat = project_thumbnail_png_deflate_direct_sequence_projection(repeat_symbols, true)
+    assert !repeat.valid && repeat.values.len() == 0 && repeat.count == 0
+    let reserved_symbols: Vec<u64> = [19]
+    let reserved = project_thumbnail_png_deflate_direct_sequence_projection(reserved_symbols, true)
+    assert !reserved.valid && reserved.values.len() == 0 && reserved.count == 0
+    let gated_symbols: Vec<u64> = [0, 1]
+    let gated = project_thumbnail_png_deflate_direct_sequence_projection(gated_symbols, false)
+    assert !gated.valid && gated.values.len() == 0 && gated.count == 0
+}
+
 test "ports project thumbnail PNG dynamic code-length repeat data" {
     let repeat_16 = project_thumbnail_png_deflate_code_length_repeat_projection(16)
     assert repeat_16.valid && repeat_16.minimum == 3 && repeat_16.maximum == 6 && repeat_16.extra_bits == 2

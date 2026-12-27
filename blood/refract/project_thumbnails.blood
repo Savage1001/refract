@@ -1527,6 +1527,48 @@ priv fn project_thumbnail_png_deflate_direct_code_length_projection(
     }
 }
 
+// Pure RFC 1951 dynamic direct code-length sequence value data. Empty
+// sequences and non-direct symbols are rejected; repeat symbols stay in their
+// separate projections. Bitstream reading, repeat expansion, dynamic Huffman
+// generation, and App effects are not implied.
+@derive(std.Eq)
+priv struct ProjectThumbnailPngDeflateDirectSequenceProjection {
+    values: Vec<u64>,
+    count: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_direct_sequence_projection(
+    symbols: Vec<u64>,
+    direct_gate: bool
+) -> ProjectThumbnailPngDeflateDirectSequenceProjection {
+    let empty: Vec<u64> = []
+    let values: Vec<u64> = []
+    if !direct_gate || symbols.len() == 0 {
+        return ProjectThumbnailPngDeflateDirectSequenceProjection {
+            values: empty,
+            count: 0,
+            valid: false,
+        }
+    }
+    for symbol in symbols {
+        let direct = project_thumbnail_png_deflate_direct_code_length_projection(symbol)
+        if !direct.valid {
+            return ProjectThumbnailPngDeflateDirectSequenceProjection {
+                values: empty,
+                count: 0,
+                valid: false,
+            }
+        }
+        values.push(direct.code_length)
+    }
+    return ProjectThumbnailPngDeflateDirectSequenceProjection {
+        values: values,
+        count: values.len(),
+        valid: true,
+    }
+}
+
 // Pure RFC 1951 dynamic code-length repeat data. Bitstream reading/writing,
 // dynamic Huffman generation, LZ77, compression, and App effects are not implied.
 @derive(Copy, std.Eq)
