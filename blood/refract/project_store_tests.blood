@@ -423,3 +423,32 @@ test "ports read_source preview-match gate data" {
     assert !inspect_failure_ignored_unsupported.text_returned && !inspect_failure_ignored_unsupported.unsupported_error
     assert !inspect_failure_ignored_unsupported.not_text_error && inspect_failure_ignored_unsupported.error_propagated
 }
+
+test "ports save_source initial gate data" {
+    let noop_success = project_save_source_initial_gate_projection(true, true, true)
+    assert noop_success.read_succeeded && !noop_success.read_failed && noop_success.content_match
+    assert !noop_success.conflict_error && noop_success.noop_returned && !noop_success.validation_attempted
+    assert !noop_success.error_propagated
+    let validation_attempted = project_save_source_initial_gate_projection(true, true, false)
+    assert validation_attempted.read_succeeded && !validation_attempted.read_failed && validation_attempted.content_match
+    assert !validation_attempted.conflict_error && !validation_attempted.noop_returned && validation_attempted.validation_attempted
+    assert !validation_attempted.error_propagated
+    let content_conflict = project_save_source_initial_gate_projection(true, false, true)
+    assert content_conflict.read_succeeded && !content_conflict.read_failed && !content_conflict.content_match
+    assert content_conflict.conflict_error && !content_conflict.noop_returned && !content_conflict.validation_attempted
+    assert content_conflict.error_propagated
+    let content_conflict_ignored_noop = project_save_source_initial_gate_projection(true, false, false)
+    assert content_conflict_ignored_noop.read_succeeded && !content_conflict_ignored_noop.read_failed
+    assert !content_conflict_ignored_noop.content_match && content_conflict_ignored_noop.conflict_error
+    assert !content_conflict_ignored_noop.noop_returned && !content_conflict_ignored_noop.validation_attempted
+    assert content_conflict_ignored_noop.error_propagated
+    let read_failure = project_save_source_initial_gate_projection(false, true, true)
+    assert !read_failure.read_succeeded && read_failure.read_failed && !read_failure.content_match
+    assert !read_failure.conflict_error && !read_failure.noop_returned && !read_failure.validation_attempted
+    assert read_failure.error_propagated
+    let read_failure_ignored_content = project_save_source_initial_gate_projection(false, false, false)
+    assert !read_failure_ignored_content.read_succeeded && read_failure_ignored_content.read_failed
+    assert !read_failure_ignored_content.content_match && !read_failure_ignored_content.conflict_error
+    assert !read_failure_ignored_content.noop_returned && !read_failure_ignored_content.validation_attempted
+    assert read_failure_ignored_content.error_propagated
+}

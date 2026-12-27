@@ -720,3 +720,50 @@ priv fn project_read_source_preview_match_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// initial expected-content conflict and no-op gate. Caller-supplied read/content/
+// expected-edited outcomes keep project_directory, source_path, save_lock_for,
+// lock acquisition, read_local_file, filesystem, path evaluation, draft
+// validation, comments, staging, persisting, and App effects out. Existing
+// source-path link, save-lock, and staging/atomic-write projections remain
+// separate. read_failed represents the initial read_local_file(...)? failure as
+// data only; content_match/conflict_error represent the expected-content check
+// as data only; noop_returned represents expected == edited -> Ok(()) as data
+// only; validation_attempted represents the later draft-validation gate as data
+// only; error_propagated represents initial read/conflict failures as data only.
+// No filesystem, path, save-lock, or App effect is performed; later stages are
+// not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceInitialProjection {
+    read_succeeded: bool,
+    read_failed: bool,
+    content_match: bool,
+    conflict_error: bool,
+    noop_returned: bool,
+    validation_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_initial_gate_projection(
+    read_ok: bool,
+    content_matches: bool,
+    expected_equals_edited: bool
+) -> ProjectSaveSourceInitialProjection {
+    let read_succeeded = read_ok
+    let read_failed = !read_ok
+    let content_match = read_succeeded && content_matches
+    let conflict_error = read_succeeded && !content_matches
+    let noop_returned = content_match && expected_equals_edited
+    let validation_attempted = content_match && !expected_equals_edited
+    let error_propagated = read_failed || conflict_error
+    return ProjectSaveSourceInitialProjection {
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        content_match: content_match,
+        conflict_error: conflict_error,
+        noop_returned: noop_returned,
+        validation_attempted: validation_attempted,
+        error_propagated: error_propagated,
+    }
+}
