@@ -113,6 +113,28 @@ priv fn project_thumbnail_refresh_gate_projection(
     return !selection_present && projects_ok
 }
 
+// Pure projection of native refresh existing-entry reuse and migration-flag selection.
+// Caller-supplied loaded, pending, and cache gates keep loading, windows, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailRefreshExistingProjection {
+    reuse_existing: bool,
+    load_cache: bool,
+    migrated_from_legacy: bool,
+}
+
+priv fn project_thumbnail_refresh_existing_projection(
+    loaded: bool,
+    pending_migration: bool,
+    cache_migrated: bool
+) -> ProjectThumbnailRefreshExistingProjection {
+    let reuse_existing = loaded
+    return ProjectThumbnailRefreshExistingProjection {
+        reuse_existing: reuse_existing,
+        load_cache: !reuse_existing,
+        migrated_from_legacy: if reuse_existing { pending_migration } else { cache_migrated },
+    }
+}
+
 // Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailStamp {

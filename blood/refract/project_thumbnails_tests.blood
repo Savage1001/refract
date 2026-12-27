@@ -56,6 +56,17 @@ test "ports project thumbnail refresh selection and project-result gates" {
     assert !project_thumbnail_refresh_gate_projection(true, false)
 }
 
+test "ports project thumbnail refresh existing-entry and migration selection" {
+    let reused_pending = project_thumbnail_refresh_existing_projection(true, true, false)
+    assert reused_pending.reuse_existing && !reused_pending.load_cache && reused_pending.migrated_from_legacy
+    let reused_clean = project_thumbnail_refresh_existing_projection(true, false, true)
+    assert reused_clean.reuse_existing && !reused_clean.load_cache && !reused_clean.migrated_from_legacy
+    let loaded_pending = project_thumbnail_refresh_existing_projection(false, true, true)
+    assert !loaded_pending.reuse_existing && loaded_pending.load_cache && loaded_pending.migrated_from_legacy
+    let loaded_clean = project_thumbnail_refresh_existing_projection(false, false, false)
+    assert !loaded_clean.reuse_existing && loaded_clean.load_cache && !loaded_clean.migrated_from_legacy
+}
+
 test "ports project thumbnail stamp normalization and reuse" {
     let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
     assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456
