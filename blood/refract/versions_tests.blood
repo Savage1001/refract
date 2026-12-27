@@ -743,6 +743,24 @@ test "ports version snapshot compression-option data" {
     assert version_snapshot_compression_option_projection(.None) is .DeflatedLevel1
 }
 
+test "ports version snapshot file-options construction data projection" {
+    let stored = version_snapshot_file_options_construction_projection(true, true, true, true)
+    assert stored.default_supplied && stored.method_supplied && stored.level_supplied && stored.stored_selected
+    assert stored.default_constructed && stored.options_returned
+    assert stored.method is .Stored && stored.level is .None
+    let deflated = version_snapshot_file_options_construction_projection(false, true, true, true)
+    assert !deflated.stored_selected && deflated.default_constructed && deflated.options_returned
+    assert deflated.method is .Deflated && deflated.level is .Some(1)
+    let stored_missing = version_snapshot_file_options_construction_projection(true, false, false, false)
+    assert !stored_missing.default_supplied && !stored_missing.method_supplied && !stored_missing.level_supplied
+    assert stored_missing.default_constructed && stored_missing.options_returned
+    assert stored_missing.method is .Stored && stored_missing.level is .None
+    let deflated_missing = version_snapshot_file_options_construction_projection(false, false, false, false)
+    assert !deflated_missing.default_supplied && !deflated_missing.method_supplied && !deflated_missing.level_supplied
+    assert deflated_missing.default_constructed && deflated_missing.options_returned
+    assert deflated_missing.method is .Deflated && deflated_missing.level is .Some(1)
+}
+
 test "ports version snapshot dedup-branch data" {
     assert version_snapshot_dedup_branch_projection(true, true, true, true, false, false) is .Dedup
     assert version_snapshot_dedup_branch_projection(false, true, true, true, false, false) is .Write

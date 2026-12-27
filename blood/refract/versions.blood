@@ -1390,6 +1390,57 @@ priv fn version_snapshot_compression_option_projection(
     .DeflatedLevel1
 }
 
+// Pure data projection of native/src/versions.rs snapshot_file_options
+// SimpleFileOptions construction. Caller-supplied default/method/level outcomes
+// are data only and keep ZIP options construction, filesystem, and App effects out.
+// default_constructed represents SimpleFileOptions::default() as data only and
+// remains unconditional; method/level represent compression_method(Stored) versus
+// compression_method(Deflated) with compression_level(Some(1)); options_returned
+// represents the constructed options as data only. default_supplied,
+// method_supplied, level_supplied, and stored_selected are caller data and do not
+// gate those native results. The extension-extraction and compression-option
+// selection projections and generic ZIP option projections remain separate; no
+// ZIP options construction, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv enum VersionSnapshotCompressionMethod {
+    Stored,
+    Deflated,
+}
+
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotFileOptionsProjection {
+    default_supplied: bool,
+    method_supplied: bool,
+    level_supplied: bool,
+    stored_selected: bool,
+    default_constructed: bool,
+    method: VersionSnapshotCompressionMethod,
+    level: Option<u64>,
+    options_returned: bool,
+}
+
+priv fn version_snapshot_file_options_construction_projection(
+    stored_selected: bool,
+    default_supplied: bool,
+    method_supplied: bool,
+    level_supplied: bool
+) -> VersionSnapshotFileOptionsProjection {
+    let default_constructed = true
+    let method: VersionSnapshotCompressionMethod = if stored_selected { .Stored } else { .Deflated }
+    let level: Option<u64> = if stored_selected { .None } else { .Some(1) }
+    let options_returned = default_constructed
+    return VersionSnapshotFileOptionsProjection {
+        default_supplied: default_supplied,
+        method_supplied: method_supplied,
+        level_supplied: level_supplied,
+        stored_selected: stored_selected,
+        default_constructed: default_constructed,
+        method: method,
+        level: level,
+        options_returned: options_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs snapshot_project_inner
 // deduplicated-snapshot branch. Caller-supplied latest/digest/versions-dir/
 // archive/open state keeps retention, new-version writing, filesystem, and App
