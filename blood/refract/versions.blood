@@ -1411,6 +1411,54 @@ priv fn version_snapshot_persist_target_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// archive-persist error map. Caller-supplied target/persist/error outcomes are
+// data only and keep target construction, persist_noclobber, map_err, error
+// construction, filesystem, snapshot writing, and App effects out.
+// persist_attempted represents target availability; persist_succeeded/persist_failed
+// represent the caller-supplied persist outcome; map_error_supplied/map_error_propagated
+// represent map_err(|error| error.error)? as data only; continuation_attempted represents
+// successful persistence as data only; error_returned represents the mapped error as data
+// only. Existing manifest persist-cleanup, persist-target path, archive/manifest staging,
+// and generic atomic-write/restore-persist projections remain separate; no target
+// construction, persistence, error mapping/construction, filesystem, snapshot writing,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchivePersistErrorMapProjection {
+    target_supplied: bool,
+    persist_attempted: bool,
+    persist_succeeded: bool,
+    persist_failed: bool,
+    map_error_supplied: bool,
+    map_error_propagated: bool,
+    continuation_attempted: bool,
+    error_returned: bool,
+}
+
+priv fn version_snapshot_archive_persist_error_map_projection(
+    target_supplied: bool,
+    persist_ok: bool,
+    error_supplied: bool
+) -> VersionSnapshotArchivePersistErrorMapProjection {
+    let persist_attempted = target_supplied
+    let persist_succeeded = persist_attempted && persist_ok
+    let persist_failed = persist_attempted && !persist_ok
+    let map_error_supplied = persist_failed && error_supplied
+    let map_error_propagated = map_error_supplied
+    let continuation_attempted = persist_succeeded
+    let error_returned = map_error_propagated
+    return VersionSnapshotArchivePersistErrorMapProjection {
+        target_supplied: target_supplied,
+        persist_attempted: persist_attempted,
+        persist_succeeded: persist_succeeded,
+        persist_failed: persist_failed,
+        map_error_supplied: map_error_supplied,
+        map_error_propagated: map_error_propagated,
+        continuation_attempted: continuation_attempted,
+        error_returned: error_returned,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // archive/manifest persist-failure cleanup gate. Caller-supplied persist
 // outcomes keep persistence, target removal, filesystem, and App effects out.
 // Generic thumbnail atomic-write projections remain separate. cleanup_attempted

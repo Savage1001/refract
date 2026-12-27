@@ -790,6 +790,29 @@ test "ports version snapshot inner persist-target path data projection" {
     assert wrong_suffix.manifest_target_supplied && wrong_suffix.json_suffix_matched && !wrong_suffix.targets_returned
 }
 
+test "ports version snapshot inner archive-persist error-map data projection" {
+    let ready = version_snapshot_archive_persist_error_map_projection(true, true, false)
+    assert ready.target_supplied && ready.persist_attempted && ready.persist_succeeded
+    assert !ready.persist_failed && !ready.map_error_supplied && !ready.map_error_propagated
+    assert ready.continuation_attempted && !ready.error_returned
+    let persist_error = version_snapshot_archive_persist_error_map_projection(true, false, true)
+    assert persist_error.target_supplied && persist_error.persist_attempted
+    assert !persist_error.persist_succeeded && persist_error.persist_failed
+    assert persist_error.map_error_supplied && persist_error.map_error_propagated
+    assert !persist_error.continuation_attempted && persist_error.error_returned
+    let persist_error_unsupplied = version_snapshot_archive_persist_error_map_projection(true, false, false)
+    assert persist_error_unsupplied.persist_failed && !persist_error_unsupplied.map_error_supplied
+    assert !persist_error_unsupplied.map_error_propagated && !persist_error_unsupplied.continuation_attempted
+    assert !persist_error_unsupplied.error_returned
+    let no_target = version_snapshot_archive_persist_error_map_projection(false, true, false)
+    assert !no_target.target_supplied && !no_target.persist_attempted
+    assert !no_target.persist_succeeded && !no_target.persist_failed
+    assert !no_target.map_error_supplied && !no_target.continuation_attempted && !no_target.error_returned
+    let no_target_with_error = version_snapshot_archive_persist_error_map_projection(false, false, true)
+    assert !no_target_with_error.persist_attempted && !no_target_with_error.persist_failed
+    assert !no_target_with_error.map_error_supplied && !no_target_with_error.error_returned
+}
+
 test "ports version snapshot manifest persist-failure cleanup gate data" {
     let both_succeeded = version_snapshot_manifest_persist_cleanup_gate_projection(true, true)
     assert both_succeeded.archive_persisted && both_succeeded.manifest_attempted
