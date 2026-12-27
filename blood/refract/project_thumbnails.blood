@@ -614,6 +614,32 @@ priv fn project_thumbnail_png_accept_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs cache-save sync-mode data.
+// Write role 0 is a PNG and role 1 is the index commit-point write; other roles
+// are invalid. Caller-supplied role gates keep atomic writes, syncing, and App
+// effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailCacheSyncModeProjection {
+    sync_all: bool,
+    commit_point: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_cache_sync_mode_projection(
+    write_role: u64
+) -> ProjectThumbnailCacheSyncModeProjection {
+    let png = write_role == 0
+    let index = write_role == 1
+    let valid = png || index
+    let sync_all = valid && index
+    let commit_point = valid && index
+    return ProjectThumbnailCacheSyncModeProjection {
+        sync_all: sync_all,
+        commit_point: commit_point,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs save_cache ordering data.
 // Caller-supplied project order, entry records, PNG-path presence, and the entry cap keep
 // path checks, filesystem writes, decoding, cache I/O, window, painting, and App effects out.

@@ -314,6 +314,17 @@ test "ports project thumbnail PNG acceptance data" {
     assert !neither.digest_match && !neither.decode_gate && !neither.accepted
 }
 
+test "ports project thumbnail cache save sync mode data" {
+    let png = project_thumbnail_cache_sync_mode_projection(0)
+    assert !png.sync_all && !png.commit_point && png.valid
+    let index = project_thumbnail_cache_sync_mode_projection(1)
+    assert index.sync_all && index.commit_point && index.valid
+    let invalid = project_thumbnail_cache_sync_mode_projection(2)
+    assert !invalid.sync_all && !invalid.commit_point && !invalid.valid
+    let other_invalid = project_thumbnail_cache_sync_mode_projection(99)
+    assert !other_invalid.sync_all && !other_invalid.commit_point && !other_invalid.valid
+}
+
 test "ports project thumbnail cache save ordering data" {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let projects: Vec<str> = ["a", "missing", "b", "c"]
