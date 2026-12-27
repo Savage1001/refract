@@ -3739,3 +3739,58 @@ priv fn version_archive_v2_final_projection(
         fallback_returned: fallback_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs version_file helper error gates.
+// Caller-supplied by-name/file-kind outcomes keep archive.by_name, entry.is_file,
+// filesystem, ZIP reading, archive access, archive-verification caller gates,
+// generic local-file open projections, valid_version_path predicates, and App
+// effects out. map_error_constructed/error_propagated represent the by_name
+// map_err/? outcome as data only; non_file_rejected/invalid_data_error_constructed
+// represent the direct InvalidData Err branch as data only; ok_entry_returned
+// represents Ok(entry) as data only. Existing caller-supplied version_file outcomes
+// in other projections remain separate. No filesystem, ZIP reading, archive access,
+// error construction, or App effect is performed.
+@derive(Copy)
+priv struct VersionFileHelperProjection {
+    by_name_attempted: bool,
+    by_name_succeeded: bool,
+    by_name_failed: bool,
+    map_error_constructed: bool,
+    error_propagated: bool,
+    file_kind_checked: bool,
+    file_entry_valid: bool,
+    non_file_rejected: bool,
+    invalid_data_error_constructed: bool,
+    error_returned: bool,
+    ok_entry_returned: bool,
+}
+
+priv fn version_file_helper_projection(
+    by_name_ok: bool,
+    entry_is_file: bool
+) -> VersionFileHelperProjection {
+    let by_name_attempted = true
+    let by_name_succeeded = by_name_attempted && by_name_ok
+    let by_name_failed = by_name_attempted && !by_name_ok
+    let map_error_constructed = by_name_failed
+    let error_propagated = map_error_constructed
+    let file_kind_checked = by_name_succeeded
+    let file_entry_valid = file_kind_checked && entry_is_file
+    let non_file_rejected = file_kind_checked && !entry_is_file
+    let invalid_data_error_constructed = non_file_rejected
+    let error_returned = error_propagated || invalid_data_error_constructed
+    let ok_entry_returned = file_entry_valid
+    return VersionFileHelperProjection {
+        by_name_attempted: by_name_attempted,
+        by_name_succeeded: by_name_succeeded,
+        by_name_failed: by_name_failed,
+        map_error_constructed: map_error_constructed,
+        error_propagated: error_propagated,
+        file_kind_checked: file_kind_checked,
+        file_entry_valid: file_entry_valid,
+        non_file_rejected: non_file_rejected,
+        invalid_data_error_constructed: invalid_data_error_constructed,
+        error_returned: error_returned,
+        ok_entry_returned: ok_entry_returned,
+    }
+}

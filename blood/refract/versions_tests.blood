@@ -1936,3 +1936,24 @@ test "ports version archive-v2-final result data projection" {
     assert fallback.finalize_called && fallback.hex_formatted && fallback.digest_compared
     assert !fallback.result_value && fallback.ok_result_returned && !fallback.match_returned && fallback.fallback_returned
 }
+
+test "ports version_file helper error-gate data projection" {
+    let file = version_file_helper_projection(true, true)
+    assert file.by_name_attempted && file.by_name_succeeded && !file.by_name_failed
+    assert !file.map_error_constructed && !file.error_propagated
+    assert file.file_kind_checked && file.file_entry_valid && !file.non_file_rejected
+    assert !file.invalid_data_error_constructed && !file.error_returned && file.ok_entry_returned
+    let by_name_error = version_file_helper_projection(false, true)
+    assert by_name_error.by_name_attempted && !by_name_error.by_name_succeeded && by_name_error.by_name_failed
+    assert by_name_error.map_error_constructed && by_name_error.error_propagated
+    assert !by_name_error.file_kind_checked && !by_name_error.file_entry_valid && !by_name_error.non_file_rejected
+    assert !by_name_error.invalid_data_error_constructed && by_name_error.error_returned && !by_name_error.ok_entry_returned
+    let non_file = version_file_helper_projection(true, false)
+    assert non_file.by_name_succeeded && !non_file.by_name_failed
+    assert non_file.file_kind_checked && !non_file.file_entry_valid && non_file.non_file_rejected
+    assert non_file.invalid_data_error_constructed && !non_file.error_propagated
+    assert non_file.error_returned && !non_file.ok_entry_returned
+    let ignored_kind = version_file_helper_projection(false, false)
+    assert ignored_kind.by_name_failed && !ignored_kind.file_kind_checked && !ignored_kind.non_file_rejected
+    assert ignored_kind.error_propagated && ignored_kind.error_returned && !ignored_kind.ok_entry_returned
+}
