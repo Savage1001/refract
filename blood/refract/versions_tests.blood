@@ -453,3 +453,10 @@ test "ports version snapshot pass-2 fingerprint gate data" {
     assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 4, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") is .Reject
     assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 4, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") is .Reject
 }
+
+test "ports version snapshot large-file option gate data" {
+    assert !version_snapshot_large_file_gate_projection(3)
+    assert !version_snapshot_large_file_gate_projection(4_294_967_294)
+    assert version_snapshot_large_file_gate_projection(4_294_967_295)
+    assert version_snapshot_large_file_gate_projection(4_294_967_296)
+}

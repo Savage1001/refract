@@ -756,3 +756,10 @@ priv fn version_snapshot_pass2_fingerprint_gate_projection(
     if expected_size == actual_size && expected_digest == actual_digest { return .Accept }
     .Reject
 }
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
+// large_file(expected.0 >= u64::from(u32::MAX)). Caller-supplied expected size
+// keeps ZIP options, filesystem, and App effects out.
+priv fn version_snapshot_large_file_gate_projection(expected_size: u64) -> bool {
+    expected_size >= 4_294_967_295
+}
