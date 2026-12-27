@@ -2087,3 +2087,49 @@ priv fn version_starter_archive_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs has_only_starter_history
+// entry-size gate. Caller-supplied version_file/entry-size/starter-size outcomes
+// keep version_file, filesystem, ZIP reading, entry.take/read_to_end, source
+// comparison, and App effects out. Existing archive-count and generic archive
+// entry validation projections remain separate; source reading/comparison is not
+// implied. size_valid/size_rejected represent entry.size() != starter.len() as data
+// only; false_returned/continue_reached represent Ok(false) and later source
+// continuation as data only; error_propagated represents version_file(...)? as data
+// only. No filesystem, ZIP reading, source reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionStarterEntrySizeProjection {
+    entry_succeeded: bool,
+    entry_failed: bool,
+    size_checked: bool,
+    size_valid: bool,
+    size_rejected: bool,
+    false_returned: bool,
+    continue_reached: bool,
+    error_propagated: bool,
+}
+
+priv fn version_starter_entry_size_projection(
+    entry_ok: bool,
+    entry_size: u64,
+    starter_size: u64
+) -> VersionStarterEntrySizeProjection {
+    let entry_succeeded = entry_ok
+    let entry_failed = !entry_ok
+    let size_checked = entry_succeeded
+    let size_valid = size_checked && entry_size == starter_size
+    let size_rejected = size_checked && !size_valid
+    let false_returned = size_rejected
+    let continue_reached = size_valid
+    let error_propagated = entry_failed
+    return VersionStarterEntrySizeProjection {
+        entry_succeeded: entry_succeeded,
+        entry_failed: entry_failed,
+        size_checked: size_checked,
+        size_valid: size_valid,
+        size_rejected: size_rejected,
+        false_returned: false_returned,
+        continue_reached: continue_reached,
+        error_propagated: error_propagated,
+    }
+}

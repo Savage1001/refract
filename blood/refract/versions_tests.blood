@@ -1152,3 +1152,20 @@ test "ports version starter-archive data projection" {
     assert !accepted.duplicates_present && !accepted.duplicates_rejected
     assert !accepted.false_returned && accepted.continue_reached && !accepted.error_propagated
 }
+
+test "ports version starter-entry-size data projection" {
+    let entry_error = version_starter_entry_size_projection(false, 4, 4)
+    assert entry_error.entry_failed && entry_error.error_propagated
+    assert !entry_error.entry_succeeded && !entry_error.size_checked
+    assert !entry_error.size_valid && !entry_error.size_rejected
+    assert !entry_error.false_returned && !entry_error.continue_reached
+    let mismatch = version_starter_entry_size_projection(true, 4, 5)
+    assert mismatch.entry_succeeded && mismatch.size_checked && !mismatch.size_valid && mismatch.size_rejected
+    assert mismatch.false_returned && !mismatch.continue_reached && !mismatch.error_propagated
+    let matched = version_starter_entry_size_projection(true, 5, 5)
+    assert matched.size_checked && matched.size_valid && !matched.size_rejected
+    assert !matched.false_returned && matched.continue_reached && !matched.error_propagated
+    let zero_matched = version_starter_entry_size_projection(true, 0, 0)
+    assert zero_matched.size_checked && zero_matched.size_valid && !zero_matched.size_rejected
+    assert !zero_matched.false_returned && zero_matched.continue_reached && !zero_matched.error_propagated
+}
