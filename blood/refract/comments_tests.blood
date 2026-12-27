@@ -211,3 +211,24 @@ test "ports read_comments JSON decoding error gate data" {
     assert !none_failed_decode.decode_attempted && !none_failed_decode.decode_succeeded && !none_failed_decode.decode_failed
     assert !none_failed_decode.error_propagated
 }
+
+test "ports has_attached_anchors data projection" {
+    let attached = comments_has_attached_anchors_projection(true, true, true)
+    assert attached.files_succeeded && !attached.files_failed && attached.file_checked
+    assert attached.file_present && attached.attached && attached.value_returned && attached.result
+    assert !attached.error_propagated
+    let not_attached = comments_has_attached_anchors_projection(true, true, false)
+    assert not_attached.files_succeeded && not_attached.file_checked && not_attached.file_present
+    assert !not_attached.attached && not_attached.value_returned && !not_attached.result
+    assert !not_attached.error_propagated
+    let missing = comments_has_attached_anchors_projection(true, false, true)
+    assert missing.files_succeeded && missing.file_checked && !missing.file_present && !missing.attached
+    assert missing.value_returned && !missing.result && !missing.error_propagated
+    let missing_ignored = comments_has_attached_anchors_projection(true, false, false)
+    assert missing_ignored.files_succeeded && missing_ignored.file_checked && !missing_ignored.file_present && !missing_ignored.attached
+    assert missing_ignored.value_returned && !missing_ignored.result && !missing_ignored.error_propagated
+    let files_failure = comments_has_attached_anchors_projection(false, true, true)
+    assert !files_failure.files_succeeded && files_failure.files_failed
+    assert !files_failure.file_checked && !files_failure.file_present && !files_failure.attached
+    assert !files_failure.value_returned && !files_failure.result && files_failure.error_propagated
+}

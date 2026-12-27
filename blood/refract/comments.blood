@@ -337,6 +337,54 @@ priv fn comments_read_value_projection(
     return empty
 }
 
+// Pure data projection of native/src/comments.rs has_attached_anchors.
+// Caller-supplied commented-files/get/presence/attached outcomes keep metadata,
+// serde_json::from_slice, commented_files aggregation, filesystem, path, map
+// get/mutation, comments codec/planning/update, read_comments, and App effects
+// out. Existing commented_files aggregation, comments codec/planning/update, and
+// read_comments projections remain separate. files_succeeded/files_failed
+// represent commented_files(metadata)? as data only; file_checked/file_present/
+// attached represent the map lookup as data only; value_returned/result and
+// error_propagated represent Ok(bool) versus Err as data only. A missing file
+// defaults to false without implying map mutation or JSON decoding. No
+// filesystem, path, JSON decoding, map mutation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsHasAttachedAnchorsProjection {
+    files_succeeded: bool,
+    files_failed: bool,
+    file_checked: bool,
+    file_present: bool,
+    attached: bool,
+    value_returned: bool,
+    result: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_has_attached_anchors_projection(
+    files_ok: bool,
+    file_present_ok: bool,
+    attached_ok: bool
+) -> CommentsHasAttachedAnchorsProjection {
+    let files_succeeded = files_ok
+    let files_failed = !files_ok
+    let file_checked = files_succeeded
+    let file_present = file_checked && file_present_ok
+    let attached = file_present && attached_ok
+    let value_returned = files_succeeded
+    let result = value_returned && file_present && attached
+    let error_propagated = files_failed
+    return CommentsHasAttachedAnchorsProjection {
+        files_succeeded: files_succeeded,
+        files_failed: files_failed,
+        file_checked: file_checked,
+        file_present: file_present,
+        attached: attached,
+        value_returned: value_returned,
+        result: result,
+        error_propagated: error_propagated,
+    }
+}
+
 priv fn comments_filter(comments: Vec<Comment>, query: str) -> Vec<Comment> {
     let folded = comments_search_query(query)
     let matches: Vec<Comment> = []
