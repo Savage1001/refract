@@ -401,3 +401,25 @@ test "ports project-tree visit entry error gate data" {
     assert !no_entry_ignored_failure.entry_succeeded && !no_entry_ignored_failure.entry_failed
     assert !no_entry_ignored_failure.error_propagated
 }
+
+test "ports read_source preview-match gate data" {
+    let text_success = project_read_source_preview_match_gate_projection(true, 0)
+    assert text_success.inspect_succeeded && !text_success.inspect_failed && text_success.text_returned
+    assert !text_success.unsupported_error && !text_success.not_text_error && !text_success.error_propagated
+    let unsupported_error = project_read_source_preview_match_gate_projection(true, 1)
+    assert unsupported_error.inspect_succeeded && !unsupported_error.inspect_failed && !unsupported_error.text_returned
+    assert unsupported_error.unsupported_error && !unsupported_error.not_text_error && unsupported_error.error_propagated
+    let image_other_error = project_read_source_preview_match_gate_projection(true, 2)
+    assert image_other_error.inspect_succeeded && !image_other_error.inspect_failed && !image_other_error.text_returned
+    assert !image_other_error.unsupported_error && image_other_error.not_text_error && image_other_error.error_propagated
+    let unknown_other_error = project_read_source_preview_match_gate_projection(true, 99)
+    assert unknown_other_error.inspect_succeeded && !unknown_other_error.inspect_failed && !unknown_other_error.text_returned
+    assert !unknown_other_error.unsupported_error && unknown_other_error.not_text_error && unknown_other_error.error_propagated
+    let inspect_failure = project_read_source_preview_match_gate_projection(false, 0)
+    assert !inspect_failure.inspect_succeeded && inspect_failure.inspect_failed && !inspect_failure.text_returned
+    assert !inspect_failure.unsupported_error && !inspect_failure.not_text_error && inspect_failure.error_propagated
+    let inspect_failure_ignored_unsupported = project_read_source_preview_match_gate_projection(false, 1)
+    assert !inspect_failure_ignored_unsupported.inspect_succeeded && inspect_failure_ignored_unsupported.inspect_failed
+    assert !inspect_failure_ignored_unsupported.text_returned && !inspect_failure_ignored_unsupported.unsupported_error
+    assert !inspect_failure_ignored_unsupported.not_text_error && inspect_failure_ignored_unsupported.error_propagated
+}

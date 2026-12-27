@@ -677,3 +677,46 @@ priv fn project_tree_visit_entry_error_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs read_source
+// preview-match error gate. Caller-supplied inspect outcome and preview role
+// (0 Text, 1 Unsupported, other roles Image/Pdf/other) keep inspect_file,
+// project_directory, source_path, read_local_file, preview decoding,
+// filesystem, path evaluation, and App effects out. Existing
+// file_preview_inspect_projection remains separate. inspect_failed represents
+// the native inspect_file(...)? failure as data only; text_returned represents
+// Ok(source) as data only; unsupported_error and not_text_error represent the
+// InvalidData match branches as data only; error_propagated represents inspect
+// and match failures as data only. No filesystem, path, preview, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectReadSourcePreviewMatchProjection {
+    inspect_succeeded: bool,
+    inspect_failed: bool,
+    text_returned: bool,
+    unsupported_error: bool,
+    not_text_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_read_source_preview_match_gate_projection(
+    inspect_ok: bool,
+    preview_role: u64
+) -> ProjectReadSourcePreviewMatchProjection {
+    let inspect_succeeded = inspect_ok
+    let inspect_failed = !inspect_ok
+    let text_preview = preview_role == 0
+    let unsupported_preview = preview_role == 1
+    let text_returned = inspect_succeeded && text_preview
+    let unsupported_error = inspect_succeeded && unsupported_preview
+    let not_text_error = inspect_succeeded && !text_preview && !unsupported_preview
+    let error_propagated = inspect_failed || unsupported_error || not_text_error
+    return ProjectReadSourcePreviewMatchProjection {
+        inspect_succeeded: inspect_succeeded,
+        inspect_failed: inspect_failed,
+        text_returned: text_returned,
+        unsupported_error: unsupported_error,
+        not_text_error: not_text_error,
+        error_propagated: error_propagated,
+    }
+}
