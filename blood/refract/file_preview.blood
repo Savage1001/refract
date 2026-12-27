@@ -284,3 +284,36 @@ priv fn file_preview_inspect_initial_error_gate_projection(
         valid: valid,
     }
 }
+
+// Pure data projection of native/src/file_preview.rs thumbnail_stamp value.
+// Caller-supplied size/modified outcomes keep metadata.len, metadata.modified,
+// filesystem, thumbnail generation, and App effects out. Existing
+// file_preview_thumbnail_stamp_gate_projection and PdfStamp value projections remain
+// separate. stamp_present represents Some(ThumbnailStamp) versus None as data only;
+// size/modified_* represent metadata.len and metadata.modified values as data only.
+// No filesystem, metadata, thumbnail generation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FilePreviewThumbnailStampValueProjection {
+    stamp_present: bool,
+    size: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+}
+
+priv fn file_preview_thumbnail_stamp_value_projection(
+    modified_ok: bool,
+    size: u64,
+    modified_secs: i64,
+    modified_nanos: u32
+) -> FilePreviewThumbnailStampValueProjection {
+    let stamp_present = modified_ok
+    let returned_size = if stamp_present { size } else { 0 }
+    let returned_modified_secs = if stamp_present { modified_secs } else { 0 }
+    let returned_modified_nanos = if stamp_present { modified_nanos } else { 0 }
+    return FilePreviewThumbnailStampValueProjection {
+        stamp_present: stamp_present,
+        size: returned_size,
+        modified_secs: returned_modified_secs,
+        modified_nanos: returned_modified_nanos,
+    }
+}

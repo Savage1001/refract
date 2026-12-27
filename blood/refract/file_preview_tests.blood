@@ -155,3 +155,18 @@ test "file preview inspect initial error gate data" {
     assert !invalid_outcome.invalid_data_error && !invalid_outcome.too_large_returned && !invalid_outcome.bytes_forwarded
     assert !invalid_outcome.error_propagated && !invalid_outcome.valid
 }
+
+test "file preview thumbnail stamp value data" {
+    let stamp_value = file_preview_thumbnail_stamp_value_projection(true, 4_000_000_000, 1_700_000_000, 123_456_789)
+    assert stamp_value.stamp_present && stamp_value.size == 4_000_000_000
+    assert stamp_value.modified_secs == 1_700_000_000 && stamp_value.modified_nanos == 123_456_789
+    let modified_failure = file_preview_thumbnail_stamp_value_projection(false, 40, 20, 30)
+    assert !modified_failure.stamp_present && modified_failure.size == 0
+    assert modified_failure.modified_secs == 0 && modified_failure.modified_nanos == 0
+    let zero_value = file_preview_thumbnail_stamp_value_projection(true, 0, 0, 0)
+    assert zero_value.stamp_present && zero_value.size == 0
+    assert zero_value.modified_secs == 0 && zero_value.modified_nanos == 0
+    let negative_modified = file_preview_thumbnail_stamp_value_projection(true, 10, -5, 500_000_000)
+    assert negative_modified.stamp_present && negative_modified.size == 10
+    assert negative_modified.modified_secs == -5 && negative_modified.modified_nanos == 500_000_000
+}
