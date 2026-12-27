@@ -746,6 +746,20 @@ priv fn project_thumbnail_directory_entry_error_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs cache-save current-ID set.
+// Caller-supplied ordered IDs are collected into a set for stale-PNG membership;
+// duplicates are deduplicated. Directory iteration, path checks, filesystem I/O,
+// window, painting, and App effects are not implied.
+priv fn project_thumbnail_current_id_set_projection(
+    ordered_ids: Vec<str>
+) -> std.Set<str> {
+    let current = std.Set<str>.new()
+    for id in ordered_ids {
+        let _inserted = current.insert(id.clone())
+    }
+    return current
+}
+
 // Pure projection of native/src/project_thumbnails.rs stale-PNG removal decision data.
 // Caller-supplied read-dir, extension, stem-presence, and current-membership gates keep
 // directory iteration, path decoding, filesystem removal, window, painting, and App effects out.

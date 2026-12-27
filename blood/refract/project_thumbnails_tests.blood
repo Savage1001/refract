@@ -394,6 +394,19 @@ test "ports project thumbnail cache save directory entry error data" {
     assert !other_invalid.valid && !other_invalid.entry_considered && !other_invalid.ignored_error
 }
 
+test "ports project thumbnail cache save current ID set data" {
+    let ordered: Vec<str> = ["a", "b", "a"]
+    let current = project_thumbnail_current_id_set_projection(ordered)
+    assert current.len() == 2 && current.contains_str("a") && current.contains_str("b")
+    let empty: Vec<str> = []
+    let empty_current = project_thumbnail_current_id_set_projection(empty)
+    assert empty_current.len() == 0 && !empty_current.contains_str("a")
+    let single: Vec<str> = ["old-id"]
+    let single_current = project_thumbnail_current_id_set_projection(single)
+    assert single_current.len() == 1 && single_current.contains_str("old-id")
+        && !single_current.contains_str("new-id")
+}
+
 test "ports project thumbnail cache save stale PNG decision data" {
     let stale = project_thumbnail_stale_png_decision_projection(true, true, true, "old-id", false)
     assert stale.considered && stale.valid_stem && !stale.current_present && stale.remove
