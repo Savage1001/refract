@@ -1587,6 +1587,51 @@ priv fn version_snapshot_archive_file_error_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs snapshot_project_inner
+// manifest-tempfile path data. Caller-supplied versions-dir/prefix/tempfile
+// outcomes are data only and do not gate the infallible Builder/prefix/path result;
+// they keep tempfile construction, path joining, filesystem, manifest writing/
+// syncing, and App effects out. path_attempted/path_succeeded represent the native
+// builder/prefix/path data unconditionally; tempfile_attempted/tempfile_succeeded/
+// error_propagated represent tempfile_in outcomes as data only. Existing manifest
+// staging, archive tempfile, persist-target path, and generic thumbnail atomic-write
+// projections remain separate; no tempfile construction, path joining, filesystem,
+// manifest writing/syncing, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotManifestTempfilePathProjection {
+    versions_dir_supplied: bool,
+    prefix_supplied: bool,
+    prefix_matched: bool,
+    path_attempted: bool,
+    path_succeeded: bool,
+    tempfile_attempted: bool,
+    tempfile_succeeded: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_manifest_tempfile_path_projection(
+    versions_dir_supplied: bool,
+    prefix_supplied: bool,
+    prefix_matched: bool,
+    tempfile_ok: bool
+) -> VersionSnapshotManifestTempfilePathProjection {
+    let path_attempted = true
+    let path_succeeded = path_attempted
+    let tempfile_attempted = path_succeeded
+    let tempfile_succeeded = tempfile_attempted && tempfile_ok
+    let error_propagated = tempfile_attempted && !tempfile_ok
+    return VersionSnapshotManifestTempfilePathProjection {
+        versions_dir_supplied: versions_dir_supplied,
+        prefix_supplied: prefix_supplied,
+        prefix_matched: prefix_matched,
+        path_attempted: path_attempted,
+        path_succeeded: path_succeeded,
+        tempfile_attempted: tempfile_attempted,
+        tempfile_succeeded: tempfile_succeeded,
+        error_propagated: error_propagated,
+    }
+}
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
 // manifest tempfile/write/sync staging error gate. Caller-supplied
 // tempfile/write/sync outcomes keep tempfile creation, manifest writing,
 // syncing, persisting, filesystem, and App effects out. Manifest
