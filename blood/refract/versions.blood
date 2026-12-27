@@ -974,3 +974,15 @@ priv fn version_snapshot_memo_read_start_projection(
         recorded_at: read_started_at,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint plain
+// hashing fallback result. Caller-supplied size/fingerprint state keeps file
+// opening, hashing, filesystem, and App effects out. hex_digest represents
+// native sha256_hex(fingerprint) encoding as data only; no second hash is
+// performed.
+priv fn version_snapshot_plain_hash_projection(
+    size: u64,
+    fingerprint: [u8; 32]
+) -> (u64, str) {
+    (size, hex_digest(fingerprint))
+}
