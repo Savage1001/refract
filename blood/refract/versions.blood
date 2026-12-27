@@ -1788,6 +1788,76 @@ priv fn version_manifest_read_error_gate_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs version_folder create/metadata error gate.
+// Caller-supplied create-requested/create-dir/already-exists/metadata/target-is-dir outcomes are data only and keep
+// folder.join, fs::create_dir, target.symlink_metadata, path validation, filesystem, and App effects out.
+// create_attempted represents if create as data only; create_dir_succeeded/create_dir_failed represent the
+// create_dir Ok/Err outcomes as data only; create_error_returned represents the direct Err(error) return when
+// error.kind() != AlreadyExists as data only; already_exists_ignored represents the AlreadyExists Err being
+// ignored as data only; metadata_attempted represents continuation after the create gate as data only;
+// metadata_succeeded/metadata_failed represent target.symlink_metadata? Ok/Err as data only;
+// invalid_folder_returned represents the direct InvalidData Err return as data only; error_returned combines
+// all returned errors; target_returned represents Ok(target) as data only. Existing generic version_folder
+// caller gates, list_project_versions, new-version snapshot gates, and generic created-folders/path projections
+// remain separate; no filesystem, folder creation, path validation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionFolderProjection {
+    create_requested: bool,
+    create_dir_ok: bool,
+    create_dir_already_exists: bool,
+    metadata_ok: bool,
+    target_is_dir: bool,
+    create_attempted: bool,
+    create_dir_succeeded: bool,
+    create_dir_failed: bool,
+    create_error_returned: bool,
+    already_exists_ignored: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    invalid_folder_returned: bool,
+    error_returned: bool,
+    target_returned: bool,
+}
+
+priv fn version_folder_projection(
+    create_requested: bool,
+    create_dir_ok: bool,
+    create_dir_already_exists: bool,
+    metadata_ok: bool,
+    target_is_dir: bool
+) -> VersionFolderProjection {
+    let create_attempted = create_requested
+    let create_dir_succeeded = create_attempted && create_dir_ok
+    let create_dir_failed = create_attempted && !create_dir_ok
+    let create_error_returned = create_dir_failed && !create_dir_already_exists
+    let already_exists_ignored = create_dir_failed && create_dir_already_exists
+    let metadata_attempted = !create_error_returned
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let invalid_folder_returned = metadata_succeeded && !target_is_dir
+    let error_returned = create_error_returned || metadata_failed || invalid_folder_returned
+    let target_returned = !error_returned
+    return VersionFolderProjection {
+        create_requested: create_requested,
+        create_dir_ok: create_dir_ok,
+        create_dir_already_exists: create_dir_already_exists,
+        metadata_ok: metadata_ok,
+        target_is_dir: target_is_dir,
+        create_attempted: create_attempted,
+        create_dir_succeeded: create_dir_succeeded,
+        create_dir_failed: create_dir_failed,
+        create_error_returned: create_error_returned,
+        already_exists_ignored: already_exists_ignored,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        invalid_folder_returned: invalid_folder_returned,
+        error_returned: error_returned,
+        target_returned: target_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs list_project_versions
 // directory-enumeration error gate. Caller-supplied version-folder/read-dir/
 // entry outcomes keep version_folder, fs::read_dir, per-entry iteration,

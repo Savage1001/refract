@@ -1028,6 +1028,39 @@ test "ports version write lock data projection" {
     assert !unavailable.guard_returned && unavailable.unavailable_error && unavailable.error_propagated
 }
 
+test "ports version version_folder create/metadata error gate data projection" {
+    let no_create = version_folder_projection(false, false, false, true, true)
+    assert !no_create.create_attempted && !no_create.create_dir_succeeded && !no_create.create_dir_failed
+    assert !no_create.create_error_returned && !no_create.already_exists_ignored
+    assert no_create.metadata_attempted && no_create.metadata_succeeded && !no_create.metadata_failed
+    assert !no_create.invalid_folder_returned && !no_create.error_returned && no_create.target_returned
+    let create_ready = version_folder_projection(true, true, false, true, true)
+    assert create_ready.create_attempted && create_ready.create_dir_succeeded && !create_ready.create_dir_failed
+    assert !create_ready.create_error_returned && !create_ready.already_exists_ignored
+    assert create_ready.metadata_attempted && create_ready.metadata_succeeded && !create_ready.metadata_failed
+    assert !create_ready.invalid_folder_returned && !create_ready.error_returned && create_ready.target_returned
+    let already_exists = version_folder_projection(true, false, true, true, true)
+    assert already_exists.create_attempted && !already_exists.create_dir_succeeded && already_exists.create_dir_failed
+    assert !already_exists.create_error_returned && already_exists.already_exists_ignored
+    assert already_exists.metadata_attempted && already_exists.metadata_succeeded && !already_exists.metadata_failed
+    assert !already_exists.invalid_folder_returned && !already_exists.error_returned && already_exists.target_returned
+    let create_failed = version_folder_projection(true, false, false, true, true)
+    assert create_failed.create_attempted && !create_failed.create_dir_succeeded && create_failed.create_dir_failed
+    assert create_failed.create_error_returned && !create_failed.already_exists_ignored
+    assert !create_failed.metadata_attempted && !create_failed.metadata_succeeded && !create_failed.metadata_failed
+    assert !create_failed.invalid_folder_returned && create_failed.error_returned && !create_failed.target_returned
+    let metadata_failed = version_folder_projection(false, false, false, false, true)
+    assert !metadata_failed.create_attempted && !metadata_failed.create_dir_succeeded && !metadata_failed.create_dir_failed
+    assert !metadata_failed.create_error_returned && !metadata_failed.already_exists_ignored
+    assert metadata_failed.metadata_attempted && !metadata_failed.metadata_succeeded && metadata_failed.metadata_failed
+    assert !metadata_failed.invalid_folder_returned && metadata_failed.error_returned && !metadata_failed.target_returned
+    let invalid_folder = version_folder_projection(false, false, false, true, false)
+    assert !invalid_folder.create_attempted && !invalid_folder.create_dir_succeeded && !invalid_folder.create_dir_failed
+    assert !invalid_folder.create_error_returned && !invalid_folder.already_exists_ignored
+    assert invalid_folder.metadata_attempted && invalid_folder.metadata_succeeded && !invalid_folder.metadata_failed
+    assert invalid_folder.invalid_folder_returned && invalid_folder.error_returned && !invalid_folder.target_returned
+}
+
 test "ports version list directory-enumeration error gate data" {
     let all_succeeded = version_list_directory_error_gate_projection(true, false, true, true)
     assert all_succeeded.version_folder_succeeded && !all_succeeded.empty_returned
