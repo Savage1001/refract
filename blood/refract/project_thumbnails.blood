@@ -783,6 +783,42 @@ priv fn project_thumbnail_atomic_parent_decision_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs atomic-write early-step errors.
+// Role 0 is success; roles 1-4 are create-dir, stage, write, and flush errors;
+// other roles are invalid. Caller-supplied role gates keep directory creation,
+// staging, writing, flushing, syncing, persisting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicEarlyStepProjection {
+    create_dir_error: bool,
+    stage_error: bool,
+    write_error: bool,
+    flush_error: bool,
+    error_propagated: bool,
+    later_steps_blocked: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_early_step_projection(
+    early_role: u64
+) -> ProjectThumbnailAtomicEarlyStepProjection {
+    let valid = early_role <= 4
+    let create_dir_failed = valid && early_role == 1
+    let stage_failed = valid && early_role == 2
+    let write_failed = valid && early_role == 3
+    let flush_failed = valid && early_role == 4
+    let error_propagated = valid && early_role != 0
+    let later_steps_blocked = error_propagated
+    return ProjectThumbnailAtomicEarlyStepProjection {
+        create_dir_error: create_dir_failed,
+        stage_error: stage_failed,
+        write_error: write_failed,
+        flush_error: flush_failed,
+        error_propagated: error_propagated,
+        later_steps_blocked: later_steps_blocked,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs raster request and decode-limit
 // numeric data. Rasterization, decoding, cache I/O, window, painting, and App effects are
 // not implied.

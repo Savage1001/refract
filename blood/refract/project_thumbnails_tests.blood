@@ -429,6 +429,33 @@ test "ports project thumbnail atomic write parent selection decision data" {
     assert !other_invalid.parent_gate && !other_invalid.use_default && !other_invalid.valid
 }
 
+test "ports project thumbnail atomic write early step error data" {
+    let succeeded = project_thumbnail_atomic_early_step_projection(0)
+    assert succeeded.valid && !succeeded.error_propagated && !succeeded.later_steps_blocked
+        && !succeeded.create_dir_error && !succeeded.stage_error && !succeeded.write_error
+        && !succeeded.flush_error
+    let create_dir = project_thumbnail_atomic_early_step_projection(1)
+    assert create_dir.valid && create_dir.create_dir_error && create_dir.error_propagated
+        && create_dir.later_steps_blocked && !create_dir.stage_error && !create_dir.write_error
+        && !create_dir.flush_error
+    let stage = project_thumbnail_atomic_early_step_projection(2)
+    assert stage.valid && stage.stage_error && stage.error_propagated && stage.later_steps_blocked
+        && !stage.create_dir_error && !stage.write_error && !stage.flush_error
+    let write = project_thumbnail_atomic_early_step_projection(3)
+    assert write.valid && write.write_error && write.error_propagated && write.later_steps_blocked
+        && !write.create_dir_error && !write.stage_error && !write.flush_error
+    let flush = project_thumbnail_atomic_early_step_projection(4)
+    assert flush.valid && flush.flush_error && flush.error_propagated && flush.later_steps_blocked
+        && !flush.create_dir_error && !flush.stage_error && !flush.write_error
+    let invalid = project_thumbnail_atomic_early_step_projection(5)
+    assert !invalid.valid && !invalid.error_propagated && !invalid.later_steps_blocked
+        && !invalid.create_dir_error && !invalid.stage_error && !invalid.write_error
+        && !invalid.flush_error
+    let other_invalid = project_thumbnail_atomic_early_step_projection(99)
+    assert !other_invalid.valid && !other_invalid.error_propagated
+        && !other_invalid.later_steps_blocked
+}
+
 test "ports project thumbnail raster and decode limit data" {
     assert PROJECT_THUMBNAIL_RASTER_LIMIT == 320
     assert PROJECT_THUMBNAIL_CACHE_BYTES == 2_000_000
