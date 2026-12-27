@@ -310,3 +310,26 @@ priv fn project_thumbnail_load_cache_projection(
         migrated_from_legacy: legacy_present,
     }
 }
+
+// Pure projection of native/src/project_thumbnails.rs thumbnail_from_png acceptance.
+// Caller-supplied digest and decode gates keep hashing, PNG decoding, image framing,
+// cache I/O, window, painting, and App effects out of this projection.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngProjection {
+    digest_match: bool,
+    decode_gate: bool,
+    accepted: bool,
+}
+
+priv fn project_thumbnail_png_accept_projection(
+    png_digest_matches: bool,
+    decode_present: bool
+) -> ProjectThumbnailPngProjection {
+    let decode_gate = png_digest_matches
+    let accepted = png_digest_matches && decode_present
+    return ProjectThumbnailPngProjection {
+        digest_match: png_digest_matches,
+        decode_gate: decode_gate,
+        accepted: accepted,
+    }
+}

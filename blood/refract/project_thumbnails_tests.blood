@@ -138,3 +138,14 @@ test "ports project thumbnail cache record and legacy migration data" {
     let empty = project_thumbnail_load_cache_projection(false, false)
     assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
 }
+
+test "ports project thumbnail PNG acceptance data" {
+    let accepted = project_thumbnail_png_accept_projection(true, true)
+    assert accepted.digest_match && accepted.decode_gate && accepted.accepted
+    let mismatch = project_thumbnail_png_accept_projection(false, true)
+    assert !mismatch.digest_match && !mismatch.decode_gate && !mismatch.accepted
+    let no_decode = project_thumbnail_png_accept_projection(true, false)
+    assert no_decode.digest_match && no_decode.decode_gate && !no_decode.accepted
+    let neither = project_thumbnail_png_accept_projection(false, false)
+    assert !neither.digest_match && !neither.decode_gate && !neither.accepted
+}
