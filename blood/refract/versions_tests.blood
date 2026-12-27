@@ -591,3 +591,24 @@ test "ports version snapshot plain-hashing fallback data" {
     assert projected_reversed.0 == 5
     assert projected_reversed.1 == "6162636465663031323334353637383961626364656630313233343536373839"
 }
+
+test "ports version snapshot hash-memo hit result data" {
+    let stamp = FileStamp {
+        size: 4,
+        identity: (7, b"0123456789abcdef", 0),
+        times: [1, 1, 1],
+    }
+    let fingerprint = std.crypto.sha256("aaaa")
+    let projected = version_snapshot_hash_memo_hit_result_projection(stamp, fingerprint)
+    assert projected.0 == 4
+    assert projected.1 == "61be55a8e2f6b4e172338bddf184d6dbee29c98853e0a0485ecee7f27b9af0b4"
+    let larger = FileStamp {
+        size: 6,
+        identity: (7, b"0123456789abcdef", 0),
+        times: [1, 1, 1],
+    }
+    let larger_fingerprint = std.crypto.sha256("cccccc")
+    let projected_larger = version_snapshot_hash_memo_hit_result_projection(larger, larger_fingerprint)
+    assert projected_larger.0 == 6
+    assert projected_larger.1 == "8c0e24f73bf5fe793dc45e5f90b5a9682c0cb345f524ddef77ab2859b9352d52"
+}

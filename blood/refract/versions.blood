@@ -986,3 +986,15 @@ priv fn version_snapshot_plain_hash_projection(
 ) -> (u64, str) {
     (size, hex_digest(fingerprint))
 }
+
+// Pure data projection of native/src/versions.rs snapshot_fingerprint
+// hash-memo hit result. Caller-supplied stamp/fingerprint state keeps memo
+// locking/getting, file reading/hashing, filesystem, and App effects out.
+// stamp.size and hex_digest represent native (stamp.size, sha256_hex(...))
+// data only; no second hash is performed.
+priv fn version_snapshot_hash_memo_hit_result_projection(
+    stamp: FileStamp,
+    fingerprint: [u8; 32]
+) -> (u64, str) {
+    (stamp.size, hex_digest(fingerprint))
+}
