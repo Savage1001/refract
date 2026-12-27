@@ -974,6 +974,15 @@ test "ports version manifest read/id-mismatch error gate data" {
     assert !metadata_failed.read_attempted && !metadata_failed.manifest_returned && metadata_failed.error_propagated
 }
 
+test "ports version write lock data projection" {
+    let acquired = version_lock_writes_projection(true)
+    assert acquired.lock_succeeded && !acquired.lock_failed && acquired.guard_returned
+    assert !acquired.unavailable_error && !acquired.error_propagated
+    let unavailable = version_lock_writes_projection(false)
+    assert !unavailable.lock_succeeded && unavailable.lock_failed
+    assert !unavailable.guard_returned && unavailable.unavailable_error && unavailable.error_propagated
+}
+
 test "ports version list directory-enumeration error gate data" {
     let all_succeeded = version_list_directory_error_gate_projection(true, false, true, true)
     assert all_succeeded.version_folder_succeeded && !all_succeeded.empty_returned

@@ -1642,6 +1642,39 @@ priv fn version_snapshot_manifest_size_limit_error_gate_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs lock_version_writes.
+// Caller-supplied lock success/error outcomes keep VERSION_WRITE, Mutex::lock,
+// mutex acquisition, filesystem, path, snapshot memo insertion-lock, project_store
+// save_lock_for, and App effects out. Existing snapshot memo insertion-lock and
+// project_store save_lock_for projections remain separate. lock_succeeded/lock_failed
+// represent VERSION_WRITE.lock() as data only; guard_returned represents
+// Ok(MutexGuard) as data only; unavailable_error/error_propagated represent
+// map_err(|_| io::Error::other("Version history is unavailable")) as data only.
+// No mutex acquisition, filesystem, path, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionWriteLockProjection {
+    lock_succeeded: bool,
+    lock_failed: bool,
+    guard_returned: bool,
+    unavailable_error: bool,
+    error_propagated: bool,
+}
+
+priv fn version_lock_writes_projection(lock_ok: bool) -> VersionWriteLockProjection {
+    let lock_succeeded = lock_ok
+    let lock_failed = !lock_ok
+    let guard_returned = lock_succeeded
+    let unavailable_error = lock_failed
+    let error_propagated = lock_failed
+    return VersionWriteLockProjection {
+        lock_succeeded: lock_succeeded,
+        lock_failed: lock_failed,
+        guard_returned: guard_returned,
+        unavailable_error: unavailable_error,
+        error_propagated: error_propagated,
+    }
+}
+
 // Pure data projection of native/src/versions.rs read_manifest.
 // Caller-supplied metadata/regular-file/read/decode/id outcomes keep path
 // construction, symlink_metadata, read_local_file, serde_json::from_slice,
