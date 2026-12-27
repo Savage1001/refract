@@ -2709,6 +2709,40 @@ priv fn version_restore_size_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file unchanged-current decision.
+// Caller-supplied before-presence/after-hash-equality outcomes are data only and keep
+// copy_and_hash, snapshot_restore_backup, hashing, filesystem, and App effects out.
+// unchanged_current represents before.as_ref() == Some(&after) as data only; backup_branch
+// represents the early snapshot_restore_backup(...).map(|_| ()) return branch as data only;
+// later_continue represents continuing to later restore persistence as data only. Existing
+// staged-size gate, copy_and_hash, snapshot_restore_backup, and later restore persistence
+// projections remain separate; no hashing, snapshot backup, filesystem, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreUnchangedProjection {
+    before_present: bool,
+    hashes_equal: bool,
+    unchanged_current: bool,
+    backup_branch: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_unchanged_projection(
+    before_present: bool,
+    hashes_equal: bool
+) -> VersionRestoreUnchangedProjection {
+    let unchanged_current = before_present && hashes_equal
+    let backup_branch = unchanged_current
+    let later_continue = !unchanged_current
+    return VersionRestoreUnchangedProjection {
+        before_present: before_present,
+        hashes_equal: hashes_equal,
+        unchanged_current: unchanged_current,
+        backup_branch: backup_branch,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,

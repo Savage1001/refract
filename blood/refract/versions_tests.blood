@@ -1451,6 +1451,21 @@ test "ports version restore-file staged-size error-gate data projection" {
     assert zero.take_limit == 1 && zero.size_matched && !zero.error_returned
 }
 
+test "ports version restore-file unchanged-current decision data projection" {
+    let unchanged = version_restore_unchanged_projection(true, true)
+    assert unchanged.before_present && unchanged.hashes_equal
+    assert unchanged.unchanged_current && unchanged.backup_branch && !unchanged.later_continue
+    let changed = version_restore_unchanged_projection(true, false)
+    assert changed.before_present && !changed.hashes_equal
+    assert !changed.unchanged_current && !changed.backup_branch && changed.later_continue
+    let no_before = version_restore_unchanged_projection(false, false)
+    assert !no_before.before_present && !no_before.hashes_equal
+    assert !no_before.unchanged_current && !no_before.backup_branch && no_before.later_continue
+    let no_before_equal = version_restore_unchanged_projection(false, true)
+    assert !no_before_equal.before_present && no_before_equal.hashes_equal
+    assert !no_before_equal.unchanged_current && !no_before_equal.backup_branch && no_before_equal.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches
