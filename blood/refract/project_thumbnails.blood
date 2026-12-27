@@ -177,6 +177,31 @@ priv fn project_thumbnail_worker_gate_projection(
     }
 }
 
+// Pure projection of native worker cached-outcome fallback and miss reporting.
+// Caller-supplied presence gates keep PDF loading, channels, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailWorkerOutcomeProjection {
+    cached_fallback: bool,
+    outcome_present: bool,
+    report_miss: bool,
+    send_attempted: bool,
+}
+
+priv fn project_thumbnail_worker_outcome_projection(
+    cached_present: bool,
+    load_failed: bool,
+    loaded_present: bool
+) -> ProjectThumbnailWorkerOutcomeProjection {
+    let cached_fallback = load_failed && cached_present
+    let outcome_present = if load_failed { cached_present } else { loaded_present }
+    return ProjectThumbnailWorkerOutcomeProjection {
+        cached_fallback: cached_fallback,
+        outcome_present: outcome_present,
+        report_miss: !outcome_present,
+        send_attempted: true,
+    }
+}
+
 // Pure PdfStamp/ThumbnailRecord projections; metadata, hashing, PNG, and cache I/O are not implied.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailStamp {

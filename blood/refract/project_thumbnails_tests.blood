@@ -87,6 +87,24 @@ test "ports project thumbnail worker cancellation and result-send gates" {
     assert send_error.load && !send_error.send && send_error.stopped
 }
 
+test "ports project thumbnail worker cached-outcome fallback and miss reporting" {
+    let fallback = project_thumbnail_worker_outcome_projection(true, true, false)
+    assert fallback.cached_fallback && fallback.outcome_present
+        && !fallback.report_miss && fallback.send_attempted
+    let missing = project_thumbnail_worker_outcome_projection(false, true, false)
+    assert !missing.cached_fallback && !missing.outcome_present
+        && missing.report_miss && missing.send_attempted
+    let loaded = project_thumbnail_worker_outcome_projection(false, false, true)
+    assert !loaded.cached_fallback && loaded.outcome_present
+        && !loaded.report_miss && loaded.send_attempted
+    let loaded_miss = project_thumbnail_worker_outcome_projection(false, false, false)
+    assert !loaded_miss.cached_fallback && !loaded_miss.outcome_present
+        && loaded_miss.report_miss && loaded_miss.send_attempted
+    let loaded_with_cached = project_thumbnail_worker_outcome_projection(true, false, true)
+    assert !loaded_with_cached.cached_fallback && loaded_with_cached.outcome_present
+        && !loaded_with_cached.report_miss && loaded_with_cached.send_attempted
+}
+
 test "ports project thumbnail stamp normalization and reuse" {
     let current = project_thumbnail_stamp_from_modified(false, 1_700_000_000, 123, 456)
     assert current.mtime_secs == 1_700_000_000 && current.mtime_nanos == 123 && current.byte_len == 456
