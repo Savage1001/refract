@@ -795,6 +795,25 @@ test "ports version snapshot memo-eligibility metadata/canonical data" {
     assert !version_snapshot_memo_eligibility_metadata_gate_projection(false, false, true, true, true, false, false)
 }
 
+test "ports version snapshot memo Windows reparse-point mask data projection" {
+    let reparse_set = version_snapshot_memo_reparse_mask_projection(1024, true)
+    assert reparse_set.file_attributes == 1024 && reparse_set.reparse_supplied
+    assert reparse_set.reparse_point == 1024 && reparse_set.masked == 1024
+    assert reparse_set.reparse_detected && reparse_set.rejected
+    let reparse_clear = version_snapshot_memo_reparse_mask_projection(0, true)
+    assert reparse_clear.file_attributes == 0 && reparse_clear.reparse_supplied
+    assert reparse_clear.reparse_point == 1024 && reparse_clear.masked == 0
+    assert !reparse_clear.reparse_detected && !reparse_clear.rejected
+    let other_bits = version_snapshot_memo_reparse_mask_projection(1, true)
+    assert other_bits.file_attributes == 1 && other_bits.reparse_supplied
+    assert other_bits.reparse_point == 1024 && other_bits.masked == 0
+    assert !other_bits.reparse_detected && !other_bits.rejected
+    let reparse_missing = version_snapshot_memo_reparse_mask_projection(1024, false)
+    assert reparse_missing.file_attributes == 1024 && !reparse_missing.reparse_supplied
+    assert reparse_missing.reparse_point == 1024 && reparse_missing.masked == 1024
+    assert reparse_missing.reparse_detected && reparse_missing.rejected
+}
+
 test "ports version snapshot hash-memo insertion-lock data" {
     assert version_snapshot_hash_memo_insert_lock_gate_projection(true) is .Insert
     assert version_snapshot_hash_memo_insert_lock_gate_projection(false) is .Skip

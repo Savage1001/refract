@@ -1486,6 +1486,46 @@ priv fn version_snapshot_memo_eligibility_metadata_gate_projection(
     canonical_matches
 }
 
+// Pure data projection of native/src/versions.rs snapshot_memo_eligible
+// Windows reparse-point attribute mask. Caller-supplied file_attributes and
+// reparse_supplied outcomes are data only and keep symlink_metadata,
+// file-attribute reading, canonicalize, filesystem, and App effects out.
+// reparse_point represents FILE_ATTRIBUTE_REPARSE_POINT (0x400) as data only;
+// masked/reparse_detected/rejected represent file_attributes & 0x400 != 0 and
+// the direct false return as data only. reparse_supplied does not gate those
+// native results. The existing metadata/regular-file/symlink/canonical
+// eligibility gate and generic project path projections remain separate; no
+// symlink_metadata, file-attribute reading, canonicalize, filesystem, or App
+// effect is performed.
+priv const VERSION_SNAPSHOT_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400
+
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotReparseMaskProjection {
+    file_attributes: u32,
+    reparse_supplied: bool,
+    reparse_point: u32,
+    masked: u32,
+    reparse_detected: bool,
+    rejected: bool,
+}
+
+priv fn version_snapshot_memo_reparse_mask_projection(
+    file_attributes: u32,
+    reparse_supplied: bool
+) -> VersionSnapshotReparseMaskProjection {
+    let masked = file_attributes & VERSION_SNAPSHOT_FILE_ATTRIBUTE_REPARSE_POINT
+    let reparse_detected = masked != 0
+    let rejected = reparse_detected
+    return VersionSnapshotReparseMaskProjection {
+        file_attributes: file_attributes,
+        reparse_supplied: reparse_supplied,
+        reparse_point: VERSION_SNAPSHOT_FILE_ATTRIBUTE_REPARSE_POINT,
+        masked: masked,
+        reparse_detected: reparse_detected,
+        rejected: rejected,
+    }
+}
+
 // Pure data projection of native/src/versions.rs snapshot_hash_memo_insert.
 // Caller-supplied memo-lock state keeps memo locking/mutation, filesystem,
 // and App effects out. Insert represents lock-success selection as data only.
