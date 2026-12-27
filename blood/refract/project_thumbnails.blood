@@ -235,6 +235,26 @@ priv fn project_thumbnail_with_stamp_projection(
     ProjectThumbnailWithStampProjection { reused: false, stamp: stamp }
 }
 
+// Pure projection of native pdf_stamp path construction and symlink_metadata gates.
+// Caller-supplied presence and type gates keep filesystem reads and PDF effects out.
+priv fn project_thumbnail_pdf_stamp_path(root: str, project_id: str) -> str {
+    let build_dir = std.path.join(std.path.join(root, project_id), ".refract-build")
+    return std.path.join(build_dir, "main.pdf")
+}
+
+priv fn project_thumbnail_pdf_stamp_gate_projection(
+    project_id_valid: bool,
+    build_metadata_present: bool,
+    build_is_dir: bool,
+    build_is_symlink: bool,
+    pdf_metadata_present: bool,
+    pdf_is_file: bool,
+    pdf_is_symlink: bool
+) -> bool {
+    return project_id_valid && build_metadata_present && build_is_dir && !build_is_symlink
+        && pdf_metadata_present && pdf_is_file && !pdf_is_symlink
+}
+
 // Pure projection of native/src/project_thumbnails.rs load_thumbnail reuse and
 // cancellation data. Caller-supplied presence and match gates keep PDF reads, hashing,
 // rasterization, metadata, cache I/O, window, painting, and App effects out.

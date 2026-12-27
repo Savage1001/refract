@@ -103,6 +103,22 @@ test "ports project thumbnail stamp normalization and reuse" {
     assert !replaced.reused && replaced.stamp.mtime_secs == 20 && replaced.stamp.mtime_nanos == 30 && replaced.stamp.byte_len == 41
 }
 
+test "ports project thumbnail PDF stamp path and symlink gates" {
+    let expected = std.path.join(
+        std.path.join(std.path.join("root", "a"), ".refract-build"),
+        "main.pdf"
+    )
+    assert project_thumbnail_pdf_stamp_path("root", "a") == expected
+    assert project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(false, true, true, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, false, true, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, false, false, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, true, true, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, false, true, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, true, false, false)
+    assert !project_thumbnail_pdf_stamp_gate_projection(true, true, true, false, true, true, true)
+}
+
 test "ports project thumbnail load reuse and cancellation data" {
     let cached = project_thumbnail_load_projection(true, true, true, true, true, false)
     assert cached.cached_stamp_reuse && !cached.pdf_missing && !cached.digest_reuse
