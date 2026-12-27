@@ -1308,6 +1308,32 @@ test "ports version alignment-walk data projection" {
     assert zero_lengths.next_i == 0 && zero_lengths.next_j == 0
 }
 
+test "ports version alignment final result data projection" {
+    let ready = version_alignment_final_projection(true, true, true)
+    assert ready.previous_side_supplied && ready.current_side_supplied && ready.skipped_alignment_supplied
+    assert ready.previous_returned && ready.current_returned && ready.skipped_returned && ready.result_returned
+    let previous_unsupplied = version_alignment_final_projection(false, true, true)
+    assert !previous_unsupplied.previous_side_supplied && previous_unsupplied.current_side_supplied
+    assert previous_unsupplied.skipped_alignment_supplied
+    assert previous_unsupplied.previous_returned && previous_unsupplied.current_returned
+    assert previous_unsupplied.skipped_returned && previous_unsupplied.result_returned
+    let current_unsupplied = version_alignment_final_projection(true, false, true)
+    assert current_unsupplied.previous_side_supplied && !current_unsupplied.current_side_supplied
+    assert current_unsupplied.skipped_alignment_supplied
+    assert current_unsupplied.previous_returned && current_unsupplied.current_returned
+    assert current_unsupplied.skipped_returned && current_unsupplied.result_returned
+    let skipped_unsupplied = version_alignment_final_projection(true, true, false)
+    assert skipped_unsupplied.previous_side_supplied && skipped_unsupplied.current_side_supplied
+    assert !skipped_unsupplied.skipped_alignment_supplied
+    assert skipped_unsupplied.previous_returned && skipped_unsupplied.current_returned
+    assert skipped_unsupplied.skipped_returned && skipped_unsupplied.result_returned
+    let all_unsupplied = version_alignment_final_projection(false, false, false)
+    assert !all_unsupplied.previous_side_supplied && !all_unsupplied.current_side_supplied
+    assert !all_unsupplied.skipped_alignment_supplied
+    assert all_unsupplied.previous_returned && all_unsupplied.current_returned
+    assert all_unsupplied.skipped_returned && all_unsupplied.result_returned
+}
+
 test "ports version list success-value data projection" {
     let two = version_list_success_value_projection(2, true)
     assert two.decoded_records == 2 && two.sort_called && two.sort_completed

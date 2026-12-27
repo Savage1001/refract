@@ -2429,6 +2429,46 @@ priv fn version_alignment_walk_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs align_lines final DifferenceLines value.
+// Caller-supplied previous/current/skipped-alignment outcomes are data only and do not gate
+// the infallible native DifferenceLines result. They keep Option.map, the side closure,
+// ComparisonSide/ComparisonLine and DifferenceLines construction, changed_indices/lines
+// mapping, skipped-alignment, dynamic-programming, forward-walk, compare_lines final result,
+// version_line_list_projection, filesystem, comparison tasks, GPUI, and App effects out.
+// previous_returned/current_returned/skipped_returned/result_returned represent native
+// completion/result as data only; no ComparisonSide or DifferenceLines construction,
+// Option.map, side closure, filesystem, comparison task, GPUI, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionAlignmentFinalProjection {
+    previous_side_supplied: bool,
+    current_side_supplied: bool,
+    skipped_alignment_supplied: bool,
+    previous_returned: bool,
+    current_returned: bool,
+    skipped_returned: bool,
+    result_returned: bool,
+}
+
+priv fn version_alignment_final_projection(
+    previous_side_supplied: bool,
+    current_side_supplied: bool,
+    skipped_alignment_supplied: bool
+) -> VersionAlignmentFinalProjection {
+    let previous_returned = true
+    let current_returned = true
+    let skipped_returned = true
+    let result_returned = true
+    return VersionAlignmentFinalProjection {
+        previous_side_supplied: previous_side_supplied,
+        current_side_supplied: current_side_supplied,
+        skipped_alignment_supplied: skipped_alignment_supplied,
+        previous_returned: previous_returned,
+        current_returned: current_returned,
+        skipped_returned: skipped_returned,
+        result_returned: result_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs list_project_versions
 // success value. This starts after the existing directory/entry error gates:
 // caller-supplied decoded_count and sort_completed keep version_folder,
