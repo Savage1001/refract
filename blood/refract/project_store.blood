@@ -406,3 +406,38 @@ priv fn project_tree_visit_metadata_not_found_gate_projection(
         valid: valid,
     }
 }
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry link-skip gate. Caller-supplied symlink/link outcomes keep
+// info.file_type, project_management::is_link, entry.path, filesystem, path
+// evaluation, visitation, and App effects out. Existing source-path link-error
+// and thumbnail PDF link gates remain separate; this represents the native
+// continue branch as data only. link_checked represents the rhs of the native
+// || short-circuit; linked is ignored when symlink is true; link_skipped
+// represents the continue branch and link_check_passed is only a data gate.
+// No filesystem, path, link, visitation, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitLinkProjection {
+    symlink: bool,
+    link_checked: bool,
+    linked: bool,
+    link_skipped: bool,
+    link_check_passed: bool,
+}
+
+priv fn project_tree_visit_link_skip_gate_projection(
+    symlink: bool,
+    linked: bool
+) -> ProjectTreeVisitLinkProjection {
+    let link_checked = !symlink
+    let linked_gate = link_checked && linked
+    let link_skipped = symlink || linked_gate
+    let link_check_passed = !link_skipped
+    return ProjectTreeVisitLinkProjection {
+        symlink: symlink,
+        link_checked: link_checked,
+        linked: linked_gate,
+        link_skipped: link_skipped,
+        link_check_passed: link_check_passed,
+    }
+}

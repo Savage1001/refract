@@ -259,3 +259,18 @@ test "ports project-tree visit metadata-not-found skip data" {
     assert !invalid_recheck_outcome.directory_recheck_succeeded && !invalid_recheck_outcome.metadata_returned
     assert !invalid_recheck_outcome.not_found_skipped && !invalid_recheck_outcome.error_propagated
 }
+
+test "ports project-tree visit link-skip gate data" {
+    let not_linked = project_tree_visit_link_skip_gate_projection(false, false)
+    assert !not_linked.symlink && not_linked.link_checked && !not_linked.linked
+    assert !not_linked.link_skipped && not_linked.link_check_passed
+    let linked = project_tree_visit_link_skip_gate_projection(false, true)
+    assert !linked.symlink && linked.link_checked && linked.linked
+    assert linked.link_skipped && !linked.link_check_passed
+    let symlink = project_tree_visit_link_skip_gate_projection(true, false)
+    assert symlink.symlink && !symlink.link_checked && !symlink.linked
+    assert symlink.link_skipped && !symlink.link_check_passed
+    let symlink_ignored_linked = project_tree_visit_link_skip_gate_projection(true, true)
+    assert symlink_ignored_linked.symlink && !symlink_ignored_linked.link_checked && !symlink_ignored_linked.linked
+    assert symlink_ignored_linked.link_skipped && !symlink_ignored_linked.link_check_passed
+}
