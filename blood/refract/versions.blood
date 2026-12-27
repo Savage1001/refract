@@ -2266,3 +2266,34 @@ priv fn version_comparison_text_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs align_lines skipped-alignment
+// gate. Caller-supplied previous/now line counts keep splitting, dynamic
+// programming, ComparisonSide mapping, comparison tasks, filesystem, GPUI, and
+// App effects out. product represents left.len().saturating_mul(right.len()) as
+// data only; skipped_alignment represents product > LINE_ALIGNMENT_LIMIT as data
+// only; alignment_continuation represents the if !skipped_alignment branch as data
+// only. No filesystem, comparison task, GPUI, dynamic-programming, ComparisonSide
+// mapping, or App effect is performed.
+priv const VERSION_LINE_ALIGNMENT_LIMIT: u64 = 1_000_000
+
+@derive(Copy, std.Eq)
+priv struct VersionAlignmentSkipProjection {
+    product: u64,
+    skipped_alignment: bool,
+    alignment_continuation: bool,
+}
+
+priv fn version_alignment_skip_projection(
+    previous_lines: u64,
+    now_lines: u64
+) -> VersionAlignmentSkipProjection {
+    let product = std.u64.saturating_mul(previous_lines, now_lines)
+    let skipped_alignment = product > VERSION_LINE_ALIGNMENT_LIMIT
+    let alignment_continuation = !skipped_alignment
+    return VersionAlignmentSkipProjection {
+        product: product,
+        skipped_alignment: skipped_alignment,
+        alignment_continuation: alignment_continuation,
+    }
+}

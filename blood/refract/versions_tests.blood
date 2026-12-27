@@ -1222,3 +1222,18 @@ test "ports version comparison-text data projection" {
     assert empty.decode_succeeded && empty.text_returned && !empty.none_returned && !empty.error_propagated
     assert !empty.bom_stripped && empty.read_limit == 100001
 }
+
+test "ports version alignment-skip data projection" {
+    let ordinary = version_alignment_skip_projection(2, 3)
+    assert ordinary.product == 6 && !ordinary.skipped_alignment && ordinary.alignment_continuation
+    let at_limit = version_alignment_skip_projection(1_000, 1_000)
+    assert at_limit.product == 1_000_000 && !at_limit.skipped_alignment && at_limit.alignment_continuation
+    let above_limit = version_alignment_skip_projection(1_001, 1_000)
+    assert above_limit.product == 1_001_000 && above_limit.skipped_alignment && !above_limit.alignment_continuation
+    let zero_left = version_alignment_skip_projection(0, 100)
+    assert zero_left.product == 0 && !zero_left.skipped_alignment && zero_left.alignment_continuation
+    let zero_right = version_alignment_skip_projection(100, 0)
+    assert zero_right.product == 0 && !zero_right.skipped_alignment && zero_right.alignment_continuation
+    let overflow = version_alignment_skip_projection(std.u64.MAX, 2)
+    assert overflow.product == std.u64.MAX && overflow.skipped_alignment && !overflow.alignment_continuation
+}
