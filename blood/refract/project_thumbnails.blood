@@ -591,6 +591,51 @@ priv fn project_thumbnail_load_cache_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs load_legacy_cache open/decode fallback.
+// Role 0 is success and role 1 is failure for each stage; other roles are invalid.
+// A failed open skips decoding; a failed decode defaults to an empty record list.
+// Caller-supplied role gates keep filesystem and JSON I/O, image decoding, and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLegacyFallbackProjection {
+    open_attempted: bool,
+    open_succeeded: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    records_defaulted: bool,
+    entries_empty: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_legacy_open_decode_fallback_projection(
+    open_role: u64,
+    decode_role: u64
+) -> ProjectThumbnailLegacyFallbackProjection {
+    let open_succeeded = open_role == 0
+    let open_failed = open_role == 1
+    let open_valid = open_succeeded || open_failed
+    let decode_succeeded = decode_role == 0
+    let decode_failed = decode_role == 1
+    let decode_valid = decode_succeeded || decode_failed
+    let valid = open_valid && decode_valid
+    let open_attempted = valid
+    let open_ok = valid && open_succeeded
+    let decode_attempted = open_ok
+    let decode_ok = decode_attempted && valid && decode_succeeded
+    let open_error = valid && open_failed
+    let decode_error = valid && open_ok && decode_failed
+    let records_defaulted = open_error || decode_error
+    let entries_empty = records_defaulted
+    return ProjectThumbnailLegacyFallbackProjection {
+        open_attempted: open_attempted,
+        open_succeeded: open_ok,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_ok,
+        records_defaulted: records_defaulted,
+        entries_empty: entries_empty,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs load_split_cache record capping.
 // Caller-supplied record IDs are considered only through MAX_ENTRIES; later records
 // are not examined. Filesystem I/O, image decoding, rasterization, and App effects

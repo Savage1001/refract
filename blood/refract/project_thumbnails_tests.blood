@@ -303,6 +303,33 @@ test "ports project thumbnail cache record and legacy migration data" {
     assert !empty.split_reused && empty.legacy_fallback && !empty.migrated_from_legacy
 }
 
+test "ports project thumbnail legacy cache open decode fallback data" {
+    let succeeded = project_thumbnail_legacy_open_decode_fallback_projection(0, 0)
+    assert succeeded.valid && succeeded.open_attempted && succeeded.open_succeeded
+        && succeeded.decode_attempted && succeeded.decode_succeeded
+        && !succeeded.records_defaulted && !succeeded.entries_empty
+    let open_failed = project_thumbnail_legacy_open_decode_fallback_projection(1, 0)
+    assert open_failed.valid && open_failed.open_attempted && !open_failed.open_succeeded
+        && !open_failed.decode_attempted && !open_failed.decode_succeeded
+        && open_failed.records_defaulted && open_failed.entries_empty
+    let decode_failed = project_thumbnail_legacy_open_decode_fallback_projection(0, 1)
+    assert decode_failed.valid && decode_failed.open_succeeded && decode_failed.decode_attempted
+        && !decode_failed.decode_succeeded && decode_failed.records_defaulted
+        && decode_failed.entries_empty
+    let both_failed = project_thumbnail_legacy_open_decode_fallback_projection(1, 1)
+    assert both_failed.valid && both_failed.records_defaulted && both_failed.entries_empty
+    let invalid_open = project_thumbnail_legacy_open_decode_fallback_projection(2, 0)
+    assert !invalid_open.valid && !invalid_open.open_attempted && !invalid_open.open_succeeded
+        && !invalid_open.decode_attempted && !invalid_open.records_defaulted
+        && !invalid_open.entries_empty
+    let invalid_decode = project_thumbnail_legacy_open_decode_fallback_projection(0, 2)
+    assert !invalid_decode.valid && !invalid_decode.open_attempted && !invalid_decode.decode_attempted
+        && !invalid_decode.records_defaulted && !invalid_decode.entries_empty
+    let other_invalid = project_thumbnail_legacy_open_decode_fallback_projection(99, 99)
+    assert !other_invalid.valid && !other_invalid.open_attempted && !other_invalid.decode_attempted
+        && !other_invalid.records_defaulted && !other_invalid.entries_empty
+}
+
 test "ports project thumbnail cache load record cap and PNG size gate data" {
     let records: Vec<str> = []
     let index: u64 = 0
