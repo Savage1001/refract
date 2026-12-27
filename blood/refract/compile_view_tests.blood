@@ -308,3 +308,15 @@ test "ports compile stop-build state data" {
     assert !preserved.build_cancel_requested && !preserved.sync_cancel_requested
     assert !preserved.selection_cleared && !preserved.queued && preserved.force_next
 }
+
+test "ports compile hold-test-build scalar data" {
+    let held = compile_hold_test_build_projection(true, false)
+    assert held.prior_queued && !held.prior_build_task_present
+    assert !held.queued && held.build_task_present
+    assert !held.cancel_initial && held.finished_present && held.release_present
+    let already_held = compile_hold_test_build_projection(false, true)
+    assert !already_held.prior_queued && already_held.prior_build_task_present
+    assert !already_held.queued && already_held.build_task_present
+    assert !already_held.cancel_initial && already_held.finished_present
+        && already_held.release_present
+}

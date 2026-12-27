@@ -497,3 +497,33 @@ priv fn compile_stop_build_projection(
         force_next: if selection_cleared { false } else { force_next },
     }
 }
+
+// Pure data projection of native/src/compile_view.rs Library::hold_test_build scalar state.
+// The selected build is a native unwrap precondition, not a gate. Caller-supplied
+// queued/build-task state keeps compiler/task execution, window, GPUI, and App effects
+// out; only scalar presence/initial-value data is represented.
+@derive(Copy, std.Eq)
+priv struct CompileHoldTestBuildProjection {
+    prior_queued: bool,
+    prior_build_task_present: bool,
+    queued: bool,
+    build_task_present: bool,
+    cancel_initial: bool,
+    finished_present: bool,
+    release_present: bool,
+}
+
+priv fn compile_hold_test_build_projection(
+    queued: bool,
+    build_task_present: bool
+) -> CompileHoldTestBuildProjection {
+    CompileHoldTestBuildProjection {
+        prior_queued: queued,
+        prior_build_task_present: build_task_present,
+        queued: false,
+        build_task_present: true,
+        cancel_initial: false,
+        finished_present: true,
+        release_present: true,
+    }
+}
