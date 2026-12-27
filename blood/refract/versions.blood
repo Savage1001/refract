@@ -737,6 +737,76 @@ priv fn version_retention_pass_gate_projection(
     .Pass
 }
 
+// Pure data projection of native/src/versions.rs prune_excess_versions single step.
+// Caller-supplied version-folder/limit/index/referenced/remove outcomes are data only and keep
+// version_folder, versions.iter().enumerate, referenced.contains, remove_version_pair,
+// filesystem, folder creation, file removal, and App effects out.
+// early_zero_returned represents the let Ok(versions_dir) ... else return 0 branch as data only;
+// indexed represents continuation after the folder Ok gate; keep represents limit.max(1) as data only;
+// keep_skipped/referenced_kept represent the indexed skip and referenced exemption as data only;
+// remove_attempted/succeeded/failed represent remove_version_pair bool outcomes as data only;
+// pruned_incremented/pruned represent the single-step success count and final count as data only.
+// Existing generic retention_prune_list, retention_pass, remove_version_pair/remove_verified_file,
+// and collect_orphan_archives projections remain separate; no filesystem, folder creation,
+// file removal, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionPruneExcessStepProjection {
+    version_folder_ok: bool,
+    limit: u64,
+    index: u64,
+    referenced: bool,
+    remove_ok: bool,
+    keep: u64,
+    indexed: bool,
+    keep_skipped: bool,
+    referenced_checked: bool,
+    referenced_kept: bool,
+    remove_attempted: bool,
+    remove_succeeded: bool,
+    remove_failed: bool,
+    pruned_incremented: bool,
+    pruned: u64,
+    early_zero_returned: bool,
+}
+
+priv fn version_prune_excess_step_projection(
+    version_folder_ok: bool,
+    limit: u64,
+    index: u64,
+    referenced: bool,
+    remove_ok: bool
+) -> VersionPruneExcessStepProjection {
+    let keep = if limit < 1 { 1 } else { limit }
+    let indexed = version_folder_ok
+    let keep_skipped = indexed && index < keep
+    let referenced_checked = indexed && !keep_skipped
+    let referenced_kept = referenced_checked && referenced
+    let remove_attempted = referenced_checked && !referenced
+    let remove_succeeded = remove_attempted && remove_ok
+    let remove_failed = remove_attempted && !remove_ok
+    let pruned_incremented = remove_succeeded
+    let pruned = if pruned_incremented { 1 } else { 0 }
+    let early_zero_returned = !version_folder_ok
+    return VersionPruneExcessStepProjection {
+        version_folder_ok: version_folder_ok,
+        limit: limit,
+        index: index,
+        referenced: referenced,
+        remove_ok: remove_ok,
+        keep: keep,
+        indexed: indexed,
+        keep_skipped: keep_skipped,
+        referenced_checked: referenced_checked,
+        referenced_kept: referenced_kept,
+        remove_attempted: remove_attempted,
+        remove_succeeded: remove_succeeded,
+        remove_failed: remove_failed,
+        pruned_incremented: pruned_incremented,
+        pruned: pruned,
+        early_zero_returned: early_zero_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs write_snapshot_archive Pass 2
 // fingerprint verification. Caller-supplied expected/actual size-and-digest state
 // keeps ZIP creation, file opening/hashing, filesystem, and App effects out.

@@ -447,6 +447,29 @@ test "ports version retention-pass gate data" {
     assert version_retention_pass_gate_projection(true, false, false) is .Skip
 }
 
+test "ports version prune-excess single-step data projection" {
+    let folder_error = version_prune_excess_step_projection(false, 0, 0, false, false)
+    assert folder_error.early_zero_returned && !folder_error.indexed
+    assert !folder_error.keep_skipped && !folder_error.referenced_checked
+    assert !folder_error.remove_attempted && !folder_error.remove_succeeded && !folder_error.remove_failed
+    assert !folder_error.pruned_incremented && folder_error.pruned == 0
+    let keep_skipped = version_prune_excess_step_projection(true, 0, 0, false, false)
+    assert !keep_skipped.early_zero_returned && keep_skipped.indexed
+    assert keep_skipped.keep == 1 && keep_skipped.keep_skipped
+    assert !keep_skipped.referenced_checked && !keep_skipped.referenced_kept
+    assert !keep_skipped.remove_attempted && keep_skipped.pruned == 0
+    let referenced_kept = version_prune_excess_step_projection(true, 1, 3, true, false)
+    assert referenced_kept.indexed && !referenced_kept.keep_skipped
+    assert referenced_kept.referenced_checked && referenced_kept.referenced_kept
+    assert !referenced_kept.remove_attempted && referenced_kept.pruned == 0
+    let removed = version_prune_excess_step_projection(true, 1, 3, false, true)
+    assert removed.remove_attempted && removed.remove_succeeded && !removed.remove_failed
+    assert removed.pruned_incremented && removed.pruned == 1
+    let remove_failed = version_prune_excess_step_projection(true, 1, 3, false, false)
+    assert remove_failed.remove_attempted && !remove_failed.remove_succeeded && remove_failed.remove_failed
+    assert !remove_failed.pruned_incremented && remove_failed.pruned == 0
+}
+
 test "ports version snapshot pass-2 fingerprint gate data" {
     assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") is .Accept
     assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 3, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") is .Reject
