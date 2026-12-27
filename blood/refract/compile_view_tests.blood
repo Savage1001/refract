@@ -223,3 +223,36 @@ test "ports compile start-queued-build gate data" {
     assert compile_start_queued_build_gate(false, false, false, true, true, true) is .SavePending
     assert compile_start_queued_build_gate(false, true, false, true, true, false) is .Start
 }
+
+test "ports compile start-queued-build selection state updates" {
+    let ordinary = CompileBuildSelectionState {
+        queued: true,
+        force_next: true,
+        outcome_present: true,
+        generation: 41,
+    }
+    let ordinary_update = compile_start_queued_build_selection_update(mut ordinary, false)
+    assert !ordinary.queued && !ordinary.force_next
+    assert ordinary.outcome_present && ordinary.generation == 41
+    assert ordinary_update.force && !ordinary_update.save_pending_error
+    let save_pending = CompileBuildSelectionState {
+        queued: true,
+        force_next: false,
+        outcome_present: false,
+        generation: 41,
+    }
+    let save_update = compile_start_queued_build_selection_update(mut save_pending, true)
+    assert !save_pending.queued && !save_pending.force_next
+    assert save_pending.outcome_present && save_pending.generation == 42
+    assert !save_update.force && save_update.save_pending_error
+    let wrapped = CompileBuildSelectionState {
+        queued: true,
+        force_next: true,
+        outcome_present: false,
+        generation: std.u64.MAX,
+    }
+    let wrapped_update = compile_start_queued_build_selection_update(mut wrapped, true)
+    assert !wrapped.queued && !wrapped.force_next
+    assert wrapped.outcome_present && wrapped.generation == 0
+    assert wrapped_update.force && wrapped_update.save_pending_error
+}

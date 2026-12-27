@@ -372,3 +372,37 @@ priv fn compile_start_queued_build_gate(
     if has_edits { return .SavePending }
     .Start
 }
+
+// Pure data projection of native/src/compile_view.rs Library::start_queued_build
+// selection-state updates. Caller-supplied queued/force/outcome/generation/edits
+// state keeps compiler launch, compile-result outcomes, notify, GPUI, window,
+// and App effects out; only the immediate scalar fields are represented.
+@derive(Copy, std.Eq)
+priv struct CompileBuildSelectionState {
+    queued: bool,
+    force_next: bool,
+    outcome_present: bool,
+    generation: u64,
+}
+
+@derive(Copy, std.Eq)
+priv struct CompileBuildSelectionUpdate {
+    force: bool,
+    save_pending_error: bool,
+}
+
+priv fn compile_start_queued_build_selection_update(
+    mut state: CompileBuildSelectionState,
+    has_edits: bool
+) -> CompileBuildSelectionUpdate {
+    state.queued = false
+    let force = std.mem.take(mut state.force_next)
+    if has_edits {
+        state.outcome_present = true
+        state.generation = compile_outcome_generation_increment(state.generation)
+    }
+    CompileBuildSelectionUpdate {
+        force: force,
+        save_pending_error: has_edits,
+    }
+}
