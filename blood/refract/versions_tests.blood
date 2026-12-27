@@ -1812,6 +1812,18 @@ test "ports version restore-file snapshot-restore backup error data projection" 
     assert !backup_failed.later_continue
 }
 
+test "ports version restore-file journal finalization error data projection" {
+    let no_journal = version_restore_journal_finalization_projection(false, false)
+    assert !no_journal.finish_attempted && !no_journal.finish_succeeded && !no_journal.finish_failed
+    assert !no_journal.error_propagated && !no_journal.error_returned
+    let ready = version_restore_journal_finalization_projection(true, true)
+    assert ready.finish_attempted && ready.finish_succeeded && !ready.finish_failed
+    assert !ready.error_propagated && !ready.error_returned
+    let finish_failed = version_restore_journal_finalization_projection(true, false)
+    assert finish_failed.finish_attempted && !finish_failed.finish_succeeded && finish_failed.finish_failed
+    assert finish_failed.error_propagated && finish_failed.error_returned
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches

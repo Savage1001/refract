@@ -3455,6 +3455,44 @@ priv fn version_restore_snapshot_backup_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file journal finalization error gate.
+// Caller-supplied journal-presence/journal-finish outcomes are data only and keep journal.finish,
+// folder, filesystem, and App effects out. finish_attempted represents if let Some(mut journal) as data only;
+// finish_succeeded/finish_failed represent Ok/Err from journal.finish as data only; error_propagated and
+// error_returned represent the ? error gate as data only. Existing snapshot-restore backup gate, generic
+// RestoreJournal projections, and final Ok(()) result remain separate; no filesystem, journal finish, or App
+// effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreJournalFinalizationProjection {
+    journal_present: bool,
+    journal_finish_ok: bool,
+    finish_attempted: bool,
+    finish_succeeded: bool,
+    finish_failed: bool,
+    error_propagated: bool,
+    error_returned: bool,
+}
+
+priv fn version_restore_journal_finalization_projection(
+    journal_present: bool,
+    journal_finish_ok: bool
+) -> VersionRestoreJournalFinalizationProjection {
+    let finish_attempted = journal_present
+    let finish_succeeded = finish_attempted && journal_finish_ok
+    let finish_failed = finish_attempted && !journal_finish_ok
+    let error_propagated = finish_failed
+    let error_returned = error_propagated
+    return VersionRestoreJournalFinalizationProjection {
+        journal_present: journal_present,
+        journal_finish_ok: journal_finish_ok,
+        finish_attempted: finish_attempted,
+        finish_succeeded: finish_succeeded,
+        finish_failed: finish_failed,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,
