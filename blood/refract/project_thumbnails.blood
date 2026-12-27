@@ -180,6 +180,29 @@ priv fn project_thumbnail_refresh_loop_projection(
     }
 }
 
+// Pure projection of native streamed-merge current-scan and notification gates.
+// Caller-supplied batch, identity, and update-error gates keep channels, windows,
+// painting, and App effects out; notify_requested is data only.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailStreamedMergeProjection {
+    merge_applied: bool,
+    notify_requested: bool,
+    cancel_on_update_error: bool,
+}
+
+priv fn project_thumbnail_streamed_merge_projection(
+    batch_present: bool,
+    current_scan: bool,
+    update_error: bool
+) -> ProjectThumbnailStreamedMergeProjection {
+    let merge_applied = batch_present && current_scan && !update_error
+    return ProjectThumbnailStreamedMergeProjection {
+        merge_applied: merge_applied,
+        notify_requested: merge_applied,
+        cancel_on_update_error: batch_present && update_error,
+    }
+}
+
 // Pure projection of native thumbnail_worker cancellation, closed-send, and result-send gates.
 // Caller-supplied gates keep channels, workers, PDF loading, and App effects out.
 @derive(Copy, std.Eq)

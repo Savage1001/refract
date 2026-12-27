@@ -89,6 +89,19 @@ test "ports project thumbnail refresh loop update-failure and stop gates" {
     assert cancelled.update_attempted && !cancelled.cancel_on_error && cancelled.stop && !cancelled.commit_gate
 }
 
+test "ports project thumbnail streamed-merge current-scan and notification gates" {
+    let applied = project_thumbnail_streamed_merge_projection(true, true, false)
+    assert applied.merge_applied && applied.notify_requested && !applied.cancel_on_update_error
+    let stale = project_thumbnail_streamed_merge_projection(true, false, false)
+    assert !stale.merge_applied && !stale.notify_requested && !stale.cancel_on_update_error
+    let failed = project_thumbnail_streamed_merge_projection(true, true, true)
+    assert !failed.merge_applied && !failed.notify_requested && failed.cancel_on_update_error
+    let no_batch = project_thumbnail_streamed_merge_projection(false, true, true)
+    assert !no_batch.merge_applied && !no_batch.notify_requested && !no_batch.cancel_on_update_error
+    let stale_failed = project_thumbnail_streamed_merge_projection(true, false, true)
+    assert !stale_failed.merge_applied && !stale_failed.notify_requested && stale_failed.cancel_on_update_error
+}
+
 test "ports project thumbnail worker cancellation and result-send gates" {
     let active = project_thumbnail_worker_gate_projection(false, false, false)
     assert active.load && active.send && !active.stopped
