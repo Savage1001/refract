@@ -661,6 +661,36 @@ priv fn project_thumbnail_stale_png_decision_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs legacy-file removal decision data.
+// Outcome 0 is success, 1 is NotFound, and 2 is another error; the outcome is ignored
+// when paths are equal. Caller-supplied gates keep filesystem removal and App effects out.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailLegacyRemovalDecisionProjection {
+    attempted: bool,
+    succeeded: bool,
+    not_found_ignored: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_legacy_removal_decision_projection(
+    paths_differ: bool,
+    remove_outcome: u64
+) -> ProjectThumbnailLegacyRemovalDecisionProjection {
+    let attempted = paths_differ
+    let valid = !attempted || remove_outcome <= 2
+    let succeeded = attempted && valid && remove_outcome == 0
+    let not_found_ignored = attempted && valid && remove_outcome == 1
+    let error_propagated = attempted && valid && remove_outcome == 2
+    return ProjectThumbnailLegacyRemovalDecisionProjection {
+        attempted: attempted,
+        succeeded: succeeded,
+        not_found_ignored: not_found_ignored,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs raster request and decode-limit
 // numeric data. Rasterization, decoding, cache I/O, window, painting, and App effects are
 // not implied.

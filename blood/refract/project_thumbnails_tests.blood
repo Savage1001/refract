@@ -359,6 +359,24 @@ test "ports project thumbnail cache save stale PNG decision data" {
     assert !no_read_dir.considered && !no_read_dir.valid_stem && !no_read_dir.remove
 }
 
+test "ports project thumbnail cache save legacy file removal decision data" {
+    let same_path = project_thumbnail_legacy_removal_decision_projection(false, 99)
+    assert !same_path.attempted && !same_path.succeeded && !same_path.not_found_ignored
+        && !same_path.error_propagated && same_path.valid
+    let removed = project_thumbnail_legacy_removal_decision_projection(true, 0)
+    assert removed.attempted && removed.succeeded && !removed.not_found_ignored
+        && !removed.error_propagated && removed.valid
+    let missing = project_thumbnail_legacy_removal_decision_projection(true, 1)
+    assert missing.attempted && !missing.succeeded && missing.not_found_ignored
+        && !missing.error_propagated && missing.valid
+    let failed = project_thumbnail_legacy_removal_decision_projection(true, 2)
+    assert failed.attempted && !failed.succeeded && !failed.not_found_ignored
+        && failed.error_propagated && failed.valid
+    let invalid = project_thumbnail_legacy_removal_decision_projection(true, 3)
+    assert invalid.attempted && !invalid.succeeded && !invalid.not_found_ignored
+        && !invalid.error_propagated && !invalid.valid
+}
+
 test "ports project thumbnail raster and decode limit data" {
     assert PROJECT_THUMBNAIL_RASTER_LIMIT == 320
     assert PROJECT_THUMBNAIL_CACHE_BYTES == 2_000_000
