@@ -1830,3 +1830,45 @@ test "ports version archive-layout error-gate data projection" {
     assert neither_present_ignored.legacy_layout_free && neither_present_ignored.digest_reading_attempted
     assert !neither_present_ignored.error_propagated && !neither_present_ignored.error_returned
 }
+
+test "ports version archive-legacy-read error-gate data projection" {
+    let ready = version_archive_legacy_read_projection(true, true, true, true, 0)
+    assert ready.version_file_attempted && ready.version_file_succeeded && !ready.version_file_failed
+    assert ready.size_checked && ready.read_attempted && ready.read_succeeded && !ready.read_failed
+    assert ready.size_subtracted && !ready.size_overflow_rejected
+    assert ready.read_complete && !ready.loop_continued
+    assert !ready.invalid_size_error && ready.digest_reading_ready
+    assert !ready.error_propagated && !ready.error_returned
+    let version_file_error = version_archive_legacy_read_projection(false, true, true, true, 0)
+    assert version_file_error.version_file_attempted && !version_file_error.version_file_succeeded && version_file_error.version_file_failed
+    assert !version_file_error.size_checked && !version_file_error.read_attempted && !version_file_error.size_subtracted
+    assert !version_file_error.read_complete && !version_file_error.digest_reading_ready
+    assert version_file_error.error_propagated && version_file_error.error_returned
+    let version_file_error_ignored = version_archive_legacy_read_projection(false, false, false, false, 5)
+    assert version_file_error_ignored.version_file_failed && !version_file_error_ignored.read_attempted
+    assert !version_file_error_ignored.size_subtracted && !version_file_error_ignored.read_complete
+    assert !version_file_error_ignored.digest_reading_ready && version_file_error_ignored.error_propagated && version_file_error_ignored.error_returned
+    let read_error = version_archive_legacy_read_projection(true, false, true, true, 0)
+    assert read_error.size_checked && read_error.read_attempted && !read_error.read_succeeded && read_error.read_failed
+    assert !read_error.size_subtracted && !read_error.read_complete && !read_error.digest_reading_ready
+    assert read_error.error_propagated && read_error.error_returned
+    let read_error_ignored = version_archive_legacy_read_projection(true, false, false, false, 5)
+    assert read_error_ignored.read_failed && !read_error_ignored.size_subtracted && !read_error_ignored.read_complete
+    assert !read_error_ignored.digest_reading_ready && read_error_ignored.error_propagated && read_error_ignored.error_returned
+    let size_overflow = version_archive_legacy_read_projection(true, true, false, true, 0)
+    assert size_overflow.read_succeeded && !size_overflow.size_subtracted && size_overflow.size_overflow_rejected
+    assert !size_overflow.read_complete && !size_overflow.loop_continued && !size_overflow.digest_reading_ready
+    assert size_overflow.error_propagated && size_overflow.error_returned
+    let size_overflow_ignored_eof = version_archive_legacy_read_projection(true, true, false, false, 5)
+    assert size_overflow_ignored_eof.size_overflow_rejected && !size_overflow_ignored_eof.read_complete
+    assert !size_overflow_ignored_eof.loop_continued && !size_overflow_ignored_eof.digest_reading_ready
+    assert size_overflow_ignored_eof.error_propagated && size_overflow_ignored_eof.error_returned
+    let invalid_remaining = version_archive_legacy_read_projection(true, true, true, true, 5)
+    assert invalid_remaining.size_subtracted && invalid_remaining.read_complete
+    assert invalid_remaining.invalid_size_error && !invalid_remaining.digest_reading_ready
+    assert !invalid_remaining.error_propagated && invalid_remaining.error_returned
+    let read_continued = version_archive_legacy_read_projection(true, true, true, false, 5)
+    assert read_continued.size_subtracted && !read_continued.read_complete && read_continued.loop_continued
+    assert !read_continued.invalid_size_error && !read_continued.digest_reading_ready
+    assert !read_continued.error_propagated && !read_continued.error_returned
+}

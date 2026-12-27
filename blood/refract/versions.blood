@@ -3468,3 +3468,77 @@ priv fn version_archive_layout_projection(
         error_returned: error_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs verify_version_archive legacy
+// per-file entry-reading error gates. Caller-supplied version-file/read/
+// checked-subtraction/loop-completion/remaining-size outcomes keep version_file,
+// entry.size, entry.read, remaining.checked_sub, legacy.update/format!,
+// filesystem, ZIP reading, hashing, digest comparison, and App effects out.
+// Existing layout/v2-match gates, v2 copy_and_hash/digest comparison, and generic
+// snapshot fingerprint projections remain separate. version_file_failed and
+// read_failed represent map_err/? outcomes; size_overflow_rejected represents
+// checked_sub(...).ok_or_else(...)? failure; read_complete represents the read==0
+// break; loop_continued represents another read iteration as data only;
+// invalid_size_error represents the direct remaining!=0 Err branch;
+// digest_reading_ready represents continuation without performing reads/hashing.
+// No filesystem, ZIP reading, version_file, entry reading, hashing, error
+// construction, digest comparison, or App effect is performed.
+@derive(Copy)
+priv struct VersionArchiveLegacyReadProjection {
+    version_file_attempted: bool,
+    version_file_succeeded: bool,
+    version_file_failed: bool,
+    size_checked: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    size_subtracted: bool,
+    size_overflow_rejected: bool,
+    read_complete: bool,
+    loop_continued: bool,
+    invalid_size_error: bool,
+    digest_reading_ready: bool,
+    error_propagated: bool,
+    error_returned: bool,
+}
+
+priv fn version_archive_legacy_read_projection(
+    version_file_ok: bool,
+    read_ok: bool,
+    size_subtract_ok: bool,
+    read_complete_input: bool,
+    remaining_size: u64
+) -> VersionArchiveLegacyReadProjection {
+    let version_file_attempted = true
+    let version_file_succeeded = version_file_attempted && version_file_ok
+    let version_file_failed = version_file_attempted && !version_file_ok
+    let size_checked = version_file_succeeded
+    let read_attempted = size_checked
+    let read_succeeded = read_attempted && read_ok
+    let read_failed = read_attempted && !read_ok
+    let size_subtracted = read_succeeded && size_subtract_ok
+    let size_overflow_rejected = read_succeeded && !size_subtract_ok
+    let read_complete = size_subtracted && read_complete_input
+    let loop_continued = read_succeeded && size_subtracted && !read_complete_input
+    let invalid_size_error = read_complete && remaining_size != 0
+    let digest_reading_ready = read_complete && remaining_size == 0
+    let error_propagated = version_file_failed || read_failed || size_overflow_rejected
+    let error_returned = error_propagated || invalid_size_error
+    return VersionArchiveLegacyReadProjection {
+        version_file_attempted: version_file_attempted,
+        version_file_succeeded: version_file_succeeded,
+        version_file_failed: version_file_failed,
+        size_checked: size_checked,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        size_subtracted: size_subtracted,
+        size_overflow_rejected: size_overflow_rejected,
+        read_complete: read_complete,
+        loop_continued: loop_continued,
+        invalid_size_error: invalid_size_error,
+        digest_reading_ready: digest_reading_ready,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+    }
+}
