@@ -51,3 +51,26 @@ test "reads and updates do not change eviction order or consume slots" {
     assert next is .Some(hash) && hash == std.hash.blake3("three")
     assert memo.order.len() == 2
 }
+
+test "file stamp Windows error gate data" {
+    let stamp_success = file_stamp_error_gate_projection(true, true, true)
+    assert stamp_success.basic_attempted && stamp_success.basic_succeeded && !stamp_success.basic_failed
+    assert stamp_success.id_attempted && stamp_success.id_succeeded && !stamp_success.id_failed
+    assert stamp_success.metadata_attempted && stamp_success.metadata_succeeded && !stamp_success.metadata_failed
+    assert stamp_success.stamp_returned && !stamp_success.error_propagated
+    let basic_failure = file_stamp_error_gate_projection(false, true, true)
+    assert basic_failure.basic_attempted && !basic_failure.basic_succeeded && basic_failure.basic_failed
+    assert !basic_failure.id_attempted && !basic_failure.id_succeeded && !basic_failure.id_failed
+    assert !basic_failure.metadata_attempted && !basic_failure.metadata_succeeded && !basic_failure.metadata_failed
+    assert !basic_failure.stamp_returned && basic_failure.error_propagated
+    let id_failure = file_stamp_error_gate_projection(true, false, true)
+    assert id_failure.basic_attempted && id_failure.basic_succeeded && !id_failure.basic_failed
+    assert id_failure.id_attempted && !id_failure.id_succeeded && id_failure.id_failed
+    assert !id_failure.metadata_attempted && !id_failure.metadata_succeeded && !id_failure.metadata_failed
+    assert !id_failure.stamp_returned && id_failure.error_propagated
+    let metadata_failure = file_stamp_error_gate_projection(true, true, false)
+    assert metadata_failure.basic_attempted && metadata_failure.basic_succeeded && !metadata_failure.basic_failed
+    assert metadata_failure.id_attempted && metadata_failure.id_succeeded && !metadata_failure.id_failed
+    assert metadata_failure.metadata_attempted && !metadata_failure.metadata_succeeded && metadata_failure.metadata_failed
+    assert !metadata_failure.stamp_returned && metadata_failure.error_propagated
+}

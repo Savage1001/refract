@@ -71,3 +71,57 @@ priv fn hash_memo_insert(mut memo: HashMemo, path: str, stamp: FileStamp, hash: 
     memo.order.push(path.clone())
     memo.entries.insert_str_view(path, entry)
 }
+
+// Pure data projection of native/src/file_hash.rs Windows file_stamp error gates.
+// Caller-supplied basic/id/metadata outcomes keep GetFileInformationByHandleEx,
+// MaybeUninit/assume_init, as_raw_handle, file.metadata, FFI, filesystem, handle,
+// and App effects out. Existing FileStamp and MemoEntry/HashMemo projections remain
+// separate. basic_*/id_* represent the native || short-circuit as data only;
+// metadata_* represents file.metadata()? as data only; stamp_returned represents
+// Ok(FileStamp) as data only; error_propagated represents basic/id/metadata
+// failures as data only. No filesystem, FFI, handle, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct FileStampErrorProjection {
+    basic_attempted: bool,
+    basic_succeeded: bool,
+    basic_failed: bool,
+    id_attempted: bool,
+    id_succeeded: bool,
+    id_failed: bool,
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    stamp_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn file_stamp_error_gate_projection(
+    basic_ok: bool,
+    id_ok: bool,
+    metadata_ok: bool
+) -> FileStampErrorProjection {
+    let basic_attempted = true
+    let basic_succeeded = basic_ok
+    let basic_failed = !basic_ok
+    let id_attempted = basic_succeeded
+    let id_succeeded = id_attempted && id_ok
+    let id_failed = id_attempted && !id_ok
+    let metadata_attempted = id_succeeded
+    let metadata_succeeded = metadata_attempted && metadata_ok
+    let metadata_failed = metadata_attempted && !metadata_ok
+    let stamp_returned = metadata_succeeded
+    let error_propagated = basic_failed || id_failed || metadata_failed
+    return FileStampErrorProjection {
+        basic_attempted: basic_attempted,
+        basic_succeeded: basic_succeeded,
+        basic_failed: basic_failed,
+        id_attempted: id_attempted,
+        id_succeeded: id_succeeded,
+        id_failed: id_failed,
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        stamp_returned: stamp_returned,
+        error_propagated: error_propagated,
+    }
+}
