@@ -1059,3 +1059,32 @@ priv fn project_save_source_comments_plan_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// source persist error propagation. Caller-supplied persist outcome keeps
+// staged.persist, target, error.error mapping, staging, persisting,
+// filesystem, path evaluation, comments commit/rollback, and App effects out.
+// Existing generic thumbnail atomic-write decision and comments commit/rollback
+// projections remain separate. persist_succeeded represents successful persist
+// as data only; persist_failed/error_propagated represent map_err(...)? as data
+// only. No filesystem, path, staging, persisting, or App effect is performed;
+// later comments commit and rollback stages are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceSourcePersistProjection {
+    persist_succeeded: bool,
+    persist_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_source_persist_error_projection(
+    persist_ok: bool
+) -> ProjectSaveSourceSourcePersistProjection {
+    let persist_succeeded = persist_ok
+    let persist_failed = !persist_ok
+    let error_propagated = persist_failed
+    return ProjectSaveSourceSourcePersistProjection {
+        persist_succeeded: persist_succeeded,
+        persist_failed: persist_failed,
+        error_propagated: error_propagated,
+    }
+}

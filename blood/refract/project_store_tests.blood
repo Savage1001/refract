@@ -599,3 +599,10 @@ test "ports save_source comments plan gate data" {
     assert !plan_some.invalid_path_error && plan_some.plan_attempted && plan_some.plan_succeeded
     assert !plan_some.plan_failed && plan_some.next_comments_present && !plan_some.error_propagated
 }
+
+test "ports save_source source persist error projection data" {
+    let persisted = project_save_source_source_persist_error_projection(true)
+    assert persisted.persist_succeeded && !persisted.persist_failed && !persisted.error_propagated
+    let persist_failure = project_save_source_source_persist_error_projection(false)
+    assert !persist_failure.persist_succeeded && persist_failure.persist_failed && persist_failure.error_propagated
+}
