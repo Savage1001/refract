@@ -87,3 +87,15 @@ test "file stamp Windows value data" {
     assert negative_times.size == 10 && negative_times.identity == (7, b"0123456789abcdef", 9)
     assert negative_times.times == [-5, -4, -3]
 }
+
+test "file stamp Unix metadata error gate data" {
+    let metadata_success = unix_file_stamp_error_gate_projection(0)
+    assert metadata_success.metadata_attempted && metadata_success.metadata_succeeded && !metadata_success.metadata_failed
+    assert metadata_success.stamp_returned && !metadata_success.error_propagated && metadata_success.valid
+    let metadata_error = unix_file_stamp_error_gate_projection(1)
+    assert metadata_error.metadata_attempted && !metadata_error.metadata_succeeded && metadata_error.metadata_failed
+    assert !metadata_error.stamp_returned && metadata_error.error_propagated && metadata_error.valid
+    let invalid_outcome = unix_file_stamp_error_gate_projection(2)
+    assert invalid_outcome.metadata_attempted && !invalid_outcome.metadata_succeeded && !invalid_outcome.metadata_failed
+    assert !invalid_outcome.stamp_returned && !invalid_outcome.error_propagated && !invalid_outcome.valid
+}

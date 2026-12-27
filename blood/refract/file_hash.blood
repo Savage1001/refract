@@ -148,3 +148,40 @@ priv fn file_stamp_value_projection(
         times: [creation_time, last_write_time, change_time],
     }
 }
+
+// Pure data projection of native/src/file_hash.rs Unix file_stamp metadata error gate.
+// Caller-supplied metadata outcome (0 success, 1 error) keeps file.metadata,
+// MetadataExt len/dev/ino/mode/mtime/ctime, filesystem, path, and App effects out.
+// Existing Windows FileStamp/error/value and HashMemo projections remain separate.
+// metadata_* represents file.metadata()? as data only; stamp_returned represents
+// Ok(FileStamp) as data only; error_propagated represents metadata failure as data
+// only; valid represents caller-supplied roles 0/1. No filesystem, path, or App
+// effect is performed.
+@derive(Copy, std.Eq)
+priv struct UnixFileStampErrorProjection {
+    metadata_attempted: bool,
+    metadata_succeeded: bool,
+    metadata_failed: bool,
+    stamp_returned: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn unix_file_stamp_error_gate_projection(
+    metadata_outcome: u64
+) -> UnixFileStampErrorProjection {
+    let metadata_attempted = true
+    let metadata_succeeded = metadata_outcome == 0
+    let metadata_failed = metadata_outcome == 1
+    let stamp_returned = metadata_succeeded
+    let error_propagated = metadata_failed
+    let valid = metadata_outcome <= 1
+    return UnixFileStampErrorProjection {
+        metadata_attempted: metadata_attempted,
+        metadata_succeeded: metadata_succeeded,
+        metadata_failed: metadata_failed,
+        stamp_returned: stamp_returned,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
