@@ -3939,3 +3939,42 @@ priv fn version_compare_result_projection(
         ok_returned: ok_returned,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_lines final result.
+// Caller-supplied previous/now/alignment/result outcomes are data only and do not gate
+// the infallible native Ok(align_lines(...)) result. They keep Option/as_deref,
+// align_lines, DifferenceLines construction, filesystem, ZIP reading, reader, source
+// selection, input/source-error gates, align_lines projections, generic line-list
+// projections, and App effects out. alignment_completed/lines_returned/ok_returned
+// represent native completion/result as data only; no DifferenceLines construction,
+// filesystem, ZIP reading, reader, or App effect is performed.
+@derive(Copy)
+priv struct VersionCompareLinesResultProjection {
+    previous_supplied: bool,
+    now_supplied: bool,
+    alignment_supplied: bool,
+    result_supplied: bool,
+    alignment_completed: bool,
+    lines_returned: bool,
+    ok_returned: bool,
+}
+
+priv fn version_compare_lines_result_projection(
+    previous_supplied: bool,
+    now_supplied: bool,
+    alignment_supplied: bool,
+    result_supplied: bool
+) -> VersionCompareLinesResultProjection {
+    let alignment_completed = true
+    let lines_returned = true
+    let ok_returned = true
+    return VersionCompareLinesResultProjection {
+        previous_supplied: previous_supplied,
+        now_supplied: now_supplied,
+        alignment_supplied: alignment_supplied,
+        result_supplied: result_supplied,
+        alignment_completed: alignment_completed,
+        lines_returned: lines_returned,
+        ok_returned: ok_returned,
+    }
+}

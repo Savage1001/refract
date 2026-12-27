@@ -2029,3 +2029,29 @@ test "ports version compare final result data projection" {
     assert both_unsupplied.changes_completed && both_unsupplied.length_checked
     assert both_unsupplied.changes_returned && both_unsupplied.ok_returned
 }
+
+test "ports version compare lines final result data projection" {
+    let ready = version_compare_lines_result_projection(true, true, true, true)
+    assert ready.previous_supplied && ready.now_supplied && ready.alignment_supplied && ready.result_supplied
+    assert ready.alignment_completed && ready.lines_returned && ready.ok_returned
+    let previous_unsupplied = version_compare_lines_result_projection(false, true, true, true)
+    assert !previous_unsupplied.previous_supplied && previous_unsupplied.now_supplied
+    assert previous_unsupplied.alignment_supplied && previous_unsupplied.result_supplied
+    assert previous_unsupplied.alignment_completed && previous_unsupplied.lines_returned && previous_unsupplied.ok_returned
+    let now_unsupplied = version_compare_lines_result_projection(true, false, true, true)
+    assert now_unsupplied.previous_supplied && !now_unsupplied.now_supplied
+    assert now_unsupplied.alignment_supplied && now_unsupplied.result_supplied
+    assert now_unsupplied.alignment_completed && now_unsupplied.lines_returned && now_unsupplied.ok_returned
+    let alignment_unsupplied = version_compare_lines_result_projection(true, true, false, true)
+    assert alignment_unsupplied.previous_supplied && alignment_unsupplied.now_supplied
+    assert !alignment_unsupplied.alignment_supplied && alignment_unsupplied.result_supplied
+    assert alignment_unsupplied.alignment_completed && alignment_unsupplied.lines_returned && alignment_unsupplied.ok_returned
+    let result_unsupplied = version_compare_lines_result_projection(true, true, true, false)
+    assert result_unsupplied.previous_supplied && result_unsupplied.now_supplied
+    assert result_unsupplied.alignment_supplied && !result_unsupplied.result_supplied
+    assert result_unsupplied.alignment_completed && result_unsupplied.lines_returned && result_unsupplied.ok_returned
+    let all_unsupplied = version_compare_lines_result_projection(false, false, false, false)
+    assert !all_unsupplied.previous_supplied && !all_unsupplied.now_supplied
+    assert !all_unsupplied.alignment_supplied && !all_unsupplied.result_supplied
+    assert all_unsupplied.alignment_completed && all_unsupplied.lines_returned && all_unsupplied.ok_returned
+}
