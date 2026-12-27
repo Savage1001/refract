@@ -99,3 +99,16 @@ test "file stamp Unix metadata error gate data" {
     assert invalid_outcome.metadata_attempted && !invalid_outcome.metadata_succeeded && !invalid_outcome.metadata_failed
     assert !invalid_outcome.stamp_returned && !invalid_outcome.error_propagated && !invalid_outcome.valid
 }
+
+test "file stamp Unix value data" {
+    let stamp_value = unix_file_stamp_value_projection(40, 7, 8, 9, 1_700_000_000, 123_456_789, 1_600_000_000, 987_654_321)
+    assert stamp_value.size == 40
+    assert stamp_value.identity == (7, 8, 9)
+    assert stamp_value.times == [(1_700_000_000, 123_456_789), (1_600_000_000, 987_654_321)]
+    let zero_stamp = unix_file_stamp_value_projection(0, 0, 0, 0, 0, 0, 0, 0)
+    assert zero_stamp.size == 0 && zero_stamp.identity == (0, 0, 0)
+    assert zero_stamp.times == [(0, 0), (0, 0)]
+    let negative_times = unix_file_stamp_value_projection(10, 7, 8, 9, -5, -4, -3, -2)
+    assert negative_times.size == 10 && negative_times.identity == (7, 8, 9)
+    assert negative_times.times == [(-5, -4), (-3, -2)]
+}

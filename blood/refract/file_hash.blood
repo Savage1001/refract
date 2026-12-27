@@ -185,3 +185,33 @@ priv fn unix_file_stamp_error_gate_projection(
         valid: valid,
     }
 }
+
+// Pure data projection of native/src/file_hash.rs Unix file_stamp value.
+// Caller-supplied metadata values keep file.metadata, MetadataExt len/dev/ino/mode/
+// mtime/ctime, filesystem, path, and App effects out. Existing Windows FileStamp,
+// error/value, and HashMemo projections remain separate. The returned UnixFileStamp
+// represents Ok(FileStamp { size, identity, times }) as data only; no filesystem,
+// path, metadata-reading, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct UnixFileStamp {
+    size: u64,
+    identity: (u64, u64, u32),
+    times: [(i64, i64); 2],
+}
+
+priv fn unix_file_stamp_value_projection(
+    size: u64,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+    ctime_secs: i64,
+    ctime_nanos: i64
+) -> UnixFileStamp {
+    return UnixFileStamp {
+        size: size,
+        identity: (dev, ino, mode),
+        times: [(mtime_secs, mtime_nanos), (ctime_secs, ctime_nanos)],
+    }
+}
