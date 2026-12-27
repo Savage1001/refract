@@ -1764,6 +1764,25 @@ test "ports version restore-file staged file-persist branch/error data projectio
     assert !noclobber_failed.keep_called && !noclobber_failed.later_continue
 }
 
+test "ports version restore-file persist-error journal-finish data projection" {
+    let no_persist_error = version_restore_persist_error_journal_projection(false, false, false)
+    assert !no_persist_error.error_attempted && !no_persist_error.finish_attempted
+    assert !no_persist_error.finish_succeeded && !no_persist_error.finish_failed
+    assert !no_persist_error.finish_ignored && !no_persist_error.error_returned
+    let finish_ready = version_restore_persist_error_journal_projection(true, true, true)
+    assert finish_ready.error_attempted && finish_ready.finish_attempted
+    assert finish_ready.finish_succeeded && !finish_ready.finish_failed
+    assert finish_ready.finish_ignored && finish_ready.error_returned
+    let finish_failed = version_restore_persist_error_journal_projection(true, true, false)
+    assert finish_failed.error_attempted && finish_failed.finish_attempted
+    assert !finish_failed.finish_succeeded && finish_failed.finish_failed
+    assert finish_failed.finish_ignored && finish_failed.error_returned
+    let no_journal = version_restore_persist_error_journal_projection(true, false, false)
+    assert no_journal.error_attempted && !no_journal.finish_attempted
+    assert !no_journal.finish_succeeded && !no_journal.finish_failed
+    assert !no_journal.finish_ignored && no_journal.error_returned
+}
+
 test "ports version restore-file comment-update recheck/persist data projection" {
     let no_staged = version_restore_comment_update_projection(false, false, false, false)
     assert !no_staged.update_attempted && !no_staged.read_succeeded && !no_staged.read_failed

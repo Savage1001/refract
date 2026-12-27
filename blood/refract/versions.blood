@@ -3339,6 +3339,53 @@ priv fn version_restore_file_persist_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file file-persist error journal finish.
+// Caller-supplied persist-error/journal-presence/journal-finish outcomes are data only and keep journal.finish,
+// folder, filesystem, target replacement, created_folders.keep, and App effects out. error_attempted represents
+// if let Err(error) = result.map_err(|error| error.error) as data only; finish_attempted represents if let
+// Some(mut journal) as data only; finish_succeeded/finish_failed represent journal.finish Ok/Err as data only;
+// finish_ignored represents let _ = journal.finish(&folder) as data only without performing or propagating the
+// finish result; error_returned represents the original direct Err(error) return as data only and is not gated
+// by the ignored finish outcome. Existing staged file-persist branch/error gate, generic RestoreJournal
+// projections, created_folders.keep, and later comment-update projections remain separate; no filesystem,
+// journal finish, target replacement, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestorePersistErrorJournalProjection {
+    persist_error: bool,
+    journal_present: bool,
+    journal_finish_ok: bool,
+    error_attempted: bool,
+    finish_attempted: bool,
+    finish_succeeded: bool,
+    finish_failed: bool,
+    finish_ignored: bool,
+    error_returned: bool,
+}
+
+priv fn version_restore_persist_error_journal_projection(
+    persist_error: bool,
+    journal_present: bool,
+    journal_finish_ok: bool
+) -> VersionRestorePersistErrorJournalProjection {
+    let error_attempted = persist_error
+    let finish_attempted = error_attempted && journal_present
+    let finish_succeeded = finish_attempted && journal_finish_ok
+    let finish_failed = finish_attempted && !journal_finish_ok
+    let finish_ignored = finish_attempted
+    let error_returned = error_attempted
+    return VersionRestorePersistErrorJournalProjection {
+        persist_error: persist_error,
+        journal_present: journal_present,
+        journal_finish_ok: journal_finish_ok,
+        error_attempted: error_attempted,
+        finish_attempted: finish_attempted,
+        finish_succeeded: finish_succeeded,
+        finish_failed: finish_failed,
+        finish_ignored: finish_ignored,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs restore_version_file comment-update recheck/persist error gate.
 // Caller-supplied staged-comments-presence/comments-read/comments-equality/persist outcomes are data only
 // and keep comments::read_comments_file, original_comments comparison, staged_comments.persist(comment_path),
