@@ -1130,6 +1130,73 @@ priv fn project_thumbnail_png_deflate_fixed_distance_code_length_projection(symb
     return 0
 }
 
+// Pure RFC 1951 fixed-Huffman canonical code data. Construction-only symbols
+// 286-287 and distance 30-31 are included; bitstream packing, tree generation,
+// compression, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateFixedCanonicalProjection {
+    length: u64,
+    code: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_fixed_litlen_canonical_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateFixedCanonicalProjection {
+    let length = project_thumbnail_png_deflate_fixed_litlen_code_length_projection(symbol)
+    if length == 0 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: 0,
+            code: 0,
+            valid: false,
+        }
+    }
+    if symbol <= 143 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: length,
+            code: 48 + symbol,
+            valid: true,
+        }
+    }
+    if symbol <= 255 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: length,
+            code: 400 + symbol - 144,
+            valid: true,
+        }
+    }
+    if symbol <= 279 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: length,
+            code: symbol - 256,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+        length: length,
+        code: 192 + symbol - 280,
+        valid: true,
+    }
+}
+
+priv fn project_thumbnail_png_deflate_fixed_distance_canonical_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateFixedCanonicalProjection {
+    let length = project_thumbnail_png_deflate_fixed_distance_code_length_projection(symbol)
+    if length == 0 {
+        return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+            length: 0,
+            code: 0,
+            valid: false,
+        }
+    }
+    return ProjectThumbnailPngDeflateFixedCanonicalProjection {
+        length: length,
+        code: symbol,
+        valid: true,
+    }
+}
+
 // Pure RFC 1951 length/distance base and extra-bit data. Only value-bearing
 // codes are projected; Huffman generation, bitstream reading/writing, LZ77
 // copying, deflate compression, and App effects are not implied.

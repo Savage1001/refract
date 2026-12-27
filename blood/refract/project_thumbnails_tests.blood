@@ -550,6 +550,37 @@ test "ports project thumbnail PNG fixed Huffman code-length data" {
     assert project_thumbnail_png_deflate_fixed_distance_code_length_projection(32) == 0
 }
 
+test "ports project thumbnail PNG fixed Huffman canonical code data" {
+    let first = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(0)
+    assert first.valid && first.length == 8 && first.code == 0x30
+    let last_8 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(143)
+    assert last_8.valid && last_8.length == 8 && last_8.code == 0xBF
+    let first_9 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(144)
+    assert first_9.valid && first_9.length == 9 && first_9.code == 0x190
+    let last_9 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(255)
+    assert last_9.valid && last_9.length == 9 && last_9.code == 0x1FF
+    let first_7 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(256)
+    assert first_7.valid && first_7.length == 7 && first_7.code == 0
+    let last_7 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(279)
+    assert last_7.valid && last_7.length == 7 && last_7.code == 23
+    let second_8 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(280)
+    assert second_8.valid && second_8.length == 8 && second_8.code == 0xC0
+    let construction_286 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(286)
+    assert construction_286.valid && construction_286.length == 8 && construction_286.code == 0xC6
+    let construction_287 = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(287)
+    assert construction_287.valid && construction_287.length == 8 && construction_287.code == 0xC7
+    let invalid = project_thumbnail_png_deflate_fixed_litlen_canonical_projection(288)
+    assert !invalid.valid && invalid.length == 0 && invalid.code == 0
+    let distance_0 = project_thumbnail_png_deflate_fixed_distance_canonical_projection(0)
+    assert distance_0.valid && distance_0.length == 5 && distance_0.code == 0
+    let distance_29 = project_thumbnail_png_deflate_fixed_distance_canonical_projection(29)
+    assert distance_29.valid && distance_29.length == 5 && distance_29.code == 29
+    let distance_31 = project_thumbnail_png_deflate_fixed_distance_canonical_projection(31)
+    assert distance_31.valid && distance_31.length == 5 && distance_31.code == 31
+    let distance_invalid = project_thumbnail_png_deflate_fixed_distance_canonical_projection(32)
+    assert !distance_invalid.valid && distance_invalid.length == 0 && distance_invalid.code == 0
+}
+
 test "ports project thumbnail PNG deflate length and distance extra-bit data" {
     let length_257 = project_thumbnail_png_deflate_length_extra_bits_projection(257)
     assert length_257.valid && length_257.base == 3 && length_257.extra_bits == 0
