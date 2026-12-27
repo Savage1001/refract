@@ -1857,6 +1857,44 @@ priv fn version_snapshot_archive_tempfile_gate_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs write_snapshot_archive
+// zip-start error map. Caller-supplied zip-start/error outcomes are data only
+// and do not gate the native direct Err/? result; they keep ZIP writing,
+// io::Error::other construction, filesystem, and App effects out.
+// error_constructed/error_propagated represent map_err(io::Error::other)? as
+// data only once zip_start_failed; file_open_attempted represents successful
+// continuation as data only. Existing per-file start/open gate, Pass 2
+// fingerprint gate, copy_and_hash, finish, and archive-tempfile path/gate
+// projections remain separate; no ZIP writing, error construction, filesystem,
+// or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveZipStartErrorMapProjection {
+    zip_start_succeeded: bool,
+    zip_start_failed: bool,
+    error_supplied: bool,
+    error_constructed: bool,
+    error_propagated: bool,
+    file_open_attempted: bool,
+}
+
+priv fn version_snapshot_archive_zip_start_error_map_projection(
+    zip_start_ok: bool,
+    error_supplied: bool
+) -> VersionSnapshotArchiveZipStartErrorMapProjection {
+    let zip_start_failed = !zip_start_ok
+    let error_constructed = zip_start_failed
+    let error_propagated = error_constructed
+    let file_open_attempted = zip_start_ok
+    return VersionSnapshotArchiveZipStartErrorMapProjection {
+        zip_start_succeeded: zip_start_ok,
+        zip_start_failed: zip_start_failed,
+        error_supplied: error_supplied,
+        error_constructed: error_constructed,
+        error_propagated: error_propagated,
+        file_open_attempted: file_open_attempted,
+    }
+}
+
 // Pure data projection of native/src/versions.rs snapshot_project_inner
 // manifest serialization error gate. Caller-supplied serialization outcome
 // keeps serde_json::to_vec, manifest size-limit/staging/persist work,

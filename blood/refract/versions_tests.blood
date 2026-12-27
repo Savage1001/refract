@@ -909,6 +909,25 @@ test "ports version snapshot inner manifest-tempfile path data projection" {
     assert tempfile_error_no_dir.error_propagated
 }
 
+test "ports version write_snapshot_archive zip-start error-map data projection" {
+    let ready = version_snapshot_archive_zip_start_error_map_projection(true, true)
+    assert ready.zip_start_succeeded && !ready.zip_start_failed
+    assert ready.error_supplied && !ready.error_constructed && !ready.error_propagated
+    assert ready.file_open_attempted
+    let success_without_error = version_snapshot_archive_zip_start_error_map_projection(true, false)
+    assert success_without_error.zip_start_succeeded && !success_without_error.zip_start_failed
+    assert !success_without_error.error_supplied && !success_without_error.error_constructed
+    assert !success_without_error.error_propagated && success_without_error.file_open_attempted
+    let zip_error = version_snapshot_archive_zip_start_error_map_projection(false, true)
+    assert !zip_error.zip_start_succeeded && zip_error.zip_start_failed
+    assert zip_error.error_supplied && zip_error.error_constructed && zip_error.error_propagated
+    assert !zip_error.file_open_attempted
+    let zip_error_without_error = version_snapshot_archive_zip_start_error_map_projection(false, false)
+    assert !zip_error_without_error.zip_start_succeeded && zip_error_without_error.zip_start_failed
+    assert !zip_error_without_error.error_supplied && zip_error_without_error.error_constructed
+    assert zip_error_without_error.error_propagated && !zip_error_without_error.file_open_attempted
+}
+
 test "ports version snapshot manifest staging error gate data" {
     let all_succeeded = version_snapshot_manifest_staging_gate_projection(true, true, true)
     assert all_succeeded.tempfile_succeeded && all_succeeded.write_attempted
