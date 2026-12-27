@@ -691,6 +691,44 @@ priv fn project_thumbnail_legacy_removal_decision_projection(
     }
 }
 
+// Pure projection of native/src/project_thumbnails.rs atomic-write sync/persist
+// decision data. Prior-step, sync, and persist-outcome gates are caller-supplied;
+// outcome 0 is persist success and 1 is persist error, ignored when persist is not
+// attempted. Directory creation, staging, flushing, syncing, persisting, and App
+// effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailAtomicWriteDecisionProjection {
+    sync_attempted: bool,
+    persist_attempted: bool,
+    persisted: bool,
+    error_propagated: bool,
+    valid: bool,
+}
+
+priv fn project_thumbnail_atomic_write_sync_persist_projection(
+    prior_steps_succeeded: bool,
+    sync_all: bool,
+    sync_succeeded: bool,
+    persist_outcome: u64
+) -> ProjectThumbnailAtomicWriteDecisionProjection {
+    let sync_attempted = prior_steps_succeeded && sync_all
+    let sync_gate = !sync_all || sync_succeeded
+    let persist_attempted = prior_steps_succeeded && sync_gate
+    let persisted = persist_attempted && persist_outcome == 0
+    let early_error = !prior_steps_succeeded
+    let sync_error = sync_attempted && !sync_succeeded
+    let persist_error = persist_attempted && persist_outcome == 1
+    let error_propagated = early_error || sync_error || persist_error
+    let valid = !persist_attempted || persist_outcome <= 1
+    return ProjectThumbnailAtomicWriteDecisionProjection {
+        sync_attempted: sync_attempted,
+        persist_attempted: persist_attempted,
+        persisted: persisted,
+        error_propagated: error_propagated,
+        valid: valid,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs raster request and decode-limit
 // numeric data. Rasterization, decoding, cache I/O, window, painting, and App effects are
 // not implied.

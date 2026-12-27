@@ -377,6 +377,34 @@ test "ports project thumbnail cache save legacy file removal decision data" {
         && !invalid.error_propagated && !invalid.valid
 }
 
+test "ports project thumbnail atomic write sync persist decision data" {
+    let early = project_thumbnail_atomic_write_sync_persist_projection(false, true, true, 0)
+    assert !early.sync_attempted && !early.persist_attempted && !early.persisted
+        && early.error_propagated && early.valid
+    let synced = project_thumbnail_atomic_write_sync_persist_projection(true, true, true, 0)
+    assert synced.sync_attempted && synced.persist_attempted && synced.persisted
+        && !synced.error_propagated && synced.valid
+    let sync_failed = project_thumbnail_atomic_write_sync_persist_projection(true, true, false, 0)
+    assert sync_failed.sync_attempted && !sync_failed.persist_attempted
+        && !sync_failed.persisted && sync_failed.error_propagated && sync_failed.valid
+    let synced_persist_failed = project_thumbnail_atomic_write_sync_persist_projection(true, true, true, 1)
+    assert synced_persist_failed.sync_attempted && synced_persist_failed.persist_attempted
+        && !synced_persist_failed.persisted && synced_persist_failed.error_propagated
+        && synced_persist_failed.valid
+    let no_sync = project_thumbnail_atomic_write_sync_persist_projection(true, false, false, 0)
+    assert !no_sync.sync_attempted && no_sync.persist_attempted && no_sync.persisted
+        && !no_sync.error_propagated && no_sync.valid
+    let persist_failed = project_thumbnail_atomic_write_sync_persist_projection(true, false, true, 1)
+    assert !persist_failed.sync_attempted && persist_failed.persist_attempted
+        && !persist_failed.persisted && persist_failed.error_propagated && persist_failed.valid
+    let invalid = project_thumbnail_atomic_write_sync_persist_projection(true, false, true, 2)
+    assert !invalid.sync_attempted && invalid.persist_attempted && !invalid.persisted
+        && !invalid.error_propagated && !invalid.valid
+    let ignored = project_thumbnail_atomic_write_sync_persist_projection(false, false, true, 99)
+    assert !ignored.sync_attempted && !ignored.persist_attempted && !ignored.persisted
+        && ignored.error_propagated && ignored.valid
+}
+
 test "ports project thumbnail raster and decode limit data" {
     assert PROJECT_THUMBNAIL_RASTER_LIMIT == 320
     assert PROJECT_THUMBNAIL_CACHE_BYTES == 2_000_000
