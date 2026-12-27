@@ -483,6 +483,21 @@ test "ports project thumbnail PNG output assembly and compression-result data" {
     assert failed.output.len() == 0 && !failed.completed && !failed.compression_gate
 }
 
+test "ports project thumbnail PNG compression level and feed-finish gates" {
+    assert PROJECT_THUMBNAIL_PNG_COMPRESSION_LEVEL == 1
+    let fed = project_thumbnail_png_compression_projection(true, true, true)
+    assert fed.level == 1 && fed.feed_attempted && fed.finish_attempted && fed.completed
+    let feed_failed = project_thumbnail_png_compression_projection(true, false, true)
+    assert feed_failed.level == 1 && feed_failed.feed_attempted
+        && !feed_failed.finish_attempted && !feed_failed.completed
+    let no_rows = project_thumbnail_png_compression_projection(false, false, true)
+    assert no_rows.level == 1 && !no_rows.feed_attempted
+        && no_rows.finish_attempted && no_rows.completed
+    let finish_failed = project_thumbnail_png_compression_projection(false, false, false)
+    assert finish_failed.level == 1 && !finish_failed.feed_attempted
+        && finish_failed.finish_attempted && !finish_failed.completed
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()

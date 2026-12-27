@@ -1015,6 +1015,34 @@ priv fn project_thumbnail_png_output_projection(
     }
 }
 
+// Pure projection of native PNG compression level and feed/finish gates.
+// Caller-supplied row/feed/finish gates keep zlib encoder and compression effects out.
+priv const PROJECT_THUMBNAIL_PNG_COMPRESSION_LEVEL: u32 = 1
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngCompressionProjection {
+    level: u32,
+    feed_attempted: bool,
+    finish_attempted: bool,
+    completed: bool,
+}
+
+priv fn project_thumbnail_png_compression_projection(
+    row_present: bool,
+    feed_succeeded: bool,
+    finish_succeeded: bool
+) -> ProjectThumbnailPngCompressionProjection {
+    let feed_attempted = row_present
+    let finish_attempted = !row_present || feed_succeeded
+    let completed = finish_attempted && finish_succeeded
+    return ProjectThumbnailPngCompressionProjection {
+        level: PROJECT_THUMBNAIL_PNG_COMPRESSION_LEVEL,
+        feed_attempted: feed_attempted,
+        finish_attempted: finish_attempted,
+        completed: completed,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
 // and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
 // windows, painting, filesystem writes, and App effects out of this projection.
