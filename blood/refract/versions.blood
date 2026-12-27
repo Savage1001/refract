@@ -2508,6 +2508,41 @@ priv fn version_list_success_value_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs list_versions wrapper result.
+// Caller-supplied project-directory/list-version outcomes are data only and keep
+// project_directory, list_project_versions, directory enumeration, JSON decoding,
+// vector sorting, filesystem, and App effects out. list_called represents successful
+// project_directory(...)? continuation as data only; value_returned represents the
+// direct Ok(versions) result as data only; error_propagated represents project_directory
+// ? and list_project_versions Err as data only. Existing list_project_versions directory,
+// entry, and success projections and generic versions_ready state remain separate; no
+// project-directory construction, filesystem, JSON decoding, vector sorting, or App
+// effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionListWrapperProjection {
+    project_directory_ok: bool,
+    list_ok: bool,
+    list_called: bool,
+    value_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_list_wrapper_projection(
+    project_directory_ok: bool,
+    list_ok: bool
+) -> VersionListWrapperProjection {
+    let list_called = project_directory_ok
+    let value_returned = list_called && list_ok
+    let error_propagated = !project_directory_ok || (list_called && !list_ok)
+    return VersionListWrapperProjection {
+        project_directory_ok: project_directory_ok,
+        list_ok: list_ok,
+        list_called: list_called,
+        value_returned: value_returned,
+        error_propagated: error_propagated,
+    }
+}
+
 // Pure data projection of native/src/versions.rs open_version pair result.
 // Caller-supplied manifest_read/archive_open/archive_verified outcomes keep
 // is_project_id, version_folder, read_manifest, valid_version_path,

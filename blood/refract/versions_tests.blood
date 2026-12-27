@@ -1349,6 +1349,22 @@ test "ports version list success-value data projection" {
     assert !not_returned.empty_success_returned
 }
 
+test "ports version list wrapper result data projection" {
+    let ready = version_list_wrapper_projection(true, true)
+    assert ready.project_directory_ok && ready.list_ok && ready.list_called && ready.value_returned
+    assert !ready.error_propagated
+    let list_failed = version_list_wrapper_projection(true, false)
+    assert list_failed.project_directory_ok && !list_failed.list_ok && list_failed.list_called
+    assert !list_failed.value_returned && list_failed.error_propagated
+    let directory_failed = version_list_wrapper_projection(false, false)
+    assert !directory_failed.project_directory_ok && !directory_failed.list_ok
+    assert !directory_failed.list_called && !directory_failed.value_returned && directory_failed.error_propagated
+    let directory_failed_list_ok = version_list_wrapper_projection(false, true)
+    assert !directory_failed_list_ok.project_directory_ok && directory_failed_list_ok.list_ok
+    assert !directory_failed_list_ok.list_called && !directory_failed_list_ok.value_returned
+    assert directory_failed_list_ok.error_propagated
+}
+
 test "ports version open pair-result data projection" {
     let opened = version_open_pair_projection(true, true, true)
     assert opened.manifest_read && opened.archive_open && opened.archive_verified
