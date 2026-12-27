@@ -385,3 +385,19 @@ test "ports project-tree visit component gate data" {
     assert !non_utf8_ignored_component_and_join.component_accepted && non_utf8_ignored_component_and_join.component_skipped
     assert !non_utf8_ignored_component_and_join.join_attempted && !non_utf8_ignored_component_and_join.error_propagated
 }
+
+test "ports project-tree visit entry error gate data" {
+    let entry_success = project_tree_visit_entry_error_gate_projection(true, true)
+    assert entry_success.entry_yielded && entry_success.entry_attempted && entry_success.entry_succeeded
+    assert !entry_success.entry_failed && !entry_success.error_propagated
+    let entry_failure = project_tree_visit_entry_error_gate_projection(true, false)
+    assert entry_failure.entry_yielded && entry_failure.entry_attempted && !entry_failure.entry_succeeded
+    assert entry_failure.entry_failed && entry_failure.error_propagated
+    let no_entry = project_tree_visit_entry_error_gate_projection(false, true)
+    assert !no_entry.entry_yielded && !no_entry.entry_attempted && !no_entry.entry_succeeded
+    assert !no_entry.entry_failed && !no_entry.error_propagated
+    let no_entry_ignored_failure = project_tree_visit_entry_error_gate_projection(false, false)
+    assert !no_entry_ignored_failure.entry_yielded && !no_entry_ignored_failure.entry_attempted
+    assert !no_entry_ignored_failure.entry_succeeded && !no_entry_ignored_failure.entry_failed
+    assert !no_entry_ignored_failure.error_propagated
+}

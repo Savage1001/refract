@@ -641,3 +641,39 @@ priv fn project_tree_visit_component_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry `entry?` error gate. Caller-supplied entry-yield/entry outcomes keep
+// fs::read_dir, root.join(parent), entry iteration, entry.file_name, component
+// and path helpers, metadata, link checks, visitation, filesystem, and App
+// effects out. Existing depth/read-dir and version-list directory projections
+// remain separate. entry_yielded represents a yielded iterator item as data
+// only; entry_attempted/entry_succeeded/entry_failed represent `let entry =
+// entry?` as data only; error_propagated represents the native ? failure as
+// data only. No filesystem, path, visitation, or App effect is performed; later
+// component and metadata stages and the final Ok(()) are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitEntryProjection {
+    entry_yielded: bool,
+    entry_attempted: bool,
+    entry_succeeded: bool,
+    entry_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_entry_error_gate_projection(
+    entry_yielded: bool,
+    entry_ok: bool
+) -> ProjectTreeVisitEntryProjection {
+    let entry_attempted = entry_yielded
+    let entry_succeeded = entry_attempted && entry_ok
+    let entry_failed = entry_attempted && !entry_ok
+    let error_propagated = entry_failed
+    return ProjectTreeVisitEntryProjection {
+        entry_yielded: entry_yielded,
+        entry_attempted: entry_attempted,
+        entry_succeeded: entry_succeeded,
+        entry_failed: entry_failed,
+        error_propagated: error_propagated,
+    }
+}
