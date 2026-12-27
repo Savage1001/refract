@@ -472,3 +472,19 @@ test "ports save_source draft-validation gate data" {
     assert !too_large_ignored_binary.validation_passed && !too_large_ignored_binary.comments_attempted
     assert too_large_ignored_binary.error_propagated
 }
+
+test "ports save_source comments recheck gate data" {
+    let comments_match = project_save_source_comments_recheck_gate_projection(true, true)
+    assert comments_match.recheck_succeeded && !comments_match.recheck_failed && comments_match.comments_match
+    assert !comments_match.comments_conflict_error && !comments_match.error_propagated
+    let comments_conflict = project_save_source_comments_recheck_gate_projection(true, false)
+    assert comments_conflict.recheck_succeeded && !comments_conflict.recheck_failed && !comments_conflict.comments_match
+    assert comments_conflict.comments_conflict_error && comments_conflict.error_propagated
+    let recheck_failure = project_save_source_comments_recheck_gate_projection(false, true)
+    assert !recheck_failure.recheck_succeeded && recheck_failure.recheck_failed && !recheck_failure.comments_match
+    assert !recheck_failure.comments_conflict_error && recheck_failure.error_propagated
+    let recheck_failure_ignored_mismatch = project_save_source_comments_recheck_gate_projection(false, false)
+    assert !recheck_failure_ignored_mismatch.recheck_succeeded && recheck_failure_ignored_mismatch.recheck_failed
+    assert !recheck_failure_ignored_mismatch.comments_match && !recheck_failure_ignored_mismatch.comments_conflict_error
+    assert recheck_failure_ignored_mismatch.error_propagated
+}

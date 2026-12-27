@@ -815,3 +815,42 @@ priv fn project_save_source_draft_validation_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// comments recheck conflict gate. Caller-supplied recheck/current-comments
+// outcomes keep read_comments_file, original_comments comparison, plan_edit,
+// staging, source recheck, persisting, filesystem, path evaluation, and App
+// effects out. Existing comments planning/codec and staging/atomic-write
+// projections remain separate. recheck_failed represents the native
+// read_comments_file(...)? failure as data only; comments_match represents
+// the equality gate as data only; comments_conflict_error represents the
+// AlreadyExists comments-changed branch as data only; error_propagated
+// represents recheck read/conflict failures as data only. No filesystem, path,
+// staging, or App effect is performed; later staging and persistence stages
+// are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceCommentsRecheckProjection {
+    recheck_succeeded: bool,
+    recheck_failed: bool,
+    comments_match: bool,
+    comments_conflict_error: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_comments_recheck_gate_projection(
+    recheck_ok: bool,
+    current_matches_original: bool
+) -> ProjectSaveSourceCommentsRecheckProjection {
+    let recheck_succeeded = recheck_ok
+    let recheck_failed = !recheck_ok
+    let comments_match = recheck_succeeded && current_matches_original
+    let comments_conflict_error = recheck_succeeded && !current_matches_original
+    let error_propagated = recheck_failed || comments_conflict_error
+    return ProjectSaveSourceCommentsRecheckProjection {
+        recheck_succeeded: recheck_succeeded,
+        recheck_failed: recheck_failed,
+        comments_match: comments_match,
+        comments_conflict_error: comments_conflict_error,
+        error_propagated: error_propagated,
+    }
+}
