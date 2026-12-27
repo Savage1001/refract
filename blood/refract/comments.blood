@@ -271,6 +271,51 @@ priv fn comments_read_initial_error_gate_projection(
     }
 }
 
+// Pure data projection of native/src/comments.rs read_comments JSON decoding error gate.
+// Caller-supplied present/bytes/decode outcomes keep project_directory,
+// read_comments_file, folder.join, serde_json::from_slice, filesystem, path
+// evaluation, comments-file reading, JSON decoding, comments codec/planning, and
+// App effects out. Existing project-directory validation, project_store
+// read_comments_file gates, comments_read_initial_error_gate_projection,
+// comments_read_value_projection, and comments codec/planning projections remain
+// separate. bytes_present/bytes_len represent Some(bytes) versus None as data
+// only; decode_attempted preserves the Some branch, and decode_succeeded,
+// decode_failed, and error_propagated represent serde_json::from_slice(&bytes)?
+// outcomes as data only. None does not attempt decoding; its empty-vector value
+// remains in the separate comments_read_value_projection. A successful decode
+// does not imply a comments value. No filesystem, path, project-directory,
+// comments-file reading, JSON decoding, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct CommentsReadJsonDecodeProjection {
+    bytes_present: bool,
+    bytes_len: u64,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    decode_failed: bool,
+    error_propagated: bool,
+}
+
+priv fn comments_read_json_decode_gate_projection(
+    bytes: Vec<u8>,
+    present: bool,
+    decode_ok: bool
+) -> CommentsReadJsonDecodeProjection {
+    let bytes_present = present
+    let bytes_len: u64 = if present { bytes.len() } else { 0 }
+    let decode_attempted = bytes_present
+    let decode_succeeded = decode_attempted && decode_ok
+    let decode_failed = decode_attempted && !decode_ok
+    let error_propagated = decode_failed
+    return CommentsReadJsonDecodeProjection {
+        bytes_present: bytes_present,
+        bytes_len: bytes_len,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_succeeded,
+        decode_failed: decode_failed,
+        error_propagated: error_propagated,
+    }
+}
+
 // Pure data projection of native/src/comments.rs read_comments success value.
 // Caller-supplied decoded-comments/present outcomes keep project_directory,
 // read_comments_file, serde_json::from_slice, filesystem, path evaluation,
