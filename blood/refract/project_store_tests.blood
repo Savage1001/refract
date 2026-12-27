@@ -452,3 +452,23 @@ test "ports save_source initial gate data" {
     assert !read_failure_ignored_content.noop_returned && !read_failure_ignored_content.validation_attempted
     assert read_failure_ignored_content.error_propagated
 }
+
+test "ports save_source draft-validation gate data" {
+    let valid_text = project_save_source_draft_validation_gate_projection(false, true)
+    assert !valid_text.edit_too_large && valid_text.within_limit && valid_text.text_checked && valid_text.text_asset_accepted
+    assert !valid_text.invalid_draft_error && valid_text.validation_passed && valid_text.comments_attempted
+    assert !valid_text.error_propagated
+    let binary_text = project_save_source_draft_validation_gate_projection(false, false)
+    assert !binary_text.edit_too_large && binary_text.within_limit && binary_text.text_checked && !binary_text.text_asset_accepted
+    assert binary_text.invalid_draft_error && !binary_text.validation_passed && !binary_text.comments_attempted
+    assert binary_text.error_propagated
+    let too_large = project_save_source_draft_validation_gate_projection(true, true)
+    assert too_large.edit_too_large && !too_large.within_limit && !too_large.text_checked && !too_large.text_asset_accepted
+    assert too_large.invalid_draft_error && !too_large.validation_passed && !too_large.comments_attempted
+    assert too_large.error_propagated
+    let too_large_ignored_binary = project_save_source_draft_validation_gate_projection(true, false)
+    assert too_large_ignored_binary.edit_too_large && !too_large_ignored_binary.within_limit && !too_large_ignored_binary.text_checked
+    assert !too_large_ignored_binary.text_asset_accepted && too_large_ignored_binary.invalid_draft_error
+    assert !too_large_ignored_binary.validation_passed && !too_large_ignored_binary.comments_attempted
+    assert too_large_ignored_binary.error_propagated
+}

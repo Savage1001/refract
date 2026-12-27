@@ -767,3 +767,51 @@ priv fn project_save_source_initial_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/project_store.rs save_source
+// draft-validation error gate. Caller-supplied edited-too-large/text-asset
+// outcomes keep edited.len, SOURCE_LIMIT, file_preview::is_text_asset,
+// edited.as_bytes, comments, staging, persisting, filesystem, path evaluation,
+// and App effects out. Existing file_preview_is_text_asset projection remains
+// separate. edit_too_large/within_limit represent the size gate as data only;
+// text_checked represents the native || rhs short-circuit as data only;
+// text_asset_accepted/validation_passed represent the accepted draft as data
+// only; invalid_draft_error/error_propagated represent the InvalidData branch
+// as data only; comments_attempted represents the later comments gate as data
+// only. No filesystem, path, comments, staging, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct ProjectSaveSourceDraftValidationProjection {
+    edit_too_large: bool,
+    within_limit: bool,
+    text_checked: bool,
+    text_asset_accepted: bool,
+    invalid_draft_error: bool,
+    validation_passed: bool,
+    comments_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn project_save_source_draft_validation_gate_projection(
+    edited_too_large: bool,
+    text_asset: bool
+) -> ProjectSaveSourceDraftValidationProjection {
+    let edit_too_large = edited_too_large
+    let within_limit = !edit_too_large
+    let text_checked = within_limit
+    let text_asset_accepted = text_checked && text_asset
+    let text_rejected = text_checked && !text_asset
+    let invalid_draft_error = edit_too_large || text_rejected
+    let validation_passed = text_asset_accepted
+    let comments_attempted = validation_passed
+    let error_propagated = invalid_draft_error
+    return ProjectSaveSourceDraftValidationProjection {
+        edit_too_large: edit_too_large,
+        within_limit: within_limit,
+        text_checked: text_checked,
+        text_asset_accepted: text_asset_accepted,
+        invalid_draft_error: invalid_draft_error,
+        validation_passed: validation_passed,
+        comments_attempted: comments_attempted,
+        error_propagated: error_propagated,
+    }
+}
