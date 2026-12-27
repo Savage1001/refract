@@ -1198,3 +1198,45 @@ priv fn version_snapshot_manifest_staging_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs remove_version_pair
+// manifest-first pair-removal gate. Caller-supplied manifest-read/
+// manifest-remove/archive-state outcomes keep manifest reading, verified-file
+// checks/removal, filesystem, and App effects out. The orphan-archive
+// collection gate remains separate. archive_recheck_attempted represents
+// archive.symlink_metadata() as data only; archive_remove_succeeded does not
+// change pruned because a missing or failed archive removal is tolerated after
+// the manifest is removed; no metadata check or file removal is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRetentionPairRemovalProjection {
+    manifest_read_succeeded: bool,
+    manifest_remove_attempted: bool,
+    manifest_removed: bool,
+    archive_recheck_attempted: bool,
+    archive_remove_attempted: bool,
+    archive_remove_succeeded: bool,
+    pruned: bool,
+}
+
+priv fn version_retention_pair_removal_gate_projection(
+    manifest_read_ok: bool,
+    manifest_remove_ok: bool,
+    archive_present: bool,
+    archive_remove_ok: bool
+) -> VersionRetentionPairRemovalProjection {
+    let manifest_remove_attempted = manifest_read_ok
+    let manifest_removed = manifest_remove_attempted && manifest_remove_ok
+    let archive_recheck_attempted = manifest_removed
+    let archive_remove_attempted = archive_recheck_attempted && archive_present
+    let archive_remove_succeeded = archive_remove_attempted && archive_remove_ok
+    let pruned = manifest_removed
+    return VersionRetentionPairRemovalProjection {
+        manifest_read_succeeded: manifest_read_ok,
+        manifest_remove_attempted: manifest_remove_attempted,
+        manifest_removed: manifest_removed,
+        archive_recheck_attempted: archive_recheck_attempted,
+        archive_remove_attempted: archive_remove_attempted,
+        archive_remove_succeeded: archive_remove_succeeded,
+        pruned: pruned,
+    }
+}

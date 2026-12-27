@@ -741,3 +741,26 @@ test "ports version snapshot manifest staging error gate data" {
     assert !tempfile_failed.sync_succeeded && !tempfile_failed.archive_persist_attempted
     assert tempfile_failed.error_propagated
 }
+
+test "ports version retention manifest-first pair-removal gate data" {
+    let all_succeeded = version_retention_pair_removal_gate_projection(true, true, true, true)
+    assert all_succeeded.manifest_read_succeeded && all_succeeded.manifest_remove_attempted
+    assert all_succeeded.manifest_removed && all_succeeded.archive_recheck_attempted
+    assert all_succeeded.archive_remove_attempted && all_succeeded.archive_remove_succeeded
+    assert all_succeeded.pruned
+    let archive_missing = version_retention_pair_removal_gate_projection(true, true, false, false)
+    assert archive_missing.manifest_removed && archive_missing.archive_recheck_attempted
+    assert !archive_missing.archive_remove_attempted && !archive_missing.archive_remove_succeeded
+    assert archive_missing.pruned
+    let archive_failed = version_retention_pair_removal_gate_projection(true, true, true, false)
+    assert archive_failed.manifest_removed && archive_failed.archive_remove_attempted
+    assert !archive_failed.archive_remove_succeeded && archive_failed.pruned
+    let manifest_read_failed = version_retention_pair_removal_gate_projection(false, true, true, true)
+    assert !manifest_read_failed.manifest_read_succeeded && !manifest_read_failed.manifest_remove_attempted
+    assert !manifest_read_failed.manifest_removed && !manifest_read_failed.archive_recheck_attempted
+    assert !manifest_read_failed.archive_remove_attempted && !manifest_read_failed.pruned
+    let manifest_remove_failed = version_retention_pair_removal_gate_projection(true, false, true, true)
+    assert manifest_remove_failed.manifest_read_succeeded && manifest_remove_failed.manifest_remove_attempted
+    assert !manifest_remove_failed.manifest_removed && !manifest_remove_failed.archive_recheck_attempted
+    assert !manifest_remove_failed.archive_remove_attempted && !manifest_remove_failed.pruned
+}
