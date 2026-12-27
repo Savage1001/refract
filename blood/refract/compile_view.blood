@@ -233,3 +233,17 @@ priv fn compile_set_outcome_projection(generation: u64, outcome_present: bool) -
         generation: compile_outcome_generation_increment(generation),
     }
 }
+
+// Pure data projection of native/src/compile_view.rs WorkspaceBuild::log.
+// Caller-supplied outcome/result/error strings keep GPUI, painting, PDF,
+// and App effects out.
+priv fn compile_outcome_log_projection(
+    outcome_present: bool,
+    result_ok: bool,
+    result_log: str,
+    error: str
+) -> Option<str> {
+    if !outcome_present { return .None }
+    if result_ok { return .Some(std.text.trim(result_log)) }
+    .Some(error.clone())
+}

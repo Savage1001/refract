@@ -130,3 +130,13 @@ test "ports compile outcome generation wrapping data" {
     let wrapped = compile_set_outcome_projection(std.u64.MAX, true)
     assert wrapped.outcome_present && wrapped.generation == 0
 }
+
+test "ports compile outcome log data" {
+    assert compile_outcome_log_projection(false, true, "build log", "error").is_none()
+    let ok = compile_outcome_log_projection(true, true, "  build log \n", "unused")
+    assert ok is .Some(log) && log == "build log"
+    let err = compile_outcome_log_projection(true, false, "unused", "sync failed")
+    assert err is .Some(log) && log == "sync failed"
+    let empty = compile_outcome_log_projection(true, true, " \n ", "unused")
+    assert empty is .Some(log) && log.is_empty()
+}
