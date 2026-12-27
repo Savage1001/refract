@@ -1238,6 +1238,26 @@ priv fn project_save_source_initial_comments_read_gate_projection(
     }
 }
 
+// Pure data projection of native/src/comments.rs read_comments_file success value.
+// Caller-supplied present/bytes outcomes keep folder.join, symlink_metadata,
+// metadata.is_file, read_local_file, COMMENTS_LIMIT, filesystem, path evaluation,
+// reading, JSON decoding, comments planning/codec, and App effects out. Existing
+// project_save_source_initial_comments_read_gate_projection,
+// project_save_source_comments_read_metadata_gate_projection, and comments
+// planning/codec projections remain separate. present represents Ok(None) versus
+// Ok(Some(bytes)) as data only; bytes.clone() represents the successful Some
+// value as data only. No filesystem, path, metadata, reading, JSON decoding, or
+// App effect is performed; error gates and later decoding stages are not implied.
+priv fn project_read_comments_file_value_projection(
+    bytes: Vec<u8>,
+    present: bool
+) -> Option<Vec<u8>> {
+    if present {
+        return .Some(bytes.clone())
+    }
+    return .None
+}
+
 // Pure data projection of native/src/comments.rs read_comments_file
 // metadata error gate, used by native/src/project_store.rs save_source initial
 // comments read. Caller-supplied metadata outcome (0 success, 1 NotFound,

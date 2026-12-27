@@ -695,6 +695,25 @@ test "ports save_source initial comments read gate data" {
     assert !read_some.error_propagated
 }
 
+test "ports read_comments_file success value data" {
+    let ordinary: Vec<u8> = []
+    ordinary.push(123)
+    ordinary.push(125)
+    let ordinary_value = project_read_comments_file_value_projection(ordinary, true)
+    assert ordinary_value is .Some
+    if ordinary_value is .Some(bytes) {
+        assert bytes.len() == 2 && bytes[0] == 123 && bytes[1] == 125
+    }
+    let empty: Vec<u8> = []
+    let empty_value = project_read_comments_file_value_projection(empty, true)
+    assert empty_value is .Some
+    if empty_value is .Some(bytes) {
+        assert bytes.len() == 0
+    }
+    let none_value = project_read_comments_file_value_projection(empty, false)
+    assert none_value is .None
+}
+
 test "ports save_source comments read metadata gate data" {
     let metadata_success = project_save_source_comments_read_metadata_gate_projection(0, true)
     assert metadata_success.metadata_succeeded && !metadata_success.not_found_none && !metadata_success.metadata_error
