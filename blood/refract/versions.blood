@@ -1240,3 +1240,44 @@ priv fn version_retention_pair_removal_gate_projection(
         pruned: pruned,
     }
 }
+
+// Pure data projection of native/src/versions.rs remove_verified_file.
+// Caller-supplied first/second metadata/regular-file/same-entry/remove
+// outcomes keep checked_info, same_entry, filesystem removal, and App
+// effects out. The orphan-archive collection gate remains separate.
+// removed represents fs::remove_file(path).is_ok() as data only; no
+// metadata check or file removal is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRetentionVerifiedFileRemovalProjection {
+    first_info_succeeded: bool,
+    regular_file_checked: bool,
+    second_info_attempted: bool,
+    second_info_succeeded: bool,
+    same_entry_matched: bool,
+    remove_attempted: bool,
+    removed: bool,
+}
+
+priv fn version_retention_verified_file_removal_gate_projection(
+    first_info_ok: bool,
+    regular_file: bool,
+    second_info_ok: bool,
+    same_entry: bool,
+    remove_ok: bool
+) -> VersionRetentionVerifiedFileRemovalProjection {
+    let regular_file_checked = first_info_ok
+    let second_info_attempted = regular_file_checked && regular_file
+    let second_info_succeeded = second_info_attempted && second_info_ok
+    let same_entry_matched = second_info_succeeded && same_entry
+    let remove_attempted = same_entry_matched
+    let removed = remove_attempted && remove_ok
+    return VersionRetentionVerifiedFileRemovalProjection {
+        first_info_succeeded: first_info_ok,
+        regular_file_checked: regular_file_checked,
+        second_info_attempted: second_info_attempted,
+        second_info_succeeded: second_info_succeeded,
+        same_entry_matched: same_entry_matched,
+        remove_attempted: remove_attempted,
+        removed: removed,
+    }
+}

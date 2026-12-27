@@ -764,3 +764,27 @@ test "ports version retention manifest-first pair-removal gate data" {
     assert !manifest_remove_failed.manifest_removed && !manifest_remove_failed.archive_recheck_attempted
     assert !manifest_remove_failed.archive_remove_attempted && !manifest_remove_failed.pruned
 }
+
+test "ports version retention verified-file removal gate data" {
+    let all_succeeded = version_retention_verified_file_removal_gate_projection(true, true, true, true, true)
+    assert all_succeeded.first_info_succeeded && all_succeeded.regular_file_checked
+    assert all_succeeded.second_info_attempted && all_succeeded.second_info_succeeded
+    assert all_succeeded.same_entry_matched && all_succeeded.remove_attempted
+    assert all_succeeded.removed
+    let not_regular = version_retention_verified_file_removal_gate_projection(true, false, true, true, true)
+    assert not_regular.first_info_succeeded && not_regular.regular_file_checked
+    assert !not_regular.second_info_attempted && !not_regular.second_info_succeeded
+    assert !not_regular.same_entry_matched && !not_regular.remove_attempted && !not_regular.removed
+    let second_info_failed = version_retention_verified_file_removal_gate_projection(true, true, false, true, true)
+    assert second_info_failed.second_info_attempted && !second_info_failed.second_info_succeeded
+    assert !second_info_failed.same_entry_matched && !second_info_failed.remove_attempted && !second_info_failed.removed
+    let same_entry_failed = version_retention_verified_file_removal_gate_projection(true, true, true, false, true)
+    assert same_entry_failed.second_info_succeeded && !same_entry_failed.same_entry_matched
+    assert !same_entry_failed.remove_attempted && !same_entry_failed.removed
+    let remove_failed = version_retention_verified_file_removal_gate_projection(true, true, true, true, false)
+    assert remove_failed.remove_attempted && !remove_failed.removed
+    let first_info_failed = version_retention_verified_file_removal_gate_projection(false, true, true, true, true)
+    assert !first_info_failed.first_info_succeeded && !first_info_failed.regular_file_checked
+    assert !first_info_failed.second_info_attempted && !first_info_failed.second_info_succeeded
+    assert !first_info_failed.same_entry_matched && !first_info_failed.remove_attempted && !first_info_failed.removed
+}
