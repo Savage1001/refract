@@ -731,6 +731,17 @@ priv fn project_read_source_preview_match_gate_projection(
     }
 }
 
+// Pure data projection of native/src/project_store.rs read_source success value.
+// Caller-supplied source text keeps inspect_file, project_directory, source_path,
+// read_local_file, filesystem, path evaluation, preview decoding, and App effects out.
+// Existing project_read_source_preview_match_gate_projection and
+// file_preview_inspect_projection remain separate. source.clone() represents
+// Preview::Text(source) -> Ok(source) as data only. No filesystem, path, inspect,
+// preview-decoding, or App effect is performed.
+priv fn project_read_source_value_projection(source: str) -> str {
+    source.clone()
+}
+
 // Pure data projection of native/src/project_store.rs save_source
 // initial expected-content conflict and no-op gate. Caller-supplied read/content/
 // expected-edited outcomes keep project_directory, source_path, save_lock_for,
