@@ -3903,3 +3903,39 @@ priv fn version_compare_folders_projection(
         utf16_ordered: utf16_ordered,
     }
 }
+
+// Pure data projection of native/src/versions.rs compare_project final result.
+// Caller-supplied changes/length outcomes are data only and do not gate the
+// infallible native Ok(changes) result. They keep Difference construction,
+// changes.extend, root-document push, filesystem, ZIP reading, sorting, file/folder/root
+// mappings, file/folder UTF-16 ordering, input gates, compare_lines, generic
+// version-view changes_ready, and App effects out. changes_completed/length_checked/
+// changes_returned/ok_returned represent native completion/result as data only; no
+// Difference construction, filesystem, ZIP reading, sorting, or App effect is performed.
+@derive(Copy)
+priv struct VersionCompareResultProjection {
+    changes_supplied: bool,
+    length_supplied: bool,
+    changes_completed: bool,
+    length_checked: bool,
+    changes_returned: bool,
+    ok_returned: bool,
+}
+
+priv fn version_compare_result_projection(
+    changes_supplied: bool,
+    length_supplied: bool
+) -> VersionCompareResultProjection {
+    let changes_completed = true
+    let length_checked = true
+    let changes_returned = true
+    let ok_returned = true
+    return VersionCompareResultProjection {
+        changes_supplied: changes_supplied,
+        length_supplied: length_supplied,
+        changes_completed: changes_completed,
+        length_checked: length_checked,
+        changes_returned: changes_returned,
+        ok_returned: ok_returned,
+    }
+}

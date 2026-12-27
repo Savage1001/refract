@@ -2011,3 +2011,21 @@ test "ports version compare folder ordering data projection" {
     assert both_unsupplied.difference_completed && both_unsupplied.sort_completed
     assert both_unsupplied.folders_ready && both_unsupplied.utf16_ordered
 }
+
+test "ports version compare final result data projection" {
+    let ready = version_compare_result_projection(true, true)
+    assert ready.changes_supplied && ready.length_supplied
+    assert ready.changes_completed && ready.length_checked && ready.changes_returned && ready.ok_returned
+    let changes_unsupplied = version_compare_result_projection(false, true)
+    assert !changes_unsupplied.changes_supplied && changes_unsupplied.length_supplied
+    assert changes_unsupplied.changes_completed && changes_unsupplied.length_checked
+    assert changes_unsupplied.changes_returned && changes_unsupplied.ok_returned
+    let length_unsupplied = version_compare_result_projection(true, false)
+    assert length_unsupplied.changes_supplied && !length_unsupplied.length_supplied
+    assert length_unsupplied.changes_completed && length_unsupplied.length_checked
+    assert length_unsupplied.changes_returned && length_unsupplied.ok_returned
+    let both_unsupplied = version_compare_result_projection(false, false)
+    assert !both_unsupplied.changes_supplied && !both_unsupplied.length_supplied
+    assert both_unsupplied.changes_completed && both_unsupplied.length_checked
+    assert both_unsupplied.changes_returned && both_unsupplied.ok_returned
+}
