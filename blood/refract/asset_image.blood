@@ -197,3 +197,25 @@ priv fn asset_image_svg_icon_scale_projection(
         scale: pixels / longest,
     }
 }
+
+// Pure projection of native/src/asset_image.rs render_svg_tree output dimensions.
+// Caller-supplied dimensions and scale keep pixmap allocation, rasterization, GPUI images,
+// and App effects out. Each scaled dimension is ceiled before conversion to u32.
+@derive(Copy, std.Eq)
+priv struct AssetImageSvgOutputDimensionsProjection {
+    width: u32,
+    height: u32,
+}
+
+priv fn asset_image_svg_output_dimensions_projection(
+    width: f32,
+    height: f32,
+    scale: f32
+) -> AssetImageSvgOutputDimensionsProjection {
+    let ceiled_width = std.f32.ceil(width * scale)
+    let ceiled_height = std.f32.ceil(height * scale)
+    return AssetImageSvgOutputDimensionsProjection {
+        width: ceiled_width.to_u32(),
+        height: ceiled_height.to_u32(),
+    }
+}

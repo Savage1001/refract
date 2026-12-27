@@ -102,3 +102,14 @@ test "asset image SVG icon scale selections match native" {
     let icon_pixels = asset_image_svg_icon_scale_projection(4096.0, 2048.0, 1024.0)
     assert icon_pixels.longest == 4096.0 && icon_pixels.scale == 0.25
 }
+
+test "asset image SVG output dimensions match native" {
+    let exact = asset_image_svg_output_dimensions_projection(4.0, 2.0, 0.5)
+    assert exact.width == 2 && exact.height == 1
+    let fractional_height = asset_image_svg_output_dimensions_projection(4.0, 2.0, 0.75)
+    assert fractional_height.width == 3 && fractional_height.height == 2
+    let fractional_both = asset_image_svg_output_dimensions_projection(3.0, 5.0, 0.5)
+    assert fractional_both.width == 2 && fractional_both.height == 3
+    let icon = asset_image_svg_output_dimensions_projection(4096.0, 2048.0, 0.25)
+    assert icon.width == 1024 && icon.height == 512
+}
