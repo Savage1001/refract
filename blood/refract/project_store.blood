@@ -441,3 +441,50 @@ priv fn project_tree_visit_link_skip_gate_projection(
         link_check_passed: link_check_passed,
     }
 }
+
+// Pure data projection of native/src/project_store.rs visit_project_directory
+// per-entry file/directory visitation gate. Caller-supplied is-dir/is-file/visit
+// outcomes keep info.is_dir, info.is_file, entry, path, visit, filesystem, path
+// evaluation, and App effects out. Existing list-entry directory and file-tree
+// projections remain separate. file_checked represents the rhs of the native
+// || short-circuit; is-file is ignored when is-dir is true. file_type_match
+// represents the native if branch; visit_attempted/visit_succeeded represent
+// the callback gate and result as data only; visit_skipped represents the
+// implicit no-visit branch; error_propagated represents visit failure as data
+// only. visit_directory represents the callback's is-dir argument as data only.
+// No filesystem, path, visitation, or App effect is performed; the final Ok(())
+// and later tree sorting are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectTreeVisitFileDirectoryProjection {
+    visit_directory: bool,
+    file_checked: bool,
+    file_type_match: bool,
+    visit_attempted: bool,
+    visit_succeeded: bool,
+    visit_skipped: bool,
+    error_propagated: bool,
+}
+
+priv fn project_tree_visit_file_directory_gate_projection(
+    is_dir: bool,
+    is_file: bool,
+    visit_ok: bool
+) -> ProjectTreeVisitFileDirectoryProjection {
+    let file_checked = !is_dir
+    let file_gate = file_checked && is_file
+    let file_type_match = is_dir || file_gate
+    let visit_attempted = file_type_match
+    let visit_succeeded = visit_attempted && visit_ok
+    let visit_skipped = !file_type_match
+    let visit_failed = visit_attempted && !visit_ok
+    let error_propagated = visit_failed
+    return ProjectTreeVisitFileDirectoryProjection {
+        visit_directory: is_dir,
+        file_checked: file_checked,
+        file_type_match: file_type_match,
+        visit_attempted: visit_attempted,
+        visit_succeeded: visit_succeeded,
+        visit_skipped: visit_skipped,
+        error_propagated: error_propagated,
+    }
+}

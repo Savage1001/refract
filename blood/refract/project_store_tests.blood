@@ -274,3 +274,34 @@ test "ports project-tree visit link-skip gate data" {
     assert symlink_ignored_linked.symlink && !symlink_ignored_linked.link_checked && !symlink_ignored_linked.linked
     assert symlink_ignored_linked.link_skipped && !symlink_ignored_linked.link_check_passed
 }
+
+test "ports project-tree visit file-directory gate data" {
+    let directory_success = project_tree_visit_file_directory_gate_projection(true, false, true)
+    assert directory_success.visit_directory && !directory_success.file_checked && directory_success.file_type_match
+    assert directory_success.visit_attempted && directory_success.visit_succeeded
+    assert !directory_success.visit_skipped && !directory_success.error_propagated
+    let directory_ignored_file = project_tree_visit_file_directory_gate_projection(true, true, true)
+    assert directory_ignored_file.visit_directory && !directory_ignored_file.file_checked && directory_ignored_file.file_type_match
+    assert directory_ignored_file.visit_attempted && directory_ignored_file.visit_succeeded
+    assert !directory_ignored_file.visit_skipped && !directory_ignored_file.error_propagated
+    let file_success = project_tree_visit_file_directory_gate_projection(false, true, true)
+    assert !file_success.visit_directory && file_success.file_checked && file_success.file_type_match
+    assert file_success.visit_attempted && file_success.visit_succeeded
+    assert !file_success.visit_skipped && !file_success.error_propagated
+    let file_failure = project_tree_visit_file_directory_gate_projection(false, true, false)
+    assert !file_failure.visit_directory && file_failure.file_checked && file_failure.file_type_match
+    assert file_failure.visit_attempted && !file_failure.visit_succeeded
+    assert !file_failure.visit_skipped && file_failure.error_propagated
+    let directory_failure = project_tree_visit_file_directory_gate_projection(true, false, false)
+    assert directory_failure.visit_directory && !directory_failure.file_checked && directory_failure.file_type_match
+    assert directory_failure.visit_attempted && !directory_failure.visit_succeeded
+    assert !directory_failure.visit_skipped && directory_failure.error_propagated
+    let neither = project_tree_visit_file_directory_gate_projection(false, false, true)
+    assert !neither.visit_directory && neither.file_checked && !neither.file_type_match
+    assert !neither.visit_attempted && !neither.visit_succeeded && neither.visit_skipped
+    assert !neither.error_propagated
+    let neither_ignored_visit_failure = project_tree_visit_file_directory_gate_projection(false, false, false)
+    assert !neither_ignored_visit_failure.file_type_match && !neither_ignored_visit_failure.visit_attempted
+    assert !neither_ignored_visit_failure.visit_succeeded && neither_ignored_visit_failure.visit_skipped
+    assert !neither_ignored_visit_failure.error_propagated
+}
