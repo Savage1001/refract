@@ -6,3 +6,18 @@ test "window chrome fullscreen gates match native" {
     let fullscreen = window_chrome_fullscreen_projection(true)
     assert fullscreen.controls_width == 0.0 && !fullscreen.overlay_present
 }
+
+test "window chrome resize-strip branches match native" {
+    let maximized = window_chrome_resize_strip_projection(true, true, 10, 1.0)
+    assert maximized.resize_strip == 0.0 && maximized.maximized_gate
+        && !maximized.missing_hwnd_gate && !maximized.metrics_gate
+    let missing_hwnd = window_chrome_resize_strip_projection(false, false, 10, 1.0)
+    assert missing_hwnd.resize_strip == 5.0 && missing_hwnd.missing_hwnd_gate
+        && !missing_hwnd.metrics_gate
+    let metrics = window_chrome_resize_strip_projection(false, true, 10, 1.0)
+    assert metrics.resize_strip == 11.0 && metrics.metrics_gate
+    let scaled_metrics = window_chrome_resize_strip_projection(false, true, 10, 2.0)
+    assert scaled_metrics.resize_strip == 5.5 && scaled_metrics.metrics_gate
+    let zero_metrics = window_chrome_resize_strip_projection(false, true, 0, 1.0)
+    assert zero_metrics.resize_strip == 1.0 && zero_metrics.metrics_gate
+}

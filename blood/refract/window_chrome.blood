@@ -19,3 +19,31 @@ priv fn window_chrome_fullscreen_projection(
         overlay_present: !fullscreen,
     }
 }
+
+// Pure projection of native/src/window_chrome.rs resize-strip branches.
+// Caller-supplied maximized/HWND/metrics/scale-factor state keeps Win32 metrics, GPUI,
+// native-window, painting, and App effects out.
+@derive(Copy, std.Eq)
+priv struct WindowChromeResizeStripProjection {
+    resize_strip: f32,
+    maximized_gate: bool,
+    missing_hwnd_gate: bool,
+    metrics_gate: bool,
+}
+
+priv fn window_chrome_resize_strip_projection(
+    maximized: bool,
+    hwnd_present: bool,
+    metrics: i32,
+    scale_factor: f32
+) -> WindowChromeResizeStripProjection requires metrics >= 0 && metrics < 2_147_483_647 && scale_factor != 0.0 {
+    let resize_strip: f32 = if maximized { 0.0 }
+        else if !hwnd_present { 5.0 }
+        else { (metrics + 1).to_f32() / scale_factor }
+    return WindowChromeResizeStripProjection {
+        resize_strip: resize_strip,
+        maximized_gate: maximized,
+        missing_hwnd_gate: !maximized && !hwnd_present,
+        metrics_gate: !maximized && hwnd_present,
+    }
+}
