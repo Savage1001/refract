@@ -3402,6 +3402,53 @@ priv fn version_folder_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs version_folder
+// invalid-folder InvalidData error detail. Caller-supplied target-is-dir/kind/detail
+// outcomes are data only and keep path joining, filesystem, folder creation,
+// metadata reading, and App effects out.
+// invalid_folder represents !target.symlink_metadata()?.is_dir() as data only;
+// invalid_data_kind, detail_matched, error_constructed, and error_returned represent
+// the native InvalidData kind, fixed Invalid version history folder detail,
+// io::Error::new, and direct Err as data only when the target is not a directory.
+// kind_supplied/detail_supplied are caller data and do not gate those native results.
+// Target-path construction, the version_folder create/metadata error gate,
+// list_project_versions implementation, new-version snapshot gates, and generic
+// error projections remain separate; no path joining, filesystem, folder creation,
+// metadata check, error construction, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionFolderInvalidErrorProjection {
+    target_is_dir: bool,
+    kind_supplied: bool,
+    detail_supplied: bool,
+    invalid_folder: bool,
+    invalid_data_kind: bool,
+    detail_matched: bool,
+    error_constructed: bool,
+    error_returned: bool,
+}
+
+priv fn version_folder_invalid_folder_error_detail_projection(
+    target_is_dir: bool,
+    kind_supplied: bool,
+    detail_supplied: bool
+) -> VersionFolderInvalidErrorProjection {
+    let invalid_folder = !target_is_dir
+    let invalid_data_kind = invalid_folder
+    let detail_matched = invalid_folder
+    let error_constructed = invalid_folder
+    let error_returned = invalid_folder
+    return VersionFolderInvalidErrorProjection {
+        target_is_dir: target_is_dir,
+        kind_supplied: kind_supplied,
+        detail_supplied: detail_supplied,
+        invalid_folder: invalid_folder,
+        invalid_data_kind: invalid_data_kind,
+        detail_matched: detail_matched,
+        error_constructed: error_constructed,
+        error_returned: error_returned,
+    }
+}
+
 // Pure data projection of native/src/versions.rs list_project_versions
 // directory-enumeration error gate. Caller-supplied version-folder/read-dir/
 // entry outcomes keep version_folder, fs::read_dir, per-entry iteration,
