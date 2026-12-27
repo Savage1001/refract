@@ -1786,6 +1786,45 @@ priv fn version_snapshot_archive_finish_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs write_snapshot_archive
+// zip.finish error map and final result. Caller-supplied finish/error outcomes
+// are data only and do not gate the native direct Err/? or Ok(archive) result;
+// they keep ZIP finishing, io::Error::other construction, filesystem, and App
+// effects out. error_constructed/error_propagated represent
+// map_err(io::Error::other)? as data only once finish_failed; archive_returned
+// represents Ok(archive) as data only once finish_succeeded. Existing finish
+// gate, per-file start/open and zip-start error-map gates, Pass 2 fingerprint
+// gate, copy_and_hash, and archive-tempfile path/gate projections remain
+// separate; no ZIP finishing, error construction, filesystem, or App effect is
+// performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveFinishErrorMapProjection {
+    finish_succeeded: bool,
+    finish_failed: bool,
+    error_supplied: bool,
+    error_constructed: bool,
+    error_propagated: bool,
+    archive_returned: bool,
+}
+
+priv fn version_snapshot_archive_finish_error_map_projection(
+    zip_finish_ok: bool,
+    error_supplied: bool
+) -> VersionSnapshotArchiveFinishErrorMapProjection {
+    let finish_failed = !zip_finish_ok
+    let error_constructed = finish_failed
+    let error_propagated = error_constructed
+    let archive_returned = zip_finish_ok
+    return VersionSnapshotArchiveFinishErrorMapProjection {
+        finish_succeeded: zip_finish_ok,
+        finish_failed: finish_failed,
+        error_supplied: error_supplied,
+        error_constructed: error_constructed,
+        error_propagated: error_propagated,
+        archive_returned: archive_returned,
+    }
+}
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
 // archive-tempfile path data. Caller-supplied versions-dir/prefix/tempfile
 // outcomes are data only and do not gate the infallible Builder/prefix/path result;
 // they keep tempfile construction, path joining, filesystem, ZIP writing, and App

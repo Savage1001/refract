@@ -1013,6 +1013,25 @@ test "ports version snapshot archive finish error gate data" {
     assert !files_incomplete_ignored.archive_returned && files_incomplete_ignored.error_propagated
 }
 
+test "ports version write_snapshot_archive zip.finish error-map data projection" {
+    let ready = version_snapshot_archive_finish_error_map_projection(true, true)
+    assert ready.finish_succeeded && !ready.finish_failed
+    assert ready.error_supplied && !ready.error_constructed && !ready.error_propagated
+    assert ready.archive_returned
+    let success_without_error = version_snapshot_archive_finish_error_map_projection(true, false)
+    assert success_without_error.finish_succeeded && !success_without_error.finish_failed
+    assert !success_without_error.error_supplied && !success_without_error.error_constructed
+    assert !success_without_error.error_propagated && success_without_error.archive_returned
+    let finish_error = version_snapshot_archive_finish_error_map_projection(false, true)
+    assert !finish_error.finish_succeeded && finish_error.finish_failed
+    assert finish_error.error_supplied && finish_error.error_constructed && finish_error.error_propagated
+    assert !finish_error.archive_returned
+    let finish_error_without_error = version_snapshot_archive_finish_error_map_projection(false, false)
+    assert !finish_error_without_error.finish_succeeded && finish_error_without_error.finish_failed
+    assert !finish_error_without_error.error_supplied && finish_error_without_error.error_constructed
+    assert finish_error_without_error.error_propagated && !finish_error_without_error.archive_returned
+}
+
 test "ports version write_snapshot_archive archive-tempfile path data projection" {
     let ready = version_snapshot_archive_tempfile_path_projection(true, true, true, true)
     assert ready.versions_dir_supplied && ready.prefix_supplied && ready.prefix_matched
