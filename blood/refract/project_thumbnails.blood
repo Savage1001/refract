@@ -135,21 +135,32 @@ priv fn project_thumbnail_refresh_existing_projection(
     }
 }
 
-// Pure projection of the native refresh cache-load cancellation guard.
-// Caller-supplied load and cancellation gates keep executors, windows, and App effects out.
+// Pure projection of the native refresh cache-load cancellation, publish update,
+// and notification guards.
+// Caller-supplied load, cancellation, and update-error gates keep executors, windows,
+// and App effects out; notify_requested is data only.
 @derive(Copy, std.Eq)
 priv struct ProjectThumbnailCacheLoadGuardProjection {
     publish_cached: bool,
     cancelled_before_publish: bool,
+    update_attempted: bool,
+    publish_applied: bool,
+    notify_requested: bool,
 }
 
 priv fn project_thumbnail_cache_load_guard_projection(
     cache_loaded: bool,
-    cancelled: bool
+    cancelled: bool,
+    update_error: bool
 ) -> ProjectThumbnailCacheLoadGuardProjection {
+    let update_attempted = cache_loaded && !cancelled
+    let publish_applied = update_attempted && !update_error
     return ProjectThumbnailCacheLoadGuardProjection {
-        publish_cached: cache_loaded && !cancelled,
+        publish_cached: update_attempted,
         cancelled_before_publish: cache_loaded && cancelled,
+        update_attempted: update_attempted,
+        publish_applied: publish_applied,
+        notify_requested: publish_applied,
     }
 }
 
