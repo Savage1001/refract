@@ -1507,6 +1507,47 @@ priv fn project_thumbnail_png_deflate_code_length_repeat_projection(
     }
 }
 
+// Pure RFC 1951 dynamic repeat extra-value range data. Only extra-value
+// ranges are projected; bitstream reading, repeat expansion, dynamic Huffman
+// generation, and App effects are not implied.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+    minimum: u64,
+    maximum: u64,
+    valid: bool,
+}
+
+priv fn project_thumbnail_png_deflate_repeat_extra_value_range_projection(
+    symbol: u64
+) -> ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+    if symbol == 16 {
+        return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+            minimum: 0,
+            maximum: 3,
+            valid: true,
+        }
+    }
+    if symbol == 17 {
+        return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+            minimum: 0,
+            maximum: 7,
+            valid: true,
+        }
+    }
+    if symbol == 18 {
+        return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+            minimum: 0,
+            maximum: 127,
+            valid: true,
+        }
+    }
+    return ProjectThumbnailPngDeflateRepeatExtraValueRangeProjection {
+        minimum: 0,
+        maximum: 0,
+        valid: false,
+    }
+}
+
 // Pure RFC 1951 dynamic header field data. Bitstream reading/writing, dynamic
 // Huffman generation, LZ77, compression, and App effects are not implied.
 @derive(std.Eq)

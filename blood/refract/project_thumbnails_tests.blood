@@ -763,6 +763,19 @@ test "ports project thumbnail PNG dynamic code-length repeat data" {
     assert !reserved.valid && reserved.minimum == 0 && reserved.maximum == 0 && reserved.extra_bits == 0
 }
 
+test "ports project thumbnail PNG dynamic repeat extra-value range data" {
+    let repeat_16 = project_thumbnail_png_deflate_repeat_extra_value_range_projection(16)
+    assert repeat_16.valid && repeat_16.minimum == 0 && repeat_16.maximum == 3
+    let repeat_17 = project_thumbnail_png_deflate_repeat_extra_value_range_projection(17)
+    assert repeat_17.valid && repeat_17.minimum == 0 && repeat_17.maximum == 7
+    let repeat_18 = project_thumbnail_png_deflate_repeat_extra_value_range_projection(18)
+    assert repeat_18.valid && repeat_18.minimum == 0 && repeat_18.maximum == 127
+    let direct = project_thumbnail_png_deflate_repeat_extra_value_range_projection(15)
+    assert !direct.valid && direct.minimum == 0 && direct.maximum == 0
+    let reserved = project_thumbnail_png_deflate_repeat_extra_value_range_projection(19)
+    assert !reserved.valid && reserved.minimum == 0 && reserved.maximum == 0
+}
+
 test "ports project thumbnail PNG dynamic header field data" {
     let header = project_thumbnail_png_deflate_dynamic_header_projection()
     assert header.hlit_bits == 5 && header.hlit_base == 257 && header.hlit_maximum == 286
