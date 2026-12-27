@@ -1029,3 +1029,35 @@ priv fn version_snapshot_hash_memo_insert_result_projection(
 priv fn version_snapshot_manifest_size_limit_gate_projection(records_size: u64) -> bool {
     records_size <= 4_194_304
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// archive/manifest persist-failure cleanup gate. Caller-supplied persist
+// outcomes keep persistence, target removal, filesystem, and App effects out.
+// Generic thumbnail atomic-write projections remain separate. cleanup_attempted
+// represents fs::remove_file(&target) as data only; error_propagated represents
+// the returned error as data only; neither effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotManifestPersistCleanupProjection {
+    archive_persisted: bool,
+    manifest_attempted: bool,
+    manifest_persisted: bool,
+    cleanup_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_manifest_persist_cleanup_gate_projection(
+    archive_persist_ok: bool,
+    manifest_persist_ok: bool
+) -> VersionSnapshotManifestPersistCleanupProjection {
+    let manifest_attempted = archive_persist_ok
+    let manifest_persisted = manifest_attempted && manifest_persist_ok
+    let cleanup_attempted = manifest_attempted && !manifest_persist_ok
+    let error_propagated = !archive_persist_ok || cleanup_attempted
+    return VersionSnapshotManifestPersistCleanupProjection {
+        archive_persisted: archive_persist_ok,
+        manifest_attempted: manifest_attempted,
+        manifest_persisted: manifest_persisted,
+        cleanup_attempted: cleanup_attempted,
+        error_propagated: error_propagated,
+    }
+}

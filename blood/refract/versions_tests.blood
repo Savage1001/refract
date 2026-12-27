@@ -650,3 +650,22 @@ test "ports version snapshot manifest size-limit gate data" {
     assert !version_snapshot_manifest_size_limit_gate_projection(4_194_305)
     assert !version_snapshot_manifest_size_limit_gate_projection(18446744073709551615)
 }
+
+test "ports version snapshot manifest persist-failure cleanup gate data" {
+    let both_succeeded = version_snapshot_manifest_persist_cleanup_gate_projection(true, true)
+    assert both_succeeded.archive_persisted && both_succeeded.manifest_attempted
+    assert both_succeeded.manifest_persisted && !both_succeeded.cleanup_attempted
+    assert !both_succeeded.error_propagated
+    let manifest_failed = version_snapshot_manifest_persist_cleanup_gate_projection(true, false)
+    assert manifest_failed.archive_persisted && manifest_failed.manifest_attempted
+    assert !manifest_failed.manifest_persisted && manifest_failed.cleanup_attempted
+    assert manifest_failed.error_propagated
+    let archive_failed = version_snapshot_manifest_persist_cleanup_gate_projection(false, true)
+    assert !archive_failed.archive_persisted && !archive_failed.manifest_attempted
+    assert !archive_failed.manifest_persisted && !archive_failed.cleanup_attempted
+    assert archive_failed.error_propagated
+    let archive_failed_ignored = version_snapshot_manifest_persist_cleanup_gate_projection(false, false)
+    assert !archive_failed_ignored.archive_persisted && !archive_failed_ignored.manifest_attempted
+    assert !archive_failed_ignored.manifest_persisted && !archive_failed_ignored.cleanup_attempted
+    assert archive_failed_ignored.error_propagated
+}
