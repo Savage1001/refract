@@ -788,3 +788,18 @@ test "ports version retention verified-file removal gate data" {
     assert !first_info_failed.second_info_attempted && !first_info_failed.second_info_succeeded
     assert !first_info_failed.same_entry_matched && !first_info_failed.remove_attempted && !first_info_failed.removed
 }
+
+test "ports version snapshot archive finish error gate data" {
+    let all_succeeded = version_snapshot_archive_finish_gate_projection(true, true)
+    assert all_succeeded.finish_attempted && all_succeeded.finish_succeeded
+    assert all_succeeded.archive_returned && !all_succeeded.error_propagated
+    let finish_failed = version_snapshot_archive_finish_gate_projection(true, false)
+    assert finish_failed.finish_attempted && !finish_failed.finish_succeeded
+    assert !finish_failed.archive_returned && finish_failed.error_propagated
+    let files_incomplete = version_snapshot_archive_finish_gate_projection(false, true)
+    assert !files_incomplete.finish_attempted && !files_incomplete.finish_succeeded
+    assert !files_incomplete.archive_returned && files_incomplete.error_propagated
+    let files_incomplete_ignored = version_snapshot_archive_finish_gate_projection(false, false)
+    assert !files_incomplete_ignored.finish_attempted && !files_incomplete_ignored.finish_succeeded
+    assert !files_incomplete_ignored.archive_returned && files_incomplete_ignored.error_propagated
+}

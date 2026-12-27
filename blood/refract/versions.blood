@@ -1281,3 +1281,33 @@ priv fn version_retention_verified_file_removal_gate_projection(
         removed: removed,
     }
 }
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
+// zip.finish error gate. Caller-supplied per-file-completion/zip-finish
+// outcomes keep tempfile creation, ZIP writing/finishing, filesystem, and
+// App effects out. Per-file start/open and fingerprint gates remain separate.
+// archive_returned and error_propagated are data only; no ZIP finish or
+// other effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveFinishProjection {
+    finish_attempted: bool,
+    finish_succeeded: bool,
+    archive_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_archive_finish_gate_projection(
+    files_completed: bool,
+    zip_finish_ok: bool
+) -> VersionSnapshotArchiveFinishProjection {
+    let finish_attempted = files_completed
+    let finish_succeeded = finish_attempted && zip_finish_ok
+    let archive_returned = finish_succeeded
+    let error_propagated = !files_completed || (finish_attempted && !zip_finish_ok)
+    return VersionSnapshotArchiveFinishProjection {
+        finish_attempted: finish_attempted,
+        finish_succeeded: finish_succeeded,
+        archive_returned: archive_returned,
+        error_propagated: error_propagated,
+    }
+}
