@@ -812,3 +812,12 @@ test "ports version snapshot archive tempfile creation error gate data" {
     assert !tempfile_failed.tempfile_succeeded && !tempfile_failed.zip_writer_created
     assert !tempfile_failed.per_file_attempted && tempfile_failed.error_propagated
 }
+
+test "ports version snapshot manifest serialization error gate data" {
+    let serialization_succeeded = version_snapshot_manifest_serialization_gate_projection(true)
+    assert serialization_succeeded.serialization_succeeded && serialization_succeeded.size_limit_attempted
+    assert !serialization_succeeded.error_propagated
+    let serialization_failed = version_snapshot_manifest_serialization_gate_projection(false)
+    assert !serialization_failed.serialization_succeeded && !serialization_failed.size_limit_attempted
+    assert serialization_failed.error_propagated
+}

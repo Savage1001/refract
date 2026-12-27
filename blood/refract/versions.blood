@@ -1339,3 +1339,29 @@ priv fn version_snapshot_archive_tempfile_gate_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs snapshot_project_inner
+// manifest serialization error gate. Caller-supplied serialization outcome
+// keeps serde_json::to_vec, manifest size-limit/staging/persist work,
+// filesystem, and App effects out. The existing size-limit and staging
+// gates remain separate; size_limit_attempted does not imply acceptance
+// or staging. error_propagated is data only; no serialization or error
+// effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotManifestSerializationProjection {
+    serialization_succeeded: bool,
+    size_limit_attempted: bool,
+    error_propagated: bool,
+}
+
+priv fn version_snapshot_manifest_serialization_gate_projection(
+    serialization_ok: bool
+) -> VersionSnapshotManifestSerializationProjection {
+    let size_limit_attempted = serialization_ok
+    let error_propagated = !serialization_ok
+    return VersionSnapshotManifestSerializationProjection {
+        serialization_succeeded: serialization_ok,
+        size_limit_attempted: size_limit_attempted,
+        error_propagated: error_propagated,
+    }
+}
