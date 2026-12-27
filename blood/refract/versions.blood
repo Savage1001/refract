@@ -1579,6 +1579,59 @@ priv fn version_copy_and_hash_bytes_value_projection(
 }
 
 // Pure data projection of native/src/versions.rs copy_and_hash_bytes
+// digest/chunk initialization. Caller-supplied digest/chunk outcomes are data only
+// and keep hashing, chunk allocation, input reading, output writing, filesystem,
+// ZIP, and App effects out.
+// initialization_attempted/digest_initialized/size_zeroed/chunk_allocated/chunk_zeroed
+// represent Sha256::new, zero size, and [0u8; 64 * 1024] allocation as data only
+// and remain unconditional; digest_supplied/chunk_supplied are caller-supplied data
+// and do not gate those native results. size/chunk_len represent the zero size and
+// allocation length as data only; loop_ready represents entry into the loop.
+// Existing copy_and_hash_bytes success value, chunk-loop, copy_and_hash wrapper,
+// snapshot_project_inner digest initialization, and generic digest projections
+// remain separate; no hashing, chunk allocation, input reading, output writing,
+// filesystem, ZIP, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionCopyHashInitProjection {
+    digest_supplied: bool,
+    chunk_supplied: bool,
+    initialization_attempted: bool,
+    digest_initialized: bool,
+    size: u64,
+    size_zeroed: bool,
+    chunk_len: u64,
+    chunk_allocated: bool,
+    chunk_zeroed: bool,
+    loop_ready: bool,
+}
+
+priv fn version_copy_and_hash_bytes_init_projection(
+    digest_supplied: bool,
+    chunk_supplied: bool
+) -> VersionCopyHashInitProjection {
+    let initialization_attempted = true
+    let digest_initialized = initialization_attempted
+    let size: u64 = 0
+    let size_zeroed = initialization_attempted
+    let chunk_len: u64 = 65536
+    let chunk_allocated = size_zeroed
+    let chunk_zeroed = chunk_allocated
+    let loop_ready = chunk_zeroed
+    return VersionCopyHashInitProjection {
+        digest_supplied: digest_supplied,
+        chunk_supplied: chunk_supplied,
+        initialization_attempted: initialization_attempted,
+        digest_initialized: digest_initialized,
+        size: size,
+        size_zeroed: size_zeroed,
+        chunk_len: chunk_len,
+        chunk_allocated: chunk_allocated,
+        chunk_zeroed: chunk_zeroed,
+        loop_ready: loop_ready,
+    }
+}
+
+// Pure data projection of native/src/versions.rs copy_and_hash_bytes
 // chunk-loop. Caller-supplied read/write/digest/size outcomes are data only and
 // keep input reading, output writing, hashing, chunk allocation, filesystem, ZIP,
 // and App effects out.

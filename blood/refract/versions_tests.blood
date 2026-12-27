@@ -839,6 +839,29 @@ test "ports version copy-and-hash-bytes value projection" {
     assert projected_reversed.0 == 5 && projected_reversed.1 == reversed
 }
 
+test "ports version copy-and-hash-bytes digest/chunk initialization data projection" {
+    let ready = version_copy_and_hash_bytes_init_projection(true, true)
+    assert ready.digest_supplied && ready.chunk_supplied
+    assert ready.initialization_attempted && ready.digest_initialized
+    assert ready.size == 0 && ready.size_zeroed
+    assert ready.chunk_len == 65536 && ready.chunk_allocated && ready.chunk_zeroed && ready.loop_ready
+    let digest_missing = version_copy_and_hash_bytes_init_projection(false, true)
+    assert !digest_missing.digest_supplied && digest_missing.chunk_supplied
+    assert digest_missing.initialization_attempted && digest_missing.digest_initialized
+    assert digest_missing.size == 0 && digest_missing.size_zeroed
+    assert digest_missing.chunk_len == 65536 && digest_missing.chunk_allocated && digest_missing.chunk_zeroed && digest_missing.loop_ready
+    let chunk_missing = version_copy_and_hash_bytes_init_projection(true, false)
+    assert chunk_missing.digest_supplied && !chunk_missing.chunk_supplied
+    assert chunk_missing.initialization_attempted && chunk_missing.digest_initialized
+    assert chunk_missing.size == 0 && chunk_missing.size_zeroed
+    assert chunk_missing.chunk_len == 65536 && chunk_missing.chunk_allocated && chunk_missing.chunk_zeroed && chunk_missing.loop_ready
+    let both_missing = version_copy_and_hash_bytes_init_projection(false, false)
+    assert !both_missing.digest_supplied && !both_missing.chunk_supplied
+    assert both_missing.initialization_attempted && both_missing.digest_initialized
+    assert both_missing.size == 0 && both_missing.size_zeroed
+    assert both_missing.chunk_len == 65536 && both_missing.chunk_allocated && both_missing.chunk_zeroed && both_missing.loop_ready
+}
+
 test "ports version copy-and-hash-bytes chunk-loop data projection" {
     let ready = version_copy_and_hash_bytes_chunk_projection(true, false, true, true, true)
     assert ready.read_ok && !ready.read_empty && ready.write_ok && ready.digest_supplied && ready.size_supplied
