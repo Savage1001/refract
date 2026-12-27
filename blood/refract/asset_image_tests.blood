@@ -255,3 +255,16 @@ test "asset image PDF BMP row order and alpha gates match native" {
         && bottom_up_32_nonzero.swap_gate && bottom_up_32_nonzero.output_alpha == 200
         && !bottom_up_32_nonzero.opaque_gate
 }
+
+test "asset image PDF BMP target-dimension gates match native" {
+    let fits = asset_image_pdf_bmp_target_projection(64, 32, 64, 64)
+    assert fits.direct_gate && !fits.thumbnail_gate
+    let exact = asset_image_pdf_bmp_target_projection(64, 64, 64, 64)
+    assert exact.direct_gate && !exact.thumbnail_gate
+    let width_over = asset_image_pdf_bmp_target_projection(65, 32, 64, 64)
+    assert width_over.thumbnail_gate && !width_over.direct_gate
+    let height_over = asset_image_pdf_bmp_target_projection(64, 65, 64, 64)
+    assert height_over.thumbnail_gate && !height_over.direct_gate
+    let both_over = asset_image_pdf_bmp_target_projection(128, 128, 64, 32)
+    assert both_over.thumbnail_gate && !both_over.direct_gate
+}

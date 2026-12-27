@@ -480,3 +480,33 @@ priv fn asset_image_pdf_bmp_row_alpha_projection(
         opaque_gate: opaque_gate,
     }
 }
+
+// Pure projection of native/src/asset_image.rs decode_pdf_bmp target-dimension gate.
+// Caller-supplied source and target dimensions keep thumbnail filtering, rasterization,
+// GPUI images, and App effects out. Either excess dimension selects the thumbnail gate.
+@derive(Copy, std.Eq)
+priv struct AssetImagePdfBmpTargetProjection {
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    thumbnail_gate: bool,
+    direct_gate: bool,
+}
+
+priv fn asset_image_pdf_bmp_target_projection(
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32
+) -> AssetImagePdfBmpTargetProjection {
+    let thumbnail_gate = source_width > target_width || source_height > target_height
+    return AssetImagePdfBmpTargetProjection {
+        source_width: source_width,
+        source_height: source_height,
+        target_width: target_width,
+        target_height: target_height,
+        thumbnail_gate: thumbnail_gate,
+        direct_gate: !thumbnail_gate,
+    }
+}
