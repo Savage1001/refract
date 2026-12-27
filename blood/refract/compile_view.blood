@@ -406,3 +406,41 @@ priv fn compile_start_queued_build_selection_update(
         save_pending_error: has_edits,
     }
 }
+
+// Pure data projection of native/src/compile_view.rs build-finished selection gate.
+// Caller-supplied task/selection/id/sequence/queued/outcome/generation state keeps
+// compiler, window, GPUI, painting, PDF, resume-after-write, and App effects out.
+@derive(Copy, std.Eq)
+priv struct CompileBuildFinishedProjection {
+    task_was_present: bool,
+    build_task_present: bool,
+    apply_outcome: bool,
+    outcome_present: bool,
+    generation: u64,
+}
+
+priv fn compile_build_finished_projection(
+    build_task_present: bool,
+    selection_present: bool,
+    project_id_matches: bool,
+    sequence_matches: bool,
+    queued: bool,
+    outcome_present: bool,
+    generation: u64
+) -> CompileBuildFinishedProjection {
+    let apply_outcome: bool = selection_present && project_id_matches
+        && sequence_matches && !queued
+    let projected_outcome: bool = if apply_outcome { true } else { outcome_present }
+    let projected_generation: u64 = if apply_outcome {
+        compile_outcome_generation_increment(generation)
+    } else {
+        generation
+    }
+    CompileBuildFinishedProjection {
+        task_was_present: build_task_present,
+        build_task_present: false,
+        apply_outcome: apply_outcome,
+        outcome_present: projected_outcome,
+        generation: projected_generation,
+    }
+}

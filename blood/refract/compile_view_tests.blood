@@ -256,3 +256,24 @@ test "ports compile start-queued-build selection state updates" {
     assert wrapped.outcome_present && wrapped.generation == 0
     assert wrapped_update.force && wrapped_update.save_pending_error
 }
+
+test "ports compile build-finished selection gate data" {
+    let applied = compile_build_finished_projection(true, true, true, true, false, false, 41)
+    assert applied.task_was_present && !applied.build_task_present
+    assert applied.apply_outcome && applied.outcome_present && applied.generation == 42
+    let cleared_only = compile_build_finished_projection(false, false, true, true, false, true, 7)
+    assert !cleared_only.task_was_present && !cleared_only.build_task_present
+    assert !cleared_only.apply_outcome && cleared_only.outcome_present
+        && cleared_only.generation == 7
+    let wrong_id = compile_build_finished_projection(true, true, false, true, false, false, 9)
+    assert wrong_id.task_was_present && !wrong_id.build_task_present
+    assert !wrong_id.apply_outcome && !wrong_id.outcome_present && wrong_id.generation == 9
+    let wrong_sequence = compile_build_finished_projection(true, true, true, false, false, false, 9)
+    assert !wrong_sequence.apply_outcome && !wrong_sequence.outcome_present
+        && wrong_sequence.generation == 9
+    let queued = compile_build_finished_projection(true, true, true, true, true, false, 9)
+    assert !queued.apply_outcome && !queued.outcome_present && queued.generation == 9
+    let wrapped = compile_build_finished_projection(false, true, true, true, false, false, std.u64.MAX)
+    assert !wrapped.task_was_present && !wrapped.build_task_present
+    assert wrapped.apply_outcome && wrapped.outcome_present && wrapped.generation == 0
+}
