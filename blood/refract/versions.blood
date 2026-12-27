@@ -3386,6 +3386,25 @@ priv fn version_restore_persist_error_journal_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file created_folders.keep infallible result.
+// The infallible native final result remains unconditional as data only; no caller-supplied outcome gates it.
+// created_cleared represents CreatedFolders::keep clearing its created vector as data only; rollback_suppressed
+// represents the empty created vector suppressing Drop rollback as data only. Existing staged file-persist
+// branch/error gate, generic created-folders/path projections, and later comment-update projections remain
+// separate; no filesystem, folder removal, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreCreatedFoldersKeepProjection {
+    created_cleared: bool,
+    rollback_suppressed: bool,
+}
+
+priv fn version_restore_created_folders_keep_projection() -> VersionRestoreCreatedFoldersKeepProjection {
+    return VersionRestoreCreatedFoldersKeepProjection {
+        created_cleared: true,
+        rollback_suppressed: true,
+    }
+}
+
 // Pure data projection of native/src/versions.rs restore_version_file comment-update recheck/persist error gate.
 // Caller-supplied staged-comments-presence/comments-read/comments-equality/persist outcomes are data only
 // and keep comments::read_comments_file, original_comments comparison, staged_comments.persist(comment_path),

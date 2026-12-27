@@ -1783,6 +1783,11 @@ test "ports version restore-file persist-error journal-finish data projection" {
     assert !no_journal.finish_ignored && no_journal.error_returned
 }
 
+test "ports version restore-file created-folders keep data projection" {
+    let kept = version_restore_created_folders_keep_projection()
+    assert kept.created_cleared && kept.rollback_suppressed
+}
+
 test "ports version restore-file comment-update recheck/persist data projection" {
     let no_staged = version_restore_comment_update_projection(false, false, false, false)
     assert !no_staged.update_attempted && !no_staged.read_succeeded && !no_staged.read_failed
