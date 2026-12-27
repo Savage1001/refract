@@ -1707,6 +1707,32 @@ test "ports version restore-file current/comments recheck data projection" {
     assert no_current_changed.error_returned && !no_current_changed.later_continue
 }
 
+test "ports version restore-file journal comment-copies/create-with data projection" {
+    let no_staged = version_restore_journal_projection(false, false, false, false)
+    assert !no_staged.branch_attempted && !no_staged.copies_attempted && !no_staged.create_attempted
+    assert no_staged.no_journal_returned && !no_staged.journal_returned
+    assert !no_staged.error_propagated && !no_staged.error_returned && no_staged.later_continue
+    let ready = version_restore_journal_projection(true, true, true, true)
+    assert ready.branch_attempted && ready.original_expect_value
+    assert ready.copies_attempted && ready.copies_succeeded && !ready.copies_failed
+    assert ready.create_attempted && ready.create_succeeded && !ready.create_failed && ready.journal_returned
+    assert !ready.no_journal_returned && !ready.error_propagated && !ready.error_returned && ready.later_continue
+    let copies_failed = version_restore_journal_projection(true, true, false, true)
+    assert copies_failed.branch_attempted && copies_failed.original_expect_value
+    assert copies_failed.copies_attempted && !copies_failed.copies_succeeded && copies_failed.copies_failed
+    assert !copies_failed.create_attempted && !copies_failed.create_succeeded && !copies_failed.create_failed
+    assert !copies_failed.journal_returned && !copies_failed.no_journal_returned
+    assert copies_failed.error_propagated && copies_failed.error_returned && !copies_failed.later_continue
+    let create_failed = version_restore_journal_projection(true, true, true, false)
+    assert create_failed.copies_succeeded && create_failed.create_attempted
+    assert !create_failed.create_succeeded && create_failed.create_failed && !create_failed.journal_returned
+    assert create_failed.error_propagated && create_failed.error_returned && !create_failed.later_continue
+    let original_data_only = version_restore_journal_projection(true, false, true, true)
+    assert original_data_only.branch_attempted && !original_data_only.original_expect_value
+    assert original_data_only.copies_succeeded && original_data_only.create_succeeded && original_data_only.journal_returned
+    assert !original_data_only.error_propagated && !original_data_only.error_returned && original_data_only.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches

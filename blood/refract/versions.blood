@@ -3198,6 +3198,80 @@ priv fn version_restore_recheck_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file journal comment-copies/create-with error gate.
+// Caller-supplied staged-comment-bytes/original-comments-presence/write-comment-copies/create-with
+// outcomes are data only and keep RestoreJournal::write_comment_copies, RestoreJournal::create_with,
+// sidecar writing, UUID generation, folder/path construction, journal writing, filesystem, and App
+// effects out. branch_attempted represents if let Some(bytes) as data only; original_expect_value
+// represents original_comments.as_ref().expect(...) as caller-supplied data only and does not gate
+// the infallible native expect invariant; copies_* represent write_comment_copies(...)? as data only;
+// create_* represent create_with(...)? and its infallible single-file/comments scope data as data only;
+// journal_returned and no_journal_returned represent Some(journal)/None as data only; error_propagated
+// combines ? errors, error_returned combines propagated errors, and later_continue represents
+// file-persist continuation as data only. Existing current/comments recheck gate, generic restore
+// record/JournaledComments projections, and later file-persist projections remain separate; no
+// filesystem, sidecar writing, UUID generation, journal writing, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreJournalProjection {
+    staged_comment_bytes_present: bool,
+    original_comments_present: bool,
+    copies_ok: bool,
+    create_ok: bool,
+    branch_attempted: bool,
+    original_expect_value: bool,
+    copies_attempted: bool,
+    copies_succeeded: bool,
+    copies_failed: bool,
+    create_attempted: bool,
+    create_succeeded: bool,
+    create_failed: bool,
+    journal_returned: bool,
+    no_journal_returned: bool,
+    error_propagated: bool,
+    error_returned: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_journal_projection(
+    staged_comment_bytes_present: bool,
+    original_comments_present: bool,
+    copies_ok: bool,
+    create_ok: bool
+) -> VersionRestoreJournalProjection {
+    let branch_attempted = staged_comment_bytes_present
+    let original_expect_value = branch_attempted && original_comments_present
+    let copies_attempted = branch_attempted
+    let copies_succeeded = copies_attempted && copies_ok
+    let copies_failed = copies_attempted && !copies_ok
+    let create_attempted = copies_succeeded
+    let create_succeeded = create_attempted && create_ok
+    let create_failed = create_attempted && !create_ok
+    let journal_returned = create_succeeded
+    let no_journal_returned = !branch_attempted
+    let error_propagated = copies_failed || create_failed
+    let error_returned = error_propagated
+    let later_continue = !error_returned
+    return VersionRestoreJournalProjection {
+        staged_comment_bytes_present: staged_comment_bytes_present,
+        original_comments_present: original_comments_present,
+        copies_ok: copies_ok,
+        create_ok: create_ok,
+        branch_attempted: branch_attempted,
+        original_expect_value: original_expect_value,
+        copies_attempted: copies_attempted,
+        copies_succeeded: copies_succeeded,
+        copies_failed: copies_failed,
+        create_attempted: create_attempted,
+        create_succeeded: create_succeeded,
+        create_failed: create_failed,
+        journal_returned: journal_returned,
+        no_journal_returned: no_journal_returned,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,
