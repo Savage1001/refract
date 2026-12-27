@@ -3417,6 +3417,44 @@ priv fn version_restore_comment_update_projection(
     }
 }
 
+// Pure data projection of native/src/versions.rs restore_version_file snapshot-restore backup error gate.
+// Caller-supplied snapshot-restore outcome is data only and keeps snapshot_restore_backup,
+// snapshot_project_inner, filesystem, snapshot creation, error formatting, journal.finish, and App
+// effects out. snapshot_restored represents Ok(version) as data only; snapshot_restore_error represents
+// the captured Err as data only; formatted_error_returned represents the direct io::Error::other(format!)
+// Err return as data only; error_returned combines the returned error; later_continue represents
+// journal finalization/final Ok(()) continuation as data only. Existing comment-update gate, generic
+// snapshot_project/snapshot_restore_backup wrapper projections, journal finalization, and final Ok(())
+// result remain separate; no filesystem, snapshot backup, error formatting, journal finish, or App effect
+// is performed.
+@derive(Copy, std.Eq)
+priv struct VersionRestoreSnapshotBackupProjection {
+    snapshot_restore_ok: bool,
+    snapshot_restored: bool,
+    snapshot_restore_error: bool,
+    formatted_error_returned: bool,
+    error_returned: bool,
+    later_continue: bool,
+}
+
+priv fn version_restore_snapshot_backup_projection(
+    snapshot_restore_ok: bool
+) -> VersionRestoreSnapshotBackupProjection {
+    let snapshot_restored = snapshot_restore_ok
+    let snapshot_restore_error = !snapshot_restore_ok
+    let formatted_error_returned = snapshot_restore_error
+    let error_returned = formatted_error_returned
+    let later_continue = snapshot_restore_ok
+    return VersionRestoreSnapshotBackupProjection {
+        snapshot_restore_ok: snapshot_restore_ok,
+        snapshot_restored: snapshot_restored,
+        snapshot_restore_error: snapshot_restore_error,
+        formatted_error_returned: formatted_error_returned,
+        error_returned: error_returned,
+        later_continue: later_continue,
+    }
+}
+
 // Pure data projection of native/src/versions.rs compare_project file loop.
 // Caller-supplied previous/now presence and size/hash outcomes keep
 // project_directory, open_version, VersionTree::from_project, set union/sort,

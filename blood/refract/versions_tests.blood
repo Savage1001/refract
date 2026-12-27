@@ -1802,6 +1802,16 @@ test "ports version restore-file comment-update recheck/persist data projection"
     assert persist_failed.error_returned && !persist_failed.later_continue
 }
 
+test "ports version restore-file snapshot-restore backup error data projection" {
+    let ready = version_restore_snapshot_backup_projection(true)
+    assert ready.snapshot_restored && !ready.snapshot_restore_error
+    assert !ready.formatted_error_returned && !ready.error_returned && ready.later_continue
+    let backup_failed = version_restore_snapshot_backup_projection(false)
+    assert !backup_failed.snapshot_restored && backup_failed.snapshot_restore_error
+    assert backup_failed.formatted_error_returned && backup_failed.error_returned
+    assert !backup_failed.later_continue
+}
+
 test "ports version compare-project file classification data projection" {
     let changed_by_size = version_compare_file_projection(true, true, false, true, true)
     assert changed_by_size.size_checked && !changed_by_size.size_matches
