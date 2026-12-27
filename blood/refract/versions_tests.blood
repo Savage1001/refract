@@ -1702,3 +1702,66 @@ test "ports version open-version-archive error-gate data projection" {
     assert !archive_open_error.archive_returned && !archive_open_error.error_propagated
     assert archive_open_error.integrity_error
 }
+
+test "ports version archive-entry error-gate data projection" {
+    let ready = version_archive_entry_projection(false, true, true, true, true, true, true, true)
+    assert !ready.central_duplicates_rejected
+    assert ready.entry_metadata_attempted && ready.entry_metadata_succeeded && !ready.entry_metadata_failed
+    assert ready.file_entry_checked && ready.file_entry_valid && !ready.non_file_skipped
+    assert ready.entry_name_attempted && ready.entry_name_succeeded && !ready.entry_name_failed
+    assert ready.seen_insert_attempted && ready.seen_insert_succeeded && !ready.seen_insert_failed
+    assert ready.manifest_checked && ready.manifest_contained && !ready.unexpected_rejected
+    assert ready.missing_checked && ready.missing_free && !ready.missing_rejected
+    assert ready.entries_ready && ready.empty_digest_returned && !ready.error_propagated && !ready.error_returned
+    let central_duplicate = version_archive_entry_projection(true, true, true, true, true, true, true, true)
+    assert central_duplicate.central_duplicates_checked && central_duplicate.central_duplicates_rejected
+    assert !central_duplicate.entry_metadata_attempted && !central_duplicate.file_entry_checked
+    assert !central_duplicate.entry_name_attempted && !central_duplicate.seen_insert_attempted
+    assert !central_duplicate.missing_checked && !central_duplicate.entries_ready && !central_duplicate.empty_digest_returned
+    assert !central_duplicate.error_propagated && central_duplicate.error_returned
+    let metadata_error = version_archive_entry_projection(false, false, true, true, true, true, true, true)
+    assert metadata_error.entry_metadata_attempted && !metadata_error.entry_metadata_succeeded && metadata_error.entry_metadata_failed
+    assert !metadata_error.file_entry_checked && !metadata_error.entry_name_attempted && !metadata_error.seen_insert_attempted
+    assert !metadata_error.missing_checked && !metadata_error.entries_ready
+    assert metadata_error.error_propagated && metadata_error.error_returned
+    let metadata_error_ignored = version_archive_entry_projection(false, false, false, false, false, false, false, false)
+    assert metadata_error_ignored.entry_metadata_failed && !metadata_error_ignored.file_entry_checked
+    assert !metadata_error_ignored.non_file_skipped && !metadata_error_ignored.entry_name_attempted
+    assert !metadata_error_ignored.missing_checked && metadata_error_ignored.error_propagated && metadata_error_ignored.error_returned
+    let non_file_skipped = version_archive_entry_projection(false, true, false, false, false, false, true, true)
+    assert non_file_skipped.entry_metadata_succeeded && non_file_skipped.file_entry_checked
+    assert !non_file_skipped.file_entry_valid && non_file_skipped.non_file_skipped
+    assert !non_file_skipped.entry_name_attempted && !non_file_skipped.seen_insert_attempted && !non_file_skipped.manifest_checked
+    assert non_file_skipped.missing_checked && non_file_skipped.missing_free
+    assert non_file_skipped.entries_ready && non_file_skipped.empty_digest_returned && !non_file_skipped.error_propagated && !non_file_skipped.error_returned
+    let non_file_missing = version_archive_entry_projection(false, true, false, false, false, false, false, true)
+    assert non_file_missing.non_file_skipped && !non_file_missing.entry_name_attempted
+    assert non_file_missing.missing_checked && !non_file_missing.missing_free && non_file_missing.missing_rejected
+    assert !non_file_missing.entries_ready && !non_file_missing.empty_digest_returned && !non_file_missing.error_propagated && non_file_missing.error_returned
+    let name_error = version_archive_entry_projection(false, true, true, false, true, true, true, true)
+    assert name_error.file_entry_valid && name_error.entry_name_attempted
+    assert !name_error.entry_name_succeeded && name_error.entry_name_failed
+    assert !name_error.seen_insert_attempted && !name_error.manifest_checked
+    assert !name_error.missing_checked && !name_error.entries_ready
+    assert name_error.error_propagated && name_error.error_returned
+    let name_error_ignored = version_archive_entry_projection(false, true, true, false, false, false, false, false)
+    assert name_error_ignored.entry_name_failed && !name_error_ignored.seen_insert_attempted
+    assert !name_error_ignored.missing_checked && name_error_ignored.error_propagated && name_error_ignored.error_returned
+    let duplicate_seen = version_archive_entry_projection(false, true, true, true, false, true, true, true)
+    assert duplicate_seen.entry_name_succeeded && duplicate_seen.seen_insert_attempted
+    assert !duplicate_seen.seen_insert_succeeded && duplicate_seen.seen_insert_failed
+    assert !duplicate_seen.manifest_checked && !duplicate_seen.missing_checked
+    assert !duplicate_seen.error_propagated && duplicate_seen.error_returned
+    let unexpected = version_archive_entry_projection(false, true, true, true, true, false, true, true)
+    assert unexpected.seen_insert_succeeded && unexpected.manifest_checked
+    assert !unexpected.manifest_contained && unexpected.unexpected_rejected
+    assert !unexpected.missing_checked && !unexpected.entries_ready
+    assert !unexpected.error_propagated && unexpected.error_returned
+    let missing_entry = version_archive_entry_projection(false, true, true, true, true, true, false, true)
+    assert missing_entry.manifest_contained && missing_entry.missing_checked
+    assert !missing_entry.missing_free && missing_entry.missing_rejected
+    assert !missing_entry.entries_ready && !missing_entry.empty_digest_returned && !missing_entry.error_propagated && missing_entry.error_returned
+    let digest_nonempty = version_archive_entry_projection(false, true, true, true, true, true, true, false)
+    assert digest_nonempty.entries_ready && !digest_nonempty.empty_digest_returned
+    assert !digest_nonempty.error_propagated && !digest_nonempty.error_returned
+}

@@ -3281,3 +3281,111 @@ priv fn version_open_archive_projection(
         integrity_error: integrity_error,
     }
 }
+
+// Pure data projection of native/src/versions.rs verify_version_archive
+// entry/missing-check error gates. Caller-supplied central-duplicate,
+// entry-metadata/file-kind/name/seen/manifest/missing/digest-empty outcomes keep
+// archive.has_duplicate_names, HashSet construction/insertion/contains,
+// archive.by_index_data, entry.is_file/name, version_file, digest/layout
+// verification, filesystem, ZIP reading, hashing, and App effects out.
+// Existing open_version pair-result, validation/archive-open gates, starter
+// archive-count gates, and digest/layout/hashing projections remain separate.
+// central_duplicates_rejected represents the direct Err branch; non_file_skipped
+// represents native continue; entry_metadata_failed/entry_name_failed and
+// error_propagated represent map_err/? outcomes; seen_insert_failed,
+// unexpected_rejected, and missing_rejected represent direct integrity errors as
+// data only. entries_ready represents completion of entry/missing checks without
+// digest verification; empty_digest_returned represents Ok(()) only for an empty
+// digest. No filesystem, set construction, ZIP reading, version_file, digest
+// verification, error construction, or App effect is performed.
+@derive(Copy)
+priv struct VersionArchiveEntryProjection {
+    central_duplicates_checked: bool,
+    central_duplicates_rejected: bool,
+    entry_metadata_attempted: bool,
+    entry_metadata_succeeded: bool,
+    entry_metadata_failed: bool,
+    file_entry_checked: bool,
+    file_entry_valid: bool,
+    non_file_skipped: bool,
+    entry_name_attempted: bool,
+    entry_name_succeeded: bool,
+    entry_name_failed: bool,
+    seen_insert_attempted: bool,
+    seen_insert_succeeded: bool,
+    seen_insert_failed: bool,
+    manifest_checked: bool,
+    manifest_contained: bool,
+    unexpected_rejected: bool,
+    missing_checked: bool,
+    missing_free: bool,
+    missing_rejected: bool,
+    entries_ready: bool,
+    empty_digest_returned: bool,
+    error_propagated: bool,
+    error_returned: bool,
+}
+
+priv fn version_archive_entry_projection(
+    central_duplicates_present: bool,
+    entry_metadata_ok: bool,
+    entry_is_file: bool,
+    entry_name_ok: bool,
+    seen_insert_ok: bool,
+    manifest_contains_ok: bool,
+    missing_entries_ok: bool,
+    digest_empty: bool
+) -> VersionArchiveEntryProjection {
+    let central_duplicates_checked = true
+    let central_duplicates_rejected = central_duplicates_checked && central_duplicates_present
+    let entry_metadata_attempted = !central_duplicates_rejected
+    let entry_metadata_succeeded = entry_metadata_attempted && entry_metadata_ok
+    let entry_metadata_failed = entry_metadata_attempted && !entry_metadata_ok
+    let file_entry_checked = entry_metadata_succeeded
+    let file_entry_valid = file_entry_checked && entry_is_file
+    let non_file_skipped = file_entry_checked && !entry_is_file
+    let entry_name_attempted = file_entry_valid
+    let entry_name_succeeded = entry_name_attempted && entry_name_ok
+    let entry_name_failed = entry_name_attempted && !entry_name_ok
+    let seen_insert_attempted = entry_name_succeeded
+    let seen_insert_succeeded = seen_insert_attempted && seen_insert_ok
+    let seen_insert_failed = seen_insert_attempted && !seen_insert_ok
+    let manifest_checked = seen_insert_succeeded
+    let manifest_contained = manifest_checked && manifest_contains_ok
+    let unexpected_rejected = manifest_checked && !manifest_contains_ok
+    let file_entry_ready = file_entry_valid && entry_name_succeeded && seen_insert_succeeded && manifest_contained
+    let entry_ready = !central_duplicates_rejected && entry_metadata_succeeded && (non_file_skipped || file_entry_ready)
+    let missing_checked = entry_ready
+    let missing_free = missing_checked && missing_entries_ok
+    let missing_rejected = missing_checked && !missing_entries_ok
+    let entries_ready = missing_free
+    let empty_digest_returned = entries_ready && digest_empty
+    let error_propagated = entry_metadata_failed || entry_name_failed
+    let error_returned = central_duplicates_rejected || entry_metadata_failed || entry_name_failed || seen_insert_failed || unexpected_rejected || missing_rejected
+    return VersionArchiveEntryProjection {
+        central_duplicates_checked: central_duplicates_checked,
+        central_duplicates_rejected: central_duplicates_rejected,
+        entry_metadata_attempted: entry_metadata_attempted,
+        entry_metadata_succeeded: entry_metadata_succeeded,
+        entry_metadata_failed: entry_metadata_failed,
+        file_entry_checked: file_entry_checked,
+        file_entry_valid: file_entry_valid,
+        non_file_skipped: non_file_skipped,
+        entry_name_attempted: entry_name_attempted,
+        entry_name_succeeded: entry_name_succeeded,
+        entry_name_failed: entry_name_failed,
+        seen_insert_attempted: seen_insert_attempted,
+        seen_insert_succeeded: seen_insert_succeeded,
+        seen_insert_failed: seen_insert_failed,
+        manifest_checked: manifest_checked,
+        manifest_contained: manifest_contained,
+        unexpected_rejected: unexpected_rejected,
+        missing_checked: missing_checked,
+        missing_free: missing_free,
+        missing_rejected: missing_rejected,
+        entries_ready: entries_ready,
+        empty_digest_returned: empty_digest_returned,
+        error_propagated: error_propagated,
+        error_returned: error_returned,
+    }
+}
