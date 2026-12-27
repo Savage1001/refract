@@ -537,6 +537,29 @@ test "ports version snapshot pass-2 fingerprint gate data" {
     assert version_snapshot_pass2_fingerprint_gate_projection(3, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 4, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") is .Reject
 }
 
+test "ports version write_snapshot_archive copy-and-hash error/fingerprint-mismatch data projection" {
+    let ready = version_snapshot_archive_copy_hash_error_projection(true, true)
+    assert ready.copy_hash_succeeded && !ready.copy_hash_failed
+    assert ready.fingerprint_returned && ready.fingerprint_matched
+    assert !ready.fingerprint_mismatch_returned && !ready.error_propagated
+    assert !ready.project_changed_returned
+    let mismatch = version_snapshot_archive_copy_hash_error_projection(true, false)
+    assert mismatch.copy_hash_succeeded && !mismatch.copy_hash_failed
+    assert mismatch.fingerprint_returned && !mismatch.fingerprint_matched
+    assert mismatch.fingerprint_mismatch_returned && !mismatch.error_propagated
+    assert mismatch.project_changed_returned
+    let copy_error = version_snapshot_archive_copy_hash_error_projection(false, true)
+    assert !copy_error.copy_hash_succeeded && copy_error.copy_hash_failed
+    assert !copy_error.fingerprint_returned && !copy_error.fingerprint_matched
+    assert !copy_error.fingerprint_mismatch_returned && copy_error.error_propagated
+    assert !copy_error.project_changed_returned
+    let copy_error_ignored_mismatch = version_snapshot_archive_copy_hash_error_projection(false, false)
+    assert !copy_error_ignored_mismatch.copy_hash_succeeded && copy_error_ignored_mismatch.copy_hash_failed
+    assert !copy_error_ignored_mismatch.fingerprint_returned && !copy_error_ignored_mismatch.fingerprint_matched
+    assert !copy_error_ignored_mismatch.fingerprint_mismatch_returned && copy_error_ignored_mismatch.error_propagated
+    assert !copy_error_ignored_mismatch.project_changed_returned
+}
+
 test "ports version snapshot large-file option gate data" {
     assert !version_snapshot_large_file_gate_projection(3)
     assert !version_snapshot_large_file_gate_projection(4_294_967_294)

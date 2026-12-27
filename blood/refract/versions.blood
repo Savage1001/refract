@@ -1014,6 +1014,51 @@ priv fn version_snapshot_pass2_fingerprint_gate_projection(
 }
 
 // Pure data projection of native/src/versions.rs write_snapshot_archive
+// per-file copy/hash error and fingerprint-mismatch result. Caller-supplied
+// copy/hash/fingerprint outcomes are data only and do not gate the native direct
+// Err results; they keep file reading, hashing, ZIP writing, error construction,
+// filesystem, and App effects out. error_propagated represents copy_and_hash(...)?
+// as data only once copy_hash_failed; fingerprint_returned represents the copied
+// fingerprint as data only once copy_hash_succeeded; fingerprint_matched and
+// fingerprint_mismatch_returned represent equality and direct Err(project_changed())
+// as data only; project_changed_returned represents that direct Err value as data
+// only. Existing per-file start/open gate, Pass 2 fingerprint gate, project_changed
+// error detail, copy_and_hash wrapper, source-path/open gates, finish, and
+// archive-tempfile projections remain separate; no file reading, hashing, ZIP
+// writing, error construction, filesystem, or App effect is performed.
+@derive(Copy, std.Eq)
+priv struct VersionSnapshotArchiveCopyHashErrorProjection {
+    copy_hash_succeeded: bool,
+    copy_hash_failed: bool,
+    fingerprint_returned: bool,
+    fingerprint_matched: bool,
+    fingerprint_mismatch_returned: bool,
+    error_propagated: bool,
+    project_changed_returned: bool,
+}
+
+priv fn version_snapshot_archive_copy_hash_error_projection(
+    copy_hash_ok: bool,
+    fingerprint_equal: bool
+) -> VersionSnapshotArchiveCopyHashErrorProjection {
+    let copy_hash_failed = !copy_hash_ok
+    let fingerprint_returned = copy_hash_ok
+    let fingerprint_matched = fingerprint_returned && fingerprint_equal
+    let fingerprint_mismatch_returned = fingerprint_returned && !fingerprint_equal
+    let error_propagated = copy_hash_failed
+    let project_changed_returned = fingerprint_mismatch_returned
+    return VersionSnapshotArchiveCopyHashErrorProjection {
+        copy_hash_succeeded: copy_hash_ok,
+        copy_hash_failed: copy_hash_failed,
+        fingerprint_returned: fingerprint_returned,
+        fingerprint_matched: fingerprint_matched,
+        fingerprint_mismatch_returned: fingerprint_mismatch_returned,
+        error_propagated: error_propagated,
+        project_changed_returned: project_changed_returned,
+    }
+}
+
+// Pure data projection of native/src/versions.rs write_snapshot_archive
 // large_file(expected.0 >= u64::from(u32::MAX)). Caller-supplied expected size
 // keeps ZIP options, filesystem, and App effects out.
 priv fn version_snapshot_large_file_gate_projection(expected_size: u64) -> bool {
