@@ -827,3 +827,72 @@ priv fn project_thumbnail_load_cache_io(
         migrated_from_legacy: legacy_present,
     }
 }
+
+priv fn project_thumbnail_cache_records_changed_disk(
+    previous: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    current: std.Map<str, ProjectThumbnailCacheEntry>
+) -> bool {
+    if previous.len() != current.len() { return true }
+    let keys = current.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let current_found = current.lookup_str(id)
+        let previous_found = previous.lookup_str(id)
+        if current_found is .Some(value) {
+            if previous_found is .None { return true }
+            if previous_found is .Some(old) && old != value.record { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+// The persisted baseline retains records only, matching native persisted_records;
+// PNG bytes and images remain in the caller-supplied entries.
+priv fn project_thumbnail_persisted_records_disk(
+    entries: std.Map<str, ProjectThumbnailCacheEntry>
+) -> std.Map<str, ProjectThumbnailCacheRecordDisk> {
+    let persisted = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+    let keys = entries.keys_view()
+    let index: u64 = 0
+    while index < keys.len() {
+        let id = keys[index].clone()
+        let found = entries.lookup_str(id)
+        if found is .Some(entry) {
+            persisted.insert(id.clone(), entry.record.clone())
+        }
+        index += 1
+    }
+    return persisted
+}
+
+// Filesystem projection of native commit_thumbnails_cache. The caller supplies the
+// save-lock/cancellation gate; this ports the save/skip decision, atomic disk write,
+// and persisted-record baseline update without claiming thread, window, painting,
+// image decoding, or App effects.
+priv fn project_thumbnail_commit_cache_io(
+    mut persisted: std.Map<str, ProjectThumbnailCacheRecordDisk>,
+    cache_dir: str,
+    legacy_path: str,
+    projects: Vec<str>,
+    entries: std.Map<str, ProjectThumbnailCacheEntry>,
+    rewrite_pngs: bool,
+    cancelled: bool
+) -> bool needs { std.sys.Fs } {
+    if cancelled { return false }
+    let previous = persisted.clone()
+    let changed = project_thumbnail_cache_records_changed_disk(previous, entries)
+    if !rewrite_pngs && !changed { return false }
+    let saved: bool = try {
+        project_thumbnail_save_split_cache(
+            cache_dir, legacy_path, projects, entries, previous, rewrite_pngs
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !saved { return false }
+    persisted = project_thumbnail_persisted_records_disk(entries)
+    return true
+}

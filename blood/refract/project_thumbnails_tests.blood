@@ -473,3 +473,46 @@ test "split thumbnail cache wins over legacy fallback and tracks migration prese
             && split.entries.len() == 1 && split.entries.contains_str("a")
     }
 }
+
+test "thumbnail cache commit honors gates and advances the persisted baseline" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let cache_dir = home.join("cache")?
+        let legacy_path = home.join("legacy.json")?
+        let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
+        let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        let entries = std.Map<str, ProjectThumbnailCacheEntry>.new()
+        entries.insert("a", project_thumbnail_test_entry("a", stamp, "pdf", png))
+        let persisted = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        let cancelled = project_thumbnail_commit_cache_io(
+            mut persisted, cache_dir, legacy_path, ["a"], entries, false, true
+        )
+        assert !cancelled && persisted.len() == 0
+            && !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        let previous = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        previous.insert("a", project_thumbnail_test_disk_record("a", stamp, "pdf", png))
+        let unchanged = project_thumbnail_commit_cache_io(
+            mut previous, cache_dir, legacy_path, ["a"], entries, false, false
+        )
+        assert !unchanged && previous.len() == 1
+            && !(std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        let saved = project_thumbnail_commit_cache_io(
+            mut persisted, cache_dir, legacy_path, ["a"], entries, false, false
+        )
+        assert saved && persisted.len() == 1 && persisted.contains_str("a")
+        assert (std.sys.Fs.exists(project_thumbnail_index_path(cache_dir))?? false)
+        assert (std.sys.Fs.exists(std.path.join(cache_dir, "a.png"))?? false)
+        let rewritten = project_thumbnail_commit_cache_io(
+            mut persisted, cache_dir, legacy_path, ["a"], entries, true, false
+        )
+        assert rewritten && persisted.len() == 1
+        let bad_cache = home.join("not-directory")?
+        std.sys.write_text(bad_cache, "file")?
+        let failed_persisted = std.Map<str, ProjectThumbnailCacheRecordDisk>.new()
+        let failed = project_thumbnail_commit_cache_io(
+            mut failed_persisted, bad_cache, legacy_path, ["a"], entries, false, false
+        )
+        assert !failed && failed_persisted.len() == 0
+    }
+}
