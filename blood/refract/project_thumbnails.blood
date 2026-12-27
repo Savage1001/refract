@@ -1092,6 +1092,67 @@ priv fn project_thumbnail_png_zlib_projection(
     return ProjectThumbnailPngZlibProjection { stream: stream, completed: true }
 }
 
+// Pure projection of RFC 1951 deflate block headers and bit-packing gates.
+// Caller-supplied fit gates keep bitstream overflow and Huffman/deflate compression
+// effects out; least-significant-bit packing is data only.
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateBlockProjection {
+    bfinal: bool,
+    btype: u64,
+    header_bits: u64,
+}
+
+priv fn project_thumbnail_png_deflate_block_projection(
+    bfinal: bool,
+    btype: u64
+) -> ProjectThumbnailPngDeflateBlockProjection {
+    let final_bit: u64 = if bfinal { 1 } else { 0 }
+    let header_bits = final_bit | (btype << 1)
+    return ProjectThumbnailPngDeflateBlockProjection {
+        bfinal: bfinal,
+        btype: btype,
+        header_bits: header_bits,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct ProjectThumbnailPngDeflateBitsProjection {
+    byte: u64,
+    bit_offset: u64,
+    byte_full: bool,
+    accepted: bool,
+}
+
+priv fn project_thumbnail_png_deflate_bits_projection(
+    current: u64,
+    bits: u64,
+    bit_count: u64,
+    bit_offset: u64,
+    fits_current: bool
+) -> ProjectThumbnailPngDeflateBitsProjection {
+    let next_offset = bit_offset + bit_count
+    let bit_limit: u64 = if bit_count < 8 { 1 << bit_count } else { 256 }
+    let valid = fits_current && bit_offset < 8 && bit_count > 0
+        && next_offset <= 8 && bits < bit_limit
+    if !valid {
+        return ProjectThumbnailPngDeflateBitsProjection {
+            byte: current,
+            bit_offset: bit_offset,
+            byte_full: false,
+            accepted: false,
+        }
+    }
+    let byte_full = next_offset == 8
+    let next = if byte_full { 0 } else { next_offset }
+    let byte = current | ((bits << bit_offset) & 255)
+    return ProjectThumbnailPngDeflateBitsProjection {
+        byte: byte,
+        bit_offset: next,
+        byte_full: byte_full,
+        accepted: true,
+    }
+}
+
 // Pure projection of native/src/project_thumbnails.rs set_entries, merge_entries,
 // and finish_scan data. Caller-supplied same-image gates keep GPUI image release,
 // windows, painting, filesystem writes, and App effects out of this projection.

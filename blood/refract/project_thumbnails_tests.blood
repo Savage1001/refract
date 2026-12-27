@@ -516,6 +516,25 @@ test "ports project thumbnail PNG zlib stream and Adler32 data" {
     assert failed.stream.len() == 0 && !failed.completed
 }
 
+test "ports project thumbnail PNG deflate block and bit-packing gates" {
+    let final_fixed = project_thumbnail_png_deflate_block_projection(true, 1)
+    assert final_fixed.bfinal && final_fixed.btype == 1 && final_fixed.header_bits == 3
+    let nonfinal_fixed = project_thumbnail_png_deflate_block_projection(false, 1)
+    assert !nonfinal_fixed.bfinal && nonfinal_fixed.btype == 1 && nonfinal_fixed.header_bits == 2
+    let final_dynamic = project_thumbnail_png_deflate_block_projection(true, 2)
+    assert final_dynamic.bfinal && final_dynamic.btype == 2 && final_dynamic.header_bits == 5
+    let packed = project_thumbnail_png_deflate_bits_projection(0, 3, 3, 0, true)
+    assert packed.accepted && packed.byte == 3 && packed.bit_offset == 3 && !packed.byte_full
+    let boundary = project_thumbnail_png_deflate_bits_projection(3, 21, 5, 3, true)
+    assert boundary.accepted && boundary.byte == 171 && boundary.bit_offset == 0 && boundary.byte_full
+    let crossing = project_thumbnail_png_deflate_bits_projection(3, 21, 5, 6, true)
+    assert !crossing.accepted && crossing.byte == 3 && crossing.bit_offset == 6 && !crossing.byte_full
+    let gated = project_thumbnail_png_deflate_bits_projection(3, 21, 5, 3, false)
+    assert !gated.accepted && gated.byte == 3 && gated.bit_offset == 3 && !gated.byte_full
+    let excess_bits = project_thumbnail_png_deflate_bits_projection(0, 8, 3, 0, true)
+    assert !excess_bits.accepted && excess_bits.byte == 0 && excess_bits.bit_offset == 0
+}
+
 priv fn project_thumbnail_test_live_state() -> ProjectThumbnailLiveState {
     let stamp = ProjectThumbnailStamp { mtime_secs: 20, mtime_nanos: 30, byte_len: 40 }
     let entries = std.Map<str, ProjectThumbnailCacheRecord>.new()
