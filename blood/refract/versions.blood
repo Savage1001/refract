@@ -2184,3 +2184,85 @@ priv fn version_starter_source_projection(
         error_propagated: error_propagated,
     }
 }
+
+// Pure data projection of native/src/versions.rs read_comparison_text.
+// Caller-supplied size/read/bytes/decode outcomes keep reader.take/read_to_end,
+// filesystem, ZIP reading, UTF-8 decoding, text mutation, and App effects out.
+// Existing generic bounded-read and file_preview UTF-8 projections remain
+// separate. read_limit represents take(COMPARISON_LIMIT + 1) as data only;
+// bytes_too_large/nul_present represent the native || short-circuit as data
+// only; none_returned represents Ok(None), text_returned represents Ok(Some(text)),
+// bom_stripped represents the BOM drain as data only, and error_propagated
+// represents read_to_end(...)? as data only. No filesystem, ZIP reading, reader,
+// UTF-8 decoding, text mutation, or App effect is performed.
+priv const VERSION_COMPARISON_LIMIT: u64 = 100_000
+
+@derive(Copy, std.Eq)
+priv struct VersionComparisonTextProjection {
+    size_rejected: bool,
+    read_attempted: bool,
+    read_succeeded: bool,
+    read_failed: bool,
+    read_limit: u64,
+    bytes_checked: bool,
+    bytes_too_large: bool,
+    nul_checked: bool,
+    nul_present: bool,
+    read_rejected: bool,
+    decode_attempted: bool,
+    decode_succeeded: bool,
+    decode_failed: bool,
+    bom_checked: bool,
+    bom_stripped: bool,
+    text_returned: bool,
+    none_returned: bool,
+    error_propagated: bool,
+}
+
+priv fn version_comparison_text_projection(
+    size: u64,
+    read_ok: bool,
+    bytes_len: u64,
+    nul_present_ok: bool,
+    decode_ok: bool,
+    bom_present_ok: bool
+) -> VersionComparisonTextProjection {
+    let size_rejected = size > VERSION_COMPARISON_LIMIT
+    let read_attempted = !size_rejected
+    let read_succeeded = read_attempted && read_ok
+    let read_failed = read_attempted && !read_ok
+    let read_limit = VERSION_COMPARISON_LIMIT + 1
+    let bytes_checked = read_succeeded
+    let bytes_too_large = bytes_checked && bytes_len > VERSION_COMPARISON_LIMIT
+    let nul_checked = bytes_checked && !bytes_too_large
+    let nul_present = nul_checked && nul_present_ok
+    let read_rejected = bytes_too_large || nul_present
+    let decode_attempted = read_succeeded && !read_rejected
+    let decode_succeeded = decode_attempted && decode_ok
+    let decode_failed = decode_attempted && !decode_ok
+    let bom_checked = decode_succeeded
+    let bom_stripped = bom_checked && bom_present_ok
+    let text_returned = decode_succeeded
+    let none_returned = size_rejected || read_rejected || decode_failed
+    let error_propagated = read_failed
+    return VersionComparisonTextProjection {
+        size_rejected: size_rejected,
+        read_attempted: read_attempted,
+        read_succeeded: read_succeeded,
+        read_failed: read_failed,
+        read_limit: read_limit,
+        bytes_checked: bytes_checked,
+        bytes_too_large: bytes_too_large,
+        nul_checked: nul_checked,
+        nul_present: nul_present,
+        read_rejected: read_rejected,
+        decode_attempted: decode_attempted,
+        decode_succeeded: decode_succeeded,
+        decode_failed: decode_failed,
+        bom_checked: bom_checked,
+        bom_stripped: bom_stripped,
+        text_returned: text_returned,
+        none_returned: none_returned,
+        error_propagated: error_propagated,
+    }
+}

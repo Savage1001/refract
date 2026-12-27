@@ -1190,3 +1190,35 @@ test "ports version starter-source data projection" {
     assert same_length_mismatch.source_compared && !same_length_mismatch.source_matches && same_length_mismatch.source_rejected
     assert same_length_mismatch.false_returned && !same_length_mismatch.true_returned && !same_length_mismatch.error_propagated
 }
+
+test "ports version comparison-text data projection" {
+    let size_rejected = version_comparison_text_projection(100001, false, 0, false, true, false)
+    assert size_rejected.size_rejected && size_rejected.none_returned && !size_rejected.error_propagated
+    assert !size_rejected.read_attempted && !size_rejected.read_succeeded && !size_rejected.read_failed
+    assert !size_rejected.bytes_checked && !size_rejected.decode_attempted && !size_rejected.text_returned
+    assert size_rejected.read_limit == 100001
+    let read_error = version_comparison_text_projection(100000, false, 0, false, true, false)
+    assert read_error.read_attempted && read_error.read_failed && read_error.error_propagated
+    assert !read_error.read_succeeded && !read_error.bytes_checked && !read_error.decode_attempted
+    assert !read_error.none_returned && !read_error.text_returned
+    let too_large = version_comparison_text_projection(100000, true, 100001, true, true, false)
+    assert too_large.read_succeeded && too_large.bytes_checked && too_large.bytes_too_large
+    assert !too_large.nul_checked && !too_large.nul_present && too_large.read_rejected
+    assert too_large.none_returned && !too_large.decode_attempted && !too_large.text_returned && !too_large.error_propagated
+    let nul = version_comparison_text_projection(100000, true, 100000, true, true, false)
+    assert nul.bytes_checked && !nul.bytes_too_large && nul.nul_checked && nul.nul_present && nul.read_rejected
+    assert nul.none_returned && !nul.decode_attempted && !nul.text_returned && !nul.error_propagated
+    let decode_failure = version_comparison_text_projection(100000, true, 10, false, false, true)
+    assert decode_failure.decode_attempted && !decode_failure.decode_succeeded && decode_failure.decode_failed
+    assert !decode_failure.bom_checked && !decode_failure.bom_stripped && !decode_failure.text_returned
+    assert decode_failure.none_returned && !decode_failure.error_propagated
+    let plain = version_comparison_text_projection(100000, true, 100000, false, true, false)
+    assert plain.decode_attempted && plain.decode_succeeded && !plain.decode_failed
+    assert plain.bom_checked && !plain.bom_stripped && plain.text_returned && !plain.none_returned && !plain.error_propagated
+    let bom = version_comparison_text_projection(100000, true, 10, false, true, true)
+    assert bom.decode_succeeded && bom.bom_checked && bom.bom_stripped && bom.text_returned
+    assert !bom.none_returned && !bom.error_propagated
+    let empty = version_comparison_text_projection(0, true, 0, false, true, false)
+    assert empty.decode_succeeded && empty.text_returned && !empty.none_returned && !empty.error_propagated
+    assert !empty.bom_stripped && empty.read_limit == 100001
+}
